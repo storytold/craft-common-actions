@@ -355,7 +355,8 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
     # Release inputs that do not change what the FreeBSD job compiles, so they stay out of the
     # cache key. contributors-artifact names the run itself, and a key that held it could never
     # be restored by a later run; dry-run must share the release's entry so a dry run warms it;
-    # publish only decides whether the finished draft is published.
+    # publish only decides whether the finished draft is published;
+    # attest only adds a job after the draft, which builds nothing.
     RELEASE_INPUTS_OUTSIDE_THE_KEY = {
         "photocraft-024-draft-id",  # Promotion skips the FreeBSD job altogether.
         "photocraft-024-publish",  # This cannot affect a normal FreeBSD build.
@@ -363,7 +364,7 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
         "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
         "freebsd-architectures", "has-server", "dry-run", "publish", "allow-fewer-assets",
         "macos-runner", "macos-architectures", "macos-split-build", "macos-cargo-features",
-        "save-cargo-cache", "stage-flatpak-oci",
+        "save-cargo-cache", "stage-flatpak-oci", "attest",
     }
 
     def test_release_cache_key_names_every_input_that_changes_the_freebsd_build(self):
