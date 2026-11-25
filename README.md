@@ -1552,6 +1552,22 @@ example; the caller keeps its triggers, concurrency and the `if` that decides wh
 - `release-rpm-smoke.yml`: installs a release run's Linux RPMs on Fedora, Rocky Linux and openSUSE
   (x86_64 and aarch64) under Xvfb and runs the caller's `check-script` in each container.
 
+### 13. `agent-roots-conformance.yml`
+
+Verifies Rule 18 startup confinement on a built `<app>-cli` artifact uploaded by `gate.yml` (or another build job). It runs the binary against temporary directories and fails unless the entry point refuses to start with no roots, only `--automation-read-root`, only `--automation-write-root`, a missing read root, or a missing write root, while accepting both valid roots and answering an MCP JSON-RPC `initialize` request. When `connect-flag` is set (for example `--connect`, `--bridge`, or `--attach`), it also binds a local loopback control-channel stub that advertises no roots and requires the CLI to exit non-zero before answering MCP `initialize`.
+
+#### Caller Example:
+```yaml
+jobs:
+  agent-roots:
+    needs: gate
+    uses: storytold/craft-common-actions/.github/workflows/agent-roots-conformance.yml@main
+    with:
+      artifact-name: wordcraft-cli-ubuntu-24.04
+      binary-path: wordcraft-cli
+      connect-flag: --connect
+```
+
 ## Download a nightly web build
 
 Apps with a working web packager can opt in by setting `web-packages: true` on
@@ -1661,6 +1677,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/house-rules`: The check `house-rules.yml` runs; it also checks the `craft-accessibility` block of `ACCESSIBILITY.md` when that file exists (`accessibility_block.py`, RFC-0086). `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
 - `actions/sonar-lcov`: The step `sonarcloud.yml` runs on `lcov.info` after either Rust coverage path. Records whose `SF:` paths name the same file once `..` is resolved (a source that two crates compile through `#[path]`) are merged into one, with line, function and branch counts summed and `LF`/`LH`, `FNF`/`FNH` and `BRF`/`BRH` recounted. Counts above 2147483647 are lowered to 2147483647. Other records are written back byte for byte. SonarCloud's Rust sensor keeps only one record per file and reports `Duplicate file`, and it reports `Number format error` for a count that does not fit a 32-bit integer and drops that line's coverage. A report it cannot parse fails the step and is left unchanged.
 - `actions/mysql-test-fixture`: The step `sonarcloud.yml` runs when `mysql-test-url-env` is set. Uses the MySQL server and client that the hosted Ubuntu runner image provides to start a socket-only test database: fresh data in a `/tmp/mysql-fixture.*` directory (not `RUNNER_TEMP`, which Ubuntu's mysqld AppArmor profile does not allow it to write), socket `/tmp/mysql.sock`, `--skip-networking` and `--mysqlx=OFF`. It takes an optional `expected-mysql-version` input (`major.minor`, for example `8.4`) and logs the `mysqld --version` line. When the input is omitted, the fixture uses the runner image's installed MySQL and does not check its version. When it is set, the fixture fails, naming the version found and the version expected, if the image ships a different major.minor, so a pinned runner image change cannot pass silently. Fails also when the image has no `mysqld` or `mysql`, or when the socket path already exists. `test-mysql-test-fixture.yml` runs three smoke jobs. `smoke` runs on `ubuntu-latest` (pins `8.4`) and `ubuntu-24.04` (pins `8.0`); `smoke-default` runs on `ubuntu-24.04` with the input omitted, which covers the default path that a caller takes when it does not pin a version. Each job starts the fixture and checks that it accepts a write and a read over the socket and that TCP is disabled. The pinned `smoke` jobs first confirm that a deliberately wrong expected version (`9.9`) fails before any data is written.
+- `actions/agent-roots-conformance`: The Rule 18 startup confinement check `agent-roots-conformance.yml` runs. Takes a local `binary` path, optional `subcommand` (default `mcp`), `extra-args`, `connect-flag`, `connect-address-format` (`host:port` or `port`), `connect-extra-args`, and `timeout-seconds`. Can also be called inside an app's existing Linux build job before uploading artifacts.
 
 ### Verified release archives
 
@@ -1892,6 +1909,7 @@ using `uses` cannot set `timeout-minutes`.
 | CI gate, per leg (`timeout-minutes` input) | 60 |
 | Changed paths | 5 |
 | Git sources | 5 |
+| Agent roots conformance | 10 |
 | Docker build, per platform / manifest merge | 60 / 15 |
 | SonarCloud, including coverage (`timeout-minutes` input) | 150 |
 
