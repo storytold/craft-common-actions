@@ -31,7 +31,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_main_build_and_attester_are_separate_and_credential_bound(self):
         graph = jobs(self.unsigned)
-        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-linux", "attest-linux", "build-linux-packages", "build-linux-arch-arm", "attest-linux-packages"})
+        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-linux", "attest-linux", "build-linux-packages", "build-linux-flatpak", "build-linux-arch-arm", "attest-linux-packages"})
         self.assertEqual(graph["select-platforms"].count("secrets."), 0); self.assertIn("permissions: {}", graph["select-platforms"])
         self.assertIn("cargo metadata --locked", graph["git-sources"])
         self.assertIn("-Nightly -BuildOnly", graph["build"])
@@ -260,10 +260,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("nightly_oci.py push", jobs(oci)["push-oci"])
 
         unsigned_pkg = jobs(self.unsigned)["build-linux-packages"]
+        unsigned_flatpak = jobs(self.unsigned)["build-linux-flatpak"]
         self.assertNotIn("publish-linux-packages", self.unsigned.split("\njobs:\n", 1)[0])
         for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", "actions/cache"):
             self.assertNotIn(forbidden, unsigned_pkg)
+            self.assertNotIn(forbidden, unsigned_flatpak)
         self.assertIn("if: matrix.arch == 'x86_64'", unsigned_pkg)
+        self.assertNotIn("flatpak-builder", unsigned_pkg)
+        self.assertIn("ubuntu-22.04", unsigned_pkg)
+        self.assertIn("ubuntu-24.04", unsigned_flatpak)
+        self.assertIn("ubuntu-24.04-arm", unsigned_flatpak)
+        self.assertNotIn("ubuntu-22.04", unsigned_flatpak)
+        self.assertIn("flatpak-builder", unsigned_flatpak)
+        self.assertIn("step-security/harden-runner@", unsigned_flatpak)
+        self.assertIn("Bind immutable defining workflow", unsigned_flatpak)
         self.assertIn("ubuntu-24.04", jobs(self.unsigned)["build-linux-arch-arm"])
 
         step = next(s for s in data["jobs"]["notify-website"]["steps"] if s.get("name") == "Trigger website repo version bump")

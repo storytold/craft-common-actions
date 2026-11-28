@@ -17,7 +17,7 @@ import nightly_app as names_tool
 REGISTRY = json.loads((ROOT / 'nightly-apps.json').read_text())
 APPS = sorted(REGISTRY['apps'])
 WORKFLOWS = sorted((ROOT / '.github/workflows').glob('nightly*.yml'))
-LINUX_PACKAGE_JOBS = ('build-linux-packages', 'build-linux-arch-arm')
+LINUX_PACKAGE_JOBS = ('build-linux-packages', 'build-linux-flatpak', 'build-linux-arch-arm')
 
 
 def check(app, kind, value):
@@ -672,7 +672,7 @@ class GeneralizedWorkflowTests(unittest.TestCase):
                 self.assertIn('admit-app', job['needs'])
         gated = {name for name, job in jobs.items() if "needs.admit-app.outputs.ok == 'true'" in job.get('if', '')}
         self.assertEqual(gated, {'git-sources', 'select-platforms', 'build', 'build-macos', 'build-linux',
-                                 'build-linux-packages', 'build-linux-arch-arm', 'attest-linux-packages'})
+                                 'build-linux-packages', 'build-linux-flatpak', 'build-linux-arch-arm', 'attest-linux-packages'})
 
     def test_release_signer_takes_the_app_name(self):
         inputs = self.RELEASE['on']['workflow_call']['inputs']
