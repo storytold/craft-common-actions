@@ -426,9 +426,7 @@ def _gh_attest_verify(policy, request, file_path, payload_sha256, *, subject_nam
         with evidence.open("xb") as stream:
             cmd = ["gh", "attestation", "verify", str(Path(file_path).resolve()),
                 "--repo", policy["repository"], "--signer-workflow", workflow]
-            if policy["producer_tooling_revision"] == "main":
-                cmd += ["--cert-identity", "https://" + workflow + "@refs/heads/main"]
-            else:
+            if policy["producer_tooling_revision"] != "main":
                 cmd += ["--signer-digest", policy["producer_tooling_revision"]]
             cmd += ["--source-ref", "refs/heads/main",
                 "--source-digest", request["producer"]["source_commit"], "--deny-self-hosted-runners", "--format", "json"]
