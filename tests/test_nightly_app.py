@@ -254,13 +254,14 @@ import nightly_release_platforms as _plat
 
 VERSION = '1.2.3-nightly.20261122.100.1.gaaaaaaaaaaaa'
 # Apps admitted beside PhotoCraft: a Linux nightly tar row (canonical launcher) plus Windows and macOS rows.
-LINUX_ROWS = ('anicraft', 'cadcraft', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'materialcraft', 'soundcraft', 'texturecraft', 'vectorcraft', 'wordcraft')
+LINUX_ROWS = ('anicraft', 'cadcraft', 'craft-anything', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'materialcraft', 'soundcraft', 'texturecraft', 'vectorcraft', 'wordcraft')
 # Each app's merged nightly packaging on its default branch (paths in that app's repository):
 # display name, the flat Windows GUI exe at the ZIP root (packaging/windows/nightly.ps1 Executables), and
 # the macOS GUI inside its bundle (packaging/macos/nightly-lib.sh MAC_NIGHTLY_APP, nightly_plist.py CFBundleExecutable).
 APP_TABLE = {
     'anicraft': ('AniCraft', 'anicraft.exe', 'AniCraft Nightly.app/Contents/MacOS/AniCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'cadcraft': ('CADCraft', 'cadcraft.exe', 'CADCraft Nightly.app/Contents/MacOS/CADCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
+    'craft-anything': ('CraftAnything', 'craft-anything.exe', 'CraftAnything Nightly.app/Contents/MacOS/CraftAnything'),  # packaging/windows/nightly.ps1, packaging/macos/nightly-lib.sh, packaging/macos/nightly_plist.py
     'deckcraft': ('DeckCraft', 'deckcraft.exe', 'DeckCraft Nightly.app/Contents/MacOS/DeckCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'designcraft': ('DesignCraft', 'designcraft.exe', 'DesignCraft Nightly.app/Contents/MacOS/DesignCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'effectcraft': ('EffectCraft', 'effectcraft.exe', 'EffectCraft Nightly.app/Contents/MacOS/EffectCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
