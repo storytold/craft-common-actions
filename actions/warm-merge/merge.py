@@ -139,7 +139,10 @@ def main():
         root = Path(text(leg / 'target'))
         if not root.is_absolute():
             raise ValueError(f'{leg.name} has no absolute target root')
-        records.append(rewrite((leg / 'units.jsonl').read_text(encoding='utf-8'), root, target))
+        try:
+            records.append(rewrite((leg / 'units.jsonl').read_text(encoding='utf-8'), root, target))
+        except ValueError as error:
+            raise ValueError(f'{leg.name}: {error}') from error
     if len(bases) != 1:
         raise ValueError('the warm legs restored different commits or cache entries')
     check_base(bases.pop(), (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY']))
@@ -255,6 +258,7 @@ def rewrite(units, root, target):
             return value
 
     lines = []
+    recorded = False
     for line in units.splitlines():
         try:
             message = json.loads(line)
@@ -263,12 +267,17 @@ def rewrite(units, root, target):
             continue
         if isinstance(message, dict):
             if message.get('reason') == 'compiler-artifact':
+                recorded |= bool(message.get('filenames') or message.get('executable'))
                 message['filenames'] = [path(p) for p in message.get('filenames') or []]
                 if message.get('executable'):
                     message['executable'] = path(message['executable'])
             elif message.get('reason') == 'build-script-executed' and message.get('out_dir'):
+                recorded = True
                 message['out_dir'] = path(message['out_dir'])
         lines.append(json.dumps(message))
+    if not recorded:
+        raise ValueError('warm-command must record Cargo compiler-artifact or build-script-executed '
+                         'messages with output paths in CRAFT_CACHE_UNITS')
     return '\n'.join(lines)
 
 

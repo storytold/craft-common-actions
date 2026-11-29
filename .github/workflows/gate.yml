@@ -983,6 +983,10 @@ jobs:
                   for file in [target / build, *sorted((target / build).rglob('*'))]:
                       if file.is_symlink():
                           links.append(file.relative_to(target).as_posix())
+                          name = os.fsencode('./' + file.relative_to(target).as_posix())
+                          if name not in selected:
+                              out.write(name + b'\0')
+                              selected.add(name)
                       else:
                           add(file.relative_to(target), directories=True)
               # warm-merge removes the restored files and symlinks in these directories that no leg

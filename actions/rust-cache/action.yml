@@ -262,7 +262,6 @@ runs:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.key }}
         workspaces: ${{ steps.target.outputs.workspaces }}
-        cache-directories: .ci-cache-meta
         save-if: ${{ steps.save.outputs.save }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
@@ -279,7 +278,6 @@ runs:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.key }}
         workspaces: ${{ steps.target.outputs.workspaces }}
-        cache-directories: .ci-cache-meta
         save-if: ${{ steps.save.outputs.save }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 

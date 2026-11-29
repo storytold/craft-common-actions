@@ -790,7 +790,8 @@ class WarmSplitTests(unittest.TestCase):
         subprocess.run(['bash', '-c', mark], cwd=work, env=env, check=True)
         os.utime(runner / 'gate-warm-start', (100, 100))
         self.assertIn(f"CRAFT_CACHE_UNITS={runner}/gate-warm-out/units.jsonl", (runner / 'env').read_text())
-        messages = units(work / 'target') if units else [{'reason': 'compiler-artifact', 'leg': leg}]
+        messages = units(work / 'target') if units else [{'reason': 'compiler-artifact', 'leg': leg,
+                    'filenames': [str(work / 'target/debug/deps/recorded.rlib')]}]
         (runner / 'gate-warm-out/units.jsonl').write_text('\n'.join(map(json.dumps, messages)))
         for name, (body, mtime) in files.items():
             path = work / 'target' / name
@@ -1077,6 +1078,46 @@ class WarmSplitTests(unittest.TestCase):
             self.assertEqual(status, 0, output)
             self.assertTrue((out / 'target' / empty).is_dir())
 
+    def test_rebuilt_directories_restore_old_mtime_symlinks_on_cold_and_warm_merges(self):
+        import tarfile
+        for warm in (False, True):
+            with self.subTest(warm=warm), tempfile.TemporaryDirectory() as temp:
+                leg = self.artifact(temp, 1)
+                root = Path((leg / 'target').read_text())
+                unit = 'debug/build/x-0123456789abcdef'
+                output = root / unit / 'out'
+                output.mkdir(parents=True)
+                (output / 'new.rs').write_text('new')
+                for name, target in (('alias', 'new.rs'), ('dangling', 'missing'), ('directory', '.')):
+                    (output / name).symlink_to(target, target_is_directory=name == 'directory')
+                    os.utime(output / name, (1, 1), follow_symlinks=False)
+                runner = Path(temp, 'runner')
+                runner.mkdir()
+                listing = runner / 'gate-warm-files'
+                listing.write_bytes(os.fsencode(f'./{unit}/out/new.rs') + b'\0')
+                pack = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Pack the build's files")['run']
+                helper = pack.split("python - <<'PY'\n", 1)[1].split('\nPY', 1)[0]
+                with mock.patch.dict(os.environ, RUNNER_TEMP=str(runner)):
+                    leg.rename(runner / 'gate-warm-out')
+                    exec(compile(helper, '<pack helper>', 'exec'), {})
+                    (runner / 'gate-warm-out').rename(leg)
+                with tarfile.open(leg / 'warm.tar', 'w') as tar:
+                    for name in listing.read_bytes().split(b'\0'):
+                        if name:
+                            path = os.fsdecode(name)
+                            tar.add(root / path, arcname=path, recursive=False)
+                if warm:
+                    restored = Path(temp, 'out/target') / unit / 'out'
+                    restored.mkdir(parents=True)
+                    (restored / 'alias').symlink_to('old.rs')
+                status, text, out = self.merge(temp, shards=1)
+                self.assertEqual(status, 0, text)
+                merged = out / 'target' / unit / 'out'
+                for name in ('alias', 'dangling', 'directory'):
+                    self.assertTrue((merged / name).is_symlink(), name)
+                    self.assertEqual(os.readlink(merged / name), os.readlink(output / name))
+                self.assertEqual((merged / 'alias').read_text(), 'new')
+
     def test_snapshot_directories_replace_restored_path_types(self):
         import tarfile
         with tempfile.TemporaryDirectory() as temp:
@@ -1133,7 +1174,7 @@ class WarmSplitTests(unittest.TestCase):
                 self.assertEqual((root / 'env').read_text().strip(), f'CRAFT_CACHE_RESTORED_ENTRY={expected}')
                 self.assertEqual((root / '.ci-cache-meta/identity').read_text().strip(), '999-1')
         for step in steps:
-            if 'rust-cache@' in step.get('uses', ''):
+            if 'rust-cache@' in step.get('uses', '') and "inputs.cache-workspace-crates == 'true'" in step['if']:
                 self.assertIn('.ci-cache-meta', step['with']['cache-directories'])
 
     def test_the_merge_unpacks_a_rebuilt_build_directory_the_restored_entry_lacks(self):
@@ -1187,7 +1228,8 @@ class WarmSplitTests(unittest.TestCase):
         with tarfile.open(leg / 'warm.tar', 'w'):
             pass
         for name, value in {'base': base, 'entry': entry, 'start': str(start), 'target': str(Path(temp, f'leg-{shard}', 'target').resolve()),
-                            'units.jsonl': ''}.items():
+                            'units.jsonl': json.dumps({'reason': 'compiler-artifact',
+                                'filenames': [str(Path(temp, f'leg-{shard}', 'target/debug/lib.rlib').resolve())]})}.items():
             (leg / name).write_text(value, encoding='utf-8')
         return leg
 
@@ -1217,6 +1259,23 @@ class WarmSplitTests(unittest.TestCase):
                 self.assertEqual(status, 1, output)
                 self.assertFalse((out / 'target').exists())
                 self.assertTrue((first / 'warm.tar').exists())
+
+    def test_each_shard_must_record_cargo_units_before_any_unpack(self):
+        for record in ('', '\n  \n', 'build output\n', '{invalid', 'null',
+                       '{"reason":"build-finished","success":true}',
+                       '{"reason":"compiler-artifact","filenames":[]}',
+                       '{"reason":"build-script-executed"}'):
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as temp:
+                first = self.artifact(temp, 1)
+                second = self.artifact(temp, 2)
+                (second / 'units.jsonl').write_text(record)
+                status, output, out = self.merge(temp)
+                self.assertEqual(status, 1, output)
+                self.assertIn('CRAFT_CACHE_UNITS', output)
+                self.assertFalse((out / 'target').exists())
+                self.assertFalse(Path(temp, 'record.jsonl').exists())
+                self.assertTrue((first / 'warm.tar').exists())
+                self.assertTrue((second / 'warm.tar').exists())
 
     def test_legs_with_matching_commits_must_have_restored_the_same_entry(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -39,6 +39,10 @@ def environment(directory, extra):
 
 
 class DefinitionTests(unittest.TestCase):
+    def test_dependency_caches_keep_the_existing_cached_path_list(self):
+        for cache in (PLAIN, ALIGNED):
+            self.assertNotIn('cache-directories', cache['with'])
+
     def test_third_party_actions_are_pinned_to_a_commit(self):
         for s in STEPS:
             if 'uses' in s:
