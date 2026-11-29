@@ -271,7 +271,7 @@ def role(policy, row, run_id, attempt, *, signer=False, producer=None):
     n.require(event == 'workflow_dispatch' if signer else event in ('schedule', 'workflow_dispatch'),
         'run event differs')
     if signer:
-        n.require(row.get('status') == 'in_progress' and row.get('conclusion') is None,
+        n.require(row.get('status') in ('in_progress', 'queued') and row.get('conclusion') is None,
             'signer is not a live release execution')
     else:
         n.require(row['workflow_id'] == policy['producer_workflow_id'] and
