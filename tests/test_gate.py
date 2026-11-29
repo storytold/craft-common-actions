@@ -789,14 +789,14 @@ class MarkdownOnlyTests(unittest.TestCase):
                 result, out = self.run_decision(self.raw_entry(path), paths=paths)
                 self.assertEqual(result, 'false')
                 display = path.replace('\n', ' ').replace('\r', ' ')
-                self.assertEqual(out, f'{display} matches {source}; the test shards run.\n')
+                self.assertEqual(out, f'Changed path {display} matches {source}; the test shards run.\n')
 
     def test_build_setup_markdown_runs_the_shards(self):
         for path in ('.github/README.md', '.github/workflows/guide.md', '.cargo/guide.md', '.config/guide.md'):
             with self.subTest(path=path):
                 result, out = self.run_decision(self.raw_entry(path))
                 self.assertEqual(result, 'false')
-                self.assertIn(f'{path} matches build setup; the test shards run.', out)
+                self.assertIn(f'Changed path {path} matches build setup; the test shards run.', out)
 
     def test_build_setup_patterns_match_select_platforms(self):
         def build_setup(source):
@@ -942,6 +942,8 @@ class MarkdownOnlyTests(unittest.TestCase):
                                  markdown_only_skips_tests=True)
                 eligible = Expression(context).evaluate(self.STEP['if'])
                 self.assertEqual(eligible, action != 'closed')
+                checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+                self.assertEqual(Expression(context).evaluate(checkout['if']), action != 'closed')
                 legs = graph(event='pull_request', action=action, markdown_only_skips_tests=True,
                              select_outputs={'markdown-only': 'true'} if eligible else {},
                              archive_command='cargo nextest archive', **SHARDED)
@@ -955,8 +957,13 @@ class MarkdownOnlyTests(unittest.TestCase):
         self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
         result = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
         status, out, _, _ = run_script(result['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
-                                                       'BUILD': 'true', 'MARKDOWN_ONLY': 'true'})
+                                                       'BUILD': 'true', 'MARKDOWN_ONLY': 'true',
+                                                       'SELECT_RESULT': 'success'})
         self.assertEqual(status, 0, out)
+        status, out, _, _ = run_script(result['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
+                                                       'BUILD': 'true', 'MARKDOWN_ONLY': 'true',
+                                                       'SELECT_RESULT': 'failure'})
+        self.assertNotEqual(status, 0, out)
         unchanged = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'false'}, **archive)
         self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
         self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in unchanged])

@@ -598,7 +598,7 @@ above.
 - With `markdown-only-skips-tests: true`, a pull request whose changed files all end in `.md` runs
   no `build (<os>)` or shard legs, and `gate (<os>)` passes. A rename counts both names. The
   `select-label` label, or a changed path that matches build setup or `select-paths`, runs the legs as usual.
-  Pushes always run them. Set it only when no build step or test reads the repository's `.md`
+  This shortcut does not apply to pushes or closed pull requests, which run the legs as usual. Set it only when no build step or test reads the repository's `.md`
   files. The default, false, turns off only this shortcut.
 
 ```yaml

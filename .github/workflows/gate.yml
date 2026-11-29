@@ -267,7 +267,7 @@ jobs:
           egress-policy: audit
       # The merge commit and its first parent. Other events run every leg without a checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request' && ((inputs.select-os != '' && inputs.select-os != '[]') || (inputs.test-shards != 0 && inputs.markdown-only-skips-tests))
+        if: github.event_name == 'pull_request' && ((inputs.select-os != '' && inputs.select-os != '[]') || (inputs.test-shards != 0 && inputs.markdown-only-skips-tests && github.event.action != 'closed'))
         with:
           persist-credentials: false
           fetch-depth: 2
@@ -369,7 +369,7 @@ jobs:
               if pattern is not None:
                   source = 'build setup' if pattern in BUILD_SETUP else 'select-paths'
                   display = file.replace('\n', ' ').replace('\r', ' ')
-                  print(f'{display} matches {source}; the test shards run.', file=sys.stderr)
+                  print(f'Changed path {display} matches {source}; the test shards run.', file=sys.stderr)
                   result = False
                   break
           print('true' if result else 'false')
@@ -923,9 +923,10 @@ jobs:
           SHARDS: ${{ inputs.test-shards }}
           BUILD: ${{ inputs.archive-command != '' }}
           MARKDOWN_ONLY: ${{ needs.select.outputs.markdown-only }}
+          SELECT_RESULT: ${{ needs.select.result }}
         run: |
           set -uo pipefail
-          if [ "${MARKDOWN_ONLY:-}" = true ]; then
+          if [ "${MARKDOWN_ONLY:-}" = true ] && [ "${SELECT_RESULT:-}" = success ]; then
             echo "Only Markdown files changed; no test shard ran."
             exit 0
           fi
