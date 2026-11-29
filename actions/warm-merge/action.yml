@@ -1,0 +1,44 @@
+name: "Warm merge"
+description: >-
+  Puts the files of the gate's split `cache warm <k>/<N>` legs into the target directory of the
+  `cache warm (<os>)` leg that saves the entry. Each leg's artifact holds `warm.tar` (the files its
+  build wrote, recorded profile-level regular files and their hard links under `deps/` and `build/`,
+  and every regular file in a `build/<package>/<hash>/` unit directory or the older
+  `build/<package>-<hash>/` layout with a file newer than the build marker, without expanding
+  other variants of the package),
+  `units.jsonl` (Cargo's messages for every
+  unit it built or found fresh), `base` and `entry` (the restored cache entry's commit and run ID,
+  empty when absent), `target` (its absolute target directory) and `start`. A file that several legs wrote is
+  kept as the oldest copy. Hard links remain hard links when their target was extracted from the
+  same archive and is still the kept copy. Otherwise, they become regular files with their own
+  archive's bytes, mode and mtime. The legs' unit records, with their paths moved to this
+  leg's target directory, are appended to CRAFT_CACHE_UNITS for actions/cache-trim. The trim uses
+  the merge job's start time written by actions/rust-cache. It fails when a shard's artifact is missing or
+  incomplete or when the legs restored different commits or entry run IDs. The merge leg must restore
+  the same commit as the warm legs, unless they restored nothing and built every unit they use.
+  With overlapping main runs, a merge leg whose base was replaced saves nothing; the next main run saves.
+  warm-command must build each workspace member with the same features in every shard, since Cargo
+  writes a member's profile-level file (for example `target/debug/libfoo.rlib`) at one path for every feature set.
+
+inputs:
+  directory:
+    description: "Where download-artifact put the legs' artifacts"
+    required: true
+  prefix:
+    description: "The artifact names before the shard number, for example `gate-warm-ubuntu-24.04-`"
+    required: true
+  shards:
+    description: "The number of warm legs, one per shard"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Unpack the warm legs' files
+      shell: bash
+      env:
+        MERGE: ${{ github.action_path }}/merge.py
+        DIRECTORY: ${{ inputs.directory }}
+        PREFIX: ${{ inputs.prefix }}
+        SHARDS: ${{ inputs.shards }}
+      run: python "$MERGE"

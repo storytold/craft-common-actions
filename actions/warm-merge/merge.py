@@ -1,0 +1,203 @@
+"""Unpacks the split warm legs' files into the target directory (actions/warm-merge).
+
+Reads DIRECTORY (the downloaded artifacts), PREFIX (their names before the shard number),
+SHARDS (the expected count), CARGO_TARGET_DIR (default `target`) and CRAFT_CACHE_UNITS
+(the record actions/cache-trim reads).
+"""
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import tarfile
+from pathlib import Path, PurePosixPath
+
+META = Path('.ci-cache-meta/commit')
+COMMIT = re.compile(r'[0-9a-f]{40}')
+
+
+def legs(directory, prefix, shards):
+    """The directories of this runner's legs. One downloaded artifact lands in `directory` itself."""
+    found = [directory] if shards == 1 and (directory / 'warm.tar').is_file() else []
+    if directory.is_dir():
+        name = re.compile(re.escape(prefix) + r'[0-9]+')
+        found += sorted(d for d in directory.iterdir() if d.is_dir() and name.fullmatch(d.name))
+    expected = {f'{prefix}{k}' for k in range(1, shards + 1)}
+    if directory in found:
+        if len(found) != 1:
+            raise ValueError('duplicate warm artifacts')
+    elif {d.name for d in found} != expected:
+        raise ValueError(f'expected exactly one warm artifact for each shard 1..{shards}')
+    return found
+
+
+def text(path):
+    return path.read_text(encoding='utf-8').strip() if path.is_file() else ''
+
+
+def check_base(legs, restored):
+    """Requires the warm legs' commit unless they restored nothing."""
+    # The merge leg's own .ci-cache-meta/entry is not compared because actions/rust-cache's
+    # saving setup has already replaced it with this run's id. A rerun that saved another
+    # entry of the same commit is not detected; it can only lack units, which a later build rebuilds.
+    if restored == legs:
+        return
+    if not legs:
+        # The legs restored nothing and built every unit they use.
+        return
+    raise ValueError('another run saved an entry in between; this run saves nothing '
+                     '(the next main run saves)')
+
+
+def unpack(archive, target, kept):
+    """Extracts `archive` into `target`, keeping the older copy of a file an earlier leg wrote."""
+    extracted = {}
+    with tarfile.open(archive) as tar:
+        for member in tar:
+            if member.isdir():
+                continue
+            if member.name in kept and kept[member.name] <= member.mtime:
+                continue
+            # Checked before anything at `dest` is removed.
+            if os.path.isabs(member.name) or '..' in Path(member.name).parts:
+                raise ValueError(f'{archive}: {member.name} is outside the target directory')
+            dest = target / member.name
+            # A symlinked directory on the way could still lead outside.
+            if not Path(os.path.realpath(dest.parent)).is_relative_to(Path(os.path.realpath(target))):
+                raise ValueError(f'{archive}: {member.name} is outside the target directory')
+            if member.islnk():
+                source = target / member.linkname
+                identity = extracted.get(member.linkname)
+                if identity is not None and source.is_file() and not source.is_symlink():
+                    stat = source.stat()
+                    if (stat.st_dev, stat.st_ino) == identity:
+                        if hasattr(tarfile, 'tar_filter'):
+                            tarfile.tar_filter(member, target)
+                        if dest.is_symlink() or dest.is_file():
+                            dest.unlink()
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        os.link(source, dest)
+                        kept[member.name] = member.mtime
+                        extracted[member.name] = identity
+                        continue
+                data = tar.extractfile(member)
+                if data is None:
+                    raise ValueError(f'cannot read hard link: {member.name}')
+                # Apply the same path checks as regular tar extraction.
+                regular = tarfile.TarInfo(member.name)
+                regular.size, regular.mode, regular.mtime = member.size, member.mode, member.mtime
+                if hasattr(tarfile, 'tar_filter'):
+                    tarfile.tar_filter(regular, target)
+                if dest.is_symlink() or dest.is_file():
+                    dest.unlink()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with data, dest.open('wb') as out:
+                    shutil.copyfileobj(data, out)
+                dest.chmod(member.mode)
+                os.utime(dest, (member.mtime, member.mtime))
+                kept[member.name] = member.mtime
+                stat = dest.stat()
+                extracted[member.name] = (stat.st_dev, stat.st_ino)
+                continue
+            if dest.is_symlink() or dest.is_file():
+                dest.unlink()
+            if hasattr(tarfile, 'tar_filter'):
+                tar.extract(member, target, filter='tar')
+            else:
+                tar.extract(member, target)
+            kept[member.name] = member.mtime
+            if member.isfile():
+                stat = dest.stat()
+                extracted[member.name] = (stat.st_dev, stat.st_ino)
+            else:
+                extracted.pop(member.name, None)
+
+
+def main():
+    directory = Path(os.environ['DIRECTORY'])
+    shards = int(os.environ['SHARDS'])
+    if shards < 1:
+        raise ValueError('shards must be positive')
+    found = legs(directory, os.environ['PREFIX'], shards)
+    bases, records = set(), []
+    target = Path(os.environ.get('CARGO_TARGET_DIR') or 'target').resolve()
+    for leg in found:
+        for name in ('warm.tar', 'base', 'entry', 'start', 'target', 'units.jsonl'):
+            if not (leg / name).is_file():
+                raise ValueError(f'{leg.name} has no {name}')
+        base = text(leg / 'base')
+        if base and not COMMIT.fullmatch(base):
+            raise ValueError(f'{leg.name} has an invalid base commit')
+        entry = text(leg / 'entry')
+        if entry and not re.fullmatch(r'[0-9]+', entry):
+            raise ValueError(f'{leg.name} has an invalid base entry')
+        bases.add((base, entry))
+        start = float(text(leg / 'start'))
+        if not math.isfinite(start) or start < 0:
+            raise ValueError(f'{leg.name} has an invalid start time')
+        root = Path(text(leg / 'target'))
+        if not root.is_absolute():
+            raise ValueError(f'{leg.name} has no absolute target root')
+        records.append(rewrite((leg / 'units.jsonl').read_text(encoding='utf-8'), root, target))
+    if len(bases) != 1:
+        raise ValueError('the warm legs restored different commits or cache entries')
+    base, _ = bases.pop()
+    check_base(base, text(META))
+    target.mkdir(parents=True, exist_ok=True)
+    record = os.environ.get('CRAFT_CACHE_UNITS', '')
+    kept = {}
+    for leg, units in zip(found, records):
+        unpack(leg / 'warm.tar', target, kept)
+        (leg / 'warm.tar').unlink()
+        if record:
+            with open(record, 'a', encoding='utf-8') as out:
+                out.write(units if units.endswith('\n') or not units else units + '\n')
+    print(f"unpacked {len(found)} warm legs' files ({len(kept)} files)")
+    return 0
+
+
+def rewrite(units, root, target):
+    """Rebases Cargo's recorded paths under this leg's target directory."""
+    def normalized(value):
+        value = str(value).replace('\\', '/')
+        if value.startswith('//?/UNC/'):
+            value = '//' + value[8:]
+        elif value.startswith('//?/'):
+            value = value[4:]
+        if re.match(r'^[A-Za-z]:/', value):
+            value = value[0].lower() + value[1:]
+        return PurePosixPath(value)
+
+    root = normalized(root)
+
+    def path(value):
+        try:
+            return str(target / normalized(value).relative_to(root))
+        except ValueError:
+            return value
+
+    lines = []
+    for line in units.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            lines.append(line)
+            continue
+        if isinstance(message, dict):
+            if message.get('reason') == 'compiler-artifact':
+                message['filenames'] = [path(p) for p in message.get('filenames') or []]
+                if message.get('executable'):
+                    message['executable'] = path(message['executable'])
+            elif message.get('reason') == 'build-script-executed' and message.get('out_dir'):
+                message['out_dir'] = path(message['out_dir'])
+        lines.append(json.dumps(message))
+    return '\n'.join(lines)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, tarfile.TarError) as error:
+        print(f'::error::{error}')
+        sys.exit(1)

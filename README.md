@@ -565,6 +565,33 @@ the entry holds what that build compiled; the leg has the same setup, environmen
 `setup-command` as the gate. With `archive-command` the build job saves the entry and no warm leg
 runs.
 
+With `test-shards`, `warm-command` and `warm-split: true`, the warm build runs as one
+`cache warm <k>/<N> (<os>)` leg per shard, in parallel. Each leg runs `warm-command` with
+`GATE_SHARD` and `GATE_SHARDS` set, so the command builds only what shard k builds. A warm leg
+restores the `gate` entry, saves none, and uploads the files its build wrote in the target
+directory, with the unit record its build appended to `CRAFT_CACHE_UNITS`, as the
+`gate-warm-<os>-<k>` artifact (`gate-warm-<cache-name>-<os>-<k>` with `cache-name`; kept for one
+day). The archive also holds the recorded files directly in a profile directory with their hard
+links under `deps/` and `build/`, and every file of a `build/<package>/<hash>/` unit directory
+that has a file newer than the build's start. Each artifact also records the commit and run ID
+of the entry the leg restored (`.ci-cache-meta/commit` and `.ci-cache-meta/entry`, empty when
+absent), its absolute target directory and the build's start time. Each warm leg checks that
+`Cargo.lock` is unchanged after its build. `warm-command` must build each workspace member with
+the same features in every shard, since Cargo writes a member's profile-level file (for example
+`target/debug/libfoo.rlib`) at one path for every feature set.
+
+When every warm leg has passed, `cache warm (<os>)` requires one artifact for every shard, and
+requires all legs to have restored the same entry. It restores the newest entry, unpacks each
+leg's files over it (actions/warm-merge; a file two legs wrote keeps the older copy, and a hard
+link stays a link when its target came from the same archive), and saves one entry trimmed to the
+legs' recorded units, without building. Unit paths in the records are moved to this leg's target
+directory. The merge leg must restore the same commit as the warm legs, unless they restored
+nothing and built every unit they use. With overlapping main runs, a merge leg whose base was
+replaced saves nothing; the next main run saves.
+
+The command must build only shard k when `GATE_SHARD` is set, and record its units when
+`CRAFT_CACHE_UNITS` is set.
+
 With `lint-command`, each runner in `os` also gets a `lint (<os>)` leg beside its `gate (<os>)`
 leg. It has the same setup except `setup-command`, runs `lint-command` (fmt, clippy, other checks
 that need no test build), and keeps a rust-cache entry of its own, since a check build's
