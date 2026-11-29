@@ -70,7 +70,8 @@ def run(args, cwd, input_text=None):
     result = subprocess.run(args, cwd=cwd, input=input_text.encode("utf-8") if input_text is not None else None,
                             capture_output=True, timeout=600)
     if result.returncode:
-        raise RuntimeError(f"{args[0]} failed: {result.stderr.decode('utf-8', errors='replace').strip()}")
+        command = " ".join(args[:3]) if args[:2] == ["gh", "api"] else args[0]
+        raise RuntimeError(f"{command} failed: {result.stderr.decode('utf-8', errors='replace').strip()}")
     return result.stdout.decode("utf-8")
 
 
