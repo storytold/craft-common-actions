@@ -570,8 +570,11 @@ With `test-shards`, `warm-command` and `warm-split: true`, the warm build runs a
 `GATE_SHARD` and `GATE_SHARDS` set, so the command builds only what shard k builds. A warm leg
 restores the `gate` entry, saves none, and uploads the files its build wrote in the target
 directory, with the unit record its build appended to `CRAFT_CACHE_UNITS`, as the
-`gate-warm-<os>-<k>` artifact (`gate-warm-<cache-name>-<os>-<k>` with `cache-name`; kept for one
-day). The archive also holds the recorded files directly in a profile directory with their hard
+`gate-warm-<os>-<k>` artifact (kept for one day). With `cache-name`, or when the runner label
+holds a character other than letters, digits, `.`, `_` and `-`, the artifact is named
+`gate-warm-~<hash>-<k>` instead, where `<hash>` is the first 40 hex digits of the SHA-256 of the
+cache name, a NUL byte and the label. The archive also holds the recorded files directly in a
+profile directory with their hard
 links under `deps/` and `build/`, and every file of a `build/<package>/<hash>/` unit directory
 that has a file newer than the build's start. Each artifact also records the commit and run ID
 of the entry the leg restored (`.ci-cache-meta/commit` and `.ci-cache-meta/entry`, empty when
@@ -583,7 +586,8 @@ the same features in every shard, since Cargo writes a member's profile-level fi
 When every warm leg has passed, `cache warm (<os>)` requires one artifact for every shard, and
 requires all legs to have restored the same entry. It restores the newest entry, unpacks each
 leg's files over it (actions/warm-merge; a file two legs wrote keeps the older copy, and a hard
-link stays a link when its target came from the same archive), and saves one entry trimmed to the
+link stays a link when its target came from the same archive; in a `build/` unit directory that a
+leg packed, a restored file that no leg packed is removed), and saves one entry trimmed to the
 legs' recorded units, without building. Unit paths in the records are moved to this leg's target
 directory. The merge leg must restore the same commit as the warm legs, unless they restored
 nothing and built every unit they use. With overlapping main runs, a merge leg whose base was

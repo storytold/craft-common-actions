@@ -4,6 +4,7 @@ setup every job shares (actions/gate-setup) and the command runner (actions/gate
 here too, as the legs run them."""
 from pathlib import Path
 from unittest import mock
+import hashlib
 import importlib.util
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 import yaml
@@ -293,6 +295,7 @@ def graph(workflow=WORKFLOW, **call):
             context['runner'] = {'os': 'Windows' if combo['os'].startswith('windows') else 'Linux',
                                  'temp': '/runner/temp'}
             steps = []
+            context['steps'] = {}
             for s in job['steps']:
                 if 'if' in s and not condition(s['if']):
                     continue
@@ -300,6 +303,19 @@ def graph(workflow=WORKFLOW, **call):
                     steps.extend(composite(SETUP, fields(s.get('with')), context))
                 else:
                     steps.append((s.get('name') or s['uses'], fields(s.get('with')), fields(s.get('env'))))
+                if s.get('id') == 'warm-names':
+                    # The artifact names come from this step's outputs, as on a runner.
+                    # Its heredoc runs under this interpreter, so no `python` shim is needed.
+                    helper = s['run'].split("python - <<'PY'\n", 1)[1].split('\nPY', 1)[0]
+                    env = {k: expression.string(v) for k, v in fields(s['env']).items()}
+                    with tempfile.TemporaryDirectory() as temp:
+                        output = Path(temp, 'output')
+                        result = subprocess.run([sys.executable, '-c', textwrap.dedent(helper)], capture_output=True,
+                                                text=True, env={**os.environ, **env, 'GITHUB_OUTPUT': str(output)})
+                        if result.returncode:
+                            raise AssertionError(result.stdout + result.stderr)
+                        outputs = output.read_text(encoding='utf-8').splitlines()
+                    context['steps']['warm-names'] = {'outputs': dict(line.split('=', 1) for line in outputs)}
             legs.append((job_id, expression(job['name']), combo, steps))
     return legs
 
@@ -629,7 +645,7 @@ class WarmSplitTests(unittest.TestCase):
         steps = leg(graph(cache_workspace_crates=True, **SPLIT), 'cache warm (ubuntu-24.04)')
         cache, _ = ran(steps, CACHE)
         self.assertEqual((cache['job'], cache['save-if']), ('gate', 'true'))
-        self.assertEqual(ran(steps, "Download the warm legs' files")[0]['pattern'], 'gate-warm-ubuntu-24.04-[0-9]*')
+        self.assertEqual(self.warm_pattern(steps), 'gate-warm-ubuntu-24.04-+([0-9])')
         self.assertIsNone(ran(steps, 'Shard environment'))
         names = [n for n, _, _ in steps]
         self.assertLess(names.index(CACHE), names.index("Download the warm legs' files"))
@@ -639,12 +655,67 @@ class WarmSplitTests(unittest.TestCase):
         self.assertEqual(ran(steps, "Unpack the warm legs' files")[0]['prefix'], 'gate-warm-ubuntu-24.04-')
         self.assertLess(names.index("Unpack the warm legs' files"), names.index('Record the cache commit'))
         named = leg(graph(cache_name='msrv', **SPLIT), 'cache warm (ubuntu-24.04)')
-        self.assertEqual(ran(named, "Download the warm legs' files")[0]['pattern'], 'gate-warm-msrv-ubuntu-24.04-[0-9]*')
+        hashed = 'gate-warm-~' + hashlib.sha256(b'msrv\0ubuntu-24.04').hexdigest()[:40] + '-'
+        self.assertEqual(self.warm_pattern(named), hashed + '+([0-9])')
         self.assertEqual(ran(leg(graph(cache_name='msrv', **SPLIT), 'cache warm 1/3 (ubuntu-24.04)'),
-                             "Upload the build's files")[0]['name'], 'gate-warm-msrv-ubuntu-24.04-1')
+                             "Upload the build's files")[0]['name'], hashed + '1')
         trim = next(s for s in JOBS['warm-merge']['steps'] if s.get('name') == 'Trim the cache entry to this build')
         self.assertEqual(trim['if'], "env.CRAFT_CACHE_UNITS != ''")
         self.assertEqual(trim['continue-on-error'], 'true')
+
+    def warm_pattern(self, steps):
+        """The merge leg's download pattern, from its naming step's outputs."""
+        naming = next(s for s in JOBS['warm-merge']['steps'] if s.get('id') == 'warm-names')
+        self.assertEqual(set(naming['env']['MSYS2_ENV_CONV_EXCL'].split(';')), {'CACHE_NAME', 'RUNNER_LABEL'})
+        return ran(steps, "Download the warm legs' files")[0]['pattern']
+
+    @staticmethod
+    def matches(name, pattern):
+        """Minimatch's reading of a pattern made of a literal prefix and `+([0-9])`."""
+        prefix = pattern.removesuffix('+([0-9])')
+        return pattern.endswith('+([0-9])') and name.startswith(prefix) and name[len(prefix):].isdigit()
+
+    def test_a_cache_name_and_a_runner_label_that_join_alike_do_not_share_artifacts(self):
+        calls = {'named': ({'cache_name': 'msrv'}, 'ubuntu-24.04'),
+                 'unnamed': ({'os': '["msrv-ubuntu-24.04"]'}, 'msrv-ubuntu-24.04')}
+        uploads, patterns = {}, {}
+        for key, (call, label) in calls.items():
+            uploads[key] = ran(leg(graph(**call, **SPLIT), f'cache warm 1/3 ({label})'), "Upload the build's files")[0]['name']
+            patterns[key] = self.warm_pattern(leg(graph(**call, **SPLIT), f'cache warm ({label})'))
+        self.assertTrue(self.matches(uploads['named'], patterns['named']))
+        self.assertTrue(self.matches(uploads['unnamed'], patterns['unnamed']))
+        self.assertFalse(self.matches(uploads['named'], patterns['unnamed']))
+        self.assertFalse(self.matches(uploads['unnamed'], patterns['named']))
+
+    def test_a_cache_name_with_glob_characters_downloads_only_its_own_legs(self):
+        prefixes = {}
+        names = ('debug(asan){local}', 'msrv[1]${a,b}!(x)+@', 'msrv(1)', 'msrv-1-', 'x' * 200, 'msrv',
+                 'msrv-ubuntu-24.04-2')
+        for name in names:
+            with self.subTest(cache_name=name):
+                merge = leg(graph(cache_name=name, **SPLIT), 'cache warm (ubuntu-24.04)')
+                pattern = self.warm_pattern(merge)
+                prefix = ran(merge, "Unpack the warm legs' files")[0]['prefix']
+                self.assertEqual(pattern, prefix + '+([0-9])')
+                # Only letters, digits, `.`, `_`, `-` and `~` before the shard glob, so Minimatch
+                # reads the prefix literally.
+                self.assertRegex(prefix, r'^gate-warm-[A-Za-z0-9._~-]+-$')
+                digest = hashlib.sha256(f'{name}\0ubuntu-24.04'.encode('utf-8')).hexdigest()[:40]
+                self.assertEqual(prefix, f'gate-warm-~{digest}-')
+                for k in (1, 2, 3):
+                    uploaded = ran(leg(graph(cache_name=name, **SPLIT), f'cache warm {k}/3 (ubuntu-24.04)'),
+                                   "Upload the build's files")[0]['name']
+                    self.assertEqual(uploaded, f'{prefix}{k}')
+                    self.assertTrue(self.matches(uploaded, pattern), (uploaded, pattern))
+                self.assertTrue(self.matches(f'{prefix}10', pattern))
+                for other in ('gate-warm-ubuntu-24.04-1', 'gate-warm-x-ubuntu-24.04-1', f'{prefix[:-1]}-arm-1'):
+                    self.assertFalse(self.matches(other, pattern), (other, pattern))
+                prefixes[name] = prefix
+        self.assertEqual(len(set(prefixes.values())), len(prefixes))
+        for name, prefix in prefixes.items():
+            for other, other_prefix in prefixes.items():
+                if other != name:
+                    self.assertFalse(self.matches(f'{other_prefix}1', prefix + '+([0-9])'), (name, other))
 
     def test_the_merge_gets_the_shard_count_and_the_lockfile_is_checked_before_packing(self):
         unpack = next(s for s in JOBS['warm-merge']['steps'] if s.get('name') == "Unpack the warm legs' files")
@@ -693,7 +764,7 @@ class WarmSplitTests(unittest.TestCase):
                 self.assertCountEqual((runner / 'gate-warm-files').read_bytes().split(b'\0')[:-1],
                                       [os.fsencode('./' + name) for name in names])
 
-    def pack_leg(self, temp, leg, files, base=OLD, units=None, links=None, entry='123'):
+    def pack_leg(self, temp, leg, files, base=OLD, units=None, links=None, entry='123', symlinks=None):
         """Runs a warm leg's mark and pack steps over `files` ({path in target: (text, mtime)}, written
         after the mark) and leaves its artifact in `<temp>/in/<leg>`."""
         pack = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Pack the build's files")['run']
@@ -713,8 +784,8 @@ class WarmSplitTests(unittest.TestCase):
         shim = Path(temp, leg, 'bin')
         shim.mkdir()
         (shim / 'python').symlink_to(sys.executable)
-        env = {**os.environ, 'RUNNER_TEMP': str(runner), 'ARCHIVE': str(runner / 'gate-warm-out/warm.tar'),
-               'GITHUB_ENV': str(runner / 'env'), 'PATH': f"{shim}{os.pathsep}{os.environ.get('PATH', '')}"}
+        env = {**os.environ, 'CARGO_TARGET_DIR': 'target', 'RUNNER_TEMP': str(runner),
+               'ARCHIVE': str(runner / 'gate-warm-out/warm.tar'), 'GITHUB_ENV': str(runner / 'env'), 'PATH': f"{shim}{os.pathsep}{os.environ.get('PATH', '')}"}
         subprocess.run(['bash', '-c', mark], cwd=work, env=env, check=True)
         os.utime(runner / 'gate-warm-start', (100, 100))
         self.assertIn(f"CRAFT_CACHE_UNITS={runner}/gate-warm-out/units.jsonl", (runner / 'env').read_text())
@@ -731,6 +802,12 @@ class WarmSplitTests(unittest.TestCase):
             path = work / 'target' / name
             path.parent.mkdir(parents=True, exist_ok=True)
             os.link(work / 'target' / source, path)
+        for name, pointee in (symlinks or {}).items():
+            # A symlink from the restored entry: older than the build's start.
+            path = work / 'target' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(pointee)
+            os.utime(path, (1, 1), follow_symlinks=False)
         subprocess.run(['bash', '-eo', 'pipefail', '-c', pack], cwd=work, env=env, check=True, capture_output=True)
         (Path(temp, 'in')).mkdir(exist_ok=True)
         (runner / 'gate-warm-out').rename(Path(temp, 'in', leg))
@@ -937,6 +1014,57 @@ class WarmSplitTests(unittest.TestCase):
             self.assertEqual([json.loads(line)['leg'] for line in record],
                              ['gate-warm-ubuntu-24.04-1', 'gate-warm-ubuntu-24.04-2'])
             self.assertFalse(Path(temp, 'in/gate-warm-ubuntu-24.04-1/warm.tar').exists())
+
+    def test_the_merge_removes_restored_files_a_rebuilt_build_directory_no_longer_has(self):
+        unit = 'debug/build/x-0123456789abcdef'
+        with tempfile.TemporaryDirectory() as temp:
+            self.pack_leg(temp, 'gate-warm-ubuntu-24.04-1', {f'{unit}/out/new.rs': ('new', 500)},
+                          symlinks={f'{unit}/out/kept.lnk': 'new.rs', f'{unit}/out/odd\nname.lnk': 'new.rs'})
+            self.pack_leg(temp, 'gate-warm-ubuntu-24.04-2', {'debug/deps/two.rlib': ('two', 400)})
+            restored = Path(temp, 'out/target')
+            for name in (f'{unit}/out/old.rs', 'debug/build/y-fedcba9876543210/out/kept.rs', 'debug/deps/kept.rlib'):
+                (restored / name).parent.mkdir(parents=True, exist_ok=True)
+                (restored / name).write_text('restored')
+            (restored / f'{unit}/out/gone.lnk').symlink_to('old.rs')
+            (restored / f'{unit}/out/kept.lnk').symlink_to('new.rs')
+            (restored / f'{unit}/out/odd\nname.lnk').symlink_to('new.rs')
+            outside = Path(temp, 'outside')
+            outside.mkdir()
+            (outside / 'precious').write_text('keep')
+            (restored / f'{unit}/out/escape').symlink_to(outside, target_is_directory=True)
+            status, out_text, out = self.merge(temp)
+            self.assertEqual(status, 0, out_text)
+            # old.rs, gone.lnk and the escape link itself; nothing behind the link.
+            self.assertIn('3 removed', out_text)
+            self.assertEqual((outside / 'precious').read_text(), 'keep')
+            self.assertTrue((out / f'target/{unit}/out/odd\nname.lnk').is_symlink())
+            self.assertFalse((out / f'target/{unit}/out/gone.lnk').is_symlink())
+            self.assertTrue((out / f'target/{unit}/out/kept.lnk').is_symlink())
+            self.assertFalse((out / f'target/{unit}/out/old.rs').exists())
+            self.assertEqual((out / f'target/{unit}/out/new.rs').read_text(), 'new')
+            self.assertTrue((out / 'target/debug/build/y-fedcba9876543210/out/kept.rs').exists())
+            self.assertTrue((out / 'target/debug/deps/kept.rlib').exists())
+
+    def test_the_merge_unpacks_a_rebuilt_build_directory_the_restored_entry_lacks(self):
+        unit = 'debug/build/z-0123456789abcdef'
+        merge = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        module = importlib.util.module_from_spec(merge)
+        merge.loader.exec_module(module)
+        # Python 3.11 has no os.path.isjunction, so prune reads the attributes with os.lstat.
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(module.os.path.__dict__):
+            module.os.path.__dict__.pop('isjunction', None)
+            self.pack_leg(temp, 'gate-warm-ubuntu-24.04-1', {f'{unit}/out/new.rs': ('new', 500)})
+            target = Path(temp, 'out/target')
+            target.mkdir(parents=True)
+            self.assertEqual(module.prune([Path(temp, 'in/gate-warm-ubuntu-24.04-1')], target), 0)
+
+    def test_the_merge_rejects_a_full_directory_outside_the_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.pack_leg(temp, 'gate-warm-ubuntu-24.04-1', {'debug/deps/a.rlib': ('a', 500)})
+            Path(temp, 'in/gate-warm-ubuntu-24.04-1/full-dirs').write_text('../outside\n')
+            status, out_text, _ = self.merge(temp, shards=1)
+            self.assertEqual(status, 1, out_text)
+            self.assertIn('outside the target directory', out_text)
 
     def test_the_merge_fails_on_another_base_entry_and_without_any_leg(self):
         with tempfile.TemporaryDirectory() as temp:

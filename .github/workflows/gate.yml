@@ -919,6 +919,10 @@ jobs:
 
       # A tar file keeps the modes (executables, build scripts) and mtimes that an artifact's zip
       # does not. tar writes to stdout, since GNU tar reads a drive letter in `-f` as a remote host.
+      # The archive holds every file of each `build/` unit directory that has a file newer than the
+      # build's start, and `full-dirs` lists those directories. warm-merge removes a restored file
+      # in a listed directory when no leg packed it, so a file that a build script deleted from its
+      # OUT_DIR is not saved again. A file deleted anywhere else stays in the saved entry.
       - name: Pack the build's files
         shell: bash
         env:
@@ -974,9 +978,17 @@ jobs:
                           elif not re.fullmatch(r'.+-[0-9a-f]{16}', path.parts[index + 1]):
                               continue
                           builds.add(Path(*path.parts[:end]))
+              links = []
               for build in sorted(builds):
                   for file in sorted((target / build).rglob('*')):
-                      add(file.relative_to(target))
+                      if file.is_symlink():
+                          links.append(file.relative_to(target).as_posix())
+                      else:
+                          add(file.relative_to(target))
+              # warm-merge removes the restored files and symlinks in these directories that no leg
+              # packed and no leg lists in `links`.
+              (artifact / 'full-dirs').write_text(''.join(f'{b.as_posix()}\n' for b in sorted(builds)), encoding='utf-8')
+              (artifact / 'links').write_bytes(b''.join(os.fsencode(link) + b'\0' for link in links))
 
               for line in (artifact / 'units.jsonl').read_text(encoding='utf-8').splitlines():
                   try:
@@ -1016,10 +1028,42 @@ jobs:
           tar --null -C "$target" -T "$RUNNER_TEMP/gate-warm-files" -cf - > "$ARCHIVE"
           echo "$(tr -cd '\0' < "$RUNNER_TEMP/gate-warm-files" | wc -c) files, $(du -h "$ARCHIVE" | cut -f1)"
 
+      # The warm and merge legs name the artifacts with this step. Without a cache name, and with a
+      # runner label of only letters, digits, `.`, `_` and `-`, the names are `gate-warm-<os>-<k>`.
+      # Otherwise they are `gate-warm-~<hash>-<k>`, where <hash> is the first 40 hex digits of the
+      # SHA-256 of the cache name, a NUL byte and the label.
+      # The names then hold no glob or brace characters, and the merge leg's download pattern
+      # matches only this call's legs.
+      - &warm-names
+        name: Name the warm legs' artifacts
+        id: warm-names
+        # MSYS2_ENV_CONV_EXCL keeps Git Bash on Windows from rewriting path-like values of these two.
+        shell: bash
+        env:
+          CACHE_NAME: ${{ inputs.cache-name }}
+          RUNNER_LABEL: ${{ matrix.os }}
+          MSYS2_ENV_CONV_EXCL: CACHE_NAME;RUNNER_LABEL
+        run: |
+          python - <<'PY'
+          import hashlib
+          import os
+          import re
+
+          name, label = os.environ['CACHE_NAME'], os.environ['RUNNER_LABEL']
+          if not name and re.fullmatch(r'[A-Za-z0-9._-]+', label):
+              prefix = f'gate-warm-{label}-'
+          else:
+              digest = hashlib.sha256(f'{name}\0{label}'.encode('utf-8', 'surrogateescape')).hexdigest()[:40]
+              prefix = f'gate-warm-~{digest}-'
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'prefix={prefix}\n')
+              out.write(f'pattern={prefix}+([0-9])\n')
+          PY
+
       - name: Upload the build's files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gate-warm-${{ inputs.cache-name != '' && format('{0}-', inputs.cache-name) || '' }}${{ matrix.os }}-${{ matrix.shard }}
+          name: ${{ steps.warm-names.outputs.prefix }}${{ matrix.shard }}
           path: ${{ runner.temp }}/gate-warm-out
           if-no-files-found: error
           overwrite: true
@@ -1076,10 +1120,12 @@ jobs:
           cache-key-files: ${{ inputs.cache-key-files }}
           setup-command: ${{ inputs.setup-command }}
 
+      - *warm-names
+
       - name: Download the warm legs' files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: gate-warm-${{ inputs.cache-name != '' && format('{0}-', inputs.cache-name) || '' }}${{ matrix.os }}-[0-9]*
+          pattern: ${{ steps.warm-names.outputs.pattern }}
           path: ${{ runner.temp }}/gate-warm-in
 
       # No build runs here: the entry is the restored one with every warm leg's files on top, and
@@ -1089,7 +1135,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/warm-merge@main
         with:
           directory: ${{ runner.temp }}/gate-warm-in
-          prefix: gate-warm-${{ inputs.cache-name != '' && format('{0}-', inputs.cache-name) || '' }}${{ matrix.os }}-
+          prefix: ${{ steps.warm-names.outputs.prefix }}
           shards: ${{ inputs.test-shards }}
 
       - name: Record the cache commit

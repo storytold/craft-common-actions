@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -146,6 +147,7 @@ def main():
     check_base(base, text(META))
     target.mkdir(parents=True, exist_ok=True)
     record = os.environ.get('CRAFT_CACHE_UNITS', '')
+    removed = prune(found, target)
     kept = {}
     for leg, units in zip(found, records):
         unpack(leg / 'warm.tar', target, kept)
@@ -153,8 +155,72 @@ def main():
         if record:
             with open(record, 'a', encoding='utf-8') as out:
                 out.write(units if units.endswith('\n') or not units else units + '\n')
-    print(f"unpacked {len(found)} warm legs' files ({len(kept)} files)")
+    print(f"unpacked {len(found)} warm legs' files ({len(kept)} files, {removed} removed)")
     return 0
+
+
+def prune(legs, target):
+    """Removes the restored files and symlinks in each leg's `full-dirs` directories that no leg
+    packed and no leg lists in `links`. Returns how many it removed."""
+    def paths(leg, name):
+        # `full-dirs` has one directory per line; `links` is NUL-separated, as names can hold a newline.
+        listing = leg / name
+        if not listing.is_file():
+            lines = []
+        elif name == 'links':
+            lines = [os.fsdecode(raw) for raw in listing.read_bytes().split(b'\0')]
+        else:
+            lines = listing.read_text(encoding='utf-8').splitlines()
+        for line in filter(None, lines):
+            path = PurePosixPath(line)
+            if path.is_absolute() or '..' in path.parts or not path.parts:
+                raise ValueError(f'{leg.name} lists a path outside the target directory: {line}')
+            yield path
+
+    directories, present = set(), set()
+    for leg in legs:
+        directories.update(paths(leg, 'full-dirs'))
+        present.update(paths(leg, 'links'))
+        with tarfile.open(leg / 'warm.tar') as tar:
+            present.update(PurePosixPath(name) for name in tar.getnames())
+    removed = 0
+    real = Path(os.path.realpath(target))
+
+    def inside(path):
+        return Path(os.path.realpath(path)).is_relative_to(real)
+
+    def junction(path):
+        if hasattr(os.path, 'isjunction'):
+            return os.path.isjunction(path)
+        try:
+            attributes = getattr(os.lstat(path), 'st_file_attributes', 0)
+        except FileNotFoundError:
+            return False
+        return bool(attributes & 0x400) and not os.path.islink(path)  # FILE_ATTRIBUTE_REPARSE_POINT
+
+    for directory in sorted(directories):
+        base = target / directory.as_posix()
+        if base.is_symlink() or junction(base) or not base.is_dir() or not inside(base):
+            continue
+        for parent, subdirs, files in os.walk(base, followlinks=False):
+            # A symlinked directory is removed like a file when no leg kept it. The walk never
+            # enters a junction, and never removes one.
+            linked = [d for d in subdirs if os.path.islink(os.path.join(parent, d))]
+            subdirs[:] = [d for d in subdirs if d not in linked and not junction(os.path.join(parent, d))]
+            for entry in sorted(files + linked):
+                file = Path(parent, entry)
+                if PurePosixPath(file.relative_to(target).as_posix()) in present:
+                    continue
+                try:
+                    file.unlink()
+                except PermissionError:
+                    if file.is_symlink():
+                        raise
+                    # A read-only file on Windows: clear the attribute, then remove it.
+                    os.chmod(file, stat.S_IWRITE | stat.S_IREAD)
+                    file.unlink()
+                removed += 1
+    return removed
 
 
 def rewrite(units, root, target):
