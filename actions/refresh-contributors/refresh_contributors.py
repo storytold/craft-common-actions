@@ -2,7 +2,8 @@
 """Refresh release credits using local Git statistics and authenticated GitHub identities.
 
 Requires Python 3.11+, Git and gh. The existing snapshot is replaced atomically only
-after all collection and consent checks succeed; no commit or push is performed.
+after collection succeeds; unavailable permission checks leave dependent optional
+name preferences unverified. No commit or push is performed.
 """
 import argparse
 from datetime import datetime, timezone
@@ -326,7 +327,15 @@ def verified_people(root, repo, people, identities, pull_authors, head="HEAD", l
                 allowed = False
                 break
             if actor not in permissions:
-                permissions[actor] = single_value(root, f"repos/{repo}/collaborators/{actor}/permission", ".permission")
+                try:
+                    permissions[actor] = single_value(root, f"repos/{repo}/collaborators/{actor}/permission", ".permission")
+                except RuntimeError:
+                    # A release token can read history but cannot necessarily inspect
+                    # collaborators. Keep username/statistical credit; do not authorize
+                    # optional names without evidence of the writer's permission.
+                    permissions[actor] = None
+                    print(f"Warning: cannot verify repository permission for {actor}; "
+                          "dependent name preferences remain unverified", file=sys.stderr)
             if permissions[actor] not in ("admin", "write"):
                 allowed = False
                 break
