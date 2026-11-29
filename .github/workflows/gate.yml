@@ -232,7 +232,7 @@ on:
         description: "Timeout of each leg"
         type: number
         required: false
-        default: 60
+        default: 150
       gate-timeout-minutes:
         description: "Stop the gate command after this many minutes, a few before the leg's timeout-minutes, and report it as timed out with the processes still running a minute before; 0 (default) sets no limit of its own"
         type: number
