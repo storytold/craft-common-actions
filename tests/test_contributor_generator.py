@@ -269,6 +269,38 @@ class ContributorRefreshTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing requested commit"):
                 list(credits.remaining_commit_pages(self.root, "owner/app", "a" * 40, set()))
 
+    def test_unavailable_author_link_uses_rest_identity_and_keeps_signature_checks(self):
+        """REST attribution recovers a sole author but never authenticates an unsigned name."""
+        sha = "b" * 40
+        first = json.loads(self.history_page())
+        first["data"]["repository"]["object"]["history"]["pageInfo"] = dict(hasNextPage=True, endCursor="deep")
+        for state, expected in (("VALID", "alice"), ("UNSIGNED", None)):
+            with self.subTest(state=state):
+                node = dict(oid=sha, author=dict(email="fixture@example.test"),
+                            signature=dict(state=state, signer=dict(login="alice")),
+                            authors=dict(nodes=[dict(email="fixture@example.test")], pageInfo=dict(hasNextPage=False)))
+                responses = [json.dumps(first), RuntimeError("Not Found"), sha,
+                             RuntimeError("Not Found"), json.dumps(dict(data=dict(repository=dict(c0=node))))]
+                with patch.object(credits, "run", side_effect=responses), \
+                        patch.object(credits, "api", return_value=[dict(sha=sha, login="alice", kind="User")]):
+                    identities, authors, linked = credits.commit_authors(self.root, "owner/app", sha)
+                self.assertEqual(identities[sha], expected)
+                self.assertEqual(linked[sha], "alice")
+                self.assertEqual(authors[sha], {"alice": "alice"})
+
+    def test_rest_recovery_refuses_ambiguous_coauthors(self):
+        """A primary REST identity cannot stand in for several GitHub co-author identities."""
+        sha = "a" * 40
+        node = dict(oid=sha, author=dict(email="first@example.test"),
+                    authors=dict(nodes=[dict(email="first@example.test"), dict(email="second@example.test")],
+                                 pageInfo=dict(hasNextPage=False)))
+        with patch.object(credits, "run", side_effect=[RuntimeError("Not Found"),
+                          json.dumps(dict(data=dict(repository=dict(c0=node))))]), \
+                patch.object(credits, "api") as rest:
+            with self.assertRaisesRegex(ValueError, "complete co-author identities"):
+                credits.direct_commit_nodes(self.root, "owner/app", [sha], "oid author { email user { login } }")
+        rest.assert_not_called()
+
     def test_consent_identity_requires_a_valid_matching_signer(self):
         """Spoofable email attribution cannot authorize names; signed authors or PR openers can."""
         sha = self.git("rev-parse", "HEAD")

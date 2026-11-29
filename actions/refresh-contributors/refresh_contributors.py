@@ -83,9 +83,53 @@ def api(root, endpoint, query, paginate=False):
     return [json.loads(line) for line in run(args, root).splitlines() if line.strip()]
 
 
+def direct_commit_nodes(root, repo, shas, fields):
+    """Isolate an unavailable author link without discarding another commit's identities."""
+    owner, name = repo.split("/")
+    objects = " ".join(f'c{i}: object(oid: "{sha}") {{ ... on Commit {{ {fields} }} }}'
+                       for i, sha in enumerate(shas))
+    query = ("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { "
+             + objects + " } }")
+    body = json.dumps(dict(query=query, variables=dict(owner=owner, name=name)))
+    try:
+        data = json.loads(run(["gh", "api", "graphql", "--input", "-"], root, input_text=body))["data"]["repository"]
+    except RuntimeError as error:
+        if "Not Found" not in str(error):
+            raise
+        if len(shas) > 1:
+            middle = len(shas) // 2
+            return (direct_commit_nodes(root, repo, shas[:middle], fields)
+                    + direct_commit_nodes(root, repo, shas[middle:], fields))
+        if " user { login }" not in fields:
+            raise
+        # Some accounts have a REST identity but their GraphQL user link is
+        # unavailable. Recover only a single-author commit whose attribution is exact.
+        node = direct_commit_nodes(root, repo, shas, fields.replace(" user { login }", ""))[0]
+        actors = node["authors"]["nodes"]
+        if (node["authors"]["pageInfo"]["hasNextPage"] or len(actors) != 1
+                or not node["author"].get("email") or actors[0].get("email") != node["author"]["email"]):
+            raise ValueError(f"Cannot recover complete co-author identities for {shas[0]}") from error
+        records = api(root, f"repos/{repo}/commits/{shas[0]}", "{sha, login: .author.login, kind: .author.type}")
+        if len(records) != 1 or records[0].get("sha") != shas[0]:
+            raise ValueError(f"Missing REST commit identity for {shas[0]}")
+        account = records[0]
+        if account["kind"] == "User" and (not isinstance(account["login"], str) or not account["login"]):
+            raise ValueError(f"Invalid REST account identity for {shas[0]}")
+        user = dict(login=account["login"]) if account["kind"] == "User" else None
+        node["author"]["user"] = user
+        actors[0]["user"] = user
+        return [node]
+    nodes = []
+    for i, sha in enumerate(shas):
+        node = data.get(f"c{i}")
+        if not node or node.get("oid") != sha:
+            raise ValueError(f"GitHub identity response is missing requested commit: {sha}")
+        nodes.append(node)
+    return nodes
+
+
 def remaining_commit_pages(root, repo, head, seen):
     """Resolve every remaining reachable SHA when GitHub cannot page deep history."""
-    owner, name = repo.split("/")
     shas = [sha for sha in run(["git", "rev-list", head], root).splitlines() if sha not in seen]
     if any(not re.fullmatch(r"[0-9a-f]{40,64}", sha) for sha in shas):
         raise ValueError("Invalid commit ID in local history")
@@ -93,19 +137,7 @@ def remaining_commit_pages(root, repo, head, seen):
         authors(first: 100) { nodes { email user { login } } pageInfo { hasNextPage } }"""
     for start in range(0, len(shas), 50):
         batch = shas[start:start + 50]
-        objects = " ".join(f'c{i}: object(oid: "{sha}") {{ ... on Commit {{ {fields} }} }}'
-                           for i, sha in enumerate(batch))
-        query = ("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { "
-                 + objects + " } }")
-        body = json.dumps(dict(query=query, variables=dict(owner=owner, name=name)))
-        data = json.loads(run(["gh", "api", "graphql", "--input", "-"], root, input_text=body))["data"]["repository"]
-        nodes = []
-        for i, sha in enumerate(batch):
-            node = data.get(f"c{i}")
-            if not node or node.get("oid") != sha:
-                raise ValueError(f"GitHub identity response is missing requested commit: {sha}")
-            nodes.append(node)
-        yield dict(nodes=nodes)
+        yield dict(nodes=direct_commit_nodes(root, repo, batch, fields))
 
 
 def commit_authors(root, repo, head):
