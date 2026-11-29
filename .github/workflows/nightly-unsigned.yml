@@ -839,8 +839,17 @@ jobs:
           trap 'rm -rf "$PWD/$smoke_dir"' EXIT
           # The container's non-root builder has a different UID from the runner.
           chmod 0755 "$smoke_dir"
-          # The stable fixture must use the ordinary payload, not the Arch nightly launcher.
-          cp "dist/release/${APP}-${VERSION}-linux-x86_64.tar.gz" "$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz"
+          # Build a synthetic stable fixture from the ordinary payload (not the Arch nightly
+          # launcher), stripping nightly-only launcher binaries so apps whose nightly tarball
+          # already ships bin/${APP}-nightly don't falsely collide with the nightly Arch package.
+          stable_stage="$smoke_dir/stable-stage/${APP}-0.0.1-linux-x86_64"
+          mkdir -p "$stable_stage"
+          tar -xzf "dist/release/${APP}-${VERSION}-linux-x86_64.tar.gz" -C "$stable_stage" --strip-components=1
+          rm -f "$stable_stage/bin/${APP}-nightly" "$stable_stage/bin/${APP}-nightly-cli"
+          if [[ ! -e "$stable_stage/bin/${APP}" && -e "$stable_stage/bin/${APP}-bin" ]]; then
+            mv "$stable_stage/bin/${APP}-bin" "$stable_stage/bin/${APP}"
+          fi
+          tar -C "$smoke_dir/stable-stage" -czf "$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz" "${APP}-0.0.1-linux-x86_64"
           chmod 0644 "$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz"
           TARBALL="$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz" \
             TARGET_ARCH="x86_64" \
@@ -871,8 +880,12 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/pkg-smoke"
           tar -xzf dist/release/"${APP}"-"${VERSION}"-linux-x86_64.tar.gz -C "$RUNNER_TEMP/pkg-smoke" --strip-components=1
+          smoke_exe="$RUNNER_TEMP/pkg-smoke/bin/${APP}"
+          if [[ ! -f "$smoke_exe" && -f "$RUNNER_TEMP/pkg-smoke/bin/${APP}-nightly" ]]; then
+            smoke_exe="$RUNNER_TEMP/pkg-smoke/bin/${APP}-nightly"
+          fi
           python3 -B .nightly-tools/scripts/nightly_smoke.py --app "$NIGHTLY_APP" \
-            --executable "$RUNNER_TEMP/pkg-smoke/bin/${APP}" \
+            --executable "$smoke_exe" \
             --profile-root "$RUNNER_TEMP/pkg-smoke-profile" --version "$VERSION"
       - name: Remove duplicate unsigned tarballs after packaging
         if: >-
