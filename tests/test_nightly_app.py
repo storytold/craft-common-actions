@@ -254,7 +254,7 @@ import nightly_release_platforms as _plat
 
 VERSION = '1.2.3-nightly.20261122.100.1.gaaaaaaaaaaaa'
 # Apps admitted beside PhotoCraft: a Linux nightly tar row (canonical launcher) plus Windows and macOS rows.
-LINUX_ROWS = ('anicraft', 'cadcraft', 'craft-anything', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'materialcraft', 'pdfcraft', 'soundcraft', 'texturecraft', 'vectorcraft', 'wordcraft')
+LINUX_ROWS = ('anicraft', 'cadcraft', 'craft-anything', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'materialcraft', 'pdfcraft', 'soundcraft', 'stencilcraft', 'texturecraft', 'vectorcraft', 'wordcraft')
 # Each app's merged nightly packaging on its default branch (paths in that app's repository):
 # display name, the flat Windows GUI exe at the ZIP root (packaging/windows/nightly.ps1 Executables), and
 # the macOS GUI inside its bundle (packaging/macos/nightly-lib.sh MAC_NIGHTLY_APP, nightly_plist.py CFBundleExecutable).
@@ -272,6 +272,7 @@ APP_TABLE = {
     'materialcraft': ('MaterialCraft', 'materialcraft.exe', 'MaterialCraft Nightly.app/Contents/MacOS/MaterialCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'pdfcraft': ('PdfCraft', 'pdfcraft.exe', 'PdfCraft Nightly.app/Contents/MacOS/PdfCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'soundcraft': ('SoundCraft', 'soundcraft.exe', 'SoundCraft Nightly.app/Contents/MacOS/SoundCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
+    'stencilcraft': ('StencilCraft', 'stencilcraft.exe', 'StencilCraft Nightly.app/Contents/MacOS/StencilCraft'),  # packaging/windows/nightly.ps1, packaging/macos/nightly-lib.sh, packaging/macos/nightly_plist.py
     'texturecraft': ('TextureCraft', 'texturecraft.exe', 'TextureCraft Nightly.app/Contents/MacOS/TextureCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:40
     'vectorcraft': ('VectorCraft', 'vectorcraft.exe', 'VectorCraft Nightly.app/Contents/MacOS/VectorCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'wordcraft': ('WordCraft', 'wordcraft.exe', 'WordCraft Nightly.app/Contents/MacOS/WordCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
