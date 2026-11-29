@@ -893,7 +893,7 @@ jobs:
           date +%s > "$out/start"
           : > "$out/units.jsonl"
           if [ -f .ci-cache-meta/commit ]; then cp .ci-cache-meta/commit "$out/base"; else : > "$out/base"; fi
-          if [ -f .ci-cache-meta/entry ]; then cp .ci-cache-meta/entry "$out/entry"; else : > "$out/entry"; fi
+          printf '%s' "$CRAFT_CACHE_RESTORED_ENTRY" > "$out/entry"
           # The target directory's absolute path, as a Windows path on Windows (`pwd -W`).
           target="${CARGO_TARGET_DIR:-target}"
           mkdir -p "$target"
@@ -932,7 +932,7 @@ jobs:
           git diff --exit-code -- Cargo.lock
           target="${CARGO_TARGET_DIR:-target}"
           mkdir -p "$(dirname "$ARCHIVE")" "$target"
-          (cd "$target" && find . -newer "$RUNNER_TEMP/gate-warm-start" \( -type f -o -type l \) -print0) > "$RUNNER_TEMP/gate-warm-files"
+          (cd "$target" && find . -mindepth 1 -newer "$RUNNER_TEMP/gate-warm-start" \( -type f -o -type l -o \( -type d -empty \) \) -print0) > "$RUNNER_TEMP/gate-warm-files"
           python - <<'PY'
           import json
           import os
@@ -958,10 +958,10 @@ jobs:
           excluded = {'deps', 'build', 'incremental', '.fingerprint', 'examples'}
           mates = {}
           with listing.open('ab') as out:
-              def add(path):
+              def add(path, directories=False):
                   name = os.fsencode('./' + path.as_posix())
                   file = target / path
-                  if file.is_file() and not file.is_symlink() and name not in selected:
+                  if (file.is_file() or directories and file.is_dir()) and not file.is_symlink() and name not in selected:
                       out.write(name + b'\0')
                       selected.add(name)
 
@@ -971,20 +971,20 @@ jobs:
                       continue
                   path = PurePosixPath(os.fsdecode(name))
                   for index in (1, 2):
-                      if len(path.parts) > index + 2 and path.parts[index] == 'build':
+                      if len(path.parts) > index + 1 and path.parts[index] == 'build':
                           end = index + 2
-                          if len(path.parts) > end + 1 and re.fullmatch(r'[0-9a-f]{16}', path.parts[end]):
+                          if len(path.parts) > end and re.fullmatch(r'[0-9a-f]{16}', path.parts[end]):
                               end += 1
                           elif not re.fullmatch(r'.+-[0-9a-f]{16}', path.parts[index + 1]):
                               continue
                           builds.add(Path(*path.parts[:end]))
               links = []
               for build in sorted(builds):
-                  for file in sorted((target / build).rglob('*')):
+                  for file in [target / build, *sorted((target / build).rglob('*'))]:
                       if file.is_symlink():
                           links.append(file.relative_to(target).as_posix())
                       else:
-                          add(file.relative_to(target))
+                          add(file.relative_to(target), directories=True)
               # warm-merge removes the restored files and symlinks in these directories that no leg
               # packed and no leg lists in `links`.
               (artifact / 'full-dirs').write_text(''.join(f'{b.as_posix()}\n' for b in sorted(builds)), encoding='utf-8')
@@ -1025,7 +1025,7 @@ jobs:
                       for alias in mates[profile].get((stat.st_dev, stat.st_ino), []):
                           add(alias)
           PY
-          tar --null -C "$target" -T "$RUNNER_TEMP/gate-warm-files" -cf - > "$ARCHIVE"
+          tar --no-recursion --null -C "$target" -T "$RUNNER_TEMP/gate-warm-files" -cf - > "$ARCHIVE"
           echo "$(tr -cd '\0' < "$RUNNER_TEMP/gate-warm-files" | wc -c) files, $(du -h "$ARCHIVE" | cut -f1)"
 
       # The warm and merge legs name the artifacts with this step. Without a cache name, and with a

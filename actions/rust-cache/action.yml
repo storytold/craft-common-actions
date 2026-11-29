@@ -262,6 +262,7 @@ runs:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.key }}
         workspaces: ${{ steps.target.outputs.workspaces }}
+        cache-directories: .ci-cache-meta
         save-if: ${{ steps.save.outputs.save }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
@@ -278,6 +279,7 @@ runs:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.key }}
         workspaces: ${{ steps.target.outputs.workspaces }}
+        cache-directories: .ci-cache-meta
         save-if: ${{ steps.save.outputs.save }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
@@ -347,7 +349,6 @@ runs:
           suffix=0-0
         fi
         mkdir -p "$META"
-        echo "$RUN_ID" > "$META/entry"
         echo "key=$PREFIX-$suffix" >>"$GITHUB_OUTPUT"
         echo "this run's entry: $PREFIX-$suffix"
 
@@ -384,6 +385,25 @@ runs:
         cache-workspace-crates: "true"
         save-if: "true"
         cache-on-failure: ${{ inputs.cache-on-failure }}
+
+    - name: Record the restored cache entry
+      shell: bash
+      env:
+        RUN_ID: ${{ github.run_id }}
+        RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        META=.ci-cache-meta
+        restored=""
+        if [ -s "$META/identity" ]; then
+          restored=$(cat "$META/identity")
+        elif [ -s "$META/entry" ]; then
+          restored=$(cat "$META/entry")
+        fi
+        echo "CRAFT_CACHE_RESTORED_ENTRY=$restored" >> "$GITHUB_ENV"
+        mkdir -p "$META"
+        echo "$RUN_ID" > "$META/entry"
+        echo "$RUN" > "$META/identity"
 
     # A saving leg's build records the units it used in this file (Cargo's JSON messages), and
     # actions/cache-trim trims the target directory to them before the post step saves. The name

@@ -38,13 +38,10 @@ def text(path):
 
 
 def check_base(legs, restored):
-    """Requires the warm legs' commit unless they restored nothing."""
-    # The merge leg's own .ci-cache-meta/entry is not compared because actions/rust-cache's
-    # saving setup has already replaced it with this run's id. A rerun that saved another
-    # entry of the same commit is not detected; it can only lack units, which a later build rebuilds.
+    """Requires the warm legs' commit and entry unless they restored nothing."""
     if restored == legs:
         return
-    if not legs:
+    if legs == ('', ''):
         # The legs restored nothing and built every unit they use.
         return
     raise ValueError('another run saved an entry in between; this run saves nothing '
@@ -56,8 +53,6 @@ def unpack(archive, target, kept):
     extracted = {}
     with tarfile.open(archive) as tar:
         for member in tar:
-            if member.isdir():
-                continue
             if member.name in kept and kept[member.name] <= member.mtime:
                 continue
             # Checked before anything at `dest` is removed.
@@ -67,6 +62,10 @@ def unpack(archive, target, kept):
             # A symlinked directory on the way could still lead outside.
             if not Path(os.path.realpath(dest.parent)).is_relative_to(Path(os.path.realpath(target))):
                 raise ValueError(f'{archive}: {member.name} is outside the target directory')
+            if member.isdir() and dest.is_dir() and not dest.is_symlink():
+                continue
+            if dest.is_dir() and not dest.is_symlink():
+                dest.rmdir()
             if member.islnk():
                 source = target / member.linkname
                 identity = extracted.get(member.linkname)
@@ -131,7 +130,7 @@ def main():
         if base and not COMMIT.fullmatch(base):
             raise ValueError(f'{leg.name} has an invalid base commit')
         entry = text(leg / 'entry')
-        if entry and not re.fullmatch(r'[0-9]+', entry):
+        if entry and not re.fullmatch(r'[0-9]+(?:-[0-9]+)?', entry):
             raise ValueError(f'{leg.name} has an invalid base entry')
         bases.add((base, entry))
         start = float(text(leg / 'start'))
@@ -143,8 +142,7 @@ def main():
         records.append(rewrite((leg / 'units.jsonl').read_text(encoding='utf-8'), root, target))
     if len(bases) != 1:
         raise ValueError('the warm legs restored different commits or cache entries')
-    base, _ = bases.pop()
-    check_base(base, text(META))
+    check_base(bases.pop(), (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY']))
     target.mkdir(parents=True, exist_ok=True)
     record = os.environ.get('CRAFT_CACHE_UNITS', '')
     removed = prune(found, target)
@@ -160,8 +158,8 @@ def main():
 
 
 def prune(legs, target):
-    """Removes the restored files and symlinks in each leg's `full-dirs` directories that no leg
-    packed and no leg lists in `links`. Returns how many it removed."""
+    """Removes obsolete files, symlinks and directories from each leg's `full-dirs` snapshots.
+    Returns how many it removed."""
     def paths(leg, name):
         # `full-dirs` has one directory per line; `links` is NUL-separated, as names can hold a newline.
         listing = leg / name
@@ -177,12 +175,17 @@ def prune(legs, target):
                 raise ValueError(f'{leg.name} lists a path outside the target directory: {line}')
             yield path
 
-    directories, present = set(), set()
+    directories, present, packed_dirs = set(), set(), set()
     for leg in legs:
         directories.update(paths(leg, 'full-dirs'))
         present.update(paths(leg, 'links'))
         with tarfile.open(leg / 'warm.tar') as tar:
-            present.update(PurePosixPath(name) for name in tar.getnames())
+            for member in tar:
+                path = PurePosixPath(member.name)
+                present.add(path)
+                if member.isdir():
+                    packed_dirs.add(path)
+    present.update(parent for path in list(present) for parent in path.parents)
     removed = 0
     real = Path(os.path.realpath(target))
 
@@ -202,14 +205,18 @@ def prune(legs, target):
         base = target / directory.as_posix()
         if base.is_symlink() or junction(base) or not base.is_dir() or not inside(base):
             continue
+        obsolete = []
         for parent, subdirs, files in os.walk(base, followlinks=False):
             # A symlinked directory is removed like a file when no leg kept it. The walk never
             # enters a junction, and never removes one.
             linked = [d for d in subdirs if os.path.islink(os.path.join(parent, d))]
             subdirs[:] = [d for d in subdirs if d not in linked and not junction(os.path.join(parent, d))]
+            obsolete.extend(Path(parent, d) for d in subdirs
+                            if PurePosixPath(Path(parent, d).relative_to(target).as_posix()) not in present)
             for entry in sorted(files + linked):
                 file = Path(parent, entry)
-                if PurePosixPath(file.relative_to(target).as_posix()) in present:
+                path = PurePosixPath(file.relative_to(target).as_posix())
+                if path in present and path not in packed_dirs:
                     continue
                 try:
                     file.unlink()
@@ -219,6 +226,10 @@ def prune(legs, target):
                     # A read-only file on Windows: clear the attribute, then remove it.
                     os.chmod(file, stat.S_IWRITE | stat.S_IREAD)
                     file.unlink()
+                removed += 1
+        for path in reversed(obsolete):
+            if not any(path.iterdir()):
+                path.rmdir()
                 removed += 1
     return removed
 

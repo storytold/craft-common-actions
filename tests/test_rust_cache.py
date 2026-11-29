@@ -186,6 +186,10 @@ class RunEntryTests(unittest.TestCase):
                 env={**os.environ, 'PREFIX': 'p-gate-crates-Linux-x64', 'RESTORE': restore, 'RUN_ID': '900',
                      'RUN': '900-2', 'GITHUB_OUTPUT': str(output)})
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            record = step('Record the restored cache entry')
+            subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=directory, check=True,
+                           env={**os.environ, 'RUN_ID': '900', 'RUN': '900-2',
+                                'GITHUB_ENV': str(Path(directory, 'env'))})
             return output.read_text(), Path(directory, '.ci-cache-meta', 'entry').read_text()
 
     def test_a_child_is_named_after_the_run_that_saved_its_parent(self):
