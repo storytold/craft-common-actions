@@ -595,6 +595,11 @@ above.
 - Each shard leg records its status in an artifact and a file named after the runner label
   (`gate-shard-<os>-<k>`), so a workflow run can hold one sharded gate call per runner label. A
   re-run replaces the status of every leg it runs.
+- With `markdown-only-skips-tests: true`, a pull request whose changed files all end in `.md` runs
+  no `build (<os>)` or shard legs, and `gate (<os>)` passes. A rename counts both names. The
+  `select-label` label, or a changed path that matches build setup or `select-paths`, runs the legs as usual.
+  Pushes always run them. Set it only when no build step or test reads the repository's `.md`
+  files. The default, false, turns off only this shortcut.
 
 ```yaml
     with:

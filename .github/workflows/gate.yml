@@ -126,6 +126,11 @@ on:
         type: string
         required: false
         default: "full-ci"
+      markdown-only-skips-tests:
+        description: "With test-shards: a pull request that changes only files ending in `.md` runs no build or test shards, and `gate (<os>)` passes. The `select-label` label, or a changed path matching build setup or `select-paths`, still runs them. Pushes run them always. false (default): turns off only this shortcut"
+        type: boolean
+        required: false
+        default: false
       craft-fonts-ref:
         # The suite's craft-fonts pin, as in release.yml and freebsd.yml.
         description: "The commit of storytold/craft-fonts the tests build with. Defaults to the suite's pin; empty builds without craft-fonts"
@@ -254,6 +259,7 @@ jobs:
       os: ${{ steps.select.outputs.os }}
       shards: ${{ steps.shards.outputs.shards }}
       exclude: ${{ steps.shards.outputs.exclude }}
+      markdown-only: ${{ steps.markdown.outputs.markdown-only }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
@@ -261,10 +267,13 @@ jobs:
           egress-policy: audit
       # The merge commit and its first parent. Other events run every leg without a checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request' && inputs.select-os != '' && inputs.select-os != '[]'
+        if: github.event_name == 'pull_request' && ((inputs.select-os != '' && inputs.select-os != '[]') || (inputs.test-shards != 0 && inputs.markdown-only-skips-tests))
         with:
           persist-credentials: false
           fetch-depth: 2
+          filter: ${{ (inputs.select-os == '' || inputs.select-os == '[]') && 'blob:none' || '' }}
+          sparse-checkout: ${{ (inputs.select-os == '' || inputs.select-os == '[]') && '.github' || '' }}
+          sparse-checkout-cone-mode: true
       - id: select
         if: inputs.select-os != '' && inputs.select-os != '[]'
         uses: storytold/craft-common-actions/actions/select-platforms@main
@@ -314,6 +323,59 @@ jobs:
           done
           echo "shards=[$(seq -s, 1 "$SHARDS")]" >> "$GITHUB_OUTPUT"
           echo "exclude=[$exclude]" >> "$GITHUB_OUTPUT"
+      # With markdown-only-skips-tests, a pull request that changes only `.md` files runs no build or
+      # test shards, and the `result` job reports `gate (<os>)` as passed. A rename counts both names.
+      # The select-label label and a changed path matching build setup or select-paths run the shards.
+      - name: Markdown only
+        id: markdown
+        if: github.event_name == 'pull_request' && github.event.action != 'closed' && inputs.test-shards != 0 && inputs.markdown-only-skips-tests
+        shell: bash
+        env:
+          LABEL: ${{ inputs.select-label }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PATHS: ${{ inputs.select-paths }}
+        run: |
+          set -euo pipefail
+          result=$(python3 - <<'PY'
+          import fnmatch
+          import json
+          import os
+          import subprocess
+          import sys
+
+          labels = json.loads(os.environ['LABELS'])
+          label = os.environ['LABEL'].strip()
+          if label and label in labels:
+              print(f'The pull request has the {label} label; the test shards run.', file=sys.stderr)
+              print('false')
+              sys.exit(0)
+
+          BUILD_SETUP = ('.github/*', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain', 'rust-toolchain.toml',
+                         '.cargo/*', '.config/*')
+          patterns = BUILD_SETUP + tuple(line.strip() for line in os.environ['PATHS'].splitlines() if line.strip())
+          diff = subprocess.check_output(['git', 'diff', '--raw', '-z', '--no-renames', '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD'])
+          entries = diff.split(b'\0')[:-1]
+          result = bool(entries)
+          for header, path in zip(entries[::2], entries[1::2], strict=True):
+              old_mode, new_mode, *_ = header[1:].split()
+              file = os.fsdecode(path)
+              if b'160000' in (old_mode, new_mode) or not file.endswith('.md'):
+                  result = False
+                  break
+              pattern = next((p for p in patterns if fnmatch.fnmatchcase(file, p)), None)
+              if pattern is not None:
+                  source = 'build setup' if pattern in BUILD_SETUP else 'select-paths'
+                  display = file.replace('\n', ' ').replace('\r', ' ')
+                  print(f'{display} matches {source}; the test shards run.', file=sys.stderr)
+                  result = False
+                  break
+          print('true' if result else 'false')
+          PY
+          )
+          if [ "$result" = true ]; then
+            echo "Only Markdown files changed; the test shards do not run."
+          fi
+          echo "markdown-only=$result" >> "$GITHUB_OUTPUT"
 
   # With archive-command: the tests are built once per runner into a nextest archive, which the
   # shard legs download instead of building. Where the dependency cache saves, this job saves the
@@ -321,7 +383,7 @@ jobs:
   build:
     needs: select
     # A skipped select (no select-os) still runs the build; a failed one does not.
-    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.test-shards != 0 && inputs.archive-command != '' }}
+    if: ${{ !cancelled() && needs.select.result != 'failure' && needs.select.outputs.markdown-only != 'true' && inputs.test-shards != 0 && inputs.archive-command != '' }}
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -670,7 +732,7 @@ jobs:
     needs: [select, build]
     # A skipped select (no select-os, no test-shards) or build (no archive-command) still runs the
     # gate; a failed one does not.
-    if: ${{ !cancelled() && needs.select.result != 'failure' && needs.build.result != 'failure' && needs.build.result != 'cancelled' }}
+    if: ${{ !cancelled() && needs.select.result != 'failure' && needs.select.outputs.markdown-only != 'true' && needs.build.result != 'failure' && needs.build.result != 'cancelled' }}
     # The test part keeps the `gate (<os>)` check name callers already know. With test-shards the
     # shard legs take its place, and the `result` job reports `gate (<os>)`.
     name: ${{ matrix.part == 'warm' && 'cache warm' || matrix.part == 'shard' && format('test {0}/{1}', matrix.shard, inputs.test-shards) || 'gate' }} (${{ matrix.os }})
@@ -857,8 +919,13 @@ jobs:
           OS: ${{ matrix.os }}
           SHARDS: ${{ inputs.test-shards }}
           BUILD: ${{ inputs.archive-command != '' }}
+          MARKDOWN_ONLY: ${{ needs.select.outputs.markdown-only }}
         run: |
           set -uo pipefail
+          if [ "${MARKDOWN_ONLY:-}" = true ]; then
+            echo "Only Markdown files changed; no test shard ran."
+            exit 0
+          fi
           status=0
           if [ "${BUILD:-false}" = true ] && [ "$(cat "$RESULT/gate-build-$OS" 2>/dev/null)" != success ]; then
             echo "::error::build ($OS) did not pass"
