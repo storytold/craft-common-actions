@@ -222,7 +222,7 @@ def verified_history_roles(api, policy, request):
         # A live v3 request retains the canonical creation time. Compare the known skew
         # to the exact attempt, not the root endpoint, which can now describe a rerun.
         created_matches = run.get("created_at") == role["created_at"] or (
-            name == "signer" and policy.get("schema") == r.LIVE_POLICY and r.first_signer_creation_skew(role, run))
+            policy.get("schema") == r.LIVE_POLICY and r.first_attempt_creation_skew(role, run))
         n.require(run.get("id") == role["run_id"] and run.get("run_attempt") == role["run_attempt"] and
             run.get("head_sha") == role["source_commit"] and run.get("workflow_id") == role["workflow_id"] and
             run.get("head_branch") == branch and p.run_workflow_path(run, branch) == role["workflow_path"] and
