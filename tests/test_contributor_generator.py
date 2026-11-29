@@ -241,6 +241,34 @@ class ContributorRefreshTests(unittest.TestCase):
         self.assertIsNone(bodies[0]["variables"]["cursor"])
         self.assertEqual(bodies[1]["variables"]["cursor"], "next")
 
+    def test_unavailable_deep_history_resolves_all_reachable_commit_identities(self):
+        """A failed cursor must not omit side-branch commits or weaken name verification."""
+        nodes = []
+        for sha, login in (("a" * 40, "alice"), ("b" * 40, "bob"), ("c" * 40, "carol")):
+            nodes.append(dict(oid=sha, author=dict(user=dict(login=login)),
+                              signature=dict(state="VALID", signer=dict(login=login)),
+                              authors=dict(nodes=[dict(user=dict(login=login))], pageInfo=dict(hasNextPage=False))))
+        first = json.loads(self.history_page(nodes[0]))
+        first["data"]["repository"]["object"]["history"]["pageInfo"] = dict(hasNextPage=True, endCursor="deep")
+        responses = [json.dumps(first), RuntimeError("gh api graphql failed: gh: Not Found"),
+                     "\n".join(node["oid"] for node in nodes),
+                     json.dumps(dict(data=dict(repository=dict(c0=nodes[1], c1=nodes[2]))))]
+        with patch.object(credits, "run", side_effect=responses) as mocked:
+            primary, authors, linked = credits.commit_authors(self.root, "owner/app", "a" * 40)
+        self.assertEqual(primary, {node["oid"]: node["author"]["user"]["login"] for node in nodes})
+        self.assertEqual(linked, primary)
+        self.assertEqual(authors["c" * 40], {"carol": "carol"})
+        request = json.loads(mocked.call_args_list[-1].kwargs["input_text"])["query"]
+        self.assertIn("signature { state signer { login } }", request)
+        self.assertNotIn('object(oid: "' + "a" * 40, request)
+
+    def test_direct_history_lookup_refuses_an_omitted_commit(self):
+        """A successful HTTP response is not permission to publish incomplete attribution."""
+        responses = ["a" * 40, json.dumps(dict(data=dict(repository=dict(c0=None))))]
+        with patch.object(credits, "run", side_effect=responses):
+            with self.assertRaisesRegex(ValueError, "missing requested commit"):
+                list(credits.remaining_commit_pages(self.root, "owner/app", "a" * 40, set()))
+
     def test_consent_identity_requires_a_valid_matching_signer(self):
         """Spoofable email attribution cannot authorize names; signed authors or PR openers can."""
         sha = self.git("rev-parse", "HEAD")

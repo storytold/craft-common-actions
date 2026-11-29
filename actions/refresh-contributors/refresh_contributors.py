@@ -83,6 +83,31 @@ def api(root, endpoint, query, paginate=False):
     return [json.loads(line) for line in run(args, root).splitlines() if line.strip()]
 
 
+def remaining_commit_pages(root, repo, head, seen):
+    """Resolve every remaining reachable SHA when GitHub cannot page deep history."""
+    owner, name = repo.split("/")
+    shas = [sha for sha in run(["git", "rev-list", head], root).splitlines() if sha not in seen]
+    if any(not re.fullmatch(r"[0-9a-f]{40,64}", sha) for sha in shas):
+        raise ValueError("Invalid commit ID in local history")
+    fields = """oid author { email user { login } } signature { state signer { login } }
+        authors(first: 100) { nodes { email user { login } } pageInfo { hasNextPage } }"""
+    for start in range(0, len(shas), 50):
+        batch = shas[start:start + 50]
+        objects = " ".join(f'c{i}: object(oid: "{sha}") {{ ... on Commit {{ {fields} }} }}'
+                           for i, sha in enumerate(batch))
+        query = ("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { "
+                 + objects + " } }")
+        body = json.dumps(dict(query=query, variables=dict(owner=owner, name=name)))
+        data = json.loads(run(["gh", "api", "graphql", "--input", "-"], root, input_text=body))["data"]["repository"]
+        nodes = []
+        for i, sha in enumerate(batch):
+            node = data.get(f"c{i}")
+            if not node or node.get("oid") != sha:
+                raise ValueError(f"GitHub identity response is missing requested commit: {sha}")
+            nodes.append(node)
+        yield dict(nodes=nodes)
+
+
 def commit_authors(root, repo, head):
     """Page GitHub's head-bound history, including verified human co-author identities."""
     owner, name = repo.split("/")
@@ -98,10 +123,23 @@ def commit_authors(root, repo, head):
     }"""
     identities, authors, linked, seen_cursors = {}, {}, {}, set()
     cursor = None
+    fallback_pages = None
     while True:
-        body = json.dumps(dict(query=query, variables=dict(owner=owner, name=name, head=head, cursor=cursor)))
-        data = json.loads(run(["gh", "api", "graphql", "--input", "-"], root, input_text=body))
-        page = data["data"]["repository"]["object"]["history"]
+        if fallback_pages is None:
+            body = json.dumps(dict(query=query, variables=dict(owner=owner, name=name, head=head, cursor=cursor)))
+            try:
+                data = json.loads(run(["gh", "api", "graphql", "--input", "-"], root, input_text=body))
+                page = data["data"]["repository"]["object"]["history"]
+            except RuntimeError as error:
+                if cursor is None or "Not Found" not in str(error):
+                    raise
+                print("Warning: GitHub history page unavailable; resolving remaining reachable commits directly", file=sys.stderr)
+                fallback_pages = iter(remaining_commit_pages(root, repo, head, identities))
+        if fallback_pages is not None:
+            try:
+                page = next(fallback_pages)
+            except StopIteration:
+                return identities, authors, linked
         for node in page["nodes"]:
             sha = node["oid"]
             if sha in identities:
@@ -128,6 +166,8 @@ def commit_authors(root, repo, head):
             identities[sha] = primary["login"] if signed_by_author else None
             linked[sha] = primary["login"] if primary and primary["login"] in people else None
             authors[sha] = {login.casefold(): login for login in people}
+        if fallback_pages is not None:
+            continue
         if not page["pageInfo"]["hasNextPage"]:
             return identities, authors, linked
         cursor = page["pageInfo"]["endCursor"]
