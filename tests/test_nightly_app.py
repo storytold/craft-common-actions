@@ -726,7 +726,11 @@ class RegistryRowsTests(unittest.TestCase):
                                  [f'{app}-{{version}}-windows-x86_64-nightly.zip', f'{app}-{{version}}-linux-x86_64-nightly.tar.gz',
                                   f'{app}-{{version}}-macos-aarch64-nightly.zip'])
                 self.assertEqual(sorted(row['entrypoints']), sorted(REGISTRY['apps']['photocraft']['entrypoints']))
-                self.assertEqual(sorted(row), sorted(REGISTRY['apps']['photocraft']))
+                expected_keys = set(REGISTRY['apps']['photocraft'])
+                if app == 'stencilcraft':
+                    expected_keys.add('initial_nightly_version')
+                    self.assertEqual(row['initial_nightly_version'], '0.1.0')
+                self.assertEqual(set(row), expected_keys)
 
     def test_every_platform_row_passes_the_plugins_and_renders_its_asset(self):
         for app in self.admitted():
