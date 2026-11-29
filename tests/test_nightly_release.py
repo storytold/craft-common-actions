@@ -344,7 +344,7 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reviewed signer pin"):
             b.source_policy(source, {**env, "TOOLING_REVISION": b.git_head(ROOT)})
 
-        # _gh_attest_verify uses --cert-identity @refs/heads/main instead of --signer-digest when producer_tooling_revision == "main".
+        # _gh_attest_verify relies on --signer-workflow (never mutually exclusive --cert-identity) and omits --signer-digest when producer_tooling_revision == "main".
         payload = self.root/"payload.zip"; payload.write_bytes(b"zip")
         payload_sha = hashlib.sha256(b"zip").hexdigest()
         req = copy.deepcopy(self.request)
@@ -384,8 +384,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(claims["builder"], main_builder)
         verify_argv = seen[1]
         self.assertNotIn("--signer-digest", verify_argv)
-        self.assertIn("--cert-identity", verify_argv)
-        self.assertEqual(verify_argv[verify_argv.index("--cert-identity") + 1], main_builder)
+        self.assertNotIn("--cert-identity", verify_argv)
+        self.assertIn("--signer-workflow", verify_argv)
 
     def history(self, *, live=False, missing_signature=False):
         """Frozen v1 Windows-only publication (legacy v2 policy), or a v2 all-platform one."""
