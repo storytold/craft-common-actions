@@ -37,7 +37,7 @@ on:
         required: false
         default: ""
       cancel-superseded-warm:
-        description: "Cancel another warm leg in the same group on pushes with run_attempt 1. Default false gives every warm job a per-run group and cancels nothing. A canceled warm leg makes the caller's workflow run conclude cancelled even when every test leg passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts later can cancel a newer one's"
+        description: "Cancel another warm leg in the same group on pushes with run_attempt 1. Default false runs the warm leg with no concurrency group, so it cancels nothing. A canceled warm leg makes the caller's workflow run conclude cancelled even when every test leg passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts later can cancel a newer one's"
         type: boolean
         required: false
         default: false
@@ -821,19 +821,35 @@ jobs:
           retention-days: 1
 
   # The `cache warm (<os>)` leg: the gate job's steps as the warm part, where the dependency cache
-  # saves and there is no archive-command. With cancel-superseded-warm, first-attempt push jobs
-  # share a group per workflow ref, cache-name and runner; each arrival cancels the previous job.
-  # Otherwise each run attempt has its own group and cancels nothing.
+  # saves and there is no archive-command. The `warm` job has no concurrency group, so it cancels
+  # nothing. With cancel-superseded-warm, push runs use `warm-superseding` instead. Its
+  # first-attempt jobs share a group per workflow ref, cache-name, cache-version and runner, and each arrival
+  # cancels the previous job; on a re-run it gets a per-attempt group and cancels nothing.
   # The gate's test legs have no concurrency group.
   warm:
     needs: [select, build]
-    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
+    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
+    name: cache warm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+        part: [warm]
+        shard: [1]
+    env: *gate-env
+    steps: *gate-steps
+
+  warm-superseding:
+    needs: [select, build]
+    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     concurrency:
-      group: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 && format('gate-warm-{0}-{1}-{2}', github.workflow_ref, inputs.cache-name, matrix.os) || format('gate-warm-{0}-{1}-{2}-{3}', github.run_id, github.run_attempt, inputs.cache-name, matrix.os) }}
-      cancel-in-progress: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 }}
+      group: ${{ github.run_attempt == 1 && format('gate-warm-{0}-{1}-{2}-{3}', github.workflow_ref, toJSON(inputs.cache-name), toJSON(inputs.cache-version), matrix.os) || format('gate-warm-{0}-{1}-{2}-{3}-{4}', github.run_id, github.run_attempt, toJSON(inputs.cache-name), toJSON(inputs.cache-version), matrix.os) }}
+      cancel-in-progress: ${{ github.run_attempt == 1 }}
     strategy:
       fail-fast: false
       matrix:

@@ -565,13 +565,17 @@ the entry holds what that build compiled; the leg has the same setup, environmen
 `setup-command` as the gate. With `archive-command` the build job saves the entry and no warm leg
 runs.
 
-The warm leg is a job of its own (`warm`). By default, every warm job gets a per-run group and
-cancels nothing. With `cancel-superseded-warm: true`, push jobs with `run_attempt` 1 share a group
-for the same workflow ref, runner and `cache-name`, and each arrival cancels the previous warm leg.
+The warm leg is a job of its own (`warm`), with no concurrency group, so by default it cancels
+nothing. With `cancel-superseded-warm: true`, push runs use the `warm-superseding` job instead,
+under the same `cache warm (<os>)` name. Its jobs with `run_attempt` 1 share a group for the same
+workflow ref, runner, `cache-name` and `cache-version`, and each arrival cancels the previous warm leg.
+GitHub compares group names without case, so opted-in calls whose `cache-name` or `cache-version`
+differ only in letter case share a group.
 A canceled warm leg makes the caller's workflow run conclude `cancelled` even when every test leg
 passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts
-later can cancel a newer one's. Scheduled runs, manual runs and re-runs get per-run groups and do
-not cancel a warm leg, and the gate's test legs are never canceled.
+later can cancel a newer one's. On a re-run, `warm-superseding` gets a per-attempt group and does
+not cancel a warm leg. Scheduled and manual runs use the `warm` job, and the gate's test legs are
+never canceled.
 
 With `lint-command`, each runner in `os` also gets a `lint (<os>)` leg beside its `gate (<os>)`
 leg. It has the same setup except `setup-command`, runs `lint-command` (fmt, clippy, other checks
