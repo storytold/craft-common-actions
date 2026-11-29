@@ -59,7 +59,7 @@ on:
         description: "Maximum job runtime, including coverage generation and the scan"
         type: number
         required: false
-        default: 90
+        default: 150
       shards:
         description: >-
           Run the Rust tests as this many parallel partitions of one prebuilt instrumented
