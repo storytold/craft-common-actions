@@ -578,14 +578,16 @@ profile directory with their hard
 links under `deps/` and `build/`, and every file of a `build/<package>/<hash>/` unit directory
 that has a file newer than the build's start. Each artifact also records the commit and run ID
 of the entry the leg restored (`.ci-cache-meta/commit` and `.ci-cache-meta/entry`, empty when
-absent), its absolute target directory and the build's start time. Each warm leg checks that
-`Cargo.lock` is unchanged after its build. `warm-command` must build each workspace member with
+absent), the resolved craft-i18n and craft-fonts commits, its absolute target directory and the
+build's start time. Each warm leg checks that `Cargo.lock` is unchanged after its build.
+`warm-command` must build each workspace member with
 the same features in every shard, since Cargo writes a member's profile-level file (for example
 `target/debug/libfoo.rlib`) at one path for every feature set.
 
 When every warm leg has passed, `cache warm (<os>)` requires one artifact for every shard, and
-requires all legs to have restored the same entry. It restores the newest entry, unpacks each
-leg's files over it (actions/warm-merge; a file two legs wrote keeps the older copy, and a hard
+requires all legs to have restored the same entry and used the same external checkout commits
+as the merge leg. It restores the newest entry, unpacks each leg's files over it
+(actions/warm-merge; a file two legs wrote keeps the older copy, and a hard
 link stays a link when its target came from the same archive; in a `build/` unit directory that a
 leg packed, a restored file that no leg packed is removed), and saves one entry trimmed to the
 legs' recorded units, without building. Unit paths in the records are moved to this leg's target
@@ -596,7 +598,8 @@ replaced saves nothing; the next main run saves.
 The command must build only shard k when `GATE_SHARD` is set, and record its units when
 `CRAFT_CACHE_UNITS` is set. Every registry, source replacement and git source the workspace
 resolves must also be configured for the merge job through checked-in Cargo configuration,
-the `env` inputs or `setup-command`. `cache warm (<os>)` does not run `warm-command`.
+the `env` inputs or `setup-command`.
+`cache warm (<os>)` does not run `warm-command`.
 
 With `lint-command`, each runner in `os` also gets a `lint (<os>)` leg beside its `gate (<os>)`
 leg. It has the same setup except `setup-command`, runs `lint-command` (fmt, clippy, other checks

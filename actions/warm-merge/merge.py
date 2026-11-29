@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -97,6 +98,13 @@ def unpack(archive, target, kept):
     """Extracts `archive` into `target`, keeping the older copy of a file an earlier leg wrote."""
     extracted = {}
     with tarfile.open(archive) as tar:
+        directories = set()
+        if WINDOWS:
+            for member in tar.getmembers():
+                path = PurePosixPath(member.name)
+                directories.update(os.path.normcase(os.path.normpath(str(parent))) for parent in path.parents)
+                if member.isdir():
+                    directories.add(os.path.normcase(os.path.normpath(member.name)))
         for member in tar:
             if member.name in kept and kept[member.name] <= member.mtime:
                 continue
@@ -147,6 +155,22 @@ def unpack(archive, target, kept):
                 continue
             if dest.is_symlink() or dest.is_file():
                 unlink(dest, target)
+            if WINDOWS and member.issym():
+                if hasattr(tarfile, 'tar_filter'):
+                    tarfile.tar_filter(member, target)
+                source = Path(os.path.normpath(dest.parent / member.linkname))
+                directory = (os.path.normcase(os.path.normpath(str(PurePosixPath(member.name).parent / member.linkname)))
+                             in directories or source.is_dir())
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.symlink(member.linkname, dest, target_is_directory=directory)
+                except OSError:
+                    # Without the symlink privilege, tar's extraction copies the target instead.
+                    pass
+                else:
+                    kept[member.name] = member.mtime
+                    extracted.pop(member.name, None)
+                    continue
             if hasattr(tarfile, 'tar_filter'):
                 tar.extract(member, target, filter='tar')
             else:
@@ -167,10 +191,21 @@ def main():
     found = legs(directory, os.environ['PREFIX'], shards)
     bases, records = set(), []
     target = Path(os.environ.get('CARGO_TARGET_DIR') or 'target').resolve()
+    pins = []
+    for name, checkout in (
+            ('craft-i18n', os.environ.get('CRAFT_I18N_DIR') or 'craft-i18n'),
+            ('craft-fonts', os.environ.get('CRAFT_FONTS_DIR') or 'craft-fonts')):
+        commit = ''
+        if Path(checkout, '.git').exists():
+            commit = subprocess.check_output(['git', '-C', checkout, 'rev-parse', 'HEAD'], text=True).strip()
+        pins.append(f'{name}={commit}')
+    pins = '\n'.join(pins)
     for leg in found:
-        for name in ('warm.tar', 'base', 'entry', 'start', 'target', 'units.jsonl'):
+        for name in ('warm.tar', 'base', 'pins', 'entry', 'start', 'target', 'units.jsonl'):
             if not (leg / name).is_file():
                 raise ValueError(f'{leg.name} has no {name}')
+        if text(leg / 'pins') != pins:
+            raise ValueError(f'{leg.name} has different external checkout commits; this run saves nothing')
         base = text(leg / 'base')
         if base and not COMMIT.fullmatch(base):
             raise ValueError(f'{leg.name} has an invalid base commit')
@@ -314,6 +349,6 @@ def rewrite(units, root, target):
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, ValueError, tarfile.TarError) as error:
+    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
         print(f'::error::{error}')
         sys.exit(1)

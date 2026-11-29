@@ -893,6 +893,15 @@ jobs:
           date +%s > "$out/start"
           : > "$out/units.jsonl"
           if [ -f .ci-cache-meta/commit ]; then cp .ci-cache-meta/commit "$out/base"; else : > "$out/base"; fi
+          for name in craft-i18n craft-fonts; do
+            case "$name" in
+              craft-i18n) d="${CRAFT_I18N_DIR:-craft-i18n}" ;;
+              craft-fonts) d="${CRAFT_FONTS_DIR:-craft-fonts}" ;;
+            esac
+            commit=''
+            if [ -e "$d/.git" ]; then commit=$(git -C "$d" rev-parse HEAD); fi
+            printf '%s=%s\n' "$name" "$commit"
+          done > "$out/pins"
           printf '%s' "$CRAFT_CACHE_RESTORED_ENTRY" > "$out/entry"
           # The target directory's absolute path, as a Windows path on Windows (`pwd -W`).
           target="${CARGO_TARGET_DIR:-target}"
@@ -930,6 +939,19 @@ jobs:
         run: |
           set -euo pipefail
           git diff --exit-code -- Cargo.lock
+          # The external checkouts must still be at the commits recorded before the build.
+          for name in craft-i18n craft-fonts; do
+            case "$name" in
+              craft-i18n) d="${CRAFT_I18N_DIR:-craft-i18n}" ;;
+              craft-fonts) d="${CRAFT_FONTS_DIR:-craft-fonts}" ;;
+            esac
+            commit=''
+            if [ -e "$d/.git" ]; then commit=$(git -C "$d" rev-parse HEAD); fi
+            printf '%s=%s\n' "$name" "$commit"
+          done | cmp -s - "$RUNNER_TEMP/gate-warm-out/pins" || {
+            echo "::error::an external checkout moved during the build; this leg uploads nothing"
+            exit 1
+          }
           target="${CARGO_TARGET_DIR:-target}"
           mkdir -p "$(dirname "$ARCHIVE")" "$target"
           (cd "$target" && find . -mindepth 1 -newer "$RUNNER_TEMP/gate-warm-start" \( -type f -o -type l -o \( -type d -empty \) \) -print0) > "$RUNNER_TEMP/gate-warm-files"

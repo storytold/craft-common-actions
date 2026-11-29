@@ -725,6 +725,159 @@ class WarmSplitTests(unittest.TestCase):
 
     MERGE = ROOT / 'actions/warm-merge/merge.py'
 
+    def test_external_checkout_commits_are_recorded_and_checked_before_unpacking(self):
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        mark = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Mark the build's start")['run']
+        cases = [(changed, override) for changed in (None, 'craft-i18n', 'craft-fonts', 'missing', 'merge-checkout')
+                 for override in (None, 'craft-i18n', 'craft-fonts')]
+        for changed, override in cases:
+            with self.subTest(changed=changed, override=override), tempfile.TemporaryDirectory() as temp:
+                work, runner = Path(temp, 'work'), Path(temp, 'runner')
+                runner.mkdir()
+                checkouts = {name: str(work / f'external {name}') if name == override else name
+                             for name in ('craft-i18n', 'craft-fonts')}
+                directories = {'CRAFT_I18N_DIR': checkouts['craft-i18n'] if override == 'craft-i18n' else '',
+                               'CRAFT_FONTS_DIR': checkouts['craft-fonts'] if override == 'craft-fonts' else ''}
+                for checkout in checkouts.values():
+                    (work / checkout / '.git').mkdir(parents=True)
+                status, output, _, _ = run_script(
+                    'git() { printf "%s\\n" "$COMMIT"; }\n' + mark,
+                    {'RUNNER_TEMP': str(runner), 'COMMIT': OLD,
+                     'CRAFT_CACHE_RESTORED_ENTRY': '', 'CARGO_TARGET_DIR': 'target', **directories}, str(work))
+                self.assertEqual(status, 0, output)
+                pins = (runner / 'gate-warm-out/pins').read_text()
+                self.assertEqual(pins, f'craft-i18n={OLD}\ncraft-fonts={OLD}\n')
+                first, second = self.artifact(temp, 1), self.artifact(temp, 2)
+                (first / 'pins').write_text(
+                    pins.replace(f'{changed}={OLD}', f'{changed}={NEW}') if changed else pins)
+                if changed == 'missing':
+                    (second / 'pins').unlink()
+                else:
+                    (second / 'pins').write_text(pins)
+                target = Path(temp, 'merged')
+                env = {'DIRECTORY': str(Path(temp, 'in')), 'PREFIX': 'gate-warm-ubuntu-24.04-',
+                       'SHARDS': '2', 'CARGO_TARGET_DIR': str(target),
+                       'CRAFT_CACHE_RESTORED_ENTRY': '123', 'CRAFT_CACHE_UNITS': str(Path(temp, 'record')),
+                       **directories}
+                def commit(args, **kwargs):
+                    self.assertEqual(args, ['git', '-C', args[2], 'rev-parse', 'HEAD'])
+                    self.assertIn(args[2], checkouts.values())
+                    moved = 'craft-fonts' if changed == 'merge-checkout' else changed
+                    return NEW if args[2] == checkouts.get(moved) else OLD
+                previous = os.getcwd()
+                try:
+                    os.chdir(work)
+                    with mock.patch.dict(os.environ, env), \
+                            mock.patch.object(merge, 'META', first / 'base'), \
+                            mock.patch.object(merge.subprocess, 'check_output', side_effect=commit):
+                        if changed is None:
+                            self.assertEqual(merge.main(), 0)
+                            self.assertTrue(target.is_dir())
+                        else:
+                            message = 'has no pins' if changed == 'missing' else 'external checkout commits'
+                            with self.assertRaisesRegex(ValueError, message):
+                                merge.main()
+                            self.assertFalse(target.exists())
+                            self.assertFalse(Path(temp, 'record').exists())
+                            self.assertTrue((first / 'warm.tar').exists())
+                            self.assertTrue((second / 'warm.tar').exists())
+                finally:
+                    os.chdir(previous)
+
+    def test_a_leg_whose_external_checkout_moved_during_the_build_packs_nothing(self):
+        pack = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Pack the build's files")['run']
+        cases = [(moved, override) for moved in (False, True)
+                 for override in (None, 'craft-i18n', 'craft-fonts')]
+        for moved, override in cases:
+            with self.subTest(moved=moved, override=override), tempfile.TemporaryDirectory() as temp:
+                work, runner = Path(temp, 'work'), Path(temp, 'runner')
+                (runner / 'gate-warm-out').mkdir(parents=True)
+                (runner / 'gate-warm-start').touch()
+                checkouts = {name: str(work / f'external {name}') if name == override else name
+                             for name in ('craft-i18n', 'craft-fonts')}
+                directories = {'CRAFT_I18N_DIR': checkouts['craft-i18n'] if override == 'craft-i18n' else '',
+                               'CRAFT_FONTS_DIR': checkouts['craft-fonts'] if override == 'craft-fonts' else ''}
+                for checkout in checkouts.values():
+                    (work / checkout / '.git').mkdir(parents=True)
+                (runner / 'gate-warm-out/pins').write_text(
+                    f'craft-i18n={OLD}\ncraft-fonts={OLD}\n', newline='\n')
+                fake = ('git() { if [ "$1" = -C ]; then '
+                        'if [ "$2" = "$MOVED_PATH" ]; then printf "%s\\n" "$COMMIT"; '
+                        'else printf "%s\\n" "$OLD"; fi; fi; }\npython() { exit 7; }\n')
+                status, output, _, _ = run_script(
+                    fake + pack, {'RUNNER_TEMP': str(runner), 'OLD': OLD, 'COMMIT': NEW if moved else OLD,
+                                  'MOVED_PATH': checkouts[override or 'craft-fonts'], **directories,
+                                  'ARCHIVE': str(runner / 'gate-warm-out/warm.tar'), 'CARGO_TARGET_DIR': 'target'},
+                    str(work))
+                if moved:
+                    self.assertEqual(status, 1, output)
+                    self.assertIn('external checkout moved', output)
+                else:
+                    self.assertEqual(status, 7, output)
+
+    def test_windows_symlinks_fall_back_to_tar_extraction_without_the_privilege(self):
+        import io
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        with tempfile.TemporaryDirectory() as temp:
+            archive, target = Path(temp, 'warm.tar'), Path(temp, 'target')
+            with tarfile.open(archive, 'w') as tar:
+                member = tarfile.TarInfo('./debug/build/pkg/data')
+                member.size = 4
+                tar.addfile(member, io.BytesIO(b'data'))
+                link = tarfile.TarInfo('./debug/build/pkg/link')
+                link.type, link.linkname = tarfile.SYMTYPE, 'data'
+                tar.addfile(link)
+            with mock.patch.object(merge, 'WINDOWS', True), \
+                    mock.patch.object(merge.os, 'symlink', side_effect=OSError(1314, 'privilege')):
+                merge.unpack(archive, target, {})
+            self.assertEqual((target / 'debug/build/pkg/link').read_bytes(), b'data')
+
+    def test_windows_symlinks_keep_the_target_type_before_directory_extraction(self):
+        import io
+        import ntpath
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        real_symlink = os.symlink
+        for kind in ('later', 'implicit', 'case', 'existing', 'file'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                archive, target = Path(temp, 'warm.tar'), Path(temp, 'target')
+                data = target / 'debug/build/pkg/data'
+                if kind == 'existing':
+                    data.mkdir(parents=True)
+                with tarfile.open(archive, 'w') as tar:
+                    link = tarfile.TarInfo('./debug/build/pkg/out/link')
+                    linkname = '../DATA' if kind == 'case' else '../data'
+                    link.type, link.linkname = tarfile.SYMTYPE, linkname
+                    tar.addfile(link)
+                    if kind == 'later':
+                        directory = tarfile.TarInfo('./debug/build/pkg/data')
+                        directory.type = tarfile.DIRTYPE
+                        directory.mode = 0o755
+                        tar.addfile(directory)
+                    value = 'nested/value' if kind in ('implicit', 'case') else 'value'
+                    member = tarfile.TarInfo('./debug/build/pkg/data' + ('' if kind == 'file' else '/' + value))
+                    member.size = 4
+                    tar.addfile(member, io.BytesIO(b'data'))
+                def create_link(source, destination, *, target_is_directory):
+                    if os.name != 'nt' and kind != 'case':
+                        real_symlink(source, destination, target_is_directory=target_is_directory)
+                with mock.patch.object(merge, 'WINDOWS', True), \
+                        mock.patch.object(merge.os.path, 'normcase', ntpath.normcase), \
+                        mock.patch.object(merge.os, 'symlink', side_effect=create_link) as symlink:
+                    merge.unpack(archive, target, {})
+                symlink.assert_called_once_with(linkname, target / 'debug/build/pkg/out/link',
+                                                target_is_directory=kind != 'file')
+                link = target / 'debug/build/pkg/out/link'
+                if os.name != 'nt' and kind != 'case':
+                    self.assertEqual((link if kind == 'file' else link / value).read_bytes(), b'data')
+
     WINDOWS_ROOTS = (
         ('D:/work/target', r'\\?\d:\work\target'),
         (r'\\?\D:\work\target', 'd:/work/target'),
@@ -1370,7 +1523,8 @@ class WarmSplitTests(unittest.TestCase):
         leg.mkdir(parents=True)
         with tarfile.open(leg / 'warm.tar', 'w'):
             pass
-        for name, value in {'base': base, 'entry': entry, 'start': str(start), 'target': str(Path(temp, f'leg-{shard}', 'target').resolve()),
+        for name, value in {'base': base, 'pins': 'craft-i18n=\ncraft-fonts=\n',
+                            'entry': entry, 'start': str(start), 'target': str(Path(temp, f'leg-{shard}', 'target').resolve()),
                             'units.jsonl': json.dumps({'reason': 'compiler-artifact',
                                 'filenames': [str(Path(temp, f'leg-{shard}', 'target/debug/lib.rlib').resolve())]})}.items():
             (leg / name).write_text(value, encoding='utf-8')
