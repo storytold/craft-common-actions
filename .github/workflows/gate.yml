@@ -259,11 +259,23 @@ jobs:
       os: ${{ steps.select.outputs.os }}
       shards: ${{ steps.shards.outputs.shards }}
       exclude: ${{ steps.shards.outputs.exclude }}
+      warm-namespace: ${{ steps.warm-namespace.outputs.namespace }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
         with:
           egress-policy: audit
+      - name: Name this call's warm artifacts
+        id: warm-namespace
+        if: inputs.warm-split
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import uuid
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'namespace={uuid.uuid4().hex}\n')
+          PY
       # The merge commit and its first parent. Other events run every leg without a checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request' && inputs.select-os != '' && inputs.select-os != '[]'
@@ -1055,11 +1067,11 @@ jobs:
           echo "$(tr -cd '\0' < "$RUNNER_TEMP/gate-warm-files" | wc -c) files, $(du -h "$ARCHIVE" | cut -f1)"
 
       # The warm and merge legs name the artifacts with this step. Without a cache name, and with a
-      # runner label of only letters, digits, `.`, `_` and `-`, the names are `gate-warm-<os>-<k>`.
-      # Otherwise they are `gate-warm-~<hash>-<k>`, where <hash> is the first 40 hex digits of the
-      # SHA-256 of the cache name, a NUL byte and the label.
-      # The names then hold no glob or brace characters, and the merge leg's download pattern
-      # matches only this call's legs.
+      # runner label of only letters, digits, `.`, `_` and `-`, the names are
+      # `gate-warm-<os>-<namespace>-<k>`. Otherwise they are `gate-warm-~<hash>-<namespace>-<k>`,
+      # where <hash> is the first 40 hex digits of the SHA-256 of the cache name, a NUL byte and the
+      # label. <namespace> is a random 32-digit hex value the select job makes once per workflow
+      # call, so two calls in one run never share artifact names.
       - &warm-names
         name: Name the warm legs' artifacts
         id: warm-names
@@ -1067,6 +1079,7 @@ jobs:
         shell: bash
         env:
           CACHE_NAME: ${{ inputs.cache-name }}
+          CALL_NAMESPACE: ${{ needs.select.outputs.warm-namespace }}
           RUNNER_LABEL: ${{ matrix.os }}
           MSYS2_ENV_CONV_EXCL: CACHE_NAME;RUNNER_LABEL
         run: |
@@ -1076,11 +1089,15 @@ jobs:
           import re
 
           name, label = os.environ['CACHE_NAME'], os.environ['RUNNER_LABEL']
+          namespace = os.environ['CALL_NAMESPACE']
+          if not re.fullmatch(r'[0-9a-f]{32}', namespace):
+              raise ValueError('missing or invalid warm artifact namespace')
           if not name and re.fullmatch(r'[A-Za-z0-9._-]+', label):
               prefix = f'gate-warm-{label}-'
           else:
               digest = hashlib.sha256(f'{name}\0{label}'.encode('utf-8', 'surrogateescape')).hexdigest()[:40]
               prefix = f'gate-warm-~{digest}-'
+          prefix += namespace + '-'
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
               out.write(f'prefix={prefix}\n')
               out.write(f'pattern={prefix}+([0-9])\n')

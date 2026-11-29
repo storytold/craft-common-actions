@@ -570,10 +570,11 @@ With `test-shards`, `warm-command` and `warm-split: true`, the warm build runs a
 `GATE_SHARD` and `GATE_SHARDS` set, so the command builds only what shard k builds. A warm leg
 restores the `gate` entry, saves none, and uploads the files its build wrote in the target
 directory, with the unit record its build appended to `CRAFT_CACHE_UNITS`, as the
-`gate-warm-<os>-<k>` artifact (kept for one day). With `cache-name`, or when the runner label
-holds a character other than letters, digits, `.`, `_` and `-`, the artifact is named
-`gate-warm-~<hash>-<k>` instead, where `<hash>` is the first 40 hex digits of the SHA-256 of the
-cache name, a NUL byte and the label. The archive also holds the recorded files directly in a
+`gate-warm-<os>-<namespace>-<k>` artifact (kept for one day). With `cache-name`, or when the
+runner label holds a character other than letters, digits, `.`, `_` and `-`, the artifact is named
+`gate-warm-~<hash>-<namespace>-<k>` instead, where `<hash>` is the first 40 hex digits of the
+SHA-256 of the cache name, a NUL byte and the label. `<namespace>` is a random 32-digit hex value
+that each call of the workflow makes once, so two calls in one run do not share artifact names. The archive also holds the recorded files directly in a
 profile directory with their hard
 links under `deps/` and `build/`, and every file of a `build/<package>/<hash>/` unit directory
 that has a file newer than the build's start. Each artifact also records the commit and run ID

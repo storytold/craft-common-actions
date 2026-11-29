@@ -251,7 +251,7 @@ def composite(action, given, context):
             if 'if' not in s or Expression.truthy(expression.evaluate(s['if'].strip().removeprefix('${{').removesuffix('}}')))]
 
 
-def graph(workflow=WORKFLOW, **call):
+def graph(workflow=WORKFLOW, warm_namespace='0' * 32, **call):
     """The legs a call runs, as GitHub would expand them: (job, name, matrix, steps that run with
     their evaluated `with` and `env`, the shared setup's steps in its place). Every leg and step is
     assumed to pass."""
@@ -267,7 +267,7 @@ def graph(workflow=WORKFLOW, **call):
 
     select = {'result': 'skipped', 'outputs': {}}
     if condition(jobs['select']['if']):
-        select = {'result': 'success', 'outputs': {'os': ''}}
+        select = {'result': 'success', 'outputs': {'os': '', 'warm-namespace': warm_namespace}}
         for s in jobs['select']['steps']:
             if s.get('id') == 'shards' and condition(s['if']):
                 status, out, outputs, _ = run_script(s['run'], {k: expression.string(v) for k, v in fields(s['env']).items()})
@@ -639,23 +639,23 @@ class WarmSplitTests(unittest.TestCase):
                 self.assertEqual((cache['job'], cache['save-if']), ('gate', 'false'))
                 self.assertEqual(ran(steps, 'Shard environment')[1], {'SHARD': k, 'SHARDS': 3})
                 self.assertEqual(ran(steps, 'Gate')[0]['command'], 'cargo xtask ci warm')
-                self.assertEqual(ran(steps, "Upload the build's files")[0]['name'], f'gate-warm-ubuntu-24.04-{k}')
+                self.assertEqual(ran(steps, "Upload the build's files")[0]['name'], f'gate-warm-ubuntu-24.04-{"0" * 32}-{k}')
 
     def test_the_merge_leg_unpacks_every_warm_leg_then_saves_one_trimmed_entry(self):
         steps = leg(graph(cache_workspace_crates=True, **SPLIT), 'cache warm (ubuntu-24.04)')
         cache, _ = ran(steps, CACHE)
         self.assertEqual((cache['job'], cache['save-if']), ('gate', 'true'))
-        self.assertEqual(self.warm_pattern(steps), 'gate-warm-ubuntu-24.04-+([0-9])')
+        self.assertEqual(self.warm_pattern(steps), f'gate-warm-ubuntu-24.04-{"0" * 32}-+([0-9])')
         self.assertIsNone(ran(steps, 'Shard environment'))
         names = [n for n, _, _ in steps]
         self.assertLess(names.index(CACHE), names.index("Download the warm legs' files"))
         self.assertLess(names.index("Download the warm legs' files"), names.index("Unpack the warm legs' files"))
         # Nothing builds in the merge leg: the legs' records name the units the trim keeps.
         self.assertNotIn('Gate', names)
-        self.assertEqual(ran(steps, "Unpack the warm legs' files")[0]['prefix'], 'gate-warm-ubuntu-24.04-')
+        self.assertEqual(ran(steps, "Unpack the warm legs' files")[0]['prefix'], f'gate-warm-ubuntu-24.04-{"0" * 32}-')
         self.assertLess(names.index("Unpack the warm legs' files"), names.index('Record the cache commit'))
         named = leg(graph(cache_name='msrv', **SPLIT), 'cache warm (ubuntu-24.04)')
-        hashed = 'gate-warm-~' + hashlib.sha256(b'msrv\0ubuntu-24.04').hexdigest()[:40] + '-'
+        hashed = 'gate-warm-~' + hashlib.sha256(b'msrv\0ubuntu-24.04').hexdigest()[:40] + '-' + '0' * 32 + '-'
         self.assertEqual(self.warm_pattern(named), hashed + '+([0-9])')
         self.assertEqual(ran(leg(graph(cache_name='msrv', **SPLIT), 'cache warm 1/3 (ubuntu-24.04)'),
                              "Upload the build's files")[0]['name'], hashed + '1')
@@ -701,7 +701,7 @@ class WarmSplitTests(unittest.TestCase):
                 # reads the prefix literally.
                 self.assertRegex(prefix, r'^gate-warm-[A-Za-z0-9._~-]+-$')
                 digest = hashlib.sha256(f'{name}\0ubuntu-24.04'.encode('utf-8')).hexdigest()[:40]
-                self.assertEqual(prefix, f'gate-warm-~{digest}-')
+                self.assertEqual(prefix, f'gate-warm-~{digest}-{"0" * 32}-')
                 for k in (1, 2, 3):
                     uploaded = ran(leg(graph(cache_name=name, **SPLIT), f'cache warm {k}/3 (ubuntu-24.04)'),
                                    "Upload the build's files")[0]['name']
