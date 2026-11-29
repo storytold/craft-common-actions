@@ -405,6 +405,13 @@ jobs:
         run: |
           echo "CRAFT_FONTS_DIR=$CRAFT_FONTS_PATH" >> "$GITHUB_ENV"
           echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+      - name: Free disk space
+        # Downloading and extracting the instrumented test archive plus writing raw LLVM profiles
+        # for a large workspace can overflow the free space on a stock runner.
+        run: |
+          df -h . "$RUNNER_TEMP"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h . "$RUNNER_TEMP"
       - name: Install Linux build dependencies
         uses: storytold/craft-common-actions/actions/install-apt-packages@main
         with:
@@ -497,6 +504,8 @@ jobs:
             echo "::error::shard $SHARD produced no coverage profiles"
             exit 1
           fi
+          # Reclaim archive + extracted binary space before llvm-profdata merge (which only needs profraw + rustc-release.txt).
+          rm -rf archive/nextest-archive.tar.zst "$NEXTEST_EXTRACT_DIR"
 
       - name: Install LLVM tools for the archive's toolchain
         run: rustup toolchain install "$(cat archive/rustc-release.txt)" --profile minimal --component llvm-tools-preview
