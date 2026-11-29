@@ -449,6 +449,30 @@ class ContributorRefreshTests(unittest.TestCase):
                         self.identities, {})
                 self.assertEqual(verified["bob"], expected)
 
+    def test_unavailable_permission_keeps_credit_without_optional_names(self):
+        """Restricted release tokens must fail closed for names, not lose credit."""
+        (self.root / "text.txt").write_text("bob contribution\n")
+        self.commit("Contribute", "bob")
+        self.people.write_text('[people.alice]\nsync_github_name = true\n\n'
+                               '[people.bob]\ndisplay_name = "Requested name"\n'
+                               'sync_github_name = true\nconsent_source = "recorded request"\n')
+        self.commit("Record requested names", "alice")
+        original_api = self.api
+
+        def restricted_api(root, endpoint, query, paginate=False):
+            if "/collaborators/" in endpoint:
+                raise RuntimeError("gh: Not Found")
+            return original_api(root, endpoint, query, paginate)
+
+        with patch.object(self, "api", side_effect=restricted_api):
+            rows = {row["login"]: row for row in self.collect()["contributors"]}
+        self.assertGreater(rows["bob"]["commits"], 0)
+        self.assertFalse(rows["bob"]["people_entry"])
+        self.assertNotIn("Requested name", json.dumps(rows))
+        self.assertEqual(rows["alice"]["github_name"], "Alice Public")
+        self.assertEqual([call[0] for call in self.api_calls if call[0].startswith("users/")],
+                         ["users/alice"])
+
     def test_only_merged_pulls_reachable_from_head_count(self):
         """Exclude future/other-branch merges and deduplicate PR records."""
         sha = self.git("rev-parse", "HEAD")
