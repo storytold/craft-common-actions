@@ -4,6 +4,7 @@ Reads DIRECTORY (the downloaded artifacts), PREFIX (their names before the shard
 SHARDS (the expected count), CARGO_TARGET_DIR (default `target`) and CRAFT_CACHE_UNITS
 (the record actions/cache-trim reads).
 """
+import itertools
 import json
 import math
 import os
@@ -98,15 +99,74 @@ def unpack(archive, target, kept):
     """Extracts `archive` into `target`, keeping the older copy of a file an earlier leg wrote."""
     extracted = {}
     with tarfile.open(archive) as tar:
-        directories = set()
+        directories, links, files = set(), {}, set()
         if WINDOWS:
             for member in tar.getmembers():
+                # An entry the loop below skips keeps the earlier leg's copy on disk.
+                if member.name in kept and kept[member.name] <= member.mtime:
+                    continue
                 path = PurePosixPath(member.name)
                 directories.update(os.path.normcase(os.path.normpath(str(parent))) for parent in path.parents)
                 if member.isdir():
                     directories.add(os.path.normcase(os.path.normpath(member.name)))
-        for member in tar:
+                elif member.issym():
+                    links[os.path.normcase(os.path.normpath(member.name))] = os.path.normpath(
+                        str(path.parent / member.linkname))
+                else:
+                    files.add(os.path.normcase(os.path.normpath(member.name)))
+
+        def names_directory(name):
+            """Follows the extracted symlink members from `name` and reports whether the chain ends at a directory.
+
+            `name` keeps its spelling for the file system; archive members are matched case-folded, and a link
+            member in a leading component is resolved as well. Returns None when the chain ends at a file member.
+            """
+            seen = set()
+            # A link into its own subtree never repeats a path, so the hops are bounded as the OS bounds them.
+            while (key := os.path.normcase(name)) not in seen and len(seen) < 40:
+                seen.add(key)
+                # Members can be stored through a directory link, so their own paths match first.
+                if key in directories:
+                    return True
+                if key in files:
+                    return None
+                parts = PurePosixPath(name.replace(os.sep, '/')).parts
+                for count in range(1, len(parts)):
+                    prefix = os.path.normcase(os.path.join(*parts[:count]))
+                    if prefix in links:
+                        name = os.path.normpath(os.path.join(links[prefix], *parts[count:]))
+                        break
+                else:
+                    if key not in links:
+                        return (target / name).is_dir()
+                    name = links[key]
+            return False
+
+        # Windows marks a link to an existing directory as a directory link, so a link to a file member is
+        # created after every other member, once that file has replaced any stale directory. Other links keep
+        # the archive order, since members can be stored through a directory link.
+        deferred, late = [], False
+        for member in itertools.chain(tar, [None], deferred):
+            if member is None:
+                late = True
+                # A link to another deferred link comes after it, so no stale directory remains at its target.
+                waiting = {os.path.normcase(os.path.normpath(link.name)): link for link in deferred}
+                ordered, placed = [], set()
+                for link in deferred:
+                    chain = []
+                    while link is not None and id(link) not in placed:
+                        placed.add(id(link))
+                        chain.append(link)
+                        link = waiting.get(os.path.normcase(os.path.normpath(
+                            str(PurePosixPath(link.name).parent / link.linkname))))
+                    ordered.extend(reversed(chain))
+                deferred[:] = ordered
+                continue
             if member.name in kept and kept[member.name] <= member.mtime:
+                continue
+            if (WINDOWS and member.issym() and not late and names_directory(
+                    os.path.normpath(str(PurePosixPath(member.name).parent / member.linkname))) is None):
+                deferred.append(member)
                 continue
             # Checked before anything at `dest` is removed.
             if os.path.isabs(member.name) or '..' in Path(member.name).parts:
@@ -158,15 +218,16 @@ def unpack(archive, target, kept):
             if WINDOWS and member.issym():
                 if hasattr(tarfile, 'tar_filter'):
                     tarfile.tar_filter(member, target)
-                source = Path(os.path.normpath(dest.parent / member.linkname))
-                directory = (os.path.normcase(os.path.normpath(str(PurePosixPath(member.name).parent / member.linkname)))
-                             in directories or source.is_dir())
+                directory = bool(names_directory(
+                    os.path.normpath(str(PurePosixPath(member.name).parent / member.linkname))))
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 try:
                     os.symlink(member.linkname, dest, target_is_directory=directory)
                 except OSError:
-                    # Without the symlink privilege, tar's extraction copies the target instead.
-                    pass
+                    # tar's fallback would leave an empty directory in place of a directory link.
+                    if directory:
+                        raise ValueError(f'cannot extract directory symbolic link: {member.name}') from None
+                    # Without the symlink privilege, tar's extraction copies the file target instead.
                 else:
                     kept[member.name] = member.mtime
                     extracted.pop(member.name, None)
