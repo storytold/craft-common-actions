@@ -4,6 +4,8 @@ description: >-
   workspace. The restore prefix hashes the canonical root [profile] table without the wasm-only
   profiles, named web or wasm (a dependency, version, comment or web-profile edit keeps the cache), and rust-cache still keys on the lockfile, member manifests,
   toolchain and build environment. Restores by default and saves only where the caller allows it.
+  CRAFT_CACHE_RESTORED_ENTRY records the workspace entry's run ID or the dependency cache's
+  exact-hit status and shared key.
 
 inputs:
   cache-version:
@@ -256,6 +258,7 @@ runs:
     #   which uses the top-level @actions/glob instead).
     # Every rust-cache pin in this repository stays on this commit (tests/test_rust_cache.py).
     - name: Rust cache
+      id: dependencies
       if: inputs.cache-workspace-crates != 'true' && steps.cargo-home.outputs.mode == ''
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
@@ -270,6 +273,7 @@ runs:
     # (src/config.ts: `value &&` in the hash loop, `process.env.CARGO_HOME || path.join(HOME,
     # ".cargo")` for the paths). On a runner-provided cargo home it is the job-private directory.
     - name: Rust cache (aligned environment)
+      id: dependencies-aligned
       if: inputs.cache-workspace-crates != 'true' && steps.cargo-home.outputs.mode != ''
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       env:
@@ -384,7 +388,23 @@ runs:
         save-if: "true"
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
+    - name: Record the dependency cache restore
+      if: inputs.cache-workspace-crates != 'true'
+      shell: bash
+      env:
+        HIT: ${{ steps.dependencies.outputs.cache-hit || steps.dependencies-aligned.outputs.cache-hit }}
+        KEY: ${{ steps.entry.outputs.key }}
+      run: |
+        set -euo pipefail
+        # rust-cache v2.9.3 has no matched-key output. A false cache-hit covers both a fallback restore and a miss.
+        restored="deps-false-$KEY"
+        if [ "$HIT" = true ]; then
+          restored="deps-true-$KEY"
+        fi
+        echo "CRAFT_CACHE_RESTORED_ENTRY=$restored" >> "$GITHUB_ENV"
+
     - name: Record the restored cache entry
+      if: inputs.cache-workspace-crates == 'true'
       shell: bash
       env:
         RUN_ID: ${{ github.run_id }}

@@ -38,11 +38,12 @@ def text(path):
 
 
 def check_base(legs, restored):
-    """Requires the warm legs' commit and entry unless they restored nothing."""
+    """Requires matching commits and entries, except for empty workspace cache metadata."""
     if restored == legs:
         return
     if legs == ('', ''):
-        # The legs restored nothing and built every unit they use.
+        # Dependency cache-hit=false can include a fallback restore, so only empty metadata
+        # identifies legs that restored nothing and built every unit they use.
         return
     raise ValueError('another run saved an entry in between; this run saves nothing '
                      '(the next main run saves)')
@@ -130,7 +131,7 @@ def main():
         if base and not COMMIT.fullmatch(base):
             raise ValueError(f'{leg.name} has an invalid base commit')
         entry = text(leg / 'entry')
-        if entry and not re.fullmatch(r'[0-9]+(?:-[0-9]+)?', entry):
+        if entry and not re.fullmatch(r'(?:[0-9]+(?:-[0-9]+)?|deps-(?:true|false)-[0-9a-f]{64}-[^\r\n]+)', entry):
             raise ValueError(f'{leg.name} has an invalid base entry')
         bases.add((base, entry))
         start = float(text(leg / 'start'))
@@ -145,10 +146,10 @@ def main():
             raise ValueError(f'{leg.name}: {error}') from error
     if len(bases) != 1:
         raise ValueError('the warm legs restored different commits or cache entries')
-    check_base(bases.pop(), (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY']))
+    check_base(bases.pop(), (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY'].strip()))
     target.mkdir(parents=True, exist_ok=True)
-    record = os.environ.get('CRAFT_CACHE_UNITS', '')
     removed = prune(found, target)
+    record = os.environ.get('CRAFT_CACHE_UNITS', '')
     kept = {}
     for leg, units in zip(found, records):
         unpack(leg / 'warm.tar', target, kept)
@@ -186,6 +187,7 @@ def prune(legs, target):
             for member in tar:
                 path = PurePosixPath(member.name)
                 present.add(path)
+                packed_dirs.update(path.parents)
                 if member.isdir():
                     packed_dirs.add(path)
     present.update(parent for path in list(present) for parent in path.parents)

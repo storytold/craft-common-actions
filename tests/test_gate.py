@@ -1158,6 +1158,66 @@ class WarmSplitTests(unittest.TestCase):
                     self.assertFalse((out / 'target').exists())
                     self.assertTrue((first / 'warm.tar').exists())
 
+    def test_dependency_cache_restore_status_is_checked_before_unpacking(self):
+        key = 'a' * 64 + '-gate cache'
+        hit, miss = f'deps-true-{key}', f'deps-false-{key}'
+        for entries, restored, succeeds in (((hit, hit), hit, True), ((hit, hit), miss, False),
+                                             ((hit + ' ', hit + ' '), hit + ' ', True),
+                                             ((hit, miss), hit, False), ((miss, miss), hit, False),
+                                             ((miss, miss), miss, True),
+                                             ((hit, hit), 'deps-true-' + 'b' * 64 + '-gate', False)):
+            with self.subTest(entries=entries, restored=restored), tempfile.TemporaryDirectory() as temp:
+                first = self.artifact(temp, 1, base='', entry=entries[0])
+                self.artifact(temp, 2, base='', entry=entries[1])
+                status, output, out = self.merge(temp, base='', entry=restored)
+                self.assertEqual(status, 0 if succeeds else 1, output)
+                if not succeeds:
+                    self.assertFalse((out / 'target').exists())
+                    self.assertTrue((first / 'warm.tar').exists())
+
+    def test_archives_are_deleted_before_the_next_unpack(self):
+        import io
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        with tempfile.TemporaryDirectory() as temp:
+            unit = 'debug/build/x-0123456789abcdef'
+            for shard in (1, 2):
+                leg = self.artifact(temp, shard)
+                (leg / 'full-dirs').write_text(unit + '\n')
+                with tarfile.open(leg / 'warm.tar', 'w') as tar:
+                    member = tarfile.TarInfo(f'{unit}/out/leg-{shard}')
+                    member.size, member.mtime = 1, 500
+                    tar.addfile(member, io.BytesIO(str(shard).encode()))
+            target = Path(temp, 'target')
+            (target / unit / 'out').mkdir(parents=True)
+            (target / unit / 'out/obsolete').write_text('old')
+            archives = [Path(temp, f'in/gate-warm-ubuntu-24.04-{shard}/warm.tar') for shard in (1, 2)]
+            unpacked = []
+            original_unpack = merge.unpack
+
+            def unpack(archive, *args, **kwargs):
+                self.assertEqual(archive, archives[len(unpacked)])
+                if unpacked:
+                    self.assertFalse(unpacked[-1].exists())
+                unpacked.append(archive)
+                return original_unpack(archive, *args, **kwargs)
+
+            env = {'DIRECTORY': str(Path(temp, 'in')), 'PREFIX': 'gate-warm-ubuntu-24.04-',
+                   'SHARDS': '2', 'CARGO_TARGET_DIR': str(target), 'CRAFT_CACHE_RESTORED_ENTRY': '123',
+                   'CRAFT_CACHE_UNITS': ''}
+            meta = Path(temp, 'commit')
+            meta.write_text(OLD)
+            with mock.patch.dict(os.environ, env), mock.patch.object(merge, 'META', meta), \
+                    mock.patch.object(merge, 'unpack', side_effect=unpack):
+                self.assertEqual(merge.main(), 0)
+            self.assertEqual(unpacked, archives)
+            self.assertFalse(any(archive.exists() for archive in archives))
+            self.assertFalse((target / unit / 'out/obsolete').exists())
+            for shard in (1, 2):
+                self.assertEqual((target / unit / f'out/leg-{shard}').read_text(), str(shard))
+
     def test_cache_identity_is_captured_before_the_current_run_is_recorded(self):
         cache = yaml.load((ROOT / 'actions/rust-cache/action.yml').read_text(), Loader=yaml.BaseLoader)
         steps = cache['runs']['steps']

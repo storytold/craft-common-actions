@@ -594,7 +594,9 @@ nothing and built every unit they use. With overlapping main runs, a merge leg w
 replaced saves nothing; the next main run saves.
 
 The command must build only shard k when `GATE_SHARD` is set, and record its units when
-`CRAFT_CACHE_UNITS` is set.
+`CRAFT_CACHE_UNITS` is set. Every registry, source replacement and git source the workspace
+resolves must also be configured for the merge job through checked-in Cargo configuration,
+the `env` inputs or `setup-command`. `cache warm (<os>)` does not run `warm-command`.
 
 With `lint-command`, each runner in `os` also gets a `lint (<os>)` leg beside its `gate (<os>)`
 leg. It has the same setup except `setup-command`, runs `lint-command` (fmt, clippy, other checks

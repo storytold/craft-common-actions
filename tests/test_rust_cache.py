@@ -39,6 +39,24 @@ def environment(directory, extra):
 
 
 class DefinitionTests(unittest.TestCase):
+    def test_dependency_cache_restore_identity_distinguishes_hits_and_misses(self):
+        record = step('Record the dependency cache restore')
+        self.assertIn("inputs.cache-workspace-crates != 'true'", record['if'])
+        self.assertEqual(record['env']['KEY'], '${{ steps.entry.outputs.key }}')
+        for cache in (PLAIN, ALIGNED):
+            self.assertIn(f"steps.{cache['id']}.outputs.cache-hit", record['env']['HIT'])
+        values = {}
+        for hit in ('true', 'false', ''):
+            with self.subTest(hit=hit), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                env = environment(temp, {'HIT': hit, 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env')})
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+                values[hit] = (root / 'env').read_text().strip()
+                self.assertIn('deps-true-' if hit == 'true' else 'deps-false-', values[hit])
+                self.assertFalse((root / '.ci-cache-meta').exists())
+        self.assertNotEqual(values['true'], values['false'])
+        self.assertEqual(values['false'], values[''])
+
     def test_dependency_caches_keep_the_existing_cached_path_list(self):
         for cache in (PLAIN, ALIGNED):
             self.assertNotIn('cache-directories', cache['with'])
