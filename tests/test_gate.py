@@ -837,6 +837,24 @@ class WarmSplitTests(unittest.TestCase):
                 merge.unpack(archive, target, {})
             self.assertEqual((target / 'debug/build/pkg/link').read_bytes(), b'data')
 
+    def test_windows_symlink_fallback_fails_when_the_referent_is_absent(self):
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        with tempfile.TemporaryDirectory() as temp:
+            archive, target = Path(temp, 'warm.tar'), Path(temp, 'target')
+            with tarfile.open(archive, 'w') as tar:
+                link = tarfile.TarInfo('./debug/build/pkg/link')
+                link.type, link.linkname = tarfile.SYMTYPE, 'missing'
+                tar.addfile(link)
+            kept = {}
+            with mock.patch.object(merge, 'WINDOWS', True), \
+                    mock.patch.object(merge.os, 'symlink', side_effect=OSError(1314, 'privilege')):
+                with self.assertRaisesRegex(ValueError, 'cannot extract symbolic link: ' + re.escape(link.name)):
+                    merge.unpack(archive, target, kept)
+            self.assertNotIn(link.name, kept)
+
     def test_windows_symlinks_keep_the_target_type_before_directory_extraction(self):
         import io
         import ntpath

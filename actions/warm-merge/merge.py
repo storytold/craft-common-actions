@@ -175,6 +175,8 @@ def unpack(archive, target, kept):
                 tar.extract(member, target, filter='tar')
             else:
                 tar.extract(member, target)
+            if member.issym() and not os.path.lexists(dest):
+                raise ValueError(f'cannot extract symbolic link: {member.name}')
             kept[member.name] = member.mtime
             if member.isfile():
                 info = dest.stat()

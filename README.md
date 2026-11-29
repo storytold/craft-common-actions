@@ -594,6 +594,8 @@ legs' recorded units, without building. Unit paths in the records are moved to t
 directory. The merge leg must restore the same commit as the warm legs, unless they restored
 nothing and built every unit they use. With overlapping main runs, a merge leg whose base was
 replaced saves nothing; the next main run saves.
+The warm legs' artifacts are kept for one day, so rerunning the merge job after they expire
+requires rerunning all jobs.
 
 The command must build only shard k when `GATE_SHARD` is set, and record its units when
 `CRAFT_CACHE_UNITS` is set. Every registry, source replacement and git source the workspace
