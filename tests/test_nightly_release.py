@@ -65,6 +65,35 @@ class PacketAPI(fixtures.API):
         return copy.deepcopy(asset)
 
 
+class InitialNightlyVersionTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = json.loads((ROOT / "nightly-apps.json").read_text())
+
+    def test_stencilcraft_starts_at_reviewed_version_before_stable_release(self):
+        with patch.object(b, "app_name", return_value="stencilcraft"):
+            self.assertEqual(b.release_base(self.registry, []),
+                             {"kind": "initial-nightly", "version": "0.1.0"})
+
+    def test_subsequent_nightly_keeps_the_initial_version(self):
+        initial = {"kind": "initial-nightly", "version": "0.1.0"}
+        release = {"id": 24, "tag_name": "v0.1.0-nightly.20261129.123.1.g123456789abc",
+                   "draft": False, "prerelease": True,
+                   "body": b.MARKER_V2 + json.dumps({"plan": {"stable_base": initial}})}
+        with patch.object(b, "app_name", return_value="stencilcraft"):
+            self.assertEqual(b.release_base(self.registry, [release]), initial)
+
+    def test_first_stable_release_takes_precedence(self):
+        stable = {"id": 23, "tag_name": "v0.2.0", "draft": False, "prerelease": False,
+                  "published_at": "2026-11-29T00:00:00Z"}
+        with patch.object(b, "app_name", return_value="stencilcraft"):
+            self.assertEqual(b.release_base(self.registry, [stable]),
+                             {"release_id": 23, "tag": "v0.2.0", "version": "0.2.0"})
+
+    def test_other_apps_still_require_published_stable(self):
+        with patch.object(b, "app_name", return_value="photocraft"), self.assertRaises(b.n.Unavailable):
+            b.release_base(self.registry, [])
+
+
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.fx = fixtures.RequestTests(); self.fx.setUp()

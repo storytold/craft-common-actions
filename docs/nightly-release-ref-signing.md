@@ -280,3 +280,15 @@ must contain exactly that one public key at `.github/nightly-linux-signing-key.a
 Tests (`tests/test_nightly_release_linux.py`) use real GnuPG with throwaway keys
 of the stable shape and the published stable key/signature as fixtures. They are
 not a hosted run, a production-key signature or Launcher install proof.
+
+## First nightlies before a stable release
+
+An app that has not published a stable release can have an explicit
+`initial_nightly_version` in its reviewed `nightly-apps.json` registry row.
+The release-ref producer and signer derive the same nightly version from that
+record, and record its distinct initial-version provenance in the publication
+plan. It is not a stable release or a Cargo version fallback. Subsequent
+nightlies retain the initial version until a published stable version exists;
+then normal stable-base selection takes precedence. Remove the initial registry
+entry after the first stable release. All ordinary candidate, artifact, signing,
+and publication requirements remain unchanged.

@@ -83,6 +83,36 @@ class SonarTransport:
             connection.close()
 
 
+def release_base(registry, rows):
+    """Use a published stable base, or an explicit reviewed initial version for a new app."""
+    try:
+        return p.stable_base(rows)
+    except n.Unavailable:
+        version = n.app_record(registry, app_name()).get("initial_nightly_version")
+        if version is None:
+            raise
+    # A bootstrap is a distinct metadata record, not a fictitious stable release.
+    # A published stable release always takes precedence. Subsequent nightlies
+    # keep the initial base only while the prior publication names that same base.
+    initial = {"kind": "initial-nightly", "version": version}
+    for row in rows:
+        if row.get("draft") is True:
+            continue
+        n.require(row.get("draft") is False and row.get("prerelease") is True,
+                  "initial nightly version requires no published stable release")
+        n.require(p.newest_nightly([row]) is not None, "initial nightly version requires nightly-only history")
+    previous = p.newest_nightly(rows)
+    if previous is not None:
+        body = previous.get("body")
+        n.require(isinstance(body, str) and body.count(MARKER_V2) == 1 and MARKER not in body,
+                  "initial nightly version requires recorded publication history")
+        prior = loads(body.split(MARKER_V2, 1)[1].encode())
+        n.require(isinstance(prior, dict) and isinstance(prior.get("plan"), dict)
+                  and prior["plan"].get("stable_base") == initial,
+                  "initial nightly base differs from recorded history")
+    return initial
+
+
 def identity_plan_v1(registry, producer, stable):
     """Frozen Windows-only plan of craft-nightly-release-publication/v1 history."""
     ident, version = n.identity(registry, app_name(), producer["repository"],
@@ -134,7 +164,7 @@ def unsigned_plan(api, registry, environment):
     actual = p.verified_run({**row, "path": path}, environment)
     producer = {**actual, "run_id": actual["id"], "run_attempt": actual["attempt"],
         "tooling_revision": r.tooling_revision(environment.get("TOOLING_REVISION"))}
-    return identity_plan(registry, producer, p.stable_base(p.releases(api))), producer
+    return identity_plan(registry, producer, release_base(registry, p.releases(api))), producer
 
 
 def finite_files(directory, names):
@@ -345,7 +375,7 @@ def previous_publication(api, registry, policy, current_request, rows):
 
 def publication_state(api, registry, policy, request):
     rows = p.releases(api)
-    stable = p.stable_base(rows)
+    stable = release_base(registry, rows)
     plan = identity_plan(registry, request["producer"], stable)
     # All-or-nothing: the protected policy must sign exactly the admitted registry set.
     n.require(sorted(plan["platforms"]) == r.policy_platforms(policy), "protected policy platforms differ from admitted registry targets")
