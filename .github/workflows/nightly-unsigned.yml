@@ -521,7 +521,7 @@ jobs:
     needs: [admit-app, git-sources, select-platforms]
     if: contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') && needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
       actions: read
