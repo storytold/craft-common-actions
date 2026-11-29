@@ -36,6 +36,11 @@ on:
         type: string
         required: false
         default: ""
+      cancel-superseded-warm:
+        description: "Cancel another warm leg in the same group on pushes with run_attempt 1. Default false gives every warm job a per-run group and cancels nothing. A canceled warm leg makes the caller's workflow run conclude cancelled even when every test leg passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts later can cancel a newer one's"
+        type: boolean
+        required: false
+        default: false
       setup-command:
         description: "Optional setup script, run from the repository root before the gate (for example, fetch SHA-verified corpora)"
         type: string
@@ -681,17 +686,16 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
-        # One job definition for every part, so the shared setup is written once.
-        part: ${{ fromJSON(format('["{0}"{1}]', inputs.test-shards != 0 && 'shard' || 'test', inputs.warm-command != '' && inputs.archive-command == '' && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && ',"warm"' || '')) }}
-        # With test-shards, 1..N for the shard part; the warm leg runs once, as shard 1. Otherwise 0.
+        # The `warm` job runs these steps too, as the warm part.
+        part: ${{ fromJSON(format('["{0}"]', inputs.test-shards != 0 && 'shard' || 'test')) }}
+        # With test-shards, 1..N for the shard part. Otherwise 0.
         shard: ${{ fromJSON(needs.select.outputs.shards || '[0]') }}
-        exclude: ${{ fromJSON(needs.select.outputs.exclude || '[]') }}
-    env:
+    env: &gate-env
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_NET_RETRY: 10
       RUST_BACKTRACE: 1
-    steps:
+    steps: &gate-steps
       - *harden-runner
       - *checkout
 
@@ -815,6 +819,29 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 1
+
+  # The `cache warm (<os>)` leg: the gate job's steps as the warm part, where the dependency cache
+  # saves and there is no archive-command. With cancel-superseded-warm, first-attempt push jobs
+  # share a group per workflow ref, cache-name and runner; each arrival cancels the previous job.
+  # Otherwise each run attempt has its own group and cancels nothing.
+  # The gate's test legs have no concurrency group.
+  warm:
+    needs: [select, build]
+    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
+    name: cache warm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    concurrency:
+      group: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 && format('gate-warm-{0}-{1}-{2}', github.workflow_ref, inputs.cache-name, matrix.os) || format('gate-warm-{0}-{1}-{2}-{3}', github.run_id, github.run_attempt, inputs.cache-name, matrix.os) }}
+      cancel-in-progress: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+        part: [warm]
+        shard: [1]
+    env: *gate-env
+    steps: *gate-steps
 
   # With test-shards, the gate's result per runner under the `gate (<os>)` name the unsharded leg
   # has, so required checks stay as they are: it passes only when every one of that runner's shards
