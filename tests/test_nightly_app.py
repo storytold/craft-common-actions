@@ -54,6 +54,14 @@ class NamesScriptTests(unittest.TestCase):
         self.assertEqual(names_tool.names('oddcraft', registry)['arch'], 'com.example.Odd.nightly')
         self.assertEqual(names_tool.names('oddcraft', None)['arch'], 'ai.storyteller.oddcraft.nightly')
 
+    def test_hyphenated_app_sanitizes_non_final_flatpak_segments(self):
+        names = names_tool.names('craft-anything', REGISTRY)
+        self.assertEqual(names['arch'], 'ai.storyteller.craft-anything.nightly')
+        self.assertEqual(names['arch-stable'], 'ai.storyteller.craft-anything')
+        self.assertEqual(names['flatpak'], 'ai.storyteller.craft_anything.nightly')
+        self.assertEqual(check('craft-anything', 'flatpak', 'app/ai.storyteller.craft_anything.nightly/x86_64/stable'), (0, ''))
+        self.assertEqual(check('craft-anything', 'flatpak', 'app/ai.storyteller.craft-anything.nightly/x86_64/stable')[0], 1)
+
     def test_near_misses_and_bad_inputs_refuse(self):
         for kind, value in (('deb', 'designcraft'), ('deb', 'designcraft-nightly '), ('arch', 'ai.storyteller.designcraft'),
                             ('flatpak', 'app/ai.storyteller.designcraft.nightlyx/x86_64/master'), ('flatpak', '')):
