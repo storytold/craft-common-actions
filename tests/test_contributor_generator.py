@@ -108,6 +108,16 @@ class ContributorRefreshTests(unittest.TestCase):
         self.assertIsNone(identities["a" * 40])
         self.assertIsNone(linked["a" * 40])
 
+    def test_api_failure_identifies_endpoint_without_request_payload(self):
+        """Diagnose the failing lookup without printing GraphQL identity inputs."""
+        failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"Not Found")
+        with patch.object(credits.subprocess, "run", return_value=failed):
+            with self.assertRaises(RuntimeError) as caught:
+                credits.run(["gh", "api", "graphql", "--input", "-"], self.root,
+                            input_text="private request payload")
+        self.assertIn("gh api graphql failed", str(caught.exception))
+        self.assertNotIn("private request payload", str(caught.exception))
+
     def test_agent_authored_commit_credits_its_model_and_the_pr_opener(self):
         """An agent's own commit counts for its model and for the person whose PR merged it."""
         (self.root / "text.txt").write_text("agent change\n")
