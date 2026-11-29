@@ -55,7 +55,7 @@ class HTTPTransport:
                 n.require(file.read(1) == b"", "upload source grew")
             response = connection.getresponse()
             # Full release-list pages include unused asset inventories.
-            reply_limit=8*1024*1024 if method=='GET' and path.startswith(self.prefix+'/releases?') else n.MAX_JSON_BYTES
+            reply_limit=8*1024*1024 if method=='GET' and (path.startswith(self.prefix+'/releases?') or path.startswith(self.prefix+'/actions/') or path.startswith(self.prefix+'/commits/')) else n.MAX_JSON_BYTES
             raw = response.read(reply_limit + 1)
             n.require(len(raw) <= reply_limit, "API reply exceeds bound")
             if not 200 <= response.status < 300:

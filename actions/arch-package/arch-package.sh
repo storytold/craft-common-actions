@@ -486,6 +486,7 @@ cat <<NIGHTLY_PKG
     nightly_xml "\$mime_file" || { rm -f -- "\$desktop_map"; return 1; }
     move_nightly "\$mime_file" "\${mime_file%/*}/\$(nightly_id "\${stem%.xml}").xml" || { rm -f -- "\$desktop_map"; return 1; }
   done
+  rm -rf -- "\$pkgdir/usr/share/thumbnailers"
   if [ -d "\$pkgdir/usr/share/icons" ]; then
     find "\$pkgdir/usr/share/icons" -type f -print0 | while IFS= read -r -d '' icon_path; do
       icon_name="\${icon_path##*/}"
