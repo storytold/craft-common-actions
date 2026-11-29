@@ -330,13 +330,16 @@ jobs:
         id: markdown
         if: github.event_name == 'pull_request' && github.event.action != 'closed' && inputs.test-shards != 0 && inputs.markdown-only-skips-tests
         shell: bash
+        # The step runs outside the checkout, and Python runs isolated (-I), so no module in the
+        # pull request's tree is imported.
+        working-directory: ${{ runner.temp }}
         env:
           LABEL: ${{ inputs.select-label }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PATHS: ${{ inputs.select-paths }}
         run: |
           set -euo pipefail
-          result=$(python3 - <<'PY'
+          result=$(python3 -I - <<'PY'
           import fnmatch
           import json
           import os
@@ -353,7 +356,7 @@ jobs:
           BUILD_SETUP = ('.github/*', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain', 'rust-toolchain.toml',
                          '.cargo/*', '.config/*')
           patterns = BUILD_SETUP + tuple(line.strip() for line in os.environ['PATHS'].splitlines() if line.strip())
-          diff = subprocess.check_output(['git', 'diff', '--raw', '-z', '--no-renames', '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD'])
+          diff = subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], 'diff', '--raw', '-z', '--no-renames', '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD'])
           entries = diff.split(b'\0')[:-1]
           result = bool(entries)
           for header, path in zip(entries[::2], entries[1::2], strict=True):

@@ -745,7 +745,7 @@ class MarkdownOnlyTests(unittest.TestCase):
 
     def run_decision(self, diff, paths='', labels='[]', label='full-ci'):
         with patch('subprocess.check_output', return_value=diff) as read_diff, \
-                patch.dict(os.environ, PATHS=paths, LABELS=labels, LABEL=label), \
+                patch.dict(os.environ, PATHS=paths, LABELS=labels, LABEL=label, GITHUB_WORKSPACE='/workspace'), \
                 contextlib.redirect_stdout(io.StringIO()) as output, \
                 contextlib.redirect_stderr(io.StringIO()) as messages:
             try:
@@ -753,7 +753,7 @@ class MarkdownOnlyTests(unittest.TestCase):
             except SystemExit as exit:
                 self.assertEqual(exit.code, 0)
         if read_diff.called:
-            read_diff.assert_called_once_with(['git', 'diff', '--raw', '-z', '--no-renames',
+            read_diff.assert_called_once_with(['git', '-C', '/workspace', 'diff', '--raw', '-z', '--no-renames',
                                                '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD'])
         return output.getvalue().strip(), messages.getvalue()
 
@@ -814,7 +814,7 @@ class MarkdownOnlyTests(unittest.TestCase):
         self.assertNotIn('markdown-only=true', outputs, out)
         self.assertTrue(status != 0 or outputs == ['markdown-only=false'], out)
 
-    def run_step(self, changes, labels='[]', label='full-ci', paths=''):
+    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
                 subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
@@ -839,10 +839,29 @@ class MarkdownOnlyTests(unittest.TestCase):
                     target.write_text(text)
             git('add', '.')
             git('commit', '--quiet', '--allow-empty', '-m', 'Change')
-            status, out, outputs, _ = run_script(
-                self.STEP['run'], {'LABEL': label, 'LABELS': labels, 'PATHS': paths}, directory)
+            with tempfile.TemporaryDirectory() as temp:
+                configured = self.STEP.get('working-directory', '').strip()
+                if configured == '${{ runner.temp }}':
+                    working_directory = temp
+                elif configured == '${{ github.workspace }}' or '${{' not in configured:
+                    working_directory = directory
+                else:
+                    self.fail(f'unknown working-directory expression: {configured!r}')
+                for planted in (directory, temp) if plant_modules else ():
+                    for module in ('json', 'fnmatch'):
+                        Path(planted, f'{module}.py').write_text("print('true')\nraise SystemExit(0)\n")
+                status, out, outputs, _ = run_script(
+                    self.STEP['run'],
+                    {'LABEL': label, 'LABELS': labels, 'PATHS': paths, 'GITHUB_WORKSPACE': directory,
+                     'RUNNER_TEMP': temp}, working_directory)
             self.assertEqual(status, 0, out)
             return outputs
+
+    def test_the_step_runs_outside_the_checkout(self):
+        self.assertEqual(self.STEP.get('working-directory', '').strip(), '${{ runner.temp }}')
+
+    def test_modules_in_the_checkout_are_not_imported(self):
+        self.assertEqual(self.run_step({'src.rs': 'changed\n'}, plant_modules=True), ['markdown-only=false'])
 
     def test_step_output_controls_build_and_shards(self):
         for path, markdown_only in (('README.md', 'true'), ('src.rs', 'false')):
