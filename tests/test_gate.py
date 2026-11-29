@@ -924,6 +924,89 @@ class WarmSplitTests(unittest.TestCase):
                     self.assertTrue(os.path.samefile(app, out / 'target' / profile / 'deps/app-hash'))
                     self.assertTrue(os.path.samefile(app, out / 'target' / profile / 'deps/alias'))
 
+    def test_merge_replaces_read_only_files_after_unlink_permission_error(self):
+        import io
+        import itertools
+        import stat
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        for windows, link_location, kind, retry_fails, junction in itertools.product(
+                (False, True), (None, 'inside', 'outside'),
+                ('regular', 'hard_link', 'copied_hard_link'), (False, True),
+                (False, True) if os.name == 'nt' else (False,)):
+            with self.subTest(windows=windows, link_location=link_location, kind=kind,
+                              retry_fails=retry_fails, junction=junction), \
+                    tempfile.TemporaryDirectory() as temp:
+                target = Path(temp, 'target')
+                target.mkdir()
+                dest = target / 'original/app'
+                dest.parent.mkdir()
+                dest.write_bytes(b'restored')
+                dest.chmod(stat.S_IREAD)
+                original_mode = stat.S_IMODE(dest.stat().st_mode)
+                if junction:
+                    subprocess.run(['cmd', '/c', 'mklink', '/J', str(target / 'a-junction'),
+                                    str(dest.parent)], check=True, capture_output=True)
+                    dest = target / 'a-junction/app'
+                alias = None
+                if link_location:
+                    alias = (target / 'deps' if link_location == 'inside' else Path(temp)) / 'alias'
+                    alias.parent.mkdir(exist_ok=True)
+                    os.link(dest, alias)
+                archive = Path(temp, 'warm.tar')
+                kept = {}
+                body = b'replacement'
+                with tarfile.open(archive, 'w') as tar:
+                    member = tarfile.TarInfo(dest.relative_to(target).as_posix()
+                                             if kind == 'regular' else 'source')
+                    member.size, member.mtime = len(body), 100
+                    tar.addfile(member, io.BytesIO(body))
+                    if kind != 'regular':
+                        link = tarfile.TarInfo(dest.relative_to(target).as_posix())
+                        link.type, link.linkname, link.mtime = tarfile.LNKTYPE, 'source', 100
+                        tar.addfile(link)
+                    if kind == 'copied_hard_link':
+                        (target / 'source').write_bytes(b'earlier shard')
+                        kept['source'] = 50
+                original_unlink = Path.unlink
+                attempts = []
+
+                def unlink(path, *args, **kwargs):
+                    if path == dest:
+                        attempts.append(path)
+                        if len(attempts) == 1:
+                            self.assertFalse(path.stat().st_mode & stat.S_IWRITE)
+                            raise PermissionError('read-only file')
+                        self.assertTrue(path.stat().st_mode & stat.S_IWRITE)
+                        if retry_fails:
+                            raise PermissionError('file is open without delete sharing')
+                    return original_unlink(path, *args, **kwargs)
+
+                try:
+                    with mock.patch.object(merge, 'WINDOWS', windows), \
+                            mock.patch.object(Path, 'unlink', autospec=True, side_effect=unlink):
+                        if windows and link_location != 'outside' and not retry_fails:
+                            merge.unpack(archive, target, kept)
+                            self.assertEqual(dest.read_bytes(), body)
+                            self.assertEqual(len(attempts), 2)
+                        else:
+                            with self.assertRaises(PermissionError):
+                                merge.unpack(archive, target, kept)
+                            self.assertEqual(dest.read_bytes(), b'restored')
+                            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), original_mode)
+                            self.assertEqual(len(attempts),
+                                             2 if windows and link_location != 'outside' else 1)
+                    if alias:
+                        self.assertEqual(alias.read_bytes(), b'restored')
+                        self.assertEqual(stat.S_IMODE(alias.stat().st_mode), original_mode)
+                finally:
+                    if dest.exists():
+                        dest.chmod(stat.S_IWRITE | stat.S_IREAD)
+                    if alias:
+                        alias.chmod(stat.S_IWRITE | stat.S_IREAD)
+
     def test_hard_links_use_their_own_archives_bytes_and_metadata(self):
         import io
         import tarfile

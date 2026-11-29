@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 
 META = Path('.ci-cache-meta/commit')
 COMMIT = re.compile(r'[0-9a-f]{40}')
+WINDOWS = os.name == 'nt'
 
 
 def legs(directory, prefix, shards):
@@ -49,6 +50,49 @@ def check_base(legs, restored):
                      '(the next main run saves)')
 
 
+def junction(path):
+    if hasattr(os.path, 'isjunction'):
+        return os.path.isjunction(path)
+    try:
+        attributes = getattr(os.lstat(path), 'st_file_attributes', 0)
+    except FileNotFoundError:
+        return False
+    return bool(attributes & 0x400) and not os.path.islink(path)  # FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def unlink(path, target):
+    """Removes a file. A read-only file on Windows has the attribute cleared first."""
+    try:
+        path.unlink()
+    except PermissionError:
+        if not WINDOWS or path.is_symlink():
+            raise
+        info = path.stat()
+        remaining = None
+        if info.st_nlink > 1:
+            resolved = Path(os.path.realpath(path.parent), path.name)
+            for parent, subdirs, files in os.walk(target, followlinks=False):
+                subdirs[:] = [d for d in subdirs if not junction(os.path.join(parent, d))]
+                remaining = next((candidate for entry in files
+                                  if (candidate := Path(os.path.realpath(parent), entry)) != resolved
+                                  and os.path.samestat(candidate.lstat(), info)), None)
+                if remaining is not None:
+                    break
+            # Without another name under target, a shared mode cannot be restored after unlink.
+            if remaining is None:
+                raise
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        try:
+            path.unlink()
+        except OSError:
+            if remaining is None:
+                remaining = path
+            raise
+        finally:
+            if remaining is not None:
+                os.chmod(remaining, stat.S_IMODE(info.st_mode))
+
+
 def unpack(archive, target, kept):
     """Extracts `archive` into `target`, keeping the older copy of a file an earlier leg wrote."""
     extracted = {}
@@ -71,12 +115,12 @@ def unpack(archive, target, kept):
                 source = target / member.linkname
                 identity = extracted.get(member.linkname)
                 if identity is not None and source.is_file() and not source.is_symlink():
-                    stat = source.stat()
-                    if (stat.st_dev, stat.st_ino) == identity:
+                    info = source.stat()
+                    if (info.st_dev, info.st_ino) == identity:
                         if hasattr(tarfile, 'tar_filter'):
                             tarfile.tar_filter(member, target)
                         if dest.is_symlink() or dest.is_file():
-                            dest.unlink()
+                            unlink(dest, target)
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         os.link(source, dest)
                         kept[member.name] = member.mtime
@@ -91,26 +135,26 @@ def unpack(archive, target, kept):
                 if hasattr(tarfile, 'tar_filter'):
                     tarfile.tar_filter(regular, target)
                 if dest.is_symlink() or dest.is_file():
-                    dest.unlink()
+                    unlink(dest, target)
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with data, dest.open('wb') as out:
                     shutil.copyfileobj(data, out)
                 dest.chmod(member.mode)
                 os.utime(dest, (member.mtime, member.mtime))
                 kept[member.name] = member.mtime
-                stat = dest.stat()
-                extracted[member.name] = (stat.st_dev, stat.st_ino)
+                info = dest.stat()
+                extracted[member.name] = (info.st_dev, info.st_ino)
                 continue
             if dest.is_symlink() or dest.is_file():
-                dest.unlink()
+                unlink(dest, target)
             if hasattr(tarfile, 'tar_filter'):
                 tar.extract(member, target, filter='tar')
             else:
                 tar.extract(member, target)
             kept[member.name] = member.mtime
             if member.isfile():
-                stat = dest.stat()
-                extracted[member.name] = (stat.st_dev, stat.st_ino)
+                info = dest.stat()
+                extracted[member.name] = (info.st_dev, info.st_ino)
             else:
                 extracted.pop(member.name, None)
 
@@ -197,15 +241,6 @@ def prune(legs, target):
     def inside(path):
         return Path(os.path.realpath(path)).is_relative_to(real)
 
-    def junction(path):
-        if hasattr(os.path, 'isjunction'):
-            return os.path.isjunction(path)
-        try:
-            attributes = getattr(os.lstat(path), 'st_file_attributes', 0)
-        except FileNotFoundError:
-            return False
-        return bool(attributes & 0x400) and not os.path.islink(path)  # FILE_ATTRIBUTE_REPARSE_POINT
-
     for directory in sorted(directories):
         base = target / directory.as_posix()
         if base.is_symlink() or junction(base) or not base.is_dir() or not inside(base):
@@ -223,14 +258,7 @@ def prune(legs, target):
                 path = PurePosixPath(file.relative_to(target).as_posix())
                 if path in present and path not in packed_dirs:
                     continue
-                try:
-                    file.unlink()
-                except PermissionError:
-                    if file.is_symlink():
-                        raise
-                    # A read-only file on Windows: clear the attribute, then remove it.
-                    os.chmod(file, stat.S_IWRITE | stat.S_IREAD)
-                    file.unlink()
+                unlink(file, target)
                 removed += 1
         for path in reversed(obsolete):
             if not any(path.iterdir()):

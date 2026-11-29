@@ -26,6 +26,8 @@ description: >-
   The workflow downloads all artifacts before this action starts, so disk must initially hold all
   archives and the restored target. During extraction it holds the remaining archives and the target,
   including files extracted from the current leg and earlier legs.
+  On Windows, replacing or pruning a read-only file with multiple hard links requires
+  another link under the target directory. Otherwise, the action fails without changing its mode.
 
 inputs:
   directory:
