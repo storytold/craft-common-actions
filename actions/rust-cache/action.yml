@@ -403,10 +403,12 @@ runs:
         fi
         echo "CRAFT_CACHE_RESTORED_ENTRY=$restored" >> "$GITHUB_ENV"
 
+    # Every leg exports the restored identity. Only saving legs write this run's metadata.
     - name: Record the restored cache entry
       if: inputs.cache-workspace-crates == 'true'
       shell: bash
       env:
+        SAVE: ${{ steps.save.outputs.save }}
         RUN_ID: ${{ github.run_id }}
         RUN: ${{ github.run_id }}-${{ github.run_attempt }}
       run: |
@@ -419,9 +421,11 @@ runs:
           restored=$(cat "$META/entry")
         fi
         echo "CRAFT_CACHE_RESTORED_ENTRY=$restored" >> "$GITHUB_ENV"
-        mkdir -p "$META"
-        echo "$RUN_ID" > "$META/entry"
-        echo "$RUN" > "$META/identity"
+        if [ "$SAVE" = true ]; then
+          mkdir -p "$META"
+          echo "$RUN_ID" > "$META/entry"
+          echo "$RUN" > "$META/identity"
+        fi
 
     # A saving leg's build records the units it used in this file (Cargo's JSON messages), and
     # actions/cache-trim trims the target directory to them before the post step saves. The name

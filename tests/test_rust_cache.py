@@ -210,7 +210,7 @@ class RunEntryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             record = step('Record the restored cache entry')
             subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=directory, check=True,
-                           env={**os.environ, 'RUN_ID': '900', 'RUN': '900-2',
+                           env={**os.environ, 'SAVE': 'true', 'RUN_ID': '900', 'RUN': '900-2',
                                 'GITHUB_ENV': str(Path(directory, 'env'))})
             return output.read_text(), Path(directory, '.ci-cache-meta', 'entry').read_text()
 
@@ -229,6 +229,35 @@ class RunEntryTests(unittest.TestCase):
         # Attempts start at 1. The `<digits>-<digits>-` shape is what callers' prune jobs parse.
         child = self.run_step({'commit': 'abc', 'entry': '812'})[0].split('=', 1)[1].strip()
         self.assertRegex(child + '-Linux-x64-d843ffbc-3e8a8849', r'-crates-[A-Za-z_]+-[a-z0-9]+-[0-9]+-0-')
+
+
+class RestoredRecordTests(unittest.TestCase):
+    """A restore-only leg exports the restored identity and leaves the checkout's metadata alone."""
+    STEP = step('Record the restored cache entry')
+
+    def run_step(self, save, meta):
+        with tempfile.TemporaryDirectory() as directory:
+            meta_dir = Path(directory, '.ci-cache-meta')
+            for name, text in meta.items():
+                meta_dir.mkdir(exist_ok=True)
+                Path(meta_dir, name).write_text(text)
+            subprocess.run(['bash', '-euo', 'pipefail', '-c', self.STEP['run']], cwd=directory, check=True,
+                           env={**os.environ, 'SAVE': save, 'RUN_ID': '900', 'RUN': '900-2',
+                                'GITHUB_ENV': str(Path(directory, 'env'))})
+            files = sorted(p.name for p in meta_dir.glob('*')) if meta_dir.exists() else None
+            contents = {p.name: p.read_text() for p in meta_dir.glob('*')} if meta_dir.exists() else None
+            return Path(directory, 'env').read_text(), files, contents
+
+    def test_a_restore_only_leg_on_a_cold_cache_creates_no_metadata(self):
+        self.assertEqual(self.run_step('false', {})[:2], ('CRAFT_CACHE_RESTORED_ENTRY=\n', None))
+
+    def test_a_restore_only_leg_exports_the_restored_identity_unchanged(self):
+        env, files, contents = self.run_step('false', {'entry': '812\n', 'identity': '812-1\n'})
+        self.assertEqual(env, 'CRAFT_CACHE_RESTORED_ENTRY=812-1\n')
+        self.assertEqual(contents, {'entry': '812\n', 'identity': '812-1\n'})
+
+    def test_a_saving_leg_records_this_run(self):
+        self.assertEqual(self.run_step('true', {})[2], {'entry': '900\n', 'identity': '900-2\n'})
 
 
 class UnitRecordTests(unittest.TestCase):

@@ -1312,7 +1312,7 @@ class WarmSplitTests(unittest.TestCase):
                 (root / '.ci-cache-meta').mkdir()
                 for name, value in meta.items():
                     (root / '.ci-cache-meta' / name).write_text(value)
-                env = {**os.environ, 'RUN_ID': '999', 'RUN': '999-1', 'GITHUB_ENV': str(root / 'env')}
+                env = {**os.environ, 'SAVE': 'true', 'RUN_ID': '999', 'RUN': '999-1', 'GITHUB_ENV': str(root / 'env')}
                 subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
                 self.assertEqual((root / 'env').read_text().strip(), f'CRAFT_CACHE_RESTORED_ENTRY={expected}')
                 self.assertEqual((root / '.ci-cache-meta/identity').read_text().strip(), '999-1')
