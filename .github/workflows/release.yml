@@ -250,7 +250,8 @@ jobs:
           app-title: ${{ inputs.app-title }}
 
   macos:
-    timeout-minutes: 90
+    # Universal builds compile both architectures on standard runners before notarization.
+    timeout-minutes: 300
     name: macOS universal
     if: ${{ !inputs.dry-run }}
     needs: [version]
