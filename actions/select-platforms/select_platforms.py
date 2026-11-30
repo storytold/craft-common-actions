@@ -49,7 +49,7 @@ PLATFORM = re.compile(r'\b(?:windows|unix|target_os|target_vendor)\b|\btarget_fa
 # CARGO_MANIFEST_DIR.
 RELATIVE = re.compile(r'"(/?(?:\.\./)+[^"\\\n]*)"')
 # An include_str!/include_bytes! call just before a literal makes it relative to the file.
-INCLUDE = re.compile(r'include_(?:str|bytes)!\s*\(\s*$')
+INCLUDE = re.compile(r'include_(?:str|bytes)!\s*\(\s*(?:r\#*)?$')
 # An include_str!/include_bytes! call in source with literal contents blanked.
 INCLUDE_CALL = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*'
                           r'(?P<literal>r(?P<hashes>\#*)"[^"]*"(?P=hashes)|"[^"]*")')
@@ -200,8 +200,8 @@ def blank_literals(text):
             close = text.find('"' + match[1], end)
             end = len(text) if close < 0 else close + 1 + len(match[1])
             keep_start, keep_end = len(match[0]), 1 + len(match[1])
-        elif match[0].endswith('"'):
-            keep_start = keep_end = 1
+        elif match[0].endswith('"') and not match[0].startswith('//'):
+            keep_start, keep_end = match[0].index('"') + 1, 1
         token = text[start:end]
         contents = token[keep_start:len(token) - keep_end]
         inner = ('\n'.join(' ' * len(line) for line in contents.split('\n'))

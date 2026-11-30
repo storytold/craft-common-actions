@@ -17,7 +17,7 @@ GATE = yaml.load((ROOT / '.github/workflows/gate.yml').read_text(), Loader=yaml.
 
 sys.path.insert(0, str(ACTION_DIR))
 from select_platforms import (  # noqa: E402
-    Workspace, has_platform_cfg, include_paths, module_paths, path_literal, relative_paths,
+    Workspace, blank_literals, has_platform_cfg, include_paths, module_paths, path_literal, relative_paths,
 )
 
 EVERY = '["ubuntu-24.04","windows-latest","macos-latest"]'
@@ -671,6 +671,21 @@ class ReadPathTests(unittest.TestCase):
                     Path('b/src/shared.rs').write_text(f'{macro}!(r{hashes}"fixture.txt"{hashes});')
                     self.assertEqual(self.workspace.undeclared_reads(self.sources),
                                      [('b/src/shared.rs', 'b/src/fixture.txt', 'a')])
+
+    def test_raw_include_paths_are_relative_to_the_file_beside_the_manifest_dir(self):
+        for macro in ('include_str', 'include_bytes'):
+            for hashes in ('', '#', '##'):
+                with self.subTest(macro=macro, hashes=hashes):
+                    source = ('const D: &str = env!("CARGO_MANIFEST_DIR");\n'
+                              f'{macro}!(r{hashes}"../b/x.txt"{hashes});')
+                    self.assertEqual(list(relative_paths('crates/a/src/lib.rs', source, 'crates/a')),
+                                     ['crates/a/b/x.txt'])
+
+    def test_blanked_comments_and_byte_strings_keep_only_string_delimiters(self):
+        self.assertEqual(blank_literals('a // the "x"\nb'), 'a ' + ' ' * 10 + '\nb')
+        self.assertEqual(blank_literals('b"xy" "z"'), 'b"  " " "')
+        source = 'include_str!( // note "x"\n"../b/x.txt")'
+        self.assertEqual(list(include_paths('a/src/lib.rs', source)), ['a/b/x.txt'])
 
     def test_raw_path_attributes_are_not_manifest_relative_reads(self):
         for hashes in ('', '#', '##'):
