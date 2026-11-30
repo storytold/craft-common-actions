@@ -12,11 +12,12 @@ member that depends on those by any dependency kind; a change in any member also
 the members with `reads-every-member = true`, without their dependents. It runs every test when the
 build setup, `--paths`, a member's own Cargo.toml (its features and dependencies reach every crate
 of a feature-unified build) or a non-documentation file outside every member changed, and otherwise
-none when only documentation changed. The same pass fails when a member compiles a source that
-names a path into another member's directory that the member's `reads` does not declare, so the
-declarations stay complete. A member compiles its own sources, the files its `#[path]` modules
-name, and the modules those files declare, wherever they are. The job log lists the members whose
-tests do not run.
+none when only documentation outside every member changed. The same pass fails when a member
+compiles a source that names a path into another member's directory that the member's `reads` does
+not declare, so the declarations stay complete. A member compiles its own sources, its crate roots
+wherever its targets put them, the files its `#[path]` modules and literal `include!` calls name,
+and the modules those files declare, wherever they are. The job log lists the members whose tests
+do not run.
 
 A pull request labelled `--label`, and every other event, runs every leg and every test.
 
@@ -41,6 +42,8 @@ BUILD_SETUP = ('.github/*', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain', 'rust-
 DOCUMENTATION = ('*.md', 'docs/*', 'LICENSE*')
 
 CFG = re.compile(r'\bcfg(?:_attr)?!?\s*\(')
+# Any cfg word, before comments are blanked: a comment can sit between `cfg` and its parenthesis.
+CFG_WORD = re.compile(r'\bcfg(?:_attr)?\b')
 # A predicate that differs between Linux, macOS and Windows. Any target_os or target_vendor
 # counts: a Linux-only branch has an alternative that runs on the other systems.
 PLATFORM = re.compile(r'\b(?:windows|unix|target_os|target_vendor)\b|\btarget_family\s*=\s*"(?:windows|unix)"')
@@ -53,16 +56,39 @@ RELATIVE = re.compile(r'/?(?:\.\./)+[^\n]*\Z')
 STRING_LITERAL = re.compile(r'(?<![\w#])(?:[bc]?r(\#*)"[^"]*"\1|[bc]?"[^"]*")')
 # An escape that can spell `.` or `/`, or a line continuation after a dot.
 PATH_ESCAPE = re.compile(r'\\(?:x2[eEfF]|u\{(?:0[0_]*)?2_*[eEfF]_*\})|\.\\\r?\n')
-# TOML strings and comments, for toml_code.
-TOML_LEXEMES = re.compile(r'"""(?:[^"\\]|\\.|"(?!""))*"""|\'\'\'.*?\'\'\'|"(?:[^"\\\n]|\\.)*"|\'[^\'\n]*\'|#[^\n]*',
-                          re.S)
-# An include_str!/include_bytes! call just before a literal makes it relative to the file.
-INCLUDE = re.compile(r'include_(?:str|bytes)!\s*\(\s*(?:r\#*)?$')
-# An include_str!/include_bytes! call in source with literal contents blanked.
-INCLUDE_CALL = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*'
-                          r'(?P<literal>r(?P<hashes>\#*)"[^"]*"(?P=hashes)|"[^"]*")')
-# A `#[path = ...]` attribute just before a literal: module_paths resolves it.
-PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*(?:r\#*)?$')
+# TOML strings and comments, for toml_code. A multi-line string may end with one or two quotes of
+# its own before the closing three.
+TOML_LEXEMES = re.compile(r'"""(?:[^"\\]|\\.|"(?!""))*"""(?:""?(?!"))?|\'\'\'.*?\'\'\'(?:\'\'?(?!\'))?'
+                          r'|"(?:[^"\\\n]|\\.)*"|\'[^\'\n]*\'|#[^\n]*', re.S)
+# A string literal in source with literal contents blanked, for the patterns below.
+_LITERAL = r'(?P<literal>r(?P<hashes>\#*)"[^"]*"(?P=hashes)|"[^"]*")'
+# An include_str!/include_bytes! call, with any macro delimiter, in source with comments and literal
+# contents blanked.
+INCLUDE_CALL = re.compile(r'\binclude_(?:str|bytes)\s*!\s*[(\[{]\s*' + _LITERAL)
+# A literal include! call, bare or as std::include!/core::include!: the named file compiles as part
+# of the including file. Other paths name other macros.
+INCLUDE_SOURCE = re.compile(r'(?<![\w:])(?:::\s*)?(?:(?:std|core)\s*::\s*)?include\s*!\s*[(\[{]\s*' + _LITERAL)
+
+
+# Keywords that can stand before an expression path such as `::std::include!`.
+RUST_KEYWORDS = frozenset(('as', 'box', 'break', 'const', 'else', 'if', 'in', 'let', 'match', 'move', 'mut',
+                           'ref', 'return', 'static', 'unsafe', 'where', 'while', 'yield'))
+
+
+def source_includes(code):
+    """The INCLUDE_SOURCE matches in `code` (comments and literal contents blanked) that are not
+    qualified by another path, such as `fixtures :: include!`."""
+    for match in INCLUDE_SOURCE.finditer(code):
+        before = code[:match.start()].rstrip()
+        if before.endswith('::'):
+            continue
+        # A leading `::` after an identifier continues that identifier's path.
+        word = re.search(r'\w+\Z', before)
+        if match[0].startswith('::') and word and word[0] not in RUST_KEYWORDS:
+            continue
+        yield match
+# A `#[path = ...]` attribute in source with comments and literal contents blanked.
+PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*' + _LITERAL)
 
 # A path attribute and its module in source with comments and literal contents blanked.
 MODULE_PATH = re.compile(r'#\[\s*path\s*=\s*(?P<literal>r(?P<hashes>\#*)"[^"]*"(?P=hashes)|"[^"]*")'
@@ -102,7 +128,7 @@ def covers(declared, path):
 def has_platform_cfg(text, manifest=False):
     """Whether `text`, Rust source or with `manifest` a Cargo.toml, has a platform cfg outside its
     comments. Rust doc comments count, since their code blocks compile as doc tests."""
-    if not CFG.search(text) or not PLATFORM.search(text):
+    if not CFG_WORD.search(text) or not PLATFORM.search(text):
         return False
     text = toml_code(text) if manifest else blank_literals(text, comments_only=True)
     for match in CFG.finditer(text):
@@ -141,6 +167,12 @@ def relative_paths(path, text, directory, code=None):
     manifest_relative = 'CARGO_MANIFEST_DIR' in text
     if code is None:
         code = blank_literals(text)
+    # The literals of include_str!/include_bytes! calls and of `#[path]` attributes, found in the
+    # blanked source so that comments between the macro or attribute and its literal do not hide them.
+    includes = {m.start('literal') for m in INCLUDE_CALL.finditer(code)} if 'include_' in text else set()
+    # module_graph resolves `#[path]` and literal include! paths from the file.
+    attributes = {m.start('literal') for m in PATH_ATTRIBUTE.finditer(code)} if 'path' in text else set()
+    attributes.update(m.start('literal') for m in source_includes(code))
     for match in STRING_LITERAL.finditer(code):
         token = text[match.start():match.end()].lstrip('bc')
         if '../' not in token and not PATH_ESCAPE.search(token):
@@ -148,14 +180,14 @@ def relative_paths(path, text, directory, code=None):
         literal = path_literal(token)
         if literal is None or not RELATIVE.match(literal):
             continue
-        quote = text.index('"', match.start())
-        before = max(0, quote - 40)
-        if PATH_ATTRIBUTE.search(text, before, quote):
+        if match.start() in attributes:
             continue
-        if literal.startswith('/'):
-            base, literal = directory, literal[1:]
-        elif INCLUDE.search(text, before, quote):
+        if match.start() in includes:
+            if literal.startswith('/'):
+                continue
             base = posixpath.dirname(path)
+        elif literal.startswith('/'):
+            base, literal = directory, literal[1:]
         elif manifest_relative:
             base = directory
         else:
@@ -194,15 +226,15 @@ def path_literal(token):
         return None
 
 
-def include_paths(path, text, code=None):
+def include_paths(path, text, code=None, sources=False):
     """The repository paths that the include_str!/include_bytes! literals in `text` (the file at
-    `path`) name, relative to the file and normalized; absolute paths and paths that leave the
-    repository are left out."""
-    if 'include_' not in text:
+    `path`) name, or with `sources` its literal include! paths, relative to the file and normalized;
+    absolute paths and paths that leave the repository are left out."""
+    if ('include' if sources else 'include_') not in text:
         return
     if code is None:
         code = blank_literals(text)
-    for match in INCLUDE_CALL.finditer(code):
+    for match in (source_includes(code) if sources else INCLUDE_CALL.finditer(code)):
         token = text[match.start('literal'):match.end('literal')]
         literal = path_literal(token)
         if not literal or literal.startswith('/'):
@@ -266,14 +298,15 @@ def module_declarations(code, pattern):
 
 
 def module_paths(path, text, crate_roots=None, sources=None, path_module=False, code=None,
-                 ordinary_modules=None):
+                 ordinary_modules=None, edges=None):
     """The repository paths of the files that the `#[path = "..."]` attributes in `text` (the file
     at `path`) compile in, normalized; paths that leave the repository are left out. A path is
     relative to the file's directory, and inside inline modules to the directories those modules
     name (their own `#[path]`, else their names), after the file's name unless the file is a crate
     root or mod.rs, as rustc resolves it. With sources, ordinary modules name existing files too;
     files loaded through #[path] own their directory. Without target metadata, filenames identify
-    crate roots."""
+    crate roots. `edges` collects (path, whether an ordinary module declaration named it) for each
+    path yielded."""
     if (sources is None and 'path' not in text) or not MODULE_CANDIDATE.search(text):
         return
     if code is None:
@@ -318,8 +351,12 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
                         if target in sources:
                             if ordinary_modules is not None:
                                 ordinary_modules.add(target)
+                            if edges is not None:
+                                edges.append((target, True))
                             yield target
                 else:
+                    if edges is not None:
+                        edges.append((resolved, False))
                     yield resolved
 
 
@@ -337,6 +374,9 @@ class Workspace:
         self.reads = {}
         self.reads_every_member = set()
         self.crate_roots = set()
+        # {crate root: the members whose targets declare it}. A `[lib] path` root can sit outside the
+        # declaring member's directory.
+        self.root_members = {}
         self.legacy_roots = set()
         for p in packages:
             directory = Path(p['manifest_path']).resolve().parent
@@ -346,7 +386,9 @@ class Workspace:
                 for target in p['targets']:
                     source = Path(target['src_path']).resolve()
                     if source.is_relative_to(root):
-                        self.crate_roots.add(source.relative_to(root).as_posix())
+                        relative_root = source.relative_to(root).as_posix()
+                        self.crate_roots.add(relative_root)
+                        self.root_members.setdefault(relative_root, set()).add(p['name'])
             else:
                 self.legacy_roots.add(p['name'])
             craft = (p.get('metadata') or {}).get('craft') or {}
@@ -415,6 +457,7 @@ class Workspace:
             path_targets = {}
         for path, text in sources.items():
             path_targets[path] = set(self.module_paths(path, text, code=codes.get(path)))
+            path_targets[path].update(include_paths(path, text, codes.get(path), sources=True))
         path_modules = set()
         reached = {target for targets in path_targets.values() for target in targets}
         while reached - path_modules:
@@ -424,6 +467,7 @@ class Workspace:
             for path in pending:
                 resolved = set(self.module_paths(path, sources[path], path_module=True,
                                                  code=codes.get(path)))
+                resolved.update(include_paths(path, sources[path], codes.get(path), sources=True))
                 path_targets[path].update(resolved)
                 reached.update(resolved)
         # A shared file can compile in both contexts. Keep only tracked targets.
@@ -446,33 +490,107 @@ class Workspace:
             pending |= ordinary_modules & path_modules - visited
         return targets
 
-    def compilers(self, sources, targets=None):
-        """{file: the members that compile it} for the Rust sources in `sources` ({file: text}): the
-        member that holds it, and every member that compiles a file whose module declarations name
-        it, followed through any number of such files."""
-        compiled = {path: {self.owner(path)} - {None} for path in sources}
-        if targets is None:
-            targets = self.module_targets(sources)
-        stack = list(sources)
+    def own_directory(self, path):
+        """Whether `path` resolves its module declarations from its own directory when it compiles
+        as an ordinary module or crate root: crate roots and mod.rs (see module_paths)."""
+        if self.legacy_roots and self.owner(path) in self.legacy_roots:
+            return MOD_RS.search(path) is not None
+        return path in self.crate_roots or posixpath.basename(path) == 'mod.rs'
+
+    def module_graph(self, sources, codes=None, missing=None):
+        """{(file, own directory): [(target, own directory)]} for the Rust sources in `sources`: the
+        tracked files that each file's module declarations and literal include! calls name, in each
+        context the file compiles in. A file compiled through `#[path]` or include! resolves its
+        declarations from its own directory; an ordinary module does so only when it is a crate root
+        or mod.rs, and otherwise from a directory named after it. `missing` collects the `#[path]` and
+        include! targets that are not in `sources`."""
+        if codes is None:
+            codes = {}
+        graph, reached = {}, set()
+        # Crate roots first. Every other file then starts in its ordinary context only when nothing
+        # reached so far names it, so a file loaded only through `#[path]` or include! is not also
+        # followed as an ordinary module.
+        roots = {path for path in sources if self.own_directory(path) and posixpath.basename(path) != 'mod.rs'}
+        stack = []
+        for start in sorted(roots) + sorted(set(sources) - roots):
+            if start not in roots and start in reached:
+                continue
+            stack.append((start, self.own_directory(start)))
+            while stack:
+                node = stack.pop()
+                if node in graph:
+                    continue
+                reached.add(node[0])
+                graph[node] = self.module_edges(node, sources, codes, missing)
+                stack.extend(graph[node])
+        return graph
+
+    def module_edges(self, node, sources, codes, missing):
+        """The (target, own directory) nodes that `node`'s file names in its context (see
+        module_graph)."""
+        path, own = node
+        text, code = sources[path], codes.get(path)
+        named, edges = [], []
+        # No crate roots: `own` alone says whether this context resolves from the file's directory.
+        for _ in module_paths(path, text, set(), sources, own, code, edges=named):
+            pass
+        named.extend((target, False) for target in include_paths(path, text, code, sources=True))
+        for target, ordinary in named:
+            if target not in sources:
+                if missing is not None:
+                    missing.add(target)
+                continue
+            # An ordinary module is never a crate root, even when a target names the file.
+            child = (target, posixpath.basename(target) == 'mod.rs' if ordinary else True)
+            if child not in edges:
+                edges.append(child)
+        return edges
+
+    def node_compilers(self, sources, graph=None):
+        """{(file, own directory): the members that compile the file in that context}: the member
+        that holds the file and the members whose targets name it as a crate root, in its ordinary
+        context (or, for a file loaded only through `#[path]` or include!, in that context), and
+        every member that compiles a file whose declarations name it, in the context they name it
+        in."""
+        if graph is None:
+            graph = self.module_graph(sources)
+        members = {node: set() for node in graph}
+        contexts = {}
+        for node in graph:
+            contexts.setdefault(node[0], []).append(node)
+        for path in sources:
+            natural = (path, self.own_directory(path))
+            holders = ({self.owner(path)} - {None}) | self.root_members.get(path, set())
+            for node in [natural] if natural in members else contexts.get(path, []):
+                members[node] |= holders
+        stack = list(graph)
         while stack:
-            path = stack.pop()
-            for target in targets[path]:
-                if not compiled[path] <= compiled[target]:
-                    compiled[target] |= compiled[path]
-                    stack.append(target)
+            node = stack.pop()
+            for child in graph[node]:
+                if not members[node] <= members[child]:
+                    members[child] |= members[node]
+                    stack.append(child)
+        return members
+
+    def compilers(self, sources, graph=None):
+        """{file: the members that compile it} for the Rust sources in `sources` ({file: text}), in
+        any context (see node_compilers)."""
+        compiled = {path: set() for path in sources}
+        for (path, _), members in self.node_compilers(sources, graph).items():
+            compiled[path] |= members
         return compiled
 
     def module_paths(self, path, text, sources=None, path_module=False, code=None,
-                     ordinary_modules=None):
+                     ordinary_modules=None, edges=None):
         roots = (None if self.legacy_roots and self.owner(path) in self.legacy_roots
                  else self.crate_roots)
-        return module_paths(path, text, roots, sources, path_module, code, ordinary_modules)
+        return module_paths(path, text, roots, sources, path_module, code, ordinary_modules, edges)
 
     def compiled_sources(self, files):
         """The tracked Rust sources in `files` and how they compile, as a dict: `sources` ({file:
         text}: every .rs file, every crate root and every file a module declaration names, followed
-        to any depth), `codes` (blanked sources), `path_targets`, `targets` and `compilers` ({file:
-        the members that compile it})."""
+        to any depth, in every context), `codes` (blanked sources), `graph` (see module_graph),
+        `nodes` (see node_compilers) and `compilers` ({file: the members that compile it})."""
         files = set(files)
         sources = {}
         for path in files:
@@ -482,16 +600,15 @@ class Workspace:
                 except OSError:
                     continue
         codes = {path: blank_literals(text) for path, text in sources.items()
-                 if 'include_' in text or may_climb(text) or MODULE_CANDIDATE.search(text)}
-        path_targets = {}
-        targets = self.module_targets(sources, codes, path_targets)
+                 if 'include' in text or may_climb(text) or MODULE_CANDIDATE.search(text)}
         attempted = set(sources)
         while True:
-            pending = {target for paths in path_targets.values() for target in paths} & files - attempted
+            missing = set()
+            graph = self.module_graph(sources, codes, missing)
+            pending = missing & files - attempted
             if not pending:
                 break
             attempted.update(pending)
-            loaded = False
             for path in pending:
                 try:
                     text = Path(path).read_text(encoding='utf-8', errors='replace')
@@ -499,11 +616,11 @@ class Workspace:
                     continue
                 sources[path] = text
                 codes[path] = blank_literals(text)
-                loaded = True
-            if loaded:
-                targets = self.module_targets(sources, codes, path_targets)
-        return {'sources': sources, 'codes': codes, 'path_targets': path_targets, 'targets': targets,
-                'compilers': self.compilers(sources, targets)}
+        nodes = self.node_compilers(sources, graph)
+        compilers = {path: set() for path in sources}
+        for (path, _), members in nodes.items():
+            compilers[path] |= members
+        return {'sources': sources, 'codes': codes, 'graph': graph, 'nodes': nodes, 'compilers': compilers}
 
     def undeclared_reads(self, files, compiled=None):
         """(file, path, member) for each path into another member's directory that a tracked Rust
@@ -520,22 +637,26 @@ class Workspace:
                     problems.append((self.manifest(name), declared, name))
         if compiled is None:
             compiled = self.compiled_sources(files)
-        sources, codes, path_targets, targets = (compiled['sources'], compiled['codes'],
-                                                 compiled['path_targets'], compiled['targets'])
+        sources, codes, graph = compiled['sources'], compiled['codes'], compiled['graph']
+        # A member reads the files that a source names in the context the member compiles it in.
+        reads = {}
+        for node, readers in compiled['nodes'].items():
+            path = node[0]
+            targets = {target for target, _ in graph[node]}
+            for reader in readers:
+                reads.setdefault((path, reader), set()).update(targets)
         owners = {}
-        for path, readers in compiled['compilers'].items():
+        for (path, reader) in sorted(reads):
             text = sources[path]
             code = codes.get(path)
-            shared = (path_targets[path] & files) | set(include_paths(path, text, code))
-            shared.update(targets[path])
-            for reader in sorted(readers):
-                found = set(relative_paths(path, text, self.dirs[reader], code)) | shared
-                for read in sorted(found):
-                    if read not in owners:
-                        owners[read] = self.owner(read + '/')
-                    owner = owners[read]
-                    if owner and owner != reader and not self.declares(reader, read):
-                        problems.append((path, read, reader))
+            found = reads[(path, reader)] | set(include_paths(path, text, code))
+            found.update(relative_paths(path, text, self.dirs[reader], code))
+            for read in sorted(found):
+                if read not in owners:
+                    owners[read] = self.owner(read + '/')
+                owner = owners[read]
+                if owner and owner != reader and not self.declares(reader, read):
+                    problems.append((path, read, reader))
         return problems
 
     def readers(self, path):
@@ -603,20 +724,31 @@ def platform_change(changed, paths, crates, docs, repo):
                 return True, f'{path} is outside every workspace member'
         elif owner in affected:
             return True, f'{path} is in {owner}, which has platform code or depends on a crate that does'
+        compilers = sorted(repo.compiled['compilers'].get(path, set()) & affected)
+        if compilers:
+            return True, f'{path} compiles in {compilers[0]}, which has platform code or depends on a crate that does'
     return False, f'none of the {len(changed)} changed files can change platform behaviour'
 
 
-def test_selection(changed, paths, docs, workspace):
-    """(tests, reason, selected members) for the changed files of a pull request."""
+def test_selection(changed, paths, docs, workspace, compilers=None):
+    """(tests, reason, selected members) for the changed files of a pull request. `compilers` ({file:
+    the members that compile it}, from compiled_sources) defaults to the members whose targets name
+    each crate root."""
+    if compilers is None:
+        compilers = workspace.root_members
     seeds, tree_readers = set(), set()
     for path in changed:
         pattern = matches(path, BUILD_SETUP + tuple(paths))
         if pattern:
             return 'all', f'{path} matches {pattern}', None
         owner = workspace.owner(path)
+        # The members that compile this file: as a crate root, a module or an include! file.
+        compiling = compilers.get(path, set())
         if owner is None:
+            # Undeclared data reads of files outside every member go unchecked, so only
+            # documentation narrows the selection here.
             if matches(path, DOCUMENTATION + tuple(docs)):
-                seeds |= workspace.readers(path)
+                seeds |= workspace.readers(path) | compiling
                 continue
             return 'all', f'{path} is outside every workspace member', None
         if owner == '':
@@ -624,17 +756,24 @@ def test_selection(changed, paths, docs, workspace):
         if path == workspace.manifest(owner):
             return 'all', f'{path} is a member manifest, whose features reach every crate of a unified build', None
         seeds.add(owner)
-        seeds |= workspace.readers(path)
+        seeds |= workspace.readers(path) | compiling
         # A member that reads every member's files at run time: its own tests read the change, and
         # its code does not change, so the members that depend on it are not selected for it.
         tree_readers |= workspace.reads_every_member
     if not seeds:
         return 'none', f'none of the {len(changed)} changed files is in a workspace member', set()
     selected = workspace.with_dependents(seeds) | tree_readers
+    readers = sorted(tree_readers - seeds)
     if selected == set(workspace.dirs):
-        return 'all', f'every member depends on {", ".join(sorted(seeds | tree_readers))}', None
-    return 'some', (f'{len(selected)} of {len(workspace.dirs)} members: {", ".join(sorted(seeds | tree_readers))} '
-                    'and the members that depend on or read them'), selected
+        reason = f'every member depends on {", ".join(sorted(seeds))}'
+        if readers:
+            reason += f'; {", ".join(readers)} {"reads" if len(readers) == 1 else "read"} every member'
+        return 'all', reason, None
+    reason = (f'{len(selected)} of {len(workspace.dirs)} members: {", ".join(sorted(seeds))} '
+              'and the members that depend on or read them')
+    if readers:
+        reason += f'; {", ".join(readers)}, which {"reads" if len(readers) == 1 else "read"} every member'
+    return 'some', reason, selected
 
 
 def decide(event, labels, label, paths, crates, docs=(), select_tests=False, base='HEAD^1'):
@@ -664,7 +803,7 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
     platform, reason = platform_change(changed, paths, crates, docs, repo)
     result.update(platform=platform, reason=reason)
     if select_tests:
-        tests, tests_reason, selected = test_selection(changed, paths, docs, repo.workspace)
+        tests, tests_reason, selected = test_selection(changed, paths, docs, repo.workspace, repo.compiled['compilers'])
         result.update(tests=tests, tests_reason=tests_reason, selected=selected)
     return result
 
