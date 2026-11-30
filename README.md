@@ -1168,7 +1168,7 @@ using `uses` cannot set `timeout-minutes`.
 | Release macOS, Windows, Linux, Flatpak, web, RISC-V and server builds | 90 |
 | Release FreeBSD | 300 |
 | Standalone FreeBSD build, test and optional package | 300 |
-| Windows ARM64 package / install | 90 / 30 |
+| Windows ARM64 package / install | 150 / 30 |
 | CI gate, per leg (`timeout-minutes` input) | 60 |
 | Changed paths | 5 |
 | Git sources | 5 |
