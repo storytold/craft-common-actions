@@ -153,9 +153,11 @@ def arc_block(prepare):
 class FreeBSDReleaseMemoryTests(unittest.TestCase):
     def test_release_guest_caps_the_zfs_arc_like_ci_before_any_build(self):
         prepare = VM['with']['prepare']
-        self.assertIn('sysctl vfs.zfs.arc_max=2147483648', prepare)
+        self.assertIn('sysctl vfs.zfs.arc_max=1073741824', prepare)
+        self.assertIn('sysctl vm.pageout_oom_seq=120', arc_block(prepare))
         self.assertEqual(arc_block(prepare), arc_block(CI_VM['with']['prepare']))
         self.assertLess(prepare.index('vfs.zfs.arc_max'), prepare.index('pkg install'))
+        self.assertLess(prepare.index('vm.pageout_oom_seq'), prepare.index('pkg install'))
 
     def test_only_freebsd_codegen_units_override_reaches_the_guest(self):
         # The one release-profile change: 16 codegen units for the FreeBSD guest's lower link memory.
