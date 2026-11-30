@@ -86,10 +86,13 @@ class SonarCloudDiskTests(unittest.TestCase):
             metadata.parent.mkdir(parents=True)
             metadata.write_text(json.dumps({'rust-binaries': {
                 'test': {'build-platform': 'target', 'binary-path': '/target/debug/test-bin'},
-            }}))
+            }, 'rust-build-meta': {'non-test-binaries': {'workspace': [
+                {'name': 'desktop', 'kind': 'bin-exe', 'path': 'debug/desktop', 'build-platform': 'target'},
+            ]}}}))
             binary = source / 'target/debug/test-bin'
             binary.parent.mkdir(parents=True)
             binary.write_text('test binary')
+            (binary.parent / 'desktop').write_text('application binary')
             archive_file = archive / 'nextest-archive.tar.zst'
             subprocess.run(['tar', '--zstd', '-cf', str(archive_file), '-C', str(source),
                             'target'], check=True, capture_output=True)
@@ -122,6 +125,8 @@ elif name == 'tar':
         sys.exit(8)
     sys.exit(subprocess.run([os.environ['REAL_TAR'], *args]).returncode)
 elif name == 'llvm-cov':
+    app = pathlib.Path(args[args.index('-object') + 1])
+    assert app.name == 'desktop' and app.read_text() == 'application binary'
     assert pathlib.Path('coverage.profdata').is_file()
     assert not pathlib.Path('archive/nextest-archive.tar.zst').exists()
     if failure == 'export':
@@ -136,7 +141,7 @@ elif name == 'llvm-cov':
             calls = root / 'calls'
             result = self.run_shell(
                 self.combine['run'], workspace,
-                PATH=f'{tools}{os.pathsep}{os.environ["PATH"]}', RUNNER_TEMP=str(runner_temp),
+                COVERAGE_APPLICATION_BINARIES='desktop', PATH=f'{tools}{os.pathsep}{os.environ["PATH"]}', RUNNER_TEMP=str(runner_temp),
                 SYSROOT=str(root / 'toolchain'), CALLS=str(calls), FAIL_STAGE=failure,
                 REAL_TAR=shutil.which('tar'), COVERAGE_IGNORE='tests/',
             )
