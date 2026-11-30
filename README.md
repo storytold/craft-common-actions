@@ -1039,6 +1039,7 @@ Individual actions are also available for composing custom pipelines:
 
   The same step fails when a crate's sources name a path into another crate's directory (an `include_str!`/`include_bytes!` path, or a `../` literal in a file that uses `CARGO_MANIFEST_DIR`) that `reads` does not cover, or when a declared path matches no tracked file.
 - `actions/house-rules`: The check `house-rules.yml` runs. `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
+- `actions/sonar-lcov`: The step `sonarcloud.yml` runs on `lcov.info` after either Rust coverage path. Records whose `SF:` paths name the same file once `..` is resolved (a source that two crates compile through `#[path]`) are merged into one, with line, function and branch counts summed and `LF`/`LH`, `FNF`/`FNH` and `BRF`/`BRH` recounted. Counts above 2147483647 are lowered to 2147483647. Other records are written back byte for byte. SonarCloud's Rust sensor keeps only one record per file and reports `Duplicate file`, and it reports `Number format error` for a count that does not fit a 32-bit integer and drops that line's coverage. A report it cannot parse fails the step and is left unchanged.
 
 ## Storytold Organization Hosting
 

@@ -799,6 +799,13 @@ jobs:
           "$llvm_bin/llvm-cov" export -format=lcov -instr-profile=coverage.profdata \
             "${objects[0]}" "${extra[@]}" -ignore-filename-regex="$COVERAGE_IGNORE" >lcov.info
           rm -f coverage.profdata
+      # Both Rust coverage paths write llvm-cov's LCOV, which lists a #[path] source once per crate and
+      # can hold counts above the sensor's 32-bit limit.
+      - name: Prepare Rust LCOV for the sensor
+        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && hashFiles('lcov.info') != ''
+        uses: storytold/craft-common-actions/actions/sonar-lcov@main
+        with:
+          path: lcov.info
       - name: Generate Python coverage
         if: steps.token.outputs.available == 'true' && (inputs.python-coverage-source != '' || inputs.python-coverage-script != '')
         shell: bash
