@@ -740,9 +740,9 @@ problem they would have caught shows up in the next push to main, which runs eve
 
 With `select-tests: true`, the `select legs` job also selects the tests a pull request needs, by
 the rules of `actions/select-platforms` (below): the crates that own a changed file or declare a
-read of it, and every crate that depends on them. Every leg gets `GATE_TESTS` (`all`, `some` or
-`none`), `GATE_TEST_FILTER` (a nextest filterset) and `GATE_TEST_SKIP` (the crates whose tests do
-not run). Pushes, schedules, manual runs and the `select-label` label run every test.
+read of it, and every crate that depends on them. The build and gate legs get `GATE_TESTS` (`all`,
+`some` or `none`), `GATE_TEST_FILTER` (a nextest filterset) and `GATE_TEST_SKIP` (the crates whose
+tests do not run); the lint leg does not. Pushes, schedules, manual runs and the `select-label` label run every test.
 
 With `test-shards`, `shard-members` names each shard's crates, one line per shard in shard order:
 crate names separated by spaces, `(rest)` for every crate no other line names, or `(always)` for a
@@ -750,7 +750,8 @@ shard that runs on every event, such as one that runs the checks that are not te
 split one crate's tests repeat its line. A pull request then runs only the shards that test a
 selected crate, and the `(always)` shards. The `select legs` log lists the other shards and why,
 and `gate (<os>)` passes on the shards that ran. The step fails when a line names a crate that is
-not a workspace member, when a crate is on two different lines, when a crate is in no shard and no
+not a workspace member (checked on pull requests only, since other events do not read the
+workspace), when a crate is on two different lines, when a crate is in no shard and no
 line is `(rest)`, and when the line count differs from `test-shards`.
 
 ```yaml
@@ -1074,7 +1075,7 @@ Individual actions are also available for composing custom pipelines:
   reads = ["crates/cms/profiles"]
   ```
 
-  The same step fails when a crate's sources name a path into another crate's directory (an `include_str!`/`include_bytes!` or `#[path]` path, or a `../` literal in a file that uses `CARGO_MANIFEST_DIR`) that `reads` does not cover, or when a declared path matches no tracked file. A crate's sources include the files its `#[path]` modules name, in any crate, and the files those name in turn. A crate whose tests read the files of every crate (a source audit that walks the tree from the root) sets `reads-every-member = true` in the same table; its own tests then run for a change in any crate (the crates that depend on it are not selected for that change), and the step does not check its reads. The step cannot see such a walk, so the crate declares it by hand.
+  The same step fails when a crate's sources name a path into another crate's directory (an `include_str!`/`include_bytes!` or `#[path]` path, or a `../` literal in a file that uses `CARGO_MANIFEST_DIR`) that `reads` does not cover, or when a declared path matches no tracked file. A crate's sources include the files its `#[path]` modules name, in any crate, and the files those name in turn. A crate whose tests read the files of every crate (a source audit that walks the tree from the root) sets `reads-every-member = true` in the same table; its own tests then run for a change in any crate (the crates that depend on it are not selected for that change), and the step does not check its reads for undeclared paths. An explicit `reads` entry that matches no tracked file still fails the step with `reads-every-member = true`, so remove or correct stale entries. The step cannot see such a walk, so the crate declares it by hand.
 - `actions/house-rules`: The check `house-rules.yml` runs. `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
 
 ## Storytold Organization Hosting

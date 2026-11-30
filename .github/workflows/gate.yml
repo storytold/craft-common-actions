@@ -127,7 +127,7 @@ on:
         required: false
         default: "full-ci"
       select-tests:
-        description: "On a pull request, select the tests of the crates a change reaches (actions/select-platforms with select-tests: the crates that own or declare a read of a changed file, and every crate that depends on them; the step fails on an undeclared cross-crate read). Every leg gets GATE_TESTS (all, some or none), GATE_TEST_FILTER (a nextest filterset) and GATE_TEST_SKIP (the members whose tests do not run) for its command to use. Pushes, other events and the select-label run every test. false (default): every test runs and the variables are not set"
+        description: "On a pull request, select the tests of the crates a change reaches (actions/select-platforms with select-tests: the crates that own or declare a read of a changed file, and every crate that depends on them; the step fails on an undeclared cross-crate read). The build and gate legs get GATE_TESTS (all, some or none), GATE_TEST_FILTER (a nextest filterset) and GATE_TEST_SKIP (the members whose tests do not run) for their commands to use; the lint leg does not. Pushes, other events and the select-label run every test. false (default): every test runs and the variables are not set"
         type: boolean
         required: false
         default: false

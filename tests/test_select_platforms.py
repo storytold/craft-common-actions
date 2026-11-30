@@ -702,10 +702,26 @@ class ReadPathTests(unittest.TestCase):
         Path('b/c/x.rs').write_text('')
         targets = self.workspace.module_targets(sources)
         self.assertEqual(set(targets['b/src/shared.rs']), {'c/x.rs', 'b/c/x.rs'})
-        self.assertIn(('b/src/shared.rs', 'b/c/x.rs', 'a'),
-                      self.workspace.undeclared_reads(sources))
-        self.workspace.reads['a'].append('b/c/x.rs')
+        # b/c/x.rs is the target only where shared.rs compiles as an ordinary module, and only
+        # #[path] loads it here, so no member reads b/c/x.rs.
+        contexts = self.workspace.compile_contexts(sources)
+        self.assertEqual(contexts['b/src/shared.rs'], {'a': {'c/x.rs'}, 'b': {'c/x.rs'}})
         self.assertEqual(self.workspace.undeclared_reads(sources), [])
+
+    def test_a_file_only_path_loads_has_no_ordinary_module_targets(self):
+        sources = {'a/src/lib.rs': '#[path = "shared.rs"] mod shared;', 'a/src/shared.rs': 'mod inner;',
+                   'a/src/inner.rs': '', 'a/src/shared/inner.rs': ''}
+        for path, source in sources.items():
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(source)
+        contexts = self.workspace.compile_contexts(sources)
+        self.assertEqual(contexts['a/src/shared.rs'], {'a': {'a/src/inner.rs'}})
+
+    def test_a_custom_include_macro_is_not_file_relative(self):
+        for open_, close in (('(', ')'), ('[', ']'), ('{', '}')):
+            with self.subTest(delimiter=open_):
+                source = f'const D: &str = env!("CARGO_MANIFEST_DIR");\ncustom_include_str!{open_}"../b/x.txt"{close};'
+                self.assertEqual(list(relative_paths('a/src/lib.rs', source, 'a')), ['b/x.txt'])
 
     def test_shared_sources_keep_ordinary_module_targets(self):
         sources = {
@@ -717,7 +733,9 @@ class ReadPathTests(unittest.TestCase):
             'c/src/lib.rs': '#[path = "../../b/src/wrapper.rs"] mod wrapper;',
         }
         self.workspace.dirs['c'] = 'c'
-        self.workspace.reads['c'] = ['b/src/wrapper.rs', 'b/src/shared.rs', 'b/src/inner.rs']
+        # C compiles shared.rs as an ordinary module, so its `mod inner;` is b/src/shared/inner.rs
+        # alone; A loads shared.rs through #[path] and reads b/src/inner.rs.
+        self.workspace.reads['c'] = ['b/src/wrapper.rs', 'b/src/shared.rs']
         self.workspace.reads['a'] = ['b/src']
         for path, source in sources.items():
             target = Path(path)
@@ -753,6 +771,21 @@ class ReadPathTests(unittest.TestCase):
         self.assertEqual(blank_literals('b"xy" "z"'), 'b"  " " "')
         source = 'include_str!( // note "x"\n"../b/x.txt")'
         self.assertEqual(list(include_paths('a/src/lib.rs', source)), ['a/b/x.txt'])
+
+    def test_include_macros_take_every_delimiter(self):
+        for macro in ('include_str', 'include_bytes'):
+            for open_, close in (('(', ')'), ('[', ']'), ('{', '}')):
+                with self.subTest(macro=macro, delimiter=open_):
+                    source = f'{macro}!{open_}"../../b/readme.txt"{close};'
+                    self.assertEqual(list(include_paths('a/src/lib.rs', source)), ['b/readme.txt'])
+                    source = 'const D: &str = env!("CARGO_MANIFEST_DIR");\n' + source
+                    self.assertEqual(list(relative_paths('a/src/lib.rs', source, 'a')), ['b/readme.txt'])
+
+    def test_a_comment_before_an_include_literal_keeps_it_relative_to_the_file(self):
+        source = 'const D: &str = env!("CARGO_MANIFEST_DIR");\ninclude_str!(/* fixture */ "../b/x.txt");'
+        self.assertEqual(list(relative_paths('a/src/lib.rs', source, 'a')), ['a/b/x.txt'])
+        source = 'const D: &str = env!("CARGO_MANIFEST_DIR");\n#[path = /* shared */ "../b/x.rs"] mod x;'
+        self.assertEqual(list(relative_paths('a/src/lib.rs', source, 'a')), [])
 
     def test_raw_path_attributes_are_not_manifest_relative_reads(self):
         for hashes in ('', '#', '##'):
@@ -815,6 +848,14 @@ class ModulePathTests(unittest.TestCase):
             ('a/tests/it.rs', 'mod t { #[path = "x.rs"] mod x; }\n'): ['a/tests/t/x.rs'],
             # In any other file the file's name comes first.
             ('a/src/m.rs', 'mod inner {\n    #[path = "z.rs"]\n    mod z;\n}\n'): ['a/src/m/inner/z.rs'],
+            # Unless the outermost inline module has its own #[path], which is relative to the file's
+            # directory.
+            ('a/src/outer.rs', '#[path = "../../b"]\nmod inline {\n    #[path = "x.rs"]\n    mod x;\n}\n'):
+                ['b/x.rs'],
+            ('a/src/outer.rs', '#[path = "d"]\nmod inline {\n    mod deep { #[path = "x.rs"] mod x; }\n}\n'):
+                ['a/src/d/deep/x.rs'],
+            ('a/src/outer.rs', 'mod inline {\n    #[path = "d"]\n    mod deep { #[path = "x.rs"] mod x; }\n}\n'):
+                ['a/src/outer/inline/d/x.rs'],
             # An inline module's own #[path] replaces its name, and nesting adds up.
             ('a/src/lib.rs', '#[path = "files"]\nmod thread {\n    mod deep { #[path = "tls.rs"] mod tls; }\n}\n'):
                 ['a/src/files/deep/tls.rs'],

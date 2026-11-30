@@ -11,8 +11,9 @@ the members that declare a read of a changed file (`[package.metadata.craft] rea
 member that depends on those by any dependency kind; a change in any member also runs the tests of
 the members with `reads-every-member = true`, without their dependents. It runs every test when the
 build setup, `--paths`, a member's own Cargo.toml (its features and dependencies reach every crate
-of a feature-unified build) or a non-documentation file outside every member changed, and otherwise
-none when only documentation changed. The same pass fails when a member compiles a source that
+of a feature-unified build) or a non-documentation file outside every member changed. A change to
+documentation that a member declares a read of selects that member and its dependents; a change to
+documentation outside every member that no member declares a read of runs no tests. The same pass fails when a member compiles a source that
 names a path into another member's directory that the member's `reads` does not declare, so the
 declarations stay complete. A member compiles its own sources, the files its `#[path]` modules
 name, and the modules those files declare, wherever they are. The job log lists the members whose
@@ -52,9 +53,9 @@ PLATFORM = re.compile(r'\b(?:windows|unix|target_os|target_vendor)\b|\btarget_fa
 # CARGO_MANIFEST_DIR.
 RELATIVE = re.compile(r'"(/?(?:\.\./)+[^"\\\n]*)"')
 # An include_str!/include_bytes! call just before a literal makes it relative to the file.
-INCLUDE = re.compile(r'include_(?:str|bytes)!\s*\(\s*(?:r\#*)?$')
+INCLUDE = re.compile(r'\binclude_(?:str|bytes)!\s*[(\[{]\s*(?:r\#*)?$')
 # An include_str!/include_bytes! call in source with literal contents blanked.
-INCLUDE_CALL = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*'
+INCLUDE_CALL = re.compile(r'\binclude_(?:str|bytes)!\s*[(\[{]\s*'
                           r'(?P<literal>r(?P<hashes>\#*)"[^"]*"(?P=hashes)|"[^"]*")')
 # A `#[path = ...]` attribute just before a literal: module_paths resolves it.
 PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*(?:r\#*)?$')
@@ -121,11 +122,11 @@ def relative_paths(path, text, directory, code=None):
             continue
         literal = match[1]
         before = max(0, match.start() - 40)
-        if PATH_ATTRIBUTE.search(text, before, match.start()):
+        if PATH_ATTRIBUTE.search(code, before, match.start()):
             continue
         if literal.startswith('/'):
             base, literal = directory, literal[1:]
-        elif INCLUDE.search(text, before, match.start()):
+        elif INCLUDE.search(code, before, match.start()):
             base = posixpath.dirname(path)
         elif manifest_relative:
             base = directory
@@ -224,14 +225,15 @@ def module_declarations(code, pattern):
 
 
 def module_paths(path, text, crate_roots=None, sources=None, path_module=False, code=None,
-                 ordinary_modules=None):
+                 ordinary_modules=None, kinds=None):
     """The repository paths of the files that the `#[path = "..."]` attributes in `text` (the file
     at `path`) compile in, normalized; paths that leave the repository are left out. A path is
     relative to the file's directory, and inside inline modules to the directories those modules
     name (their own `#[path]`, else their names), after the file's name unless the file is a crate
-    root or mod.rs, as rustc resolves it. With sources, ordinary modules name existing files too;
-    files loaded through #[path] own their directory. Without target metadata, filenames identify
-    crate roots."""
+    root or mod.rs or the outermost inline module has its own `#[path]`, as rustc resolves it. With
+    sources, ordinary modules name existing files too; files loaded through #[path] own their
+    directory. Without target metadata, filenames identify crate roots. With `kinds`, each target's
+    kinds ('file' for a #[path] target, 'module' for an ordinary module) are added to kinds[target]."""
     if (sources is None and 'path' not in text) or not MODULE_CANDIDATE.search(text):
         return
     if code is None:
@@ -253,13 +255,15 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
         return
     names = {match.end() - 1: match[1] for match in module_declarations(code, INLINE_MODULE)}
     events = sorted([(m.start(), m[0], '') for m in re.finditer(r'[{}]', code)] + files)
-    stack = []
+    stack, open_braces = [], []
     for position, kind, value in events:
         if kind == '{':
             stack.append(directories.get(position, names.get(position)))
+            open_braces.append(position)
         elif kind == '}':
             if stack:
                 stack.pop()
+                open_braces.pop()
         else:
             if False in stack:
                 continue
@@ -267,7 +271,9 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
             directory = posixpath.dirname(path)
             is_root = path_module or (MOD_RS.search(path) if crate_roots is None else
                                       path in crate_roots or posixpath.basename(path) == 'mod.rs')
-            if (modules or kind == 'module') and not is_root:
+            # An outermost inline module with its own #[path] resolves from the file's directory.
+            outermost = next((p for p, d in zip(open_braces, stack) if d is not None), None)
+            if (modules or kind == 'module') and not is_root and outermost not in directories:
                 directory = posixpath.join(directory, posixpath.splitext(posixpath.basename(path))[0])
             resolved = posixpath.normpath(posixpath.join(directory, *modules, value))
             if resolved != '..' and not resolved.startswith('../'):
@@ -276,8 +282,12 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
                         if target in sources:
                             if ordinary_modules is not None:
                                 ordinary_modules.add(target)
+                            if kinds is not None:
+                                kinds.setdefault(target, set()).add(kind)
                             yield target
                 else:
+                    if kinds is not None:
+                        kinds.setdefault(resolved, set()).add(kind)
                     yield resolved
 
 
@@ -397,27 +407,59 @@ class Workspace:
             pending |= ordinary_modules & path_modules - visited
         return targets
 
-    def compilers(self, sources, targets=None):
+    def compile_contexts(self, sources, codes=None, tracked=()):
+        """{file: {member: the module targets of the file as that member compiles it}} for the Rust
+        sources in `sources` ({file: text}). The member that holds a file compiles it as an ordinary
+        module; a file that a `#[path]` attribute loads compiles as one that owns its directory, and
+        an ordinary module declaration loads an ordinary module, so a file shared by two members can
+        name different targets for each. Targets are sources, or `#[path]` targets in `tracked`."""
+        codes = codes or {}
+        resolved = {}
+        contexts = {path: {} for path in sources}
+        seen = set()
+        # A #[path] target other than a crate root starts in its owner's path context, and any other
+        # file in its owner's ordinary context. An ordinary module declaration that reaches a #[path]
+        # target adds the ordinary context. Every member uses only the context of the edge that
+        # loads the file.
+        path_targets = {}
+        self.module_targets(sources, codes, path_targets)
+        path_modules = {t for targets in path_targets.values() for t in targets} - self.crate_roots
+        stack = [(path, path in path_modules, owner) for path in sources
+                 if (owner := self.owner(path)) is not None]
+        while stack:
+            state = stack.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            path, path_module, member = state
+            if (path, path_module) not in resolved:
+                kinds = {}
+                for _ in self.module_paths(path, sources[path], sources, path_module, codes.get(path),
+                                           kinds=kinds):
+                    pass
+                resolved[path, path_module] = [
+                    (target, kind == 'file') for target, found in kinds.items() for kind in sorted(found)
+                    if target in sources or (kind == 'file' and target in tracked)]
+            targets = contexts[path].setdefault(member, set())
+            for target, target_path_module in resolved[path, path_module]:
+                targets.add(target)
+                if target in sources:
+                    stack.append((target, target_path_module, member))
+        return contexts
+
+    def compilers(self, sources, contexts=None):
         """{file: the members that compile it} for the Rust sources in `sources` ({file: text}): the
         member that holds it, and every member that compiles a file whose module declarations name
         it, followed through any number of such files."""
-        compiled = {path: {self.owner(path)} - {None} for path in sources}
-        if targets is None:
-            targets = self.module_targets(sources)
-        stack = list(sources)
-        while stack:
-            path = stack.pop()
-            for target in targets[path]:
-                if not compiled[path] <= compiled[target]:
-                    compiled[target] |= compiled[path]
-                    stack.append(target)
-        return compiled
+        if contexts is None:
+            contexts = self.compile_contexts(sources)
+        return {path: set(contexts[path]) for path in sources}
 
     def module_paths(self, path, text, sources=None, path_module=False, code=None,
-                     ordinary_modules=None):
+                     ordinary_modules=None, kinds=None):
         roots = (None if self.legacy_roots and self.owner(path) in self.legacy_roots
                  else self.crate_roots)
-        return module_paths(path, text, roots, sources, path_module, code, ordinary_modules)
+        return module_paths(path, text, roots, sources, path_module, code, ordinary_modules, kinds)
 
     def undeclared_reads(self, files):
         """(file, path, member) for each path into another member's directory that a tracked Rust
@@ -442,7 +484,7 @@ class Workspace:
         codes = {path: blank_literals(text) for path, text in sources.items()
                  if 'include_' in text or '../' in text or MODULE_CANDIDATE.search(text)}
         path_targets = {}
-        targets = self.module_targets(sources, codes, path_targets)
+        self.module_targets(sources, codes, path_targets)
         attempted = set(sources)
         while True:
             pending = {target for paths in path_targets.values() for target in paths} & files - attempted
@@ -459,15 +501,14 @@ class Workspace:
                 codes[path] = blank_literals(text)
                 loaded = True
             if loaded:
-                targets = self.module_targets(sources, codes, path_targets)
+                self.module_targets(sources, codes, path_targets)
         owners = {}
-        for path, readers in self.compilers(sources, targets).items():
+        for path, by_reader in self.compile_contexts(sources, codes, files).items():
             text = sources[path]
             code = codes.get(path)
-            shared = (path_targets[path] & files) | set(include_paths(path, text, code))
-            shared.update(targets[path])
-            for reader in sorted(readers):
-                found = set(relative_paths(path, text, self.dirs[reader], code)) | shared
+            included = set(include_paths(path, text, code))
+            for reader in sorted(by_reader):
+                found = set(relative_paths(path, text, self.dirs[reader], code)) | included | by_reader[reader]
                 for read in sorted(found):
                     if read not in owners:
                         owners[read] = self.owner(read + '/')

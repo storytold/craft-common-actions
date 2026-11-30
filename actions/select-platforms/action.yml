@@ -47,7 +47,8 @@ inputs:
       that shard runs (separated by spaces), `(rest)` for every member no other line names, or
       `(always)` for a shard that runs on every event. Shards that split the same members repeat the
       whole line. The shards output then lists the shards that test a selected member, and the
-      `(always)` ones. The step fails on a name that is not a workspace member, a member on two
+      `(always)` ones. The step fails on a name that is not a workspace member (on pull requests only, since other
+      events do not read the workspace), a member on two
       different lines, and a member that no line places when there is no `(rest)` line. Empty: no
       shards output
     required: false

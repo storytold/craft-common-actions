@@ -790,8 +790,10 @@ class TestSelectionTests(unittest.TestCase):
         self.assertEqual(ran(leg(legs, 'gate (ubuntu-24.04)'), 'Every leg passed')[1]['RAN'], '[1,3]')
 
     def test_a_selection_of_no_shard_runs_no_build_and_no_gate_leg(self):
-        legs = self.call({**self.SOME, 'tests': 'none', 'filter': 'none()', 'shards': '[]'},
-                         archive_command='cargo nextest archive')
+        # No (always) shard, so a selection of no member gives no shard.
+        legs = graph(selection={**self.SOME, 'tests': 'none', 'filter': 'none()', 'shards': '[]'},
+                     event='pull_request', ref='x', select_tests=True, shard_members='app-ui\napp-engine\n(rest)',
+                     archive_command='cargo nextest archive', **SHARDED)
         self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
 
     def test_the_variables_reach_the_build_job_and_an_unsharded_gate(self):
