@@ -16,6 +16,11 @@ on:
         type: string
         required: false
         default: "macos-15-xlarge"
+      macos-split-build:
+        description: "Compile each macOS architecture on a separate runner before universal packaging; requires package.sh --skip-build and app/app-cli Cargo packages"
+        type: boolean
+        required: false
+        default: false
       craft-fonts-ref:
         # The suite's craft-fonts pin. Bump it here, in freebsd.yml and in gate.yml together.
         description: "Git ref for storytold/craft-fonts embedded font assets. Defaults to the suite's pin; override it only for an app that needs another commit. Desktop builds run with CRAFT_FONTS_DIR and CRAFT_FONTS_REQUIRED=1 either way"
@@ -249,12 +254,86 @@ jobs:
           input-version: ${{ inputs.version }}
           app-title: ${{ inputs.app-title }}
 
+  macos-build:
+    name: macOS compile (${{ matrix.target }})
+    if: ${{ !inputs.dry-run && inputs.macos-split-build }}
+    needs: [version]
+    runs-on: ${{ inputs.macos-runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load refreshed contributor credits
+        if: inputs.contributors-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.contributors-artifact }}
+          path: contributors
+      - name: Export the app's build variables
+        id: app-env
+        uses: storytold/craft-common-actions/actions/export-app-build-env@main
+        with:
+          app-name: ${{ inputs.app-name }}
+          version: ${{ needs.version.outputs.version }}
+          date: ${{ needs.version.outputs.date }}
+      - name: Check out craft-fonts
+        if: inputs.craft-fonts-ref != ''
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ inputs.craft-fonts-ref }}
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: ${{ matrix.target }}
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-macos-${{ matrix.target }}
+          save-if: ${{ !inputs.dry-run }}
+      - name: Apply version override
+        if: inputs.version != ''
+        run: cargo xtask version set "$VERSION"
+      - name: Build architecture
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          BUILD_TARGET: ${{ matrix.target }}
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME" -p "$APP_NAME-cli"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-binaries-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/${{ inputs.app-name }}
+            target/${{ matrix.target }}/release/${{ inputs.app-name }}-cli
+          if-no-files-found: error
+
   macos:
     # Universal builds compile both architectures on standard runners before notarization.
     timeout-minutes: 300
     name: macOS universal
-    if: ${{ !inputs.dry-run }}
-    needs: [version]
+    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') }}
+    needs: [version, macos-build]
     runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     env:
@@ -336,6 +415,7 @@ jobs:
         if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
       - name: Import signing certificate
+        # Keep the signing key confined to this final packaging job.
         # The shared import, not the app's packaging/macos/import-cert.sh: it exports the same
         # MACOS_SIGN_IDENTITY and MACOS_KEYCHAIN that package.sh reads, from a private directory.
         # $/ is this workflow's own repository and commit, so a release pinned to a commit signs
@@ -345,6 +425,28 @@ jobs:
           certificate: ${{ secrets.APPLE_CERTIFICATE }}
           certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           keychain-password: ${{ secrets.KEYCHAIN_PASSWORD }}
+      - name: Download Apple Silicon binaries
+        if: inputs.macos-split-build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-binaries-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release
+      - name: Download Intel binaries
+        if: inputs.macos-split-build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-binaries-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release
+      - name: Verify architecture inputs
+        if: inputs.macos-split-build
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+        run: |
+          for binary in "$APP_NAME" "$APP_NAME-cli"; do
+            lipo "target/aarch64-apple-darwin/release/$binary" -verify_arch arm64
+            lipo "target/x86_64-apple-darwin/release/$binary" -verify_arch x86_64
+            chmod +x "target/aarch64-apple-darwin/release/$binary" "target/x86_64-apple-darwin/release/$binary"
+          done
       - name: Build, sign, notarize
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -352,7 +454,11 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: packaging/macos/package.sh --arch universal
+          SPLIT_BUILD: ${{ inputs.macos-split-build }}
+        run: |
+          args=(--arch universal)
+          if [ "$SPLIT_BUILD" = true ]; then args+=(--skip-build); fi
+          packaging/macos/package.sh "${args[@]}"
       - name: Verify signatures and notarization
         if: hashFiles('packaging/macos/verify.sh') != ''
         env:
@@ -1432,7 +1538,7 @@ jobs:
     timeout-minutes: 10
     name: Draft GitHub Release
     if: "!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')"
-    needs: [version, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, server]
+    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     permissions:
