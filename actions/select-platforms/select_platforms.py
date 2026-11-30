@@ -82,18 +82,109 @@ def source_includes(code):
         before = code[:match.start()].rstrip()
         if before.endswith('::'):
             continue
-        # A leading `::` after an identifier continues that identifier's path.
+        # A leading `::` after an identifier continues that identifier's path. A loop label such as
+        # `'done` does not.
         word = re.search(r'\w+\Z', before)
-        if match[0].startswith('::') and word and word[0] not in RUST_KEYWORDS:
+        label = word and before[word.start() - 1:word.start()] == "'"
+        if match[0].startswith('::') and word and not label and word[0] not in RUST_KEYWORDS:
             continue
         yield match
 # A `#[path = ...]` attribute in source with comments and literal contents blanked.
-PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*' + _LITERAL)
+PATH_ATTRIBUTE = re.compile(r'#\s*\[\s*(?:r#)?path\s*=\s*' + _LITERAL)
+# The start of a `#[cfg_attr(...)]` attribute, and a `path = ...` item inside one.
+CFG_ATTR = re.compile(r'#\s*\[\s*(?:r#)?cfg_attr\s*\(')
+CFG_ATTR_PATH_ITEM = re.compile(r'\s*(?:r#)?path\s*=\s*' + _LITERAL + r'\s*\Z')
+NESTED_CFG_ATTR = re.compile(r'\s*(?:r#)?cfg_attr\s*\(')
+# What may follow an attribute before the module it applies to: other attributes, then the module.
+NEXT_ATTRIBUTE = re.compile(r'\s*#\s*\[')
+ATTRIBUTED_MODULE = re.compile(r'\s*(?:pub(?:\s*\([^)]*\)\s*|\s+))?mod\s+(?:r#)?\w+\s*(?P<kind>[{;])')
 
-# A path attribute and its module in source with comments and literal contents blanked.
-MODULE_PATH = re.compile(r'#\[\s*path\s*=\s*(?P<literal>r(?P<hashes>\#*)"[^"]*"(?P=hashes)|"[^"]*")'
-                         r'\s*\]\s*(?:#\[[^\]]*\]\s*)*'
-                         r'(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?\w+\s*(?P<kind>[{;])')
+
+def _closing(code, start, opening, closing):
+    """The index just past the bracket that closes the one before `start`, or None."""
+    depth = 1
+    for index in range(start, len(code)):
+        if code[index] == opening:
+            depth += 1
+        elif code[index] == closing:
+            depth -= 1
+            if not depth:
+                return index + 1
+    return None
+
+
+def _attributed_module(code, position):
+    """The module after the attributes at `position`, or None."""
+    while (attribute := NEXT_ATTRIBUTE.match(code, position)) is not None:
+        position = _closing(code, attribute.end(), '[', ']')
+        if position is None:
+            return None
+    return ATTRIBUTED_MODULE.match(code, position)
+
+
+def _cfg_attr_literals(code, start, end, predicates=()):
+    """The (start, end, predicate spans) of each `path = ...` literal in the cfg_attr arguments
+    in code[start:end], nested cfg_attr attributes included."""
+    # Split the arguments at top-level commas; the first is the predicate.
+    items, depth, item_start = [], 0, start
+    for index in range(start, end):
+        character = code[index]
+        if character in '([{':
+            depth += 1
+        elif character in ')]}':
+            depth -= 1
+        elif character == ',' and not depth:
+            items.append((item_start, index))
+            item_start = index + 1
+    items.append((item_start, end))
+    predicates += (items[0],)
+    for item_start, item_end in items[1:]:
+        item = CFG_ATTR_PATH_ITEM.match(code, item_start, item_end)
+        if item:
+            yield item.start('literal'), item.end('literal'), predicates
+            continue
+        nested = NESTED_CFG_ATTR.match(code, item_start, item_end)
+        if nested:
+            close = _closing(code, nested.end(), '(', ')')
+            if close is not None and close <= item_end:
+                yield from _cfg_attr_literals(code, nested.end(), close - 1, predicates)
+
+
+def cfg_attr_paths(code, text=None, predicate_keys=None):
+    """(attribute start, literal start, literal end, module kind `{` or `;`, kind position) for each
+    `path = ...` item of a `#[cfg_attr(<predicate>, ...)]` attribute on a module, nested cfg_attr
+    included, in source with comments and literal contents blanked. The predicate may be false, so
+    the module's default file or directory stays a candidate too. With `predicate_keys`, record
+    each literal's normalized predicates using the original literals in `text`."""
+    for match in CFG_ATTR.finditer(code):
+        end = _closing(code, match.end(), '(', ')')
+        if end is None:
+            continue
+        literals = list(_cfg_attr_literals(code, match.end(), end - 1))
+        if not literals:
+            continue
+        close = re.compile(r'\s*\]').match(code, end)
+        if not close:
+            continue
+        module = _attributed_module(code, close.end())
+        if module:
+            for start, stop, predicates in literals:
+                if predicate_keys is not None:
+                    predicate_keys[start] = tuple(_predicate_key(code, text, a, b) for a, b in predicates)
+                yield match.start(), start, stop, module['kind'], module.start('kind')
+
+
+def _predicate_key(code, text, start, end):
+    """The predicate text without comments or whitespace outside string literals."""
+    parts = []
+    for literal in STRING_LITERAL.finditer(code, start, end):
+        parts.extend((re.sub(r'\s+', '', code[start:literal.start()]),
+                      text[literal.start():literal.end()]))
+        start = literal.end()
+    parts.append(re.sub(r'\s+', '', code[start:end]))
+    return ''.join(parts)
+
+
 # A quick test for any `mod` keyword, before a file is scanned for module declarations.
 MODULE_CANDIDATE = re.compile(r"mod(?:\W|b')")
 # An out-of-line module declaration (group 1 is its name).
@@ -172,6 +263,8 @@ def relative_paths(path, text, directory, code=None):
     includes = {m.start('literal') for m in INCLUDE_CALL.finditer(code)} if 'include_' in text else set()
     # module_graph resolves `#[path]` and literal include! paths from the file.
     attributes = {m.start('literal') for m in PATH_ATTRIBUTE.finditer(code)} if 'path' in text else set()
+    if 'cfg_attr' in text:
+        attributes.update(start for _, start, _, _, _ in cfg_attr_paths(code))
     attributes.update(m.start('literal') for m in source_includes(code))
     for match in STRING_LITERAL.finditer(code):
         token = text[match.start():match.end()].lstrip('bc')
@@ -297,6 +390,38 @@ def module_declarations(code, pattern):
             yield match
 
 
+def _choice_key(value):
+    """A module path choice, normalized so that equivalent directories compare equal."""
+    if isinstance(value, str):
+        return posixpath.normpath(value)
+    if isinstance(value, tuple):
+        return value[0], posixpath.normpath(value[1])
+    return value
+
+
+def _module_choices(levels, index=0, active=None, inactive=(), choice=()):
+    if index == len(levels):
+        yield choice
+        return
+    if active is None:
+        active = {}
+    default, options = levels[index]
+    for offset, (keys, value) in enumerate([*options, ((), default)]):
+        if value is False:
+            continue
+        assigned = active.copy()
+        if any(assigned.get(key) is False for key in keys):
+            continue
+        assigned.update((key, True) for key in keys)
+        excluded = inactive + tuple(earlier for earlier, _ in options[:offset])
+        if any(all(assigned.get(key) is True for key in earlier) for earlier in excluded):
+            continue
+        for earlier in excluded:
+            if len(earlier) == 1:
+                assigned[earlier[0]] = False
+        yield from _module_choices(levels, index + 1, assigned, excluded, choice + (value,))
+
+
 def module_paths(path, text, crate_roots=None, sources=None, path_module=False, code=None,
                  ordinary_modules=None, edges=None):
     """The repository paths of the files that the `#[path = "..."]` attributes in `text` (the file
@@ -311,19 +436,42 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
         return
     if code is None:
         code = blank_literals(text)
-    directories, files, attributed = {}, [], set()
-    for match in MODULE_PATH.finditer(code):
+    directories, files, attributed, unconditional = {}, [], set(), {}
+    for match in PATH_ATTRIBUTE.finditer(code):
+        close = re.compile(r'\s*\]').match(code, match.end())
+        module = _attributed_module(code, close.end()) if close else None
+        if module is None or module.start('kind') in unconditional:
+            continue
+        unconditional[module.start('kind')] = match.start()
         token = text[match.start('literal'):match.end('literal')]
         literal = path_literal(token)
-        if match['kind'] == '{':
-            directories[match.end('kind') - 1] = literal if literal is not None else False
+        if module['kind'] == '{':
+            directories[module.start('kind')] = literal if literal is not None else False
         else:
             if literal is not None:
-                files.append((match.start(), 'file', literal))
-            attributed.add(match.end())
+                files.append((module.start('kind'), 'file', literal))
+            attributed.add(module.end())
+    alternatives = {}
+    outline_alternatives = {}
+    if 'cfg_attr' in text:
+        predicate_keys = {}
+        for attribute, start, end, kind, position in cfg_attr_paths(code, text, predicate_keys):
+            literal = path_literal(text[start:end])
+            # rustc uses a module's first path attribute, so an earlier #[path] shadows this one.
+            if literal is None or unconditional.get(position, attribute) < attribute:
+                continue
+            # `any()` is never true, so its path never applies.
+            if 'any()' in predicate_keys[start]:
+                continue
+            if kind == '{':
+                alternatives.setdefault(position, []).append((predicate_keys[start], literal))
+            else:
+                outline_alternatives.setdefault(position, []).append((predicate_keys[start], ('file', literal)))
     if sources is not None:
-        files.extend((m.start(), 'module', m[1]) for m in module_declarations(code, OUTLINE_MODULE)
+        files.extend((m.end() - 1, 'module', m[1]) for m in module_declarations(code, OUTLINE_MODULE)
                      if m.end() not in attributed)
+    defaults = {position for position, _, _ in files}
+    files.extend((position, 'conditional', '') for position in outline_alternatives if position not in defaults)
     if not files:
         return
     names = {match.end() - 1: match[1] for match in module_declarations(code, INLINE_MODULE)}
@@ -331,33 +479,62 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
     stack = []
     for position, kind, value in events:
         if kind == '{':
-            stack.append(directories.get(position, names.get(position)))
+            default = directories.get(position, names.get(position))
+            stack.append((default, alternatives.get(position, ())))
         elif kind == '}':
             if stack:
                 stack.pop()
         else:
-            if False in stack:
-                continue
-            modules = [d for d in stack if d is not None]
             directory = posixpath.dirname(path)
             is_root = path_module or (MOD_RS.search(path) if crate_roots is None else
                                       path in crate_roots or posixpath.basename(path) == 'mod.rs')
-            if (modules or kind == 'module') and not is_root:
-                directory = posixpath.join(directory, posixpath.splitext(posixpath.basename(path))[0])
-            resolved = posixpath.normpath(posixpath.join(directory, *modules, value))
-            if resolved != '..' and not resolved.startswith('../'):
-                if kind == 'module':
-                    for target in (resolved + '.rs', posixpath.join(resolved, 'mod.rs')):
-                        if target in sources:
-                            if ordinary_modules is not None:
-                                ordinary_modules.add(target)
-                            if edges is not None:
-                                edges.append((target, True))
-                            yield target
+            default = (kind, value) if kind != 'conditional' else False
+            # Blocks that are not modules, and modules whose every choice names one directory, add
+            # nothing to choose: keep them as fixed levels outside the walk.
+            levels, fixed = [], []
+            for level_default, options in stack + [(default, outline_alternatives.get(position, ()))]:
+                values = {_choice_key(level_default)} | {_choice_key(value) for _, value in options}
+                if len(values) == 1:
+                    fixed.append((len(levels) + len(fixed), level_default))
                 else:
-                    if edges is not None:
-                        edges.append((resolved, False))
-                    yield resolved
+                    levels.append((level_default, options))
+            if any(value is False for _, value in fixed):
+                continue
+            seen = set()
+            for walked in _module_choices(levels):
+                choice = list(walked)
+                for index, value in fixed:
+                    choice.insert(index, value)
+                choice = tuple(choice)
+                if choice in seen:
+                    continue
+                seen.add(choice)
+                selected_kind, selected_value = choice[-1]
+                yield from _resolved_targets(path, directory, is_root, selected_kind, selected_value,
+                                             [d for d in choice[:-1] if d is not None], sources,
+                                             ordinary_modules, edges)
+
+
+def _resolved_targets(path, directory, is_root, kind, value, modules, sources, ordinary_modules, edges):
+    """The targets of one module declaration or `#[path]` file in `path`, inside the inline
+    modules whose directories are `modules` (see module_paths)."""
+    if (modules or kind == 'module') and not is_root:
+        directory = posixpath.join(directory, posixpath.splitext(posixpath.basename(path))[0])
+    resolved = posixpath.normpath(posixpath.join(directory, *modules, value))
+    if resolved == '..' or resolved.startswith('../'):
+        return
+    if kind == 'module':
+        for target in (resolved + '.rs', posixpath.join(resolved, 'mod.rs')):
+            if target in sources:
+                if ordinary_modules is not None:
+                    ordinary_modules.add(target)
+                if edges is not None:
+                    edges.append((target, True))
+                yield target
+    else:
+        if edges is not None:
+            edges.append((resolved, False))
+        yield resolved
 
 
 class Workspace:
@@ -497,22 +674,32 @@ class Workspace:
             return MOD_RS.search(path) is not None
         return path in self.crate_roots or posixpath.basename(path) == 'mod.rs'
 
-    def module_graph(self, sources, codes=None, missing=None):
+    def module_graph(self, sources, codes=None, missing=None, retained=None):
         """{(file, own directory): [(target, own directory)]} for the Rust sources in `sources`: the
         tracked files that each file's module declarations and literal include! calls name, in each
         context the file compiles in. A file compiled through `#[path]` or include! resolves its
         declarations from its own directory; an ordinary module does so only when it is a crate root
-        or mod.rs, and otherwise from a directory named after it. `missing` collects the `#[path]` and
-        include! targets that are not in `sources`."""
+        or mod.rs, and otherwise from a directory named after it. `retained` collects the files that
+        crate roots and .rs files reach, and `missing` the `#[path]` and include! targets that are
+        not in `sources` that those files name."""
         if codes is None:
             codes = {}
         graph, reached = {}, set()
-        # Crate roots first. Every other file then starts in its ordinary context only when nothing
-        # reached so far names it, so a file loaded only through `#[path]` or include! is not also
-        # followed as an ordinary module.
+        # Crate roots first, then .rs files, then other files. Every file after the crate roots
+        # starts in its ordinary context only when nothing reached so far names it, so a file loaded
+        # only through `#[path]` or include! is not also followed as an ordinary module.
         roots = {path for path in sources if self.own_directory(path) and posixpath.basename(path) != 'mod.rs'}
+        others = set(sources) - roots
+        rust = sorted(path for path in others if path.endswith('.rs'))
         stack = []
-        for start in sorted(roots) + sorted(set(sources) - roots):
+        for index, start in enumerate(sorted(roots) + rust + sorted(others - set(rust)) + [None]):
+            if index == len(roots) + len(rust):
+                # The remaining files are reached only from files that nothing compiles.
+                if retained is not None:
+                    retained.update(reached)
+                missing = None
+            if start is None:
+                break
             if start not in roots and start in reached:
                 continue
             stack.append((start, self.own_directory(start)))
@@ -601,14 +788,27 @@ class Workspace:
                     continue
         codes = {path: blank_literals(text) for path, text in sources.items()
                  if 'include' in text or may_climb(text) or MODULE_CANDIDATE.search(text)}
-        attempted = set(sources)
+        attempted, dropped, reloaded = set(sources), set(), set()
         while True:
-            missing = set()
-            graph = self.module_graph(sources, codes, missing)
-            pending = missing & files - attempted
+            missing, retained = set(), set()
+            graph = self.module_graph(sources, codes, missing, retained)
+            # A dropped file is loaded once more when a retained context names it.
+            pending = (missing & files - attempted) | (missing & dropped - reloaded)
+            reloaded |= pending & dropped
             if not pending:
-                break
+                # A file without the .rs extension that only an earlier round's provisional context
+                # named compiles nowhere: drop it, with the files only it reached, and look again.
+                stray = {path for path in sources
+                         if not path.endswith('.rs') and path not in self.crate_roots and path not in retained}
+                if not stray:
+                    break
+                for path in stray:
+                    del sources[path]
+                    codes.pop(path, None)
+                dropped |= stray
+                continue
             attempted.update(pending)
+            dropped -= pending
             for path in pending:
                 try:
                     text = Path(path).read_text(encoding='utf-8', errors='replace')
@@ -616,7 +816,7 @@ class Workspace:
                     continue
                 sources[path] = text
                 codes[path] = blank_literals(text)
-        nodes = self.node_compilers(sources, graph)
+        nodes =self.node_compilers(sources, graph)
         compilers = {path: set() for path in sources}
         for (path, _), members in nodes.items():
             compilers[path] |= members

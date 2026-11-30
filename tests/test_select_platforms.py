@@ -494,6 +494,37 @@ class PlatformCrateTests(unittest.TestCase):
         workspace = self.workspace(sources, {'a': 'a/src/lib.rs', 'b': 'b/src/lib.rs'})
         self.assertEqual(workspace.platform_crates(sources), {'a'})
 
+    def test_cfg_attr_path_modules_are_checked(self):
+        sources = {'a/src/lib.rs': '#[cfg_attr(all(), path = "sys.inc")]\nmod sys;',
+                   'a/src/sys.inc': '#[cfg(unix)]\nfn f() {}\n', 'a/src/sys.rs': '',
+                   'b/src/lib.rs': '#[cfg_attr(feature = "x", path = "alt.rs")]\nmod sys;',
+                   'b/src/sys.rs': '#[cfg(windows)]\nfn f() {}\n', 'b/src/alt.rs': '',
+                   'c/src/lib.rs': ''}
+        workspace = self.workspace(sources, {'a': 'a/src/lib.rs', 'b': 'b/src/lib.rs', 'c': 'c/src/lib.rs'})
+        self.assertEqual(workspace.platform_crates(sources), {'a', 'b'})
+
+    def test_every_cfg_attr_path_on_a_module_is_checked(self):
+        cases = {
+            'two attributes': '#[cfg_attr(feature = "a", path = "one.inc")]\n'
+                              '#[cfg_attr(feature = "b", path = "two.inc")]\nmod sys;',
+            'nested predicate': '#[cfg_attr(all(any(not(feature = "a"), feature = "b"), feature = "c"), '
+                                'path = "two.inc")]\nmod sys;',
+            'inline module': '#[cfg_attr(feature = "a", path = "alt")]\nmod outer { #[path = "two.inc"] mod sys; }',
+            'nested attribute': '#[cfg_attr(feature = "a", cfg_attr(feature = "b", path = "two.inc"))]\nmod sys;',
+        }
+        for name, root in cases.items():
+            with self.subTest(name=name):
+                sources = {'a/src/lib.rs': root, 'a/src/one.inc': '', 'a/src/alt/two.inc': '#[cfg(unix)]\nfn f() {}\n',
+                           'a/src/two.inc': '#[cfg(unix)]\nfn f() {}\n', 'b/src/lib.rs': ''}
+                workspace = self.workspace(sources, {'a': 'a/src/lib.rs', 'b': 'b/src/lib.rs'})
+                self.assertEqual(workspace.platform_crates(sources), {'a'})
+
+    def test_an_earlier_path_attribute_shadows_a_cfg_attr_path(self):
+        sources = {'a/src/lib.rs': '#[path = "one.inc"]\n#[cfg_attr(feature = "a", path = "two.inc")]\nmod sys;',
+                   'a/src/one.inc': '', 'a/src/two.inc': '#[cfg(unix)]\nfn f() {}\n', 'b/src/lib.rs': ''}
+        workspace = self.workspace(sources, {'a': 'a/src/lib.rs', 'b': 'b/src/lib.rs'})
+        self.assertEqual(workspace.platform_crates(sources), set())
+
     def test_a_shared_file_marks_every_member_that_compiles_it(self):
         sources = {'a/src/lib.rs': '#[path = "../../b/src/sys.rs"] mod sys;',
                    'b/src/lib.rs': 'mod sys;', 'b/src/sys.rs': '#[cfg(windows)]\nfn f() {}\n',
@@ -739,6 +770,33 @@ class ReadPathTests(unittest.TestCase):
         self.workspace.reads['a'].append('c/fixture.txt')
         self.assertEqual(self.workspace.undeclared_reads(sources), [])
 
+    def test_a_file_only_a_provisional_context_names_is_not_compiled(self):
+        # inner.rs compiles only as bridge.inc's #[path] module, so its child is a/src/m/child.inc.
+        # Read as an ordinary module before bridge.inc loads, it names a/src/inner/m/child.inc.
+        sources = {
+            'a/src/lib.rs': '#[path = "bridge.inc"] mod bridge;',
+            'a/src/bridge.inc': '#[path = "inner.rs"] mod inner;',
+            'a/src/inner.rs': 'mod m { #[path = "child.inc"] mod c; }',
+            'a/src/m/child.inc': '',
+            'a/src/inner/m/child.inc': 'include_str!("../../../../c/fixture.txt");',
+            'c/fixture.txt': 'fixture',
+        }
+        self.workspace.dirs['c'] = 'c'
+        self.workspace.reads.update({'a': [], 'b': [], 'c': []})
+        for path, source in sources.items():
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(source)
+        compiled = self.workspace.compiled_sources(sources)
+        self.assertNotIn('a/src/inner/m/child.inc', compiled['sources'])
+        self.assertEqual(self.workspace.undeclared_reads(sources, compiled), [])
+        # A provisional file that names itself still compiles nowhere.
+        sources['a/src/inner/m/child.inc'] += '#[path = "child.inc"] mod again;'
+        Path('a/src/inner/m/child.inc').write_text(sources['a/src/inner/m/child.inc'])
+        compiled = self.workspace.compiled_sources(sources)
+        self.assertNotIn('a/src/inner/m/child.inc', compiled['sources'])
+        self.assertEqual(self.workspace.undeclared_reads(sources, compiled), [])
+
     def test_include_text_in_comments_and_strings_is_not_a_read(self):
         cases = (
             '// include_str!("unused.txt")\n',
@@ -967,7 +1025,7 @@ class ReadPathTests(unittest.TestCase):
                 self.assertEqual(list(include_paths('a/src/lib.rs', call + ';')), ['a/b/x.txt'])
         self.assertEqual(list(include_paths('a/src/lib.rs', 'my_include!("../b/x.rs");', sources=True)), [])
         for call in ('std::include!("../b/x.rs")', '::core :: include!("../b/x.rs")', 'if !include!("../b/x.rs")',
-                     'return ::std::include!("../b/x.rs")'):
+                     'return ::std::include!("../b/x.rs")', "break 'done ::std::include!(\"../b/x.rs\")"):
             with self.subTest(call=call):
                 self.assertEqual(list(include_paths('a/src/lib.rs', call + ';', sources=True)), ['a/b/x.rs'])
         for call in ('fixtures::include!("../b/x.rs")', 'self::include!("../b/x.rs")', 'a::std::include!("../b/x.rs")',
@@ -990,6 +1048,104 @@ class ReadPathTests(unittest.TestCase):
 
 
 class ModulePathTests(unittest.TestCase):
+    def test_many_cfg_attr_paths_have_bounded_work(self):
+        source = ''.join(f'#[cfg_attr(feature = "p{i}", path = "alt{i}")]\n' for i in range(25))
+        source += 'mod outer { #[path = "child.rs"] mod child; }'
+        previous = sys.gettrace()
+        steps = 0
+
+        def trace(frame, event, arg):
+            nonlocal steps
+            if frame.f_code.co_filename == str(SCRIPT) and event == 'line':
+                steps += 1
+                if steps > 100000:
+                    raise AssertionError('Module path selection exceeded the work budget')
+            return trace
+
+        try:
+            sys.settrace(trace)
+            paths = list(module_paths('a/src/lib.rs', source))
+        finally:
+            sys.settrace(previous)
+        expected = {'a/src/outer/child.rs'} | {f'a/src/alt{i}/child.rs' for i in range(25)}
+        self.assertEqual(set(paths), expected)
+        self.assertEqual(len(paths), len(expected))
+
+    def test_outline_cfg_attr_paths_share_parent_predicate_choices(self):
+        for predicate, directories in (
+                ('feature = "alt"', {'outer/child.rs', 'alternate/x.inc'}),
+                ('feature = "other"', {'outer/child.rs', 'outer/x.inc',
+                                        'alternate/child.rs', 'alternate/x.inc'})):
+            with self.subTest(predicate=predicate):
+                source = ('#[cfg_attr(feature = "alt", path = "alternate")] mod outer { '
+                          f'#[cfg_attr({predicate}, path = "x.inc")] mod child; }}')
+                sources = {f'a/src/{directory}/child.rs': '' for directory in ('outer', 'alternate')}
+                self.assertEqual(set(module_paths('a/src/lib.rs', source, sources=sources)),
+                                 {'a/src/' + name for name in directories})
+                self.assertEqual(set(module_paths('a/src/lib.rs', source)),
+                                 {'a/src/' + name for name in directories if name.endswith('.inc')})
+
+    def test_raw_cfg_attr_names(self):
+        for outer, inner in (('r#cfg_attr', 'cfg_attr'), ('cfg_attr', 'r#cfg_attr'),
+                             ('r#cfg_attr', 'r#cfg_attr')):
+            with self.subTest(outer=outer, inner=inner):
+                source = (f'#[{outer}(feature = "a", {inner}(feature = "b", path = "x.inc"))] '
+                          'mod child;')
+                self.assertEqual(list(module_paths('a/src/lib.rs', source)), ['a/src/x.inc'])
+
+    def test_restricted_visibility_can_touch_mod(self):
+        for visibility in ('pub(crate)', 'pub(self)', 'pub(super)', 'pub(in crate::outer)'):
+            for attribute in ('path = "x.inc"', 'cfg_attr(feature = "alt", path = "x.inc")'):
+                with self.subTest(visibility=visibility, attribute=attribute):
+                    source = f'#[{attribute}] {visibility}mod child;'
+                    self.assertEqual(list(module_paths('a/src/lib.rs', source)), ['a/src/x.inc'])
+
+    def test_deeply_nested_blocks_resolve_paths(self):
+        source = 'fn f() ' + '{ ' * 2000 + '#[path = "x.inc"] mod child;' + ' }' * 2000
+        self.assertEqual(list(module_paths('a/src/lib.rs', source)), ['a/src/x.inc'])
+
+    def test_equivalent_cfg_attr_directories_do_not_multiply_choices(self):
+        source = ''.join(f'#[cfg_attr(feature = "p{i}", path = "./m{i}")] mod m{i} {{ ' for i in range(30))
+        source += '#[path = "x.inc"] mod child;' + ' }' * 30
+        expected = 'a/src/' + '/'.join(f'm{i}' for i in range(30)) + '/x.inc'
+        self.assertEqual(list(module_paths('a/src/lib.rs', source)), [expected])
+
+    def test_any_with_no_predicates_never_applies_a_path(self):
+        source = '#[cfg_attr(any(), path = "../../b/src/stub.inc")] mod child;'
+        self.assertEqual(list(module_paths('a/src/lib.rs', source)), [])
+        self.assertEqual(list(module_paths('a/src/lib.rs', source, sources={'a/src/child.rs': ''})),
+                         ['a/src/child.rs'])
+
+    def test_an_earlier_path_shadows_cfg_attr_across_nested_brackets(self):
+        for kind in ('outline', 'inline'):
+            with self.subTest(kind=kind):
+                source = ('#[path = "first"]\n'
+                          '#[cfg_attr(feature = "alt", doc = include_str!["doc.txt"], path = "second")]\n')
+                source += ('mod outer;' if kind == 'outline' else
+                           'mod outer { #[path = "child.rs"] mod child; }')
+                expected = 'a/src/first' + ('/child.rs' if kind == 'inline' else '')
+                self.assertEqual(list(module_paths('a/src/lib.rs', source)), [expected])
+
+    def test_nested_cfg_attr_paths_share_predicate_choices(self):
+        for inner_predicate, expected in (
+                ('feature /* note */ = "alt"', {'outer/inner', 'alternate/replaced'}),
+                ('feature = "other"', {'outer/inner', 'outer/replaced',
+                                        'alternate/inner', 'alternate/replaced'})):
+            with self.subTest(predicate=inner_predicate):
+                source = ('#[cfg_attr(feature="alt", path = "alternate")] mod outer { '
+                          f'#[cfg_attr({inner_predicate}, path = "replaced")] mod inner {{ '
+                          '#[path = "child.rs"] mod child; } }')
+                self.assertEqual(set(module_paths('a/src/lib.rs', source)),
+                                 {'a/src/' + directory + '/child.rs' for directory in expected})
+
+    def test_cfg_attr_raw_path_and_spaced_attribute_brackets(self):
+        for marker in ('#', '# ', '# /* note */ '):
+            for name in ('path', 'r#path'):
+                with self.subTest(marker=marker, name=name):
+                    source = (f'{marker}[cfg_attr(feature = "alt", {name} = "alternate.rs")]\n'
+                              f'{marker}[doc = include_str!["doc.txt"]]\nmod child;')
+                    self.assertEqual(list(module_paths('a/src/lib.rs', source)), ['a/src/alternate.rs'])
+
     def test_targets_outside_the_repository_are_left_out(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'repo'
