@@ -13,6 +13,11 @@ on:
         type: string
         required: false
         default: ""
+      coverage-application-binaries:
+        description: "Space-separated application binary names executed by integration tests to include in sharded coverage"
+        type: string
+        required: false
+        default: ""
       linux-test-packages:
         description: "Additional Ubuntu packages needed to execute the caller's tests"
         type: string
@@ -776,6 +781,8 @@ jobs:
       - name: Combine shard coverage
         if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
         shell: bash
+        env:
+          COVERAGE_APPLICATION_BINARIES: ${{ inputs.coverage-application-binaries }}
         run: |
           set -euo pipefail
           toolchain="$(cat archive/rustc-release.txt)"
@@ -792,11 +799,18 @@ jobs:
           trap 'rm -rf "$extracted"' EXIT
           tar --zstd -xf archive/nextest-archive.tar.zst -C "$extracted"
           rm -f archive/nextest-archive.tar.zst
-          # Only test binaries run on the target; helpers and proc-macros are not instrumented profile sources.
+          # Include the test executables, then any application targets the caller executes as children.
           objects=()
           while IFS= read -r name; do
             while IFS= read -r -d '' file; do objects+=("$file"); done < <(find "$extracted" -type f -name "$name" -print0)
           done < <(jq -r '."rust-binaries"[] | select(."build-platform" == "target") | ."binary-path" | split("/") | last' "$extracted/target/nextest/binaries-metadata.json")
+          for name in ${COVERAGE_APPLICATION_BINARIES:-}; do
+            app=$(jq -er --arg name "$name" '
+              [."rust-build-meta"."non-test-binaries"[][] | select(.name == $name and .kind == "bin-exe" and ."build-platform" == "target") | .path]
+              | unique | if length == 1 then .[0] else error("expected one target executable: " + $name) end
+            ' "$extracted/target/nextest/binaries-metadata.json")
+            objects+=("$extracted/target/$app")
+          done
           if [ "${#objects[@]}" -eq 0 ]; then
             echo "::error::No test binaries found in the archive metadata"
             exit 1
