@@ -65,23 +65,29 @@ runs:
         # Align CARGO_HOME when restoring a cache built with another CARGO_HOME path (e.g. /cache/cargo
         # on ARC vs ~/.cargo on hosted runners) so Cargo's dependency fingerprints stay Fresh.
         if [ -s "$META/cargo-home" ] && [ "$(uname -s)" = Linux ]; then
-          recorded=$(tr -d '[:space:]' < "$META/cargo-home")
+          recorded=""
+          IFS= read -r recorded < "$META/cargo-home" || true
+          recorded="${recorded%$'\r'}"
           current=${CARGO_HOME:-$HOME/.cargo}
           if [ -n "$recorded" ] && [ "$recorded" != "$current" ] && [ ! -e "$recorded" ]; then
             mkdir -p "$current"
             parent=$(dirname "$recorded")
             if [ ! -d "$parent" ]; then
               if [ -w "$(dirname "$parent")" ] 2>/dev/null; then
-                mkdir -p "$parent"
+                mkdir -p "$parent" || echo "::warning::cargo-home alignment skipped: failed to create $parent"
               elif command -v sudo >/dev/null 2>&1; then
-                sudo mkdir -p "$parent"
+                sudo -n mkdir -p "$parent" || echo "::warning::cargo-home alignment skipped: sudo mkdir failed for $parent"
+              else
+                echo "::warning::cargo-home alignment skipped: cannot create $parent without write access or sudo"
               fi
             fi
             if [ -d "$parent" ]; then
               if [ -w "$parent" ]; then
-                ln -s "$current" "$recorded"
+                ln -s "$current" "$recorded" || echo "::warning::cargo-home alignment skipped: failed to symlink $recorded -> $current"
               elif command -v sudo >/dev/null 2>&1; then
-                sudo ln -s "$current" "$recorded"
+                sudo -n ln -s "$current" "$recorded" || echo "::warning::cargo-home alignment skipped: sudo ln failed for $recorded -> $current"
+              else
+                echo "::warning::cargo-home alignment skipped: cannot write to $parent without write access or sudo"
               fi
             fi
             if [ -e "$recorded" ] && [ -n "${GITHUB_ENV:-}" ]; then

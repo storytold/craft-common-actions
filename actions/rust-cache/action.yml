@@ -337,7 +337,9 @@ runs:
         echo "this run's entry: $PREFIX-$suffix"
 
     # Saves the trimmed target directory and .ci-cache-meta with the exact same relative path list
-    # as the restore step above so every runner shares the cache version.
+    # as the restore step above so every runner shares the cache version. Unit cleanup for Cargo's
+    # build-dir unit layout is handled by actions/cache-trim before the post step saves; saving
+    # only on success() is intentional so failed builds do not publish a broken rolling entry.
     - name: Rust cache (this run's workspace entry)
       if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true'
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5

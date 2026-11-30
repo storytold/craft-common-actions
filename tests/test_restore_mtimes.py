@@ -113,6 +113,71 @@ class RestoreMtimesTests(unittest.TestCase):
             self.assertEqual(recorded_cargo.resolve(), current_cargo.resolve())
             self.assertIn(f'CARGO_HOME={recorded_cargo}', env_file.read_text())
 
+    def test_aligns_cargo_home_with_spaces_in_path(self):
+        if os.uname().sysname != 'Linux':
+            self.skipTest('Linux-only CARGO_HOME symlink alignment')
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            commit(app, 'kept.rs', 'a')
+            Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n')
+            recorded_cargo = Path(tmp, 'arc cache', 'cargo home')
+            current_cargo = Path(tmp, 'hosted home', '.cargo')
+            env_file = Path(tmp, 'github_env')
+            subprocess.run(['bash', '--noprofile', '--norc', '-c', STEP['run']], cwd=app, check=True,
+                           env={**os.environ, 'MODE': 'record', 'CARGO_HOME': str(recorded_cargo)})
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+            out = subprocess.run(['bash', '--noprofile', '--norc', '-c', STEP['run']], cwd=app, check=True,
+                                 capture_output=True, text=True,
+                                 env={**os.environ, 'MODE': 'restore', 'CARGO_HOME': str(current_cargo),
+                                      'GITHUB_ENV': str(env_file)}).stdout
+            self.assertIn(f'cargo-home aligned: {recorded_cargo} -> {current_cargo}', out)
+            self.assertTrue(recorded_cargo.is_symlink())
+            self.assertEqual(recorded_cargo.resolve(), current_cargo.resolve())
+            self.assertIn(f'CARGO_HOME={recorded_cargo}', env_file.read_text())
+
+    def test_failed_elevation_warns_and_keeps_existing_cargo_home(self):
+        if os.uname().sysname != 'Linux':
+            self.skipTest('Linux-only CARGO_HOME symlink alignment')
+        if os.geteuid() == 0:
+            self.skipTest('Cannot test non-writable parent as root')
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            commit(app, 'kept.rs', 'a')
+            Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n')
+            ro_parent = Path(tmp, 'readonly-parent')
+            ro_parent.mkdir()
+            recorded_cargo = ro_parent / 'cargo'
+            current_cargo = Path(tmp, 'hosted-home', '.cargo')
+            env_file = Path(tmp, 'github_env')
+            fake_bin = Path(tmp, 'bin')
+            fake_bin.mkdir()
+            fake_sudo = fake_bin / 'sudo'
+            fake_sudo.write_text('#!/bin/sh\nexit 1\n')
+            fake_sudo.chmod(0o755)
+            subprocess.run(['bash', '--noprofile', '--norc', '-c', STEP['run']], cwd=app, check=True,
+                           env={**os.environ, 'MODE': 'record', 'CARGO_HOME': str(recorded_cargo)})
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+            ro_parent.chmod(0o555)
+            try:
+                res = subprocess.run(
+                    ['bash', '--noprofile', '--norc', '-c', STEP['run']], cwd=app,
+                    capture_output=True, text=True,
+                    env={**os.environ, 'MODE': 'restore', 'CARGO_HOME': str(current_cargo),
+                         'GITHUB_ENV': str(env_file),
+                         'PATH': f"{fake_bin}:{os.environ.get('PATH', '')}"})
+            finally:
+                ro_parent.chmod(0o755)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('::warning::cargo-home alignment skipped', res.stdout)
+            self.assertFalse(recorded_cargo.exists())
+            self.assertFalse(env_file.exists())
+
 
 if __name__ == '__main__':
     unittest.main()
