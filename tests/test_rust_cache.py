@@ -193,6 +193,52 @@ class DefinitionTests(unittest.TestCase):
                 extras[extra] = (root / 'env').read_text().strip()
                 os.chmod(root / 'target/debug', 0o755)
                 self.assertNotEqual(extras[extra], fallbacks[1])
+        # A miss leaves only the files git checked out, whose mtimes differ between legs.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'target').mkdir()
+            env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                     'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': 'true'})
+            subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+            empty = (root / 'env').read_text().strip()
+        checkouts = {}
+        cases = ('tracked-7', 'tracked-8', 'restored', 'edited') + (('linked',) if os.name != 'nt' else ())
+        if hasattr(os, 'link'):
+            cases += ('hard-linked',)
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'target').mkdir()
+                (root / 'target/.gitkeep').write_bytes(b'')
+                if case == 'linked':
+                    (root / 'target/link').symlink_to('.', target_is_directory=True)
+                git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false']
+                subprocess.run(git + ['init', '-q'], cwd=root, check=True)
+                subprocess.run(git + ['add', 'target'], cwd=root, check=True)
+                subprocess.run(git + ['commit', '-qm', 'keep'], cwd=root, check=True)
+                stamp = 8 if case == 'tracked-8' else 7
+                os.utime(root / 'target/.gitkeep', (stamp, stamp))
+                if case == 'restored':
+                    (root / 'target/debug').mkdir()
+                    (root / 'target/debug/unit').write_bytes(b'three')
+                elif case == 'edited':
+                    (root / 'target/.gitkeep').write_bytes(b'unit')
+                elif case == 'hard-linked':
+                    (root / 'outside').write_bytes(b'')
+                    (root / 'target/.gitkeep').unlink()
+                    os.link(root / 'outside', root / 'target/.gitkeep')
+                env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                         'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': 'true'})
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+                checkouts[case] = (root / 'env').read_text().strip()
+        self.assertEqual(checkouts['tracked-7'], empty)
+        self.assertEqual(checkouts['tracked-8'], empty)
+        if 'linked' in checkouts:
+            self.assertEqual(checkouts['linked'], empty)
+        self.assertNotEqual(checkouts['restored'], empty)
+        self.assertNotEqual(checkouts['edited'], empty)
+        if 'hard-linked' in checkouts:
+            self.assertNotEqual(checkouts['hard-linked'], empty)
 
     def test_dependency_caches_keep_the_existing_cached_path_list(self):
         for cache in (PLAIN, ALIGNED):

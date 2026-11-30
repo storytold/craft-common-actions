@@ -400,6 +400,8 @@ runs:
         # Where CRAFT_CACHE_RESTORE_DIGEST is true (the warm-split legs and their merge), the identity of a
         # false cache-hit also carries a digest of the restored target directory: each entry's path, mode,
         # mtime in nanoseconds, contents and hard-link group. Windows junctions are recorded by their target, not followed.
+        # A target directory that holds only unchanged files git checked out (such as a .gitkeep) uses
+        # the digest of zero entries, as does a missing or empty target directory.
         restored="deps-false-$KEY"
         if [ "$HIT" = true ]; then
           restored="deps-true-$KEY"
@@ -408,6 +410,7 @@ runs:
         import hashlib
         import os
         import stat
+        import subprocess
 
         def is_link(path, info):
             if stat.S_ISLNK(info.st_mode):
@@ -422,10 +425,70 @@ runs:
                 return
             raise error
 
+        def key(path):
+            return os.path.normcase(os.path.abspath(path))
+
+        def confirmed_miss():
+            pathspec = ":(icase)" + target if os.name == "nt" else target
+            try:
+                listed = subprocess.run(["git", "ls-files", "-s", "-z", "--", pathspec], capture_output=True, check=True).stdout
+                clean = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", pathspec], capture_output=True).returncode == 0
+                tracked = set()
+                regular = []
+                expected = []
+                for entry in listed.split(b"\0"):
+                    if not entry:
+                        continue
+                    metadata, path = entry.split(b"\t", 1)
+                    mode, object_id, stage = metadata.split()
+                    if stage != b"0":
+                        return False
+                    tracked.add(key(os.fsdecode(path)))
+                    info = os.lstat(os.fsdecode(path))
+                    if is_link(os.fsdecode(path), info):
+                        if mode != b"120000":
+                            return False
+                    elif stat.S_ISREG(info.st_mode):
+                        if mode not in (b"100644", b"100755") or info.st_nlink != 1:
+                            return False
+                        quoted = path.replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+                        regular.append(b'"' + quoted + b'"\n')
+                        expected.append(object_id)
+                    else:
+                        return False
+                if regular:
+                    hashed = subprocess.run(["git", "hash-object", "--no-filters", "--stdin-paths"],
+                                            input=b"".join(regular), capture_output=True, check=True).stdout
+                    if hashed.splitlines() != expected:
+                        return False
+            except (OSError, ValueError, subprocess.CalledProcessError):
+                return False
+            if not clean:
+                return False
+            root = key(target)
+            folders = set()
+            for path in tracked:
+                folder = os.path.dirname(path)
+                while folder.startswith(root + os.sep) and folder not in folders:
+                    folders.add(folder)
+                    folder = os.path.dirname(folder)
+            for parent, subdirs, files in os.walk(target, followlinks=False, onerror=walk_error):
+                # A link to a directory (a symlink, or a Windows junction) is a leaf that git tracks as a file.
+                linked = [name for name in subdirs if is_link(os.path.join(parent, name), os.lstat(os.path.join(parent, name)))]
+                subdirs[:] = [name for name in subdirs if name not in linked]
+                if any(key(os.path.join(parent, name)) not in tracked for name in linked):
+                    return False
+                if any(key(os.path.join(parent, name)) not in folders for name in subdirs):
+                    return False
+                if any(key(os.path.join(parent, name)) not in tracked for name in files):
+                    return False
+            return True
+
+        miss = confirmed_miss()
         entries = []
         hard_links = {}
         file_groups = {}
-        for parent, subdirs, files in os.walk(target, followlinks=False, onerror=walk_error):
+        for parent, subdirs, files in [] if miss else os.walk(target, followlinks=False, onerror=walk_error):
             linked = []
             for name in subdirs:
                 path = os.path.join(parent, name)

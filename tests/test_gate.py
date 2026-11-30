@@ -608,6 +608,19 @@ SPLIT = dict(test_shards=3, shard_command='cargo xtask ci shard', warm_command='
 
 
 class WarmSplitTests(unittest.TestCase):
+    def documents_lockfile_requirement(self, text):
+        plain = ' '.join(text.replace('`', '').split()).lower()
+        sentences = re.split(r'(?<=\.)\s+', plain)
+        committed = any('cargo.lock' in s and re.search(r'\b(must|has to|is required)\b', s)
+                        and re.search(r'\bcommit', s)
+                        and not re.search(r"\b(not|no|neither|nor|never|cannot|only|when|if|unless)\b|n't\b", s)
+                        for s in sentences)
+        unchanged = any('setup-command' in s and 'warm build' in s
+                        and re.search(r'\b(must not|may not|cannot|neither\b[^.!?]*?\bmay)\s+'
+                                      r'(change|modify|rewrite|update)\s+(it|cargo\.lock)\b', s)
+                        and not re.search(r'\b(fail|but|except|unless)\b', s) for s in sentences)
+        return committed and unchanged
+
     def test_warm_split_documents_the_committed_lockfile_requirement(self):
         description = INPUTS['warm-split']['description']
         readme = (ROOT / 'README.md').read_text()
@@ -615,9 +628,16 @@ class WarmSplitTests(unittest.TestCase):
             'With `lint-command`', 1)[0]
         for text in (description, section):
             with self.subTest(text=text):
-                plain = ' '.join(text.replace('`', '').split())
-                self.assertIn('Cargo.lock must be committed.', plain)
-                self.assertIn('Neither setup-command nor the warm build may change it.', plain)
+                self.assertTrue(self.documents_lockfile_requirement(text), text)
+        self.assertFalse(self.documents_lockfile_requirement(
+            'Cargo.lock must be committed only when publishing. '
+            'Neither setup-command nor the warm build may change it.'))
+        self.assertFalse(self.documents_lockfile_requirement(
+            'Cargo.lock must be committed. '
+            'Setup-command and the warm build must not fail when they change it.'))
+        self.assertFalse(self.documents_lockfile_requirement(
+            'Cargo.lock must be committed. '
+            'Neither setup-command nor the warm build may change the cache key.'))
 
     def names(self, **call):
         return [(job, name) for job, name, _, _ in graph(**call)]
