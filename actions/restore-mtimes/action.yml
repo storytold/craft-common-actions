@@ -33,6 +33,7 @@ runs:
           mkdir -p "$META"
           git rev-parse HEAD > "$META/commit"
           pins > "$META/pins"
+          printf '%s\n' "${CARGO_HOME:-$HOME/.cargo}" > "$META/cargo-home"
           echo "recorded cache commit $(cat "$META/commit")"
           exit 0
         fi
@@ -60,4 +61,32 @@ runs:
           echo "external checkouts: pins unchanged, old mtimes set"
         else
           echo "external checkouts: pins differ or absent, left as checked out"
+        fi
+        # Align CARGO_HOME when restoring a cache built with another CARGO_HOME path (e.g. /cache/cargo
+        # on ARC vs ~/.cargo on hosted runners) so Cargo's dependency fingerprints stay Fresh.
+        if [ -s "$META/cargo-home" ] && [ "$(uname -s)" = Linux ]; then
+          recorded=$(tr -d '[:space:]' < "$META/cargo-home")
+          current=${CARGO_HOME:-$HOME/.cargo}
+          if [ -n "$recorded" ] && [ "$recorded" != "$current" ] && [ ! -e "$recorded" ]; then
+            mkdir -p "$current"
+            parent=$(dirname "$recorded")
+            if [ ! -d "$parent" ]; then
+              if [ -w "$(dirname "$parent")" ] 2>/dev/null; then
+                mkdir -p "$parent"
+              elif command -v sudo >/dev/null 2>&1; then
+                sudo mkdir -p "$parent"
+              fi
+            fi
+            if [ -d "$parent" ]; then
+              if [ -w "$parent" ]; then
+                ln -s "$current" "$recorded"
+              elif command -v sudo >/dev/null 2>&1; then
+                sudo ln -s "$current" "$recorded"
+              fi
+            fi
+            if [ -e "$recorded" ] && [ -n "${GITHUB_ENV:-}" ]; then
+              echo "CARGO_HOME=$recorded" >> "$GITHUB_ENV"
+              echo "cargo-home aligned: $recorded -> $current"
+            fi
+          fi
         fi

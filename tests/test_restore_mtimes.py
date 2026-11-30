@@ -87,6 +87,32 @@ class RestoreMtimesTests(unittest.TestCase):
             self.assertIn('no cache marker', self.run_step(tmp, 'restore'))
             self.assertGreater(os.stat(Path(tmp, 'kept.rs')).st_mtime, OLD)
 
+    def test_records_and_aligns_different_cargo_home_on_linux(self):
+        if os.uname().sysname != 'Linux':
+            self.skipTest('Linux-only CARGO_HOME symlink alignment')
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            commit(app, 'kept.rs', 'a')
+            Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n')
+            recorded_cargo = Path(tmp, 'arc-cache', 'cargo')
+            current_cargo = Path(tmp, 'hosted-home', '.cargo')
+            env_file = Path(tmp, 'github_env')
+            subprocess.run(['bash', '--noprofile', '--norc', '-c', STEP['run']], cwd=app, check=True,
+                           env={**os.environ, 'MODE': 'record', 'CARGO_HOME': str(recorded_cargo)})
+            self.assertEqual((app / '.ci-cache-meta' / 'cargo-home').read_text().strip(), str(recorded_cargo))
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+            out = subprocess.run(['bash', '--noprofile', '--norc', '-c', STEP['run']], cwd=app, check=True,
+                                 capture_output=True, text=True,
+                                 env={**os.environ, 'MODE': 'restore', 'CARGO_HOME': str(current_cargo),
+                                      'GITHUB_ENV': str(env_file)}).stdout
+            self.assertIn(f'cargo-home aligned: {recorded_cargo} -> {current_cargo}', out)
+            self.assertTrue(recorded_cargo.is_symlink())
+            self.assertEqual(recorded_cargo.resolve(), current_cargo.resolve())
+            self.assertIn(f'CARGO_HOME={recorded_cargo}', env_file.read_text())
+
 
 if __name__ == '__main__':
     unittest.main()
