@@ -13,6 +13,11 @@ on:
         type: string
         required: false
         default: ""
+      linux-test-packages:
+        description: "Additional Ubuntu packages needed to execute the caller's tests"
+        type: string
+        required: false
+        default: ""
       pdf-test-fonts:
         description: "Provision the caller's pinned PDF test fonts with scripts/fetch-pdf-test-fonts.py"
         type: boolean
@@ -419,6 +424,7 @@ jobs:
             pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
+            ${{ inputs.linux-test-packages }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.150
@@ -683,6 +689,7 @@ jobs:
             pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
+            ${{ inputs.linux-test-packages }}
       - name: Install Rust and cargo-llvm-cov
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         run: |
