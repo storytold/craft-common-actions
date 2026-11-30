@@ -51,6 +51,21 @@ class WindowsSigningScriptTests(unittest.TestCase):
         result = self.sign(GITHUB_ACTIONS="true")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("::warning::Windows signing secrets not set", result.stdout)
+        self.assertNotIn("::notice::", result.stdout)
+
+    def test_unsigned_output_the_caller_allows_prints_a_notice_instead_of_a_warning(self):
+        result = self.sign(GITHUB_ACTIONS="true", CRAFT_ALLOW_UNSIGNED="1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::notice::Windows signing secrets not set", result.stdout)
+        self.assertNotIn("::warning::", result.stdout)
+
+    def test_an_allow_unsigned_value_other_than_1_is_refused(self):
+        for value in ("true", "0", "yes"):
+            with self.subTest(value=value):
+                result = self.sign(GITHUB_ACTIONS="true", CRAFT_ALLOW_UNSIGNED=value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("CRAFT_ALLOW_UNSIGNED must be 1 or unset", result.stdout + result.stderr)
+                self.assertNotIn("leaving unsigned", result.stdout)
 
     def test_a_missing_product_name_is_refused(self):
         env = {key: value for key, value in self.env.items() if key != "CRAFT_SIGN_PRODUCT"}
@@ -197,6 +212,14 @@ class SetupWindowsSigningActionTests(unittest.TestCase):
         result = self.run_step(url="http://example.com/demo")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("https", result.stdout + result.stderr)
+
+
+class UnsignedCallerTests(unittest.TestCase):
+    def test_the_arm64_package_job_allows_unsigned_output(self):
+        workflow = yaml.load((ROOT / ".github/workflows/windows-arm64.yml").read_text(), Loader=yaml.BaseLoader)
+        step = next(step for step in workflow["jobs"]["package"]["steps"]
+                    if "package.ps1" in step.get("run", ""))
+        self.assertEqual(step["env"]["CRAFT_ALLOW_UNSIGNED"], "1")
 
 
 if __name__ == "__main__":

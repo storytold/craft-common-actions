@@ -105,8 +105,9 @@ jobs:
         with:
           wix-version: ${{ inputs.wix-version }}
       - name: Set up the shared signing script
-        # package.ps1 calls the same CRAFT_SIGN_SCRIPT as in a release; without secrets it warns
-        # and leaves the files unsigned.
+        # package.ps1 calls the same CRAFT_SIGN_SCRIPT as in a release. This job has no signing
+        # secrets, so the script leaves the files unsigned and, with CRAFT_ALLOW_UNSIGNED=1,
+        # prints a notice instead of a warning.
         uses: $/actions/setup-windows-signing
         with:
           product-name: ${{ inputs.app-title || inputs.app-dir }}
@@ -114,6 +115,7 @@ jobs:
         shell: pwsh
         env:
           DIST: ${{ github.workspace }}\dist\arm64
+          CRAFT_ALLOW_UNSIGNED: '1'
         run: ./packaging/windows/package.ps1 -Arch arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

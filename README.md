@@ -1262,7 +1262,9 @@ secrets never pass through the action:
 The script prefers a PFX (`WINDOWS_CERTIFICATE`) and falls back to Azure Trusted Signing. Before
 loading the Trusted Signing client it checks the downloaded package against a pinned SHA-256;
 upgrading the client means changing the version and hash together. With neither kind of secret it
-warns and leaves the files unsigned.
+warns and leaves the files unsigned. A job that builds unsigned output on purpose sets
+`CRAFT_ALLOW_UNSIGNED=1` in the packaging step's environment, and the script prints a notice instead
+of the warning; `windows-arm64.yml` does this. Any other non-empty value fails the script.
 
 The shared `release.yml` and `windows-arm64.yml` run this action before `package.ps1`, with the
 app's `app-title` as the product name (`windows-arm64.yml` falls back to `app-dir`), so
