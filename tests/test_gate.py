@@ -1026,6 +1026,114 @@ class WarmSplitTests(unittest.TestCase):
             self.assertEqual(calls, [('inner', False), ('outer', False)])
 
     @unittest.skipIf(os.name == 'nt', 'creates real symbolic links')
+    def test_windows_symlinks_resolve_restored_aliases_against_the_archive(self):
+        import io
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        with tempfile.TemporaryDirectory() as temp:
+            archive, target = Path(temp, 'warm.tar'), Path(temp, 'target')
+            (target / 'real').mkdir(parents=True)
+            (target / 'alias').symlink_to('real', target_is_directory=True)
+            with tarfile.open(archive, 'w') as tar:
+                link = tarfile.TarInfo('./outer')
+                link.type, link.linkname = tarfile.SYMTYPE, 'alias/new'
+                tar.addfile(link)
+                member = tarfile.TarInfo('./real/new/value')
+                member.size = 4
+                tar.addfile(member, io.BytesIO(b'data'))
+            calls = {}
+            def create_link(source, destination, *, target_is_directory):
+                calls[Path(destination).name] = target_is_directory
+            with mock.patch.object(merge, 'WINDOWS', True), \
+                    mock.patch.object(merge.os, 'symlink', side_effect=create_link):
+                merge.unpack(archive, target, {})
+            self.assertEqual(calls, {'outer': True})
+
+    @unittest.skipIf(os.name == 'nt', 'creates real symbolic links')
+    def test_windows_symlinks_check_the_archive_after_each_restored_hop(self):
+        import io
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        for absolute in (False, True):
+            with self.subTest(absolute=absolute), tempfile.TemporaryDirectory() as temp:
+                archive, target = Path(temp, 'warm.tar'), Path(temp, 'target')
+                (target / 'real').mkdir(parents=True)
+                (target / 'old').mkdir()
+                (target / 'alias').symlink_to(target / 'real' if absolute else 'real', target_is_directory=True)
+                (target / 'real/item').symlink_to('../old', target_is_directory=True)
+                with tarfile.open(archive, 'w') as tar:
+                    link = tarfile.TarInfo('./outer')
+                    link.type, link.linkname = tarfile.SYMTYPE, 'alias/item'
+                    tar.addfile(link)
+                    member = tarfile.TarInfo('./real/item')
+                    member.size = 4
+                    tar.addfile(member, io.BytesIO(b'data'))
+                    member = tarfile.TarInfo('./old/value')
+                    member.size = 4
+                    tar.addfile(member, io.BytesIO(b'data'))
+                calls = {}
+                def create_link(source, destination, *, target_is_directory):
+                    calls[Path(destination).name] = target_is_directory
+                with mock.patch.object(merge, 'WINDOWS', True), \
+                        mock.patch.object(merge.os, 'symlink', side_effect=create_link):
+                    merge.unpack(archive, target, {})
+                self.assertEqual(calls, {'outer': False})
+
+    def test_windows_deferred_file_links_order_by_the_resolved_referent(self):
+        import io
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        with tempfile.TemporaryDirectory() as temp:
+            archive, target = Path(temp, 'warm.tar'), Path(temp, 'target')
+            (target / 'real/inner').mkdir(parents=True)
+            with tarfile.open(archive, 'w') as tar:
+                for name, linkname in (('outer', 'alias/inner'), ('alias', 'real'), ('real/inner', 'data')):
+                    link = tarfile.TarInfo('./' + name)
+                    link.type, link.linkname = tarfile.SYMTYPE, linkname
+                    tar.addfile(link)
+                member = tarfile.TarInfo('./real/data')
+                member.size = 4
+                tar.addfile(member, io.BytesIO(b'data'))
+            calls = []
+            def create_link(source, destination, *, target_is_directory):
+                calls.append((Path(destination).name, target_is_directory))
+            with mock.patch.object(merge, 'WINDOWS', True), \
+                    mock.patch.object(merge.os, 'symlink', side_effect=create_link):
+                merge.unpack(archive, target, {})
+            self.assertEqual(calls, [('alias', True), ('inner', False), ('outer', False)])
+
+    def test_windows_symlink_fallback_copies_the_kept_referent(self):
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        with tempfile.TemporaryDirectory() as temp:
+            archive, target = Path(temp, 'warm.tar'), Path(temp, 'target')
+            target.mkdir()
+            (target / 'inner').write_bytes(b'kept')
+            os.utime(target / 'inner', (5, 5))
+            with tarfile.open(archive, 'w') as tar:
+                for name, linkname in (('outer', 'inner'), ('inner', 'data')):
+                    link = tarfile.TarInfo('./' + name)
+                    link.type, link.linkname, link.mtime = tarfile.SYMTYPE, linkname, 10
+                    tar.addfile(link)
+                directory = tarfile.TarInfo('./data')
+                directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+                tar.addfile(directory)
+            with mock.patch.object(merge, 'WINDOWS', True), \
+                    mock.patch.object(merge.os, 'symlink', side_effect=OSError(1314, 'privilege')):
+                merge.unpack(archive, target, {'./inner': 1})
+            self.assertTrue((target / 'outer').is_file())
+            self.assertEqual((target / 'outer').read_bytes(), b'kept')
+            self.assertEqual((target / 'outer').stat().st_mtime, 5)
+
+    @unittest.skipIf(os.name == 'nt', 'creates real symbolic links')
     def test_windows_directory_links_keep_the_archive_order_for_their_children(self):
         import io
         import tarfile

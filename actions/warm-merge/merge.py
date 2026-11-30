@@ -115,21 +115,20 @@ def unpack(archive, target, kept):
                 else:
                     files.add(os.path.normcase(os.path.normpath(member.name)))
 
-        def names_directory(name):
-            """Follows the extracted symlink members from `name` and reports whether the chain ends at a directory.
+        real_target = os.path.realpath(target)
+
+        def chain(name):
+            """Yields each path that `name` resolves through, ending at a path no link member or restored link moves.
 
             `name` keeps its spelling for the file system; archive members are matched case-folded, and a link
-            member in a leading component is resolved as well. Returns None when the chain ends at a file member.
+            member in a leading component is resolved as well. A restored link under the target is followed, and
+            the path it leads to is looked up in the archive again.
             """
             seen = set()
             # A link into its own subtree never repeats a path, so the hops are bounded as the OS bounds them.
             while (key := os.path.normcase(name)) not in seen and len(seen) < 40:
                 seen.add(key)
-                # Members can be stored through a directory link, so their own paths match first.
-                if key in directories:
-                    return True
-                if key in files:
-                    return None
+                yield name, key
                 parts = PurePosixPath(name.replace(os.sep, '/')).parts
                 for count in range(1, len(parts)):
                     prefix = os.path.normcase(os.path.join(*parts[:count]))
@@ -137,10 +136,42 @@ def unpack(archive, target, kept):
                         name = os.path.normpath(os.path.join(links[prefix], *parts[count:]))
                         break
                 else:
-                    if key not in links:
-                        return (target / name).is_dir()
-                    name = links[key]
-            return False
+                    if key in links:
+                        name = links[key]
+                        continue
+                    # One restored link at a time, so the archive is checked again after each hop.
+                    for count in range(1, len(parts) + 1):
+                        if not (target.joinpath(*parts[:count])).is_symlink():
+                            continue
+                        pointee = os.readlink(target.joinpath(*parts[:count]))
+                        if pointee.startswith('\\\\?\\'):
+                            pointee = pointee[4:]
+                        if os.path.isabs(pointee):
+                            pointee = os.path.normpath(pointee)
+                            root = next((r for r in (str(target), real_target)
+                                         if Path(pointee).is_relative_to(Path(r))), None)
+                            if root is None:
+                                return
+                            pointee = os.path.relpath(pointee, root)
+                        else:
+                            pointee = os.path.join(*parts[:count - 1], pointee) if count > 1 else pointee
+                        name = os.path.normpath(os.path.join(pointee, *parts[count:]))
+                        if os.path.isabs(name) or name.split(os.sep)[0] == '..':
+                            return
+                        break
+                    else:
+                        return
+
+        def names_directory(name):
+            """Reports whether `name` resolves to a directory. Returns None when it resolves to a file member."""
+            last = None
+            for last, key in chain(name):
+                # Members can be stored through a directory link, so their own paths match first.
+                if key in directories:
+                    return True
+                if key in files:
+                    return None
+            return last is not None and (target / last).is_dir()
 
         # Windows marks a link to an existing directory as a directory link, so a link to a file member is
         # created after every other member, once that file has replaced any stale directory. Other links keep
@@ -153,13 +184,13 @@ def unpack(archive, target, kept):
                 waiting = {os.path.normcase(os.path.normpath(link.name)): link for link in deferred}
                 ordered, placed = [], set()
                 for link in deferred:
-                    chain = []
+                    dependencies = []
                     while link is not None and id(link) not in placed:
                         placed.add(id(link))
-                        chain.append(link)
-                        link = waiting.get(os.path.normcase(os.path.normpath(
-                            str(PurePosixPath(link.name).parent / link.linkname))))
-                    ordered.extend(reversed(chain))
+                        dependencies.append(link)
+                        referent = os.path.normpath(str(PurePosixPath(link.name).parent / link.linkname))
+                        link = next((waiting[key] for _, key in chain(referent) if key in waiting), None)
+                    ordered.extend(reversed(dependencies))
                 deferred[:] = ordered
                 continue
             if member.name in kept and kept[member.name] <= member.mtime:
@@ -227,7 +258,19 @@ def unpack(archive, target, kept):
                     # tar's fallback would leave an empty directory in place of a directory link.
                     if directory:
                         raise ValueError(f'cannot extract directory symbolic link: {member.name}') from None
-                    # Without the symlink privilege, tar's extraction copies the file target instead.
+                    # Without the symlink privilege, the file the type check resolved to is copied instead.
+                    referent = None
+                    for referent, _ in chain(os.path.normpath(
+                            str(PurePosixPath(member.name).parent / member.linkname))):
+                        pass
+                    source = Path(os.path.realpath(target / referent)) if referent is not None else None
+                    if (source is None or not source.is_relative_to(Path(real_target))
+                            or not source.is_file() or source.is_symlink()):
+                        raise ValueError(f'cannot extract symbolic link: {member.name}') from None
+                    shutil.copy2(source, dest)
+                    kept[member.name] = member.mtime
+                    extracted.pop(member.name, None)
+                    continue
                 else:
                     kept[member.name] = member.mtime
                     extracted.pop(member.name, None)
