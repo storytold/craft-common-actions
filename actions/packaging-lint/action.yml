@@ -10,7 +10,8 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Install tools
+    - name: Select actionlint archive
+      id: archive
       shell: bash
       env:
         ACTIONLINT_VERSION: ${{ inputs.actionlint-version }}
@@ -20,29 +21,62 @@ runs:
           echo "::error::invalid actionlint-version '$version'"
           exit 1
         fi
+        if [[ "$version" == "1.7.12" ]]; then
+          source "$GITHUB_ACTION_PATH/../verified-tool-download/download.sh"
+          prepare_tool_archive actionlint "$version" "actionlint_${version}_linux_amd64.tar.gz" \
+            8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        fi
+
+    - name: Restore verified-download archive
+      id: restore
+      if: steps.archive.outputs.key != ''
+      continue-on-error: true
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.archive.outputs.path }}
+        key: ${{ steps.archive.outputs.key }}
+
+    - name: Install tools
+      shell: bash
+      env:
+        ACTIONLINT_VERSION: ${{ inputs.actionlint-version }}
+        ARCHIVE: ${{ steps.archive.outputs.archive }}
+        DIGEST: ${{ steps.archive.outputs.digest }}
+      run: |
+        source "$GITHUB_ACTION_PATH/../verified-tool-download/download.sh"
         sudo "$GITHUB_ACTION_PATH/../configure-apt-mirrors/configure-apt-mirrors.sh"
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends shellcheck desktop-file-utils appstream libxml2-utils python3-yaml
-        # GitHub release downloads can return transient 503s before lint starts.
-        # Bound retries and each transfer while retaining HTTPS and checksum verification.
+        version="$ACTIONLINT_VERSION"
         archive_name="actionlint_${version}_linux_amd64.tar.gz"
         tar_url="https://github.com/rhysd/actionlint/releases/download/v${version}/${archive_name}"
-        curl --proto '=https' --proto-redir =https -fsSL --retry 3 --retry-connrefused --retry-max-time 120 --connect-timeout 15 --max-time 60 -o "$RUNNER_TEMP/actionlint.tar.gz" "$tar_url"
-        case "$version" in
-          "1.7.12")
-            expected="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
-            ;;
-          *)
-            curl --proto '=https' --proto-redir =https -fsSL --retry 3 --retry-connrefused --retry-max-time 120 --connect-timeout 15 --max-time 60 -o "$RUNNER_TEMP/checksums.txt" "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_checksums.txt"
-            expected=$(awk -v archive="$archive_name" '$2 == archive {print $1}' "$RUNNER_TEMP/checksums.txt")
-            if [ -z "$expected" ]; then
-              echo "::error::missing checksum for $archive_name"
-              exit 1
-            fi
-            ;;
-        esac
-        echo "$expected  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
-        tar -xz -C "$RUNNER_TEMP" -f "$RUNNER_TEMP/actionlint.tar.gz" actionlint
+        # GitHub release downloads can return transient 503s before lint starts.
+        download_options=(--retry 3 --retry-connrefused --retry-max-time 120 --connect-timeout 15 --max-time 60)
+        if [[ -n "$DIGEST" ]]; then
+          fetch_verified_tool_archive "$ARCHIVE" "$DIGEST" "$tar_url" "${download_options[@]}"
+        else
+          ARCHIVE="$RUNNER_TEMP/actionlint.tar.gz"
+          download_tool_file "${download_options[@]}" -o "$ARCHIVE" "$tar_url"
+          download_tool_file "${download_options[@]}" -o "$RUNNER_TEMP/checksums.txt" "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_checksums.txt"
+          expected=$(awk -v archive="$archive_name" '$2 == archive {print $1}' "$RUNNER_TEMP/checksums.txt")
+          if [ -z "$expected" ]; then
+            echo "::error::missing checksum for $archive_name"
+            exit 1
+          fi
+          check_tool_archive "$expected" "$ARCHIVE"
+        fi
+        tar -xz -C "$RUNNER_TEMP" -f "$ARCHIVE" actionlint
+
+    - name: Save verified-download archive
+      if: >-
+        steps.archive.outputs.key != '' && steps.restore.outputs.cache-hit != 'true'
+        && github.event_name == 'push'
+        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      continue-on-error: true
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.archive.outputs.path }}
+        key: ${{ steps.archive.outputs.key }}
 
     - name: actionlint
       shell: bash

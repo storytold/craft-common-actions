@@ -10,7 +10,8 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Install trunk
+    - name: Select Trunk archive
+      id: archive
       shell: bash
       env:
         TRUNK_VERSION: ${{ inputs.trunk-version }}
@@ -25,17 +26,49 @@ runs:
           echo "::error::invalid trunk-version '$version'"
           exit 1
         fi
-        tar_url="https://github.com/trunk-rs/trunk/releases/download/v${version}/trunk-x86_64-unknown-linux-gnu.tar.gz"
-        curl --proto '=https' --proto-redir =https -fsSL -o "$RUNNER_TEMP/trunk.tar.gz" "$tar_url"
-        case "$version" in
-          "0.21.14")
-            expected="f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b"
-            ;;
-          *)
-            curl --proto '=https' --proto-redir =https -fsSL -o "$RUNNER_TEMP/trunk.sha256" "$tar_url.sha256"
-            expected=$(awk '{print $1}' "$RUNNER_TEMP/trunk.sha256")
-            ;;
-        esac
-        echo "$expected  $RUNNER_TEMP/trunk.tar.gz" | sha256sum -c -
-        tar -xz -C "$HOME/.cargo/bin" -f "$RUNNER_TEMP/trunk.tar.gz" trunk
+        if [[ "$version" == "0.21.14" ]]; then
+          source "$GITHUB_ACTION_PATH/../verified-tool-download/download.sh"
+          prepare_tool_archive trunk "$version" trunk-x86_64-unknown-linux-gnu.tar.gz \
+            f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b
+        fi
+
+    - name: Restore verified-download archive
+      id: restore
+      if: steps.archive.outputs.key != ''
+      continue-on-error: true
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.archive.outputs.path }}
+        key: ${{ steps.archive.outputs.key }}
+
+    - name: Install trunk
+      shell: bash
+      env:
+        TRUNK_VERSION: ${{ inputs.trunk-version }}
+        ARCHIVE: ${{ steps.archive.outputs.archive }}
+        DIGEST: ${{ steps.archive.outputs.digest }}
+      run: |
+        source "$GITHUB_ACTION_PATH/../verified-tool-download/download.sh"
+        tar_url="https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+        if [[ -n "$DIGEST" ]]; then
+          fetch_verified_tool_archive "$ARCHIVE" "$DIGEST" "$tar_url"
+        else
+          ARCHIVE="$RUNNER_TEMP/trunk.tar.gz"
+          download_tool_file -o "$ARCHIVE" "$tar_url"
+          download_tool_file -o "$RUNNER_TEMP/trunk.sha256" "$tar_url.sha256"
+          expected=$(awk '{print $1}' "$RUNNER_TEMP/trunk.sha256")
+          check_tool_archive "$expected" "$ARCHIVE"
+        fi
+        tar -xz -C "$HOME/.cargo/bin" -f "$ARCHIVE" trunk
         trunk --version
+
+    - name: Save verified-download archive
+      if: >-
+        steps.archive.outputs.key != '' && steps.restore.outputs.cache-hit != 'true'
+        && github.event_name == 'push'
+        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      continue-on-error: true
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.archive.outputs.path }}
+        key: ${{ steps.archive.outputs.key }}

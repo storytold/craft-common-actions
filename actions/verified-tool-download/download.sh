@@ -1,0 +1,48 @@
+# The calling action supplies the pinned release identity and checksum.
+# Use a home-relative cache path so different Linux runners get the same cache version.
+prepare_tool_archive() {
+  local tool="$1" version="$2" asset="$3" digest="$4" key path
+  key="craft-tool-archive-v1-$RUNNER_OS-$RUNNER_ARCH-$tool-$version-$asset-$digest"
+  path=".cache/craft-tool-archives/$key"
+  printf 'key=%s\npath=~/%s\narchive=%s/%s\ndigest=%s\n' \
+    "$key" "$path" "$HOME" "$path" "$digest" >> "$GITHUB_OUTPUT"
+}
+
+download_tool_file() {
+  curl --proto '=https' --proto-redir =https -fsSL "$@"
+}
+
+check_tool_archive() {
+  if [[ ! "$1" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "::error::Expected one SHA-256 checksum for the tool archive"
+    return 1
+  fi
+  printf '%s  %s\n' "$1" "$2" | sha256sum -c -
+}
+
+fetch_verified_tool_archive() {
+  local archive="$1" digest="$2" url="$3" temporary status quarantine
+  shift 3
+  if [[ -f "$archive" && ! -L "$archive" ]] && check_tool_archive "$digest" "$archive"; then
+    return
+  fi
+  if [[ -e "$archive" || -L "$archive" ]]; then
+    echo "::warning::Invalid tool archive in cache; downloading the official archive"
+    if [[ -d "$archive" && ! -L "$archive" ]]; then
+      quarantine=$(mktemp -d "${archive}.invalid.XXXXXX") || return
+      mv -T -- "$archive" "$quarantine" || return
+    else
+      rm -f -- "$archive" || return
+    fi
+  fi
+  mkdir -p -- "${archive%/*}" || return
+  temporary=$(mktemp "${archive}.XXXXXX") || return
+  if download_tool_file "$@" -o "$temporary" "$url" &&
+    check_tool_archive "$digest" "$temporary" && mv -T -- "$temporary" "$archive"; then
+    return
+  else
+    status=$?
+    rm -f -- "$temporary"
+    return "$status"
+  fi
+}
