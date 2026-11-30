@@ -191,10 +191,19 @@ class FreeBSDReleaseMemoryTests(unittest.TestCase):
             names = [step.get('name') for step in steps]
             swap = names.index('Add host swap for the VM')
             self.assertLess(swap, steps.index(vm))
-            run = steps[swap]['run']
-            for needed in ('set -euo pipefail', 'fallocate -l 16G /craft-vm-swap', 'chmod 600 /craft-vm-swap',
-                           'mkswap /craft-vm-swap', 'swapon /craft-vm-swap'):
-                self.assertIn(needed, run)
+            # Unused toolchains are reclaimed before the swap file takes 16 GB of the root filesystem.
+            self.assertLess(names.index('Reclaim unused hosted toolchains'), swap)
+            # The whole script, in order: the file is formatted and enabled, and nothing else runs.
+            lines = [line.strip() for line in steps[swap]['run'].splitlines() if line.strip()]
+            self.assertEqual(lines, [
+                'set -euo pipefail',
+                'sudo fallocate -l 16G /craft-vm-swap',
+                'sudo chmod 600 /craft-vm-swap',
+                'sudo mkswap /craft-vm-swap >/dev/null',
+                'sudo swapon /craft-vm-swap',
+                'swapon --show',
+                'free -b',
+            ])
 
 if __name__ == '__main__':
     unittest.main()
