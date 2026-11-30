@@ -121,11 +121,17 @@ def target_platforms(record):
     return sorted(found)
 
 
+def flatpak_id(ident):
+    """D-Bus / Flatpak allows hyphens only in the final segment of an application ID."""
+    parts = ident.split(".")
+    return ".".join([*(part.replace("-", "_") for part in parts[:-1]), parts[-1]])
+
+
 def names(app, registry=None):
     """#360's Linux package names (no row extension required, so any reviewed app name works)."""
     ident = identity(app, registry)
     return {"app": app, "binary": app, "tarball-prefix": app, "deb": f"{app}-nightly", "rpm": f"{app}-nightly",
-            "arch": ident, "arch-stable": ident[:-len(".nightly")], "flatpak": ident}
+            "arch": ident, "arch-stable": ident[:-len(".nightly")], "flatpak": flatpak_id(ident)}
 
 
 def check(app, kind, value, registry=None):

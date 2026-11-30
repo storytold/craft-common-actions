@@ -1,0 +1,43 @@
+name: contributor refresh tests
+
+on:
+  pull_request:
+    paths:
+      - actions/refresh-contributors/**
+      - tests/test_contributor_*.py
+      - .github/workflows/refresh-contributors.yml
+      - .github/workflows/release.yml
+      - .github/workflows/test-contributor-refresh.yml
+  push:
+    branches: [main]
+    paths:
+      - actions/refresh-contributors/**
+      - tests/test_contributor_*.py
+      - .github/workflows/refresh-contributors.yml
+      - .github/workflows/release.yml
+      - .github/workflows/test-contributor-refresh.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            esm.ubuntu.com:443
+            motd.ubuntu.com:443
+            api.github.com:443
+            github.com:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Contributor unit and integration tests
+        run: python3 -m unittest tests/test_contributor_generator.py tests/test_contributor_refresh.py

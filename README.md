@@ -10,7 +10,16 @@ This repository unifies and eliminates duplicate CI/CD and release workflow defi
 
 ### 1. `release.yml`
 Full multi-platform release pipeline for Craft apps:
-- **macOS universal** (x86_64 + aarch64 universal bundle, DMG, CLI, Developer ID codesign & notarization)
+- **macOS universal** (x86_64 + aarch64 universal bundle, DMG, CLI, Developer ID codesign & notarization). The job defaults to the paid-plan `macos-15-xlarge` runner; pass `macos-runner: macos-15` to use the free runner available to public repositories in a free organisation.
+
+For large applications, `macos-split-build: true` compiles each architecture on a separate
+runner, then downloads both binaries into the universal signing job. This requires Cargo
+packages named after `app-name` and `app-name-cli`, and a macOS packaging script accepting
+`--skip-build`. The release profile, embedded fonts, contributor snapshot and build identity
+are preserved. Compilation jobs receive no signing secrets; packaging still verifies
+architectures, signs, notarizes and verifies the resulting universal artifacts. A failed
+architecture build prevents draft creation and publication. Other callers keep the existing
+single-job build by default.
 - **Windows** (x64, ARM64 MSI installer with WiX v5, CLI, Azure Trusted Signing)
 - **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm)
 - **Flatpak** (x86_64, aarch64 bundle generation)
@@ -1179,7 +1188,7 @@ changes the job's time budget without dropping tests or coverage. Pass
 `fonts-ref` at the app's tested craft-fonts commit when its tests need those
 fonts. The pinned fonts are available both when compiling the test archive and
 when running tests; a requested font pin also sets `CRAFT_FONTS_REQUIRED=1`
-so missing embedded fonts fail explicitly. Callers with `scripts/fetch-pdf-test-fonts.py` can also pass
+so missing embedded fonts fail explicitly. Use `linux-test-packages` to install additional Ubuntu runtime packages on test shards and single-job coverage runs. Callers with `scripts/fetch-pdf-test-fonts.py` can also pass
 `pdf-test-fonts: true` to provision their pinned PDF fixtures outside the checkout
 and set `CRAFT_PDF_TEST_FONT_DIR` before archive compilation and either test runner. Fixture provisioning
 failures stop that job and prevent the dependent scan. The scan still needs to finish and pass its quality gate.

@@ -486,6 +486,7 @@ cat <<NIGHTLY_PKG
     nightly_xml "\$mime_file" || { rm -f -- "\$desktop_map"; return 1; }
     move_nightly "\$mime_file" "\${mime_file%/*}/\$(nightly_id "\${stem%.xml}").xml" || { rm -f -- "\$desktop_map"; return 1; }
   done
+  rm -rf -- "\$pkgdir/usr/share/thumbnailers"
   if [ -d "\$pkgdir/usr/share/icons" ]; then
     find "\$pkgdir/usr/share/icons" -type f -print0 | while IFS= read -r -d '' icon_path; do
       icon_name="\${icon_path##*/}"
@@ -494,6 +495,17 @@ cat <<NIGHTLY_PKG
       stem="\${icon_name%.*}"
       [[ "\$stem" =~ ^[a-zA-Z0-9@_+][a-zA-Z0-9@._+-]*\$ ]] || continue
       icon_id="\$(awk -v name="\$stem" '\$1 == "id" && \$2 == name { print \$3 }' "\$desktop_map")"
+      if [ -z "\$icon_id" ] && [[ "\$stem" == *.* ]]; then
+        # Sidecar files such as <id>.png.attribution or <id>.svg.attribution share the icon's stem.
+        sidecar_ext="\${stem##*.}.\$ext"
+        sidecar_stem="\${stem%.*}"
+        if [[ "\$sidecar_stem" =~ ^[a-zA-Z0-9@_+][a-zA-Z0-9@._+-]*\$ ]]; then
+          icon_id="\$(awk -v name="\$sidecar_stem" '\$1 == "id" && \$2 == name { print \$3 }' "\$desktop_map")"
+          if [ -n "\$icon_id" ]; then
+            ext="\$sidecar_ext"
+          fi
+        fi
+      fi
       [ -n "\$icon_id" ] || continue
       move_nightly "\$icon_path" "\${icon_path%/*}/\$icon_id.\$ext" || exit 1
     done || { rm -f -- "\$desktop_map"; return 1; }

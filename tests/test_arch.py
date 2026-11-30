@@ -287,6 +287,7 @@ exit 0
                     "share/metainfo",
                     "share/mime/packages",
                     "share/icons/hicolor/256x256/apps",
+                    "share/icons/hicolor/scalable/apps",
                     "share/man/man1",
                     "share/bash-completion/completions",
                     "share/zsh/site-functions",
@@ -316,6 +317,9 @@ exit 0
                     "<mime-type type='application/x-myapp-2'><icon name='ai.storyteller.myapp'/></mime-type></mime-info>\n"
                 )
                 (tar_root / "share/icons/hicolor/256x256/apps/ai.storyteller.myapp.png").write_bytes(b"png")
+                (tar_root / "share/icons/hicolor/256x256/apps/ai.storyteller.myapp.png.attribution").write_text("attribution\n")
+                (tar_root / "share/icons/hicolor/scalable/apps/ai.storyteller.myapp.svg").write_text("<svg/>\n")
+                (tar_root / "share/icons/hicolor/scalable/apps/ai.storyteller.myapp.svg.attribution").write_text("attribution\n")
                 (tar_root / "share/man/man1/myapp-cli.1").write_text(".TH MYAPP-CLI 1\n")
                 (tar_root / "share/man/man1/myapp-cli-convert.1").write_text(".TH MYAPP-CLI-CONVERT 1\n")
                 (tar_root / "share/bash-completion/completions/myapp-cli").write_text(
@@ -417,6 +421,8 @@ exit 0
             self.assertIn("provides=(myapp-nightly=0.24.0nightly.20261124.100.1.gaaaaaaaaaaaa-1)", nightly_pkgbuild)
             self.assertIn("conflicts=(myapp-nightly myapp-nightly-bin myapp-nightly-git)", nightly_pkgbuild)
             self.assertEqual(stable_files & nightly_files, set(), f"colliding files: {stable_files & nightly_files}")
+            self.assertIn("usr/share/icons/hicolor/256x256/apps/ai.storyteller.myapp.nightly.png.attribution", nightly_files)
+            self.assertIn("usr/share/icons/hicolor/scalable/apps/ai.storyteller.myapp.nightly.svg.attribution", nightly_files)
 
             desktop_text = (nightly_pkgdir / "usr/share/applications/ai.storyteller.myapp.nightly.desktop").read_text()
             self.assertIn("Exec=myapp-nightly %F\n", desktop_text)
