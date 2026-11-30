@@ -390,10 +390,13 @@ def module_declarations(code, pattern):
             yield match
 
 
-def _choice_key(value):
-    """A module path choice, normalized so that equivalent directories compare equal."""
+def _choice_key(value, tagged=False):
+    """A module path choice, normalized so that equivalent directories compare equal. An explicit
+    directory equals a name with the same text unless `tagged` (see _resolved_targets)."""
     if isinstance(value, str):
         return posixpath.normpath(value)
+    if isinstance(value, tuple) and value[0] == 'path' and not tagged:
+        return posixpath.normpath(value[1])
     if isinstance(value, tuple):
         return value[0], posixpath.normpath(value[1])
     return value
@@ -446,7 +449,8 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
         token = text[match.start('literal'):match.end('literal')]
         literal = path_literal(token)
         if module['kind'] == '{':
-            directories[module.start('kind')] = literal if literal is not None else False
+            # An explicit directory is tagged so that _resolved_targets can tell it from a name.
+            directories[module.start('kind')] = ('path', literal) if literal is not None else False
         else:
             if literal is not None:
                 files.append((module.start('kind'), 'file', literal))
@@ -460,13 +464,15 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
             # rustc uses a module's first path attribute, so an earlier #[path] shadows this one.
             if literal is None or unconditional.get(position, attribute) < attribute:
                 continue
-            # `any()` is never true, so its path never applies.
+            # `any()` is never true, so its path never applies. `all()` is always true, so it adds
+            # no choice: a path under `all()` alone always replaces the default.
             if 'any()' in predicate_keys[start]:
                 continue
+            keys = tuple(key for key in predicate_keys[start] if key != 'all()')
             if kind == '{':
-                alternatives.setdefault(position, []).append((predicate_keys[start], literal))
+                alternatives.setdefault(position, []).append((keys, ('path', literal)))
             else:
-                outline_alternatives.setdefault(position, []).append((predicate_keys[start], ('file', literal)))
+                outline_alternatives.setdefault(position, []).append((keys, ('file', literal)))
     if sources is not None:
         files.extend((m.end() - 1, 'module', m[1]) for m in module_declarations(code, OUTLINE_MODULE)
                      if m.end() not in attributed)
@@ -492,8 +498,15 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
             # Blocks that are not modules, and modules whose every choice names one directory, add
             # nothing to choose: keep them as fixed levels outside the walk.
             levels, fixed = [], []
-            for level_default, options in stack + [(default, outline_alternatives.get(position, ()))]:
-                values = {_choice_key(level_default)} | {_choice_key(value) for _, value in options}
+            # Only the outermost inline module of a file that is not a crate root or mod.rs resolves
+            # an explicit directory differently from a name.
+            outermost = next((index for index, (level_default, _) in enumerate(stack)
+                              if level_default is not None), None)
+            for index, (level_default, options) in enumerate(
+                    stack + [(default, outline_alternatives.get(position, ()))]):
+                tagged = index == outermost and not is_root
+                values = ({_choice_key(level_default, tagged)}
+                          | {_choice_key(value, tagged) for _, value in options})
                 if len(values) == 1:
                     fixed.append((len(levels) + len(fixed), level_default))
                 else:
@@ -517,10 +530,16 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
 
 def _resolved_targets(path, directory, is_root, kind, value, modules, sources, ordinary_modules, edges):
     """The targets of one module declaration or `#[path]` file in `path`, inside the inline
-    modules whose directories are `modules` (see module_paths)."""
-    if (modules or kind == 'module') and not is_root:
+    modules whose directories are `modules` (see module_paths): a name, or ('path', directory) for
+    an explicit `#[path]`. As in rustc, a file that is not a crate root or mod.rs adds its own name
+    as a directory first, unless the outermost inline module has an explicit path or the target is a
+    `#[path]` file outside inline modules."""
+    first = modules[0] if modules else None
+    named = isinstance(first, str) if modules else kind == 'module'
+    if named and not is_root:
         directory = posixpath.join(directory, posixpath.splitext(posixpath.basename(path))[0])
-    resolved = posixpath.normpath(posixpath.join(directory, *modules, value))
+    parts = [module[1] if isinstance(module, tuple) else module for module in modules]
+    resolved = posixpath.normpath(posixpath.join(directory, *parts, value))
     if resolved == '..' or resolved.startswith('../'):
         return
     if kind == 'module':
@@ -688,7 +707,8 @@ class Workspace:
         # Crate roots first, then .rs files, then other files. Every file after the crate roots
         # starts in its ordinary context only when nothing reached so far names it, so a file loaded
         # only through `#[path]` or include! is not also followed as an ordinary module.
-        roots = {path for path in sources if self.own_directory(path) and posixpath.basename(path) != 'mod.rs'}
+        roots = {path for path in sources if path in self.crate_roots
+                 or (self.own_directory(path) and posixpath.basename(path) != 'mod.rs')}
         others = set(sources) - roots
         rust = sorted(path for path in others if path.endswith('.rs'))
         stack = []

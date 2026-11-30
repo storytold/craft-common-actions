@@ -624,6 +624,30 @@ class PlatformCrateTests(unittest.TestCase):
         self.assertEqual(workspace.undeclared_reads(sources), [])
         self.assertEqual(workspace.compilers(sources)['b/src/inner.rs'], {'a', 'b'})
 
+    def test_a_declared_mod_rs_crate_root_is_followed_before_other_files(self):
+        # z's crate root is a/src/z/mod.rs, which loads a.rs through #[path], so a.rs's inline
+        # module resolves from a/src/inner. Nothing compiles a.rs as an ordinary module, so
+        # a/src/a/inner/child is not compiled.
+        sources = {'a/src/z/mod.rs': '#[path = "../a.rs"] mod a;',
+                   'a/src/a.rs': 'mod inner { #[path = "child"] mod child; }',
+                   'a/src/inner/child': '', 'a/src/a/inner/child': '#[cfg(windows)]\nfn f() {}\n'}
+        workspace = self.workspace(sources, {'z': 'a/src/z/mod.rs'})
+        workspace.dirs['z'] = 'a'
+        compilers = workspace.compiled_sources(sources)['compilers']
+        self.assertEqual(compilers.get('a/src/inner/child'), {'z'})
+        self.assertNotIn('a/src/a/inner/child', compilers)
+        self.assertEqual(workspace.platform_crates(sources), set())
+
+    def test_an_all_cfg_attr_path_replaces_the_default_module_file(self):
+        # The default file a/src/child/mod.rs belongs to the nested member n, but `all()` always
+        # applies the path, so a never compiles or reads it.
+        sources = {'a/src/lib.rs': '#[cfg_attr(all(), path = "x.inc")] mod child;', 'a/src/x.inc': '',
+                   'a/src/child/mod.rs': ''}
+        workspace = self.workspace(sources, {'a': 'a/src/lib.rs', 'n': 'a/src/child/mod.rs'})
+        workspace.dirs['n'] = 'a/src/child'
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        self.assertEqual(workspace.compilers(sources)['a/src/child/mod.rs'], {'n'})
+
     def test_a_target_root_outside_every_member_marks_the_member_that_declares_it(self):
         sources = {'a/Cargo.toml': '[lib]\npath = "../shared/lib.rs"\n',
                    'shared/lib.rs': '#[cfg(windows)]\nfn f() {}\n', 'b/src/lib.rs': ''}
@@ -1115,6 +1139,32 @@ class ModulePathTests(unittest.TestCase):
         self.assertEqual(list(module_paths('a/src/lib.rs', source)), [])
         self.assertEqual(list(module_paths('a/src/lib.rs', source, sources={'a/src/child.rs': ''})),
                          ['a/src/child.rs'])
+
+    def test_all_with_no_predicates_always_applies_a_path(self):
+        source = '#[cfg_attr(all(), path = "x.inc")] mod child;'
+        self.assertEqual(list(module_paths('a/src/lib.rs', source)), ['a/src/x.inc'])
+        self.assertEqual(list(module_paths('a/src/lib.rs', source, sources={'a/src/child.rs': ''})),
+                         ['a/src/x.inc'])
+        source = '#[cfg_attr(all(), cfg_attr(feature = "b", path = "x.inc"))] mod child;'
+        self.assertEqual(set(module_paths('a/src/lib.rs', source, sources={'a/src/child.rs': ''})),
+                         {'a/src/x.inc', 'a/src/child.rs'})
+
+    def test_an_explicit_inline_directory_in_a_module_file_is_relative_to_the_file(self):
+        # rustc uses an inline module's #[path] as its directory, without the file's own name.
+        source = ('#[cfg_attr(feature = "alt", path = "alternate")] mod inner { '
+                  '#[path = "child.inc"] mod child; mod plain; }')
+        sources = {'a/src/outer/inner/plain.rs': '', 'a/src/alternate/plain.rs': ''}
+        self.assertEqual(set(module_paths('a/src/outer.rs', source)),
+                         {'a/src/outer/inner/child.inc', 'a/src/alternate/child.inc'})
+        self.assertEqual(set(module_paths('a/src/outer.rs', source, sources=sources)),
+                         {'a/src/outer/inner/child.inc', 'a/src/alternate/child.inc',
+                          'a/src/outer/inner/plain.rs', 'a/src/alternate/plain.rs'})
+        source = '#[path = "alternate"] mod inner { #[path = "child.inc"] mod child; mod plain; }'
+        self.assertEqual(set(module_paths('a/src/outer.rs', source, sources=sources)),
+                         {'a/src/alternate/child.inc', 'a/src/alternate/plain.rs'})
+        source = 'mod inner { #[path = "alternate"] mod deeper { #[path = "child.inc"] mod child; } }'
+        self.assertEqual(list(module_paths('a/src/outer.rs', source)),
+                         ['a/src/outer/inner/alternate/child.inc'])
 
     def test_an_earlier_path_shadows_cfg_attr_across_nested_brackets(self):
         for kind in ('outline', 'inline'):
