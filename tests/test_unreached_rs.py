@@ -265,5 +265,46 @@ class UnreachedRsActionTests(unittest.TestCase):
         self.assertIn('actions/setup-python@', install['uses'])
         self.assertEqual(install['with']['python-version'], '3.12')
 
+    def test_pr_merge_commit_uses_head_first_parent_over_stale_pr_base(self):
+        import os, yaml
+        action = yaml.load((ROOT / 'actions/unreached-rs/action.yml').read_text(), Loader=yaml.BaseLoader)
+        step = next(s for s in action['runs']['steps'] if s.get('name') == 'Every Rust file is reached by a module')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/app"]\n',
+                "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n',
+                "crates/app/src/lib.rs": "pub fn ok() {}\n",
+            })
+            git(root, "init", "-q", "-b", "main")
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "old-main")
+            stale_base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                        capture_output=True, text=True, check=True).stdout.strip()
+            git(root, "checkout", "-qb", "pr")
+            write(root, {"crates/app/src/lib.rs": "pub fn ok() -> i32 { 1 }\n"})
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "pr-change")
+            git(root, "checkout", "-q", "main")
+            write(root, {"crates/app/src/main_orphan.rs": "pub fn unused() {}\n"})
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "new-main-with-orphan")
+            git(root, "merge", "--no-ff", "-qm", "github-pr-merge", "pr")
+            res = subprocess.run(
+                ["bash", "--noprofile", '--norc', "-euo", "pipefail", "-c", step["run"]],
+                cwd=root, capture_output=True, text=True,
+                env={**os.environ,
+                     "CHECK_PATH": str(ROOT / "actions/unreached-rs/unreached_rs.py"),
+                     "WORKSPACE_DIR": ".",
+                     "MODE": "diff",
+                     "ALLOW": "",
+                     "UNREACHED_RS_TOKEN": "",
+                     "INPUT_BASE": "",
+                     "EVENT_NAME": "pull_request",
+                     "PR_BASE": stale_base,
+                     "PUSH_BEFORE": ""},
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
 if __name__ == "__main__":
     unittest.main()
