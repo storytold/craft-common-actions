@@ -397,9 +397,76 @@ runs:
       run: |
         set -euo pipefail
         # rust-cache v2.9.3 has no matched-key output. A false cache-hit covers both a fallback restore and a miss.
+        # Where CRAFT_CACHE_RESTORE_DIGEST is true (the warm-split legs and their merge), the identity of a
+        # false cache-hit also carries a digest of the restored target directory: each entry's path, mode,
+        # mtime in nanoseconds, contents and hard-link group. Windows junctions are recorded by their target, not followed.
         restored="deps-false-$KEY"
         if [ "$HIT" = true ]; then
           restored="deps-true-$KEY"
+        elif [ "${CRAFT_CACHE_RESTORE_DIGEST:-}" = true ]; then
+          digest=$(python - <<'PYTHON'
+        import hashlib
+        import os
+        import stat
+
+        def is_link(path, info):
+            if stat.S_ISLNK(info.st_mode):
+                return True
+            # A Windows junction is a mount-point reparse point.
+            return getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+        target = os.environ.get("CARGO_TARGET_DIR") or "target"
+
+        def walk_error(error):
+            if isinstance(error, FileNotFoundError) and os.path.abspath(error.filename) == os.path.abspath(target):
+                return
+            raise error
+
+        entries = []
+        hard_links = {}
+        file_groups = {}
+        for parent, subdirs, files in os.walk(target, followlinks=False, onerror=walk_error):
+            linked = []
+            for name in subdirs:
+                path = os.path.join(parent, name)
+                if is_link(path, os.lstat(path)):
+                    linked.append(name)
+            subdirs[:] = [name for name in subdirs if name not in linked]
+            # Directories are recorded by path and mode, without mtimes, which change as files are restored into them.
+            for name in subdirs:
+                path = os.path.join(parent, name)
+                entries.append((os.path.relpath(path, target).replace(os.sep, "/"), os.lstat(path).st_mode, 0, "dir"))
+            for name in files + linked:
+                path = os.path.join(parent, name)
+                info = os.lstat(path)
+                content = hashlib.sha256()
+                mtime = info.st_mtime_ns
+                if is_link(path, info):
+                    content.update(b"link:" + os.fsencode(os.readlink(path)))
+                    mtime = 0
+                elif not stat.S_ISREG(info.st_mode):
+                    # A pipe, socket or device is recorded by its type without being opened.
+                    content.update(b"special:%o" % stat.S_IFMT(info.st_mode))
+                else:
+                    if info.st_nlink > 1:
+                        group = (info.st_dev, info.st_ino)
+                        relative = os.path.relpath(path, target).replace(os.sep, "/")
+                        hard_links.setdefault(group, []).append(relative)
+                        file_groups[relative] = group
+                    with open(path, "rb") as data:
+                        for chunk in iter(lambda: data.read(1 << 20), b""):
+                            content.update(chunk)
+                entries.append((os.path.relpath(path, target).replace(os.sep, "/"), info.st_mode, mtime,
+                                content.hexdigest()))
+        digest = hashlib.sha256()
+        hard_links = {group: tuple(sorted(paths)) for group, paths in hard_links.items()}
+        for entry in sorted(entries):
+            entry += (hard_links.get(file_groups.get(entry[0]), ()),)
+            digest.update(repr(entry).encode("utf-8") + b"\n")
+        print(digest.hexdigest())
+        PYTHON
+          )
+          restored="deps-false-$KEY-restored-$digest"
         fi
         echo "CRAFT_CACHE_RESTORED_ENTRY=$restored" >> "$GITHUB_ENV"
 

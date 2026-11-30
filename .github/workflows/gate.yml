@@ -37,7 +37,7 @@ on:
         required: false
         default: ""
       warm-split:
-        description: "With test-shards and warm-command: run the warm build as one `cache warm <k>/<N> (<os>)` leg per shard, in parallel, with `GATE_SHARD` (k) and `GATE_SHARDS` (N) set, so warm-command builds only what shard k builds. Each leg restores the `gate` entry and uploads the files its build wrote with its record of the units it used and the restored commit and entry run ID. All legs must agree on both identifiers. `cache warm (<os>)` then restores the same commit, unless the warm legs restored nothing, unpacks every leg's files over it without building, and saves one entry trimmed to the recorded units, the same size as an unsplit warm leg's. With overlapping main runs, a merge leg whose base was replaced saves nothing. warm-command must record its units in CRAFT_CACHE_UNITS, as the unsplit warm leg's does. Every registry, source replacement and git source the workspace resolves must also be configured for the merge job through checked-in Cargo configuration, the env inputs or setup-command. `cache warm (<os>)` does not run warm-command. false (default) keeps the single warm leg"
+        description: "With test-shards and warm-command: run the warm build as one `cache warm <k>/<N> (<os>)` leg per shard, in parallel, with `GATE_SHARD` (k) and `GATE_SHARDS` (N) set, so warm-command builds only what shard k builds. Each leg restores the `gate` entry and uploads the files its build wrote with its record of the units it used and the restored commit and entry run ID. All legs must agree on both identifiers. `cache warm (<os>)` then restores the same commit, unless the warm legs restored nothing, unpacks every leg's files over it without building, and saves one entry trimmed to the recorded units, the same size as an unsplit warm leg's. With overlapping main runs, a merge leg whose base was replaced saves nothing. warm-command must record its units in CRAFT_CACHE_UNITS, as the unsplit warm leg's does. Every registry, source replacement and git source the workspace resolves must also be configured for the merge job through checked-in Cargo configuration, the env inputs or setup-command. `cache warm (<os>)` does not run warm-command. Cargo.lock must be committed. Neither setup-command nor the warm build may change it. false (default) keeps the single warm leg"
         type: boolean
         required: false
         default: false
@@ -857,6 +857,7 @@ jobs:
         os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
         shard: ${{ fromJSON(needs.select.outputs.shards || '[0]') }}
     env:
+      CRAFT_CACHE_RESTORE_DIGEST: "true"
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_NET_RETRY: 10
@@ -950,7 +951,12 @@ jobs:
           ARCHIVE: ${{ runner.temp }}/gate-warm-out/warm.tar
         run: |
           set -euo pipefail
-          git diff --exit-code -- Cargo.lock
+          # Every leg and the merge resolve from the committed Cargo.lock: untracked, staged and unstaged changes fail.
+          if ! git ls-files --error-unmatch -- Cargo.lock > /dev/null || ! git diff --exit-code -- Cargo.lock \
+            || ! git diff --exit-code HEAD -- Cargo.lock; then
+            echo "::error::warm-split needs a committed Cargo.lock that the build left unchanged; this leg uploads nothing"
+            exit 1
+          fi
           # The external checkouts must still be at the commits recorded before the build.
           for name in craft-i18n craft-fonts; do
             case "$name" in
@@ -1127,6 +1133,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
     env:
+      CRAFT_CACHE_RESTORE_DIGEST: "true"
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_NET_RETRY: 10
@@ -1162,6 +1169,18 @@ jobs:
           cache-key: ${{ inputs.cache-key }}
           cache-key-files: ${{ inputs.cache-key-files }}
           setup-command: ${{ inputs.setup-command }}
+
+      # The entry's key and rust-cache's post-job cleanup both read Cargo.lock, so setup must leave
+      # the committed one in place, as each warm leg's build must.
+      - name: Check the committed Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git ls-files --error-unmatch -- Cargo.lock > /dev/null || ! git diff --exit-code -- Cargo.lock \
+            || ! git diff --exit-code HEAD -- Cargo.lock; then
+            echo "::error::warm-split needs a committed Cargo.lock that setup left unchanged; this leg saves nothing"
+            exit 1
+          fi
 
       - *warm-names
 

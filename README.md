@@ -580,7 +580,8 @@ links under `deps/` and `build/`, and every file of a `build/<package>/<hash>/` 
 that has a file newer than the build's start. Each artifact also records the commit and run ID
 of the entry the leg restored (`.ci-cache-meta/commit` and `.ci-cache-meta/entry`, empty when
 absent), the resolved craft-i18n and craft-fonts commits, its absolute target directory and the
-build's start time. Each warm leg checks that `Cargo.lock` is unchanged after its build.
+build's start time. `Cargo.lock` must be committed. Neither `setup-command` nor the warm build
+may change it. Each warm leg checks that `Cargo.lock` is unchanged after its build.
 `warm-command` must build each workspace member with
 the same features in every shard, since Cargo writes a member's profile-level file (for example
 `target/debug/libfoo.rlib`) at one path for every feature set.

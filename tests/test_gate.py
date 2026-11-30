@@ -22,6 +22,8 @@ WORKFLOW = yaml.load((ROOT / '.github/workflows/gate.yml').read_text(), Loader=y
 INPUTS = WORKFLOW['on']['workflow_call']['inputs']
 JOBS = WORKFLOW['jobs']
 STEPS = JOBS['gate']['steps']
+LOCK_CHECK = ('if ! git ls-files --error-unmatch -- Cargo.lock > /dev/null || ! git diff --exit-code -- Cargo.lock \\\n'
+              '  || ! git diff --exit-code HEAD -- Cargo.lock; then')
 SETUP = yaml.load((ROOT / 'actions/gate-setup/action.yml').read_text(), Loader=yaml.BaseLoader)
 SETUP_STEPS = SETUP['runs']['steps']
 RUN_STEP = yaml.load((ROOT / 'actions/gate-run/action.yml').read_text(), Loader=yaml.BaseLoader)['runs']['steps'][0]
@@ -606,6 +608,17 @@ SPLIT = dict(test_shards=3, shard_command='cargo xtask ci shard', warm_command='
 
 
 class WarmSplitTests(unittest.TestCase):
+    def test_warm_split_documents_the_committed_lockfile_requirement(self):
+        description = INPUTS['warm-split']['description']
+        readme = (ROOT / 'README.md').read_text()
+        section = readme.split('With `test-shards`, `warm-command` and `warm-split: true`', 1)[1].split(
+            'With `lint-command`', 1)[0]
+        for text in (description, section):
+            with self.subTest(text=text):
+                plain = ' '.join(text.replace('`', '').split())
+                self.assertIn('Cargo.lock must be committed.', plain)
+                self.assertIn('Neither setup-command nor the warm build may change it.', plain)
+
     def names(self, **call):
         return [(job, name) for job, name, _, _ in graph(**call)]
 
@@ -721,7 +734,48 @@ class WarmSplitTests(unittest.TestCase):
         unpack = next(s for s in JOBS['warm-merge']['steps'] if s.get('name') == "Unpack the warm legs' files")
         self.assertEqual(unpack['with']['shards'], '${{ inputs.test-shards }}')
         pack = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Pack the build's files")['run']
-        self.assertLess(pack.index('git diff --exit-code -- Cargo.lock'), pack.index('tar --no-recursion --null'))
+        self.assertLess(pack.index(LOCK_CHECK), pack.index('tar --no-recursion --null'))
+        merge_names = [s.get('name') for s in JOBS['warm-merge']['steps']]
+        self.assertLess(merge_names.index('Setup'), merge_names.index('Check the committed Cargo.lock'))
+        self.assertLess(merge_names.index('Check the committed Cargo.lock'), merge_names.index("Unpack the warm legs' files"))
+        self.assertIn(LOCK_CHECK, JOBS['warm-merge']['steps'][merge_names.index('Check the committed Cargo.lock')]['run'])
+        for job in ('warm', 'warm-merge'):
+            self.assertEqual(JOBS[job]['env']['CRAFT_CACHE_RESTORE_DIGEST'], 'true')
+        self.assertNotIn('CRAFT_CACHE_RESTORE_DIGEST', JOBS['gate'].get('env', {}))
+
+    def test_the_merge_requires_an_unchanged_committed_cargo_lock(self):
+        check = next(s for s in JOBS['warm-merge']['steps'] if s.get('name') == 'Check the committed Cargo.lock')
+        for case in ('clean', 'staged', 'unstaged', 'untracked', 'deleted'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                lock = Path(temp, 'Cargo.lock')
+                lock.write_text('version = 3\n')
+                Path(temp, 'tracked').write_text('initial\n')
+                initialize = textwrap.dedent('''\
+                    git init
+                    git config user.name 'Cache test'
+                    git config user.email 'test@example.com'
+                    git config commit.gpgsign false
+                    git config core.autocrlf false
+                    git add -- tracked
+                    if [ "$CASE" != untracked ]; then git add -- Cargo.lock; fi
+                    git commit -m initial
+                    ''')
+                status, output, _, _ = run_script(initialize, {'CASE': case}, temp)
+                self.assertEqual(status, 0, output)
+                if case in ('staged', 'unstaged'):
+                    lock.write_text('version = 4\n')
+                    if case == 'staged':
+                        status, output, _, _ = run_script('git add -- Cargo.lock', {}, temp)
+                        self.assertEqual(status, 0, output)
+                elif case == 'deleted':
+                    lock.unlink()
+                status, output, _, _ = run_script(check['run'], {}, temp)
+                if case == 'clean':
+                    self.assertEqual(status, 0, output)
+                else:
+                    self.assertEqual(status, 1, output)
+                    self.assertIn('::error::warm-split needs a committed Cargo.lock that setup left unchanged; '
+                                  'this leg saves nothing', output)
 
     MERGE = ROOT / 'actions/warm-merge/merge.py'
 
@@ -814,6 +868,32 @@ class WarmSplitTests(unittest.TestCase):
                 if moved:
                     self.assertEqual(status, 1, output)
                     self.assertIn('external checkout moved', output)
+                else:
+                    self.assertEqual(status, 7, output)
+
+    def test_a_leg_without_the_committed_cargo_lock_packs_nothing(self):
+        pack = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Pack the build's files")['run']
+        for failing in (None, 'untracked', 'unstaged', 'staged'):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as temp:
+                work, runner = Path(temp, 'work'), Path(temp, 'runner')
+                work.mkdir()
+                (runner / 'gate-warm-out').mkdir(parents=True)
+                (runner / 'gate-warm-start').touch()
+                (runner / 'gate-warm-out/pins').write_text('craft-i18n=\ncraft-fonts=\n', newline='\n')
+                # A staged change shows only in a diff against HEAD, an unstaged one in both diffs.
+                fake = ('git() { case "$*" in '
+                        '"ls-files --error-unmatch -- Cargo.lock") [ "$FAILING" != untracked ] ;; '
+                        '"diff --exit-code -- Cargo.lock") [ "$FAILING" != unstaged ] ;; '
+                        '"diff --exit-code HEAD -- Cargo.lock") [ "$FAILING" != unstaged ] && [ "$FAILING" != staged ] ;; '
+                        '*) return 0 ;; esac; }\npython() { exit 7; }\n')
+                status, output, _, _ = run_script(
+                    fake + pack, {'RUNNER_TEMP': str(runner), 'FAILING': failing or '', 'CRAFT_I18N_DIR': '',
+                                  'CRAFT_FONTS_DIR': '', 'ARCHIVE': str(runner / 'gate-warm-out/warm.tar'),
+                                  'CARGO_TARGET_DIR': 'target'},
+                    str(work))
+                if failing:
+                    self.assertEqual(status, 1, output)
+                    self.assertIn('committed Cargo.lock', output)
                 else:
                     self.assertEqual(status, 7, output)
 
@@ -1241,7 +1321,7 @@ class WarmSplitTests(unittest.TestCase):
         """Runs a warm leg's mark and pack steps over `files` ({path in target: (text, mtime)}, written
         after the mark) and leaves its artifact in `<temp>/in/<leg>`."""
         pack = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Pack the build's files")['run']
-        pack = pack.replace('git diff --exit-code -- Cargo.lock', ':')
+        pack = pack.replace(LOCK_CHECK, 'if false; then')
         mark = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Mark the build's start")['run']
         work, runner = Path(temp, leg, 'work'), Path(temp, leg, 'runner')
         (work / 'target').mkdir(parents=True)

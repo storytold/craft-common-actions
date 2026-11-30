@@ -1,6 +1,10 @@
 """The shared dependency cache: one key for every job that builds the same workspace."""
 from pathlib import Path
+from unittest import mock
+import contextlib
+import errno
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -39,6 +43,87 @@ def environment(directory, extra):
 
 
 class DefinitionTests(unittest.TestCase):
+    def restore_digest(self, target):
+        script = step('Record the dependency cache restore')['run'].split("<<'PYTHON'\n", 1)[1].split('\nPYTHON', 1)[0]
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {'CARGO_TARGET_DIR': str(target)}), contextlib.redirect_stdout(output):
+            exec(compile(script, '<restore-digest>', 'exec'), {})
+        return output.getvalue().strip()
+
+    def test_dependency_digest_treats_a_missing_target_as_empty(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp, 'target')
+            missing = self.restore_digest(target)
+            target.mkdir()
+            self.assertEqual(missing, self.restore_digest(target))
+
+    def test_dependency_digest_propagates_scan_errors(self):
+        scandir = os.scandir
+        for code in (errno.EACCES, errno.EIO, errno.ENOENT):
+            for nested in (False, True):
+                if code == errno.ENOENT and not nested:
+                    continue
+                with self.subTest(code=code, nested=nested), tempfile.TemporaryDirectory() as temp:
+                    target = Path(temp, 'target')
+                    child = target / 'debug'
+                    child.mkdir(parents=True)
+                    blocked = child if nested else target
+                    error = OSError(code, os.strerror(code), str(blocked))
+
+                    def scan(path):
+                        if Path(path) == blocked:
+                            raise error
+                        return scandir(path)
+
+                    with mock.patch('os.scandir', side_effect=scan), self.assertRaises(OSError) as raised:
+                        self.restore_digest(target)
+                    self.assertIs(raised.exception, error)
+
+    def test_dependency_digest_ignores_link_mtimes_but_records_link_targets(self):
+        digests, mtimes = [], []
+        with tempfile.TemporaryDirectory() as temp:
+            for name, timestamp in (('first', 1), ('second', 2)):
+                target = Path(temp, name)
+                target.mkdir()
+                link = target / 'link'
+                try:
+                    link.symlink_to('a')
+                    os.utime(link, ns=(timestamp * 10**9, timestamp * 10**9), follow_symlinks=False)
+                except (OSError, NotImplementedError) as error:
+                    self.skipTest(f'Symlink mtimes are unsupported: {error}')
+                mtimes.append(link.lstat().st_mtime_ns)
+                digests.append(self.restore_digest(target))
+            self.assertNotEqual(mtimes[0], mtimes[1])
+            self.assertEqual(digests[0], digests[1])
+            link.unlink()
+            link.symlink_to('z')
+            os.utime(link, ns=(2 * 10**9, 2 * 10**9), follow_symlinks=False)
+            self.assertNotEqual(digests[1], self.restore_digest(target))
+
+    def test_dependency_digest_records_hard_link_groups_without_inode_numbers(self):
+        digests = []
+        with tempfile.TemporaryDirectory() as temp:
+            for kind in ('copies', 'linked', 'recreated', 'external'):
+                target = Path(temp, kind)
+                target.mkdir()
+                first, second = target / 'a', target / 'z'
+                if kind == 'recreated':
+                    first, second = second, first
+                first.write_bytes(b'unit')
+                if kind == 'copies':
+                    second.write_bytes(b'unit')
+                else:
+                    os.link(first, second)
+                if kind == 'external':
+                    os.link(first, Path(temp, 'outside'))
+                for path in (first, second):
+                    os.chmod(path, 0o644)
+                    os.utime(path, ns=(7, 7))
+                digests.append(self.restore_digest(target))
+        self.assertNotEqual(digests[0], digests[1])
+        self.assertEqual(digests[1], digests[2])
+        self.assertEqual(digests[1], digests[3])
+
     def test_dependency_cache_restore_identity_distinguishes_hits_and_misses(self):
         record = step('Record the dependency cache restore')
         self.assertIn("inputs.cache-workspace-crates != 'true'", record['if'])
@@ -56,6 +141,58 @@ class DefinitionTests(unittest.TestCase):
                 self.assertFalse((root / '.ci-cache-meta').exists())
         self.assertNotEqual(values['true'], values['false'])
         self.assertEqual(values['false'], values[''])
+        fallbacks = []
+        cases = ((b'one', 7, 0o644, 'true'), (b'three', 7, 0o644, 'true'), (b'three', 7, 0o644, 'true'),
+                 (b'thrEE', 7, 0o644, 'true'), (b'three', 8, 0o644, 'true'), (b'three', 7, 0o755, 'true'),
+                 (b'three', 7, 0o644, ''))
+        for contents, mtime, mode, flag in cases:
+            with self.subTest(contents=contents, mtime=mtime, mode=mode, flag=flag), \
+                    tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'target/debug').mkdir(parents=True)
+                (root / 'target/debug/unit').write_bytes(contents)
+                os.chmod(root / 'target/debug/unit', mode)
+                os.utime(root / 'target/debug/unit', (mtime, mtime))
+                env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                         'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': flag})
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+                fallbacks.append((root / 'env').read_text().strip())
+        # Where the digest is on, fallback restores of different entries, and a fallback and a miss, differ.
+        self.assertNotEqual(fallbacks[0], fallbacks[1])
+        self.assertNotEqual(fallbacks[1], values['false'])
+        self.assertEqual(fallbacks[1], fallbacks[2])
+        self.assertNotEqual(fallbacks[1], fallbacks[3])
+        self.assertNotEqual(fallbacks[1], fallbacks[4])
+        if os.name != 'nt':
+            self.assertNotEqual(fallbacks[1], fallbacks[5])
+        # Without it, a fallback restore keeps the miss's identity.
+        self.assertEqual(fallbacks[6], values['false'])
+        extras = {}
+        for extra in ('empty-dir', 'fifo', 'dir-mode'):
+            if extra == 'dir-mode' and os.name == 'nt':
+                continue
+            if extra == 'fifo' and not hasattr(os, 'mkfifo'):
+                continue
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'target/debug').mkdir(parents=True)
+                (root / 'target/debug/unit').write_bytes(b'three')
+                os.chmod(root / 'target/debug/unit', 0o644)
+                os.utime(root / 'target/debug/unit', (7, 7))
+                if extra == 'empty-dir':
+                    (root / 'target/debug/out').mkdir()
+                elif extra == 'dir-mode':
+                    os.chmod(root / 'target/debug', 0o555)
+                else:
+                    os.mkfifo(root / 'target/debug/pipe')
+                env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                         'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': 'true'})
+                # A pipe is recorded without being opened, so the step does not wait for a writer.
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True,
+                               timeout=60)
+                extras[extra] = (root / 'env').read_text().strip()
+                os.chmod(root / 'target/debug', 0o755)
+                self.assertNotEqual(extras[extra], fallbacks[1])
 
     def test_dependency_caches_keep_the_existing_cached_path_list(self):
         for cache in (PLAIN, ALIGNED):
