@@ -141,6 +141,14 @@ class SelectPlatformsTests(unittest.TestCase):
         self.change('crates/web/src/lib.rs')
         self.assertEqual(self.select(), LINUX)
 
+    def test_a_commented_out_platform_cfg_runs_linux_only(self):
+        self.write('crates/leaf/src/lib.rs', '// #[cfg(windows)]\n/* #[cfg(unix)] */\npub fn f() {}\n')
+        self.write('crates/leaf/Cargo.toml', '[package]\nname = "leaf"\n# [target.\'cfg(windows)\'.dependencies]\n')
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'comments')
+        self.change('crates/leaf/src/lib.rs')
+        self.assertEqual(self.select(), LINUX)
+
     def test_a_crate_with_platform_code_runs_every_leg(self):
         self.change('crates/plat/src/lib.rs')
         self.assertEqual(self.select(), ALL)
@@ -412,6 +420,83 @@ class PlatformCfgTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(has_platform_cfg(text), expected)
 
+    def test_comments_are_not_platform_code(self):
+        cases = {
+            '// #[cfg(windows)]\npub fn f() {}': False,
+            '//// #[cfg(windows)]': False,
+            '/* #[cfg(unix)] */': False,
+            '/* outer /* #[cfg(unix)] */ cfg(windows) */': False,
+            '/**/ #[cfg(feature = "x")]': False,
+            '/*** cfg!(target_os = "macos") */': False,
+            '#[cfg(feature = "x")] // not(windows)\nfn f() {}': False,
+            '#[cfg(windows)] // the Windows path': True,
+            '/// ```\n/// #[cfg(windows)]\n/// ```': True,
+            '//! cfg!(unix)': True,
+            '/** #[cfg(windows)] */': True,
+            '/*! #[cfg(windows)] */': True,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(has_platform_cfg(text), expected)
+
+    def test_manifest_comments_are_not_platform_code(self):
+        cases = {
+            "# [target.'cfg(windows)'.dependencies]\n": False,
+            "[dependencies] # [target.'cfg(windows)'.dependencies]\n": False,
+            "[target.'cfg(windows)'.dependencies] # Windows only\n": True,
+            '[target."cfg(unix)".dependencies]\n': True,
+            'description = "a # b"\n[target."cfg(unix)".dependencies]\n': True,
+            "description = 'a # b'\n[target.'cfg(windows)'.dependencies]\n": True,
+            'description = """\n# b\n"""\n[target."cfg(unix)".dependencies]\n': True,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(has_platform_cfg(text, manifest=True), expected)
+
+
+class PlatformCrateTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        previous = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, previous)
+
+    def workspace(self, sources, roots):
+        for path, text in sources.items():
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        packages = [{'name': name, 'id': name, 'manifest_path': str(self.root / name / 'Cargo.toml'),
+                     'dependencies': [], 'targets': [{'src_path': str(self.root / root)}]}
+                    for name, root in roots.items()]
+        return Workspace(self.root, {'packages': packages, 'workspace_members': list(roots)})
+
+    def test_non_rs_crate_roots_are_checked(self):
+        sources = {'a/src/entry.inc': '#[cfg(windows)]\nfn f() {}\n', 'b/src/lib.rs': ''}
+        workspace = self.workspace(sources, {'a': 'a/src/entry.inc', 'b': 'b/src/lib.rs'})
+        self.assertEqual(workspace.platform_crates(sources), {'a'})
+
+    def test_path_modules_without_rs_extensions_are_checked(self):
+        sources = {'a/src/lib.rs': '#[path = "sys.inc"] mod sys;', 'a/src/sys.inc': '#[cfg(unix)]\nfn f() {}\n',
+                   'b/src/lib.rs': '', 'b/src/unused.inc': '#[cfg(unix)]\nfn f() {}\n'}
+        workspace = self.workspace(sources, {'a': 'a/src/lib.rs', 'b': 'b/src/lib.rs'})
+        self.assertEqual(workspace.platform_crates(sources), {'a'})
+
+    def test_a_shared_file_marks_every_member_that_compiles_it(self):
+        sources = {'a/src/lib.rs': '#[path = "../../b/src/sys.rs"] mod sys;',
+                   'b/src/lib.rs': 'mod sys;', 'b/src/sys.rs': '#[cfg(windows)]\nfn f() {}\n',
+                   'c/src/lib.rs': ''}
+        workspace = self.workspace(sources, {'a': 'a/src/lib.rs', 'b': 'b/src/lib.rs', 'c': 'c/src/lib.rs'})
+        self.assertEqual(workspace.platform_crates(sources), {'a', 'b'})
+
+    def test_manifests_with_platform_dependencies_are_checked(self):
+        sources = {'a/src/lib.rs': '', 'a/Cargo.toml': "[target.'cfg(windows)'.dependencies]\n",
+                   'b/src/lib.rs': '', 'b/Cargo.toml': "# [target.'cfg(windows)'.dependencies]\n"}
+        workspace = self.workspace(sources, {'a': 'a/src/lib.rs', 'b': 'b/src/lib.rs'})
+        self.assertEqual(workspace.platform_crates(sources), {'a'})
+
 
 class ReadPathTests(unittest.TestCase):
     def setUp(self):
@@ -662,6 +747,31 @@ class ReadPathTests(unittest.TestCase):
         self.assertEqual(self.workspace.undeclared_reads(sources),
                          [('b/src/shared.rs', 'b/src/shared/inner.rs', 'c')])
         self.workspace.reads['c'].append('b/src/shared/inner.rs')
+        self.assertEqual(self.workspace.undeclared_reads(sources), [])
+
+    def test_escaped_manifest_relative_literals_are_reads(self):
+        manifest = 'const D: &str = env!("CARGO_MANIFEST_DIR");\n'
+        for literal in (r'"/../b/\x66ixture.txt"', r'"/\x2e./b/fixture.txt"', r'"/..\u{2f}b/fixture.txt"',
+                        r'"/.\u{0_02_E}/b/fixture.txt"', r'"\u{2e}\x2E\u{002F}b/fixture.txt"',
+                        '"/../b/\\\n    fixture.txt"', '"/.\\\n    ./b/fixture.txt"', r'"../b/fi\x78ture.txt"',
+                        r'"../b/\u{66}ixture.txt"', r'b"/../b/\x66ixture.txt"', r'c"/../b/\x66ixture.txt"',
+                        '"/../b/fixture.txt"', 'b"/../b/fixture.txt"', 'c"/../b/fixture.txt"',
+                        'r"/../b/fixture.txt"', 'br#"/../b/fixture.txt"#', 'cr##"/../b/fixture.txt"##'):
+            with self.subTest(literal=literal):
+                source = f'{manifest}const P: &str = concat!(env!("CARGO_MANIFEST_DIR"), {literal});\n'
+                self.assertEqual(list(relative_paths('crates/a/src/lib.rs', source, 'crates/a')),
+                                 ['crates/b/fixture.txt'])
+        for literal in (r'"/..\q/b/fixture.txt"', r'"\x2e/b/fixture.txt"', r'"../b/\nfixture.txt"'):
+            with self.subTest(literal=literal):
+                self.assertEqual(list(relative_paths('crates/a/src/lib.rs', manifest + literal, 'crates/a')), [])
+
+    def test_escaped_manifest_relative_reads_must_be_declared(self):
+        Path('b/fixture.txt').write_text('fixture')
+        sources = {**self.sources, 'b/fixture.txt': 'fixture',
+                   'a/src/lib.rs': 'const P: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../b/\\x66ixture.txt");'}
+        Path('a/src/lib.rs').write_text(sources['a/src/lib.rs'])
+        self.assertEqual(self.workspace.undeclared_reads(sources), [('a/src/lib.rs', 'b/fixture.txt', 'a')])
+        self.workspace.reads['a'] = ['b/fixture.txt']
         self.assertEqual(self.workspace.undeclared_reads(sources), [])
 
     def test_raw_include_paths_in_shared_sources_are_reads(self):

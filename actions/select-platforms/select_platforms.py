@@ -45,9 +45,17 @@ CFG = re.compile(r'\bcfg(?:_attr)?!?\s*\(')
 # counts: a Linux-only branch has an alternative that runs on the other systems.
 PLATFORM = re.compile(r'\b(?:windows|unix|target_os|target_vendor)\b|\btarget_family\s*=\s*"(?:windows|unix)"')
 
-# A string literal that climbs out of its directory: `"../x"`, or `"/../x"` as concat!'ed onto
-# CARGO_MANIFEST_DIR.
-RELATIVE = re.compile(r'"(/?(?:\.\./)+[^"\\\n]*)"')
+# A decoded string literal that climbs out of its directory: `"../x"`, or `"/../x"` as concat!'ed
+# onto CARGO_MANIFEST_DIR.
+RELATIVE = re.compile(r'/?(?:\.\./)+[^\n]*\Z')
+# A string literal in source with literal contents blanked: raw (group 1 holds its hashes) or not,
+# each plain, byte (`b`) or C (`c`).
+STRING_LITERAL = re.compile(r'(?<![\w#])(?:[bc]?r(\#*)"[^"]*"\1|[bc]?"[^"]*")')
+# An escape that can spell `.` or `/`, or a line continuation after a dot.
+PATH_ESCAPE = re.compile(r'\\(?:x2[eEfF]|u\{(?:0[0_]*)?2_*[eEfF]_*\})|\.\\\r?\n')
+# TOML strings and comments, for toml_code.
+TOML_LEXEMES = re.compile(r'"""(?:[^"\\]|\\.|"(?!""))*"""|\'\'\'.*?\'\'\'|"(?:[^"\\\n]|\\.)*"|\'[^\'\n]*\'|#[^\n]*',
+                          re.S)
 # An include_str!/include_bytes! call just before a literal makes it relative to the file.
 INCLUDE = re.compile(r'include_(?:str|bytes)!\s*\(\s*(?:r\#*)?$')
 # An include_str!/include_bytes! call in source with literal contents blanked.
@@ -91,7 +99,12 @@ def covers(declared, path):
     return path == declared or path.startswith(declared + '/')
 
 
-def has_platform_cfg(text):
+def has_platform_cfg(text, manifest=False):
+    """Whether `text`, Rust source or with `manifest` a Cargo.toml, has a platform cfg outside its
+    comments. Rust doc comments count, since their code blocks compile as doc tests."""
+    if not CFG.search(text) or not PLATFORM.search(text):
+        return False
+    text = toml_code(text) if manifest else blank_literals(text, comments_only=True)
     for match in CFG.finditer(text):
         depth, end = 1, match.end()
         while end < len(text) and depth:
@@ -102,27 +115,46 @@ def has_platform_cfg(text):
     return False
 
 
+def may_climb(text):
+    """Whether a string literal in `text` can spell `../`."""
+    if '../' in text:
+        return True
+    if not any(s in text for s in ('\\x2', '\\u{', '.\\\n', '.\\\r\n')):
+        return False
+    return PATH_ESCAPE.search(text) is not None
+
+
+def toml_code(text):
+    """`text`, a TOML file, with its comments replaced by spaces."""
+    return TOML_LEXEMES.sub(lambda m: ' ' * len(m[0]) if m[0].startswith('#') else m[0], text)
+
+
 def relative_paths(path, text, directory, code=None):
     """The repository paths that the `../` literals in `text` (the file at `path`, in the member at
     `directory`) name, normalized; paths that leave the repository are left out. An include_str! or
     include_bytes! path is relative to the file, and module_paths resolves a `#[path]` path. Any
     other literal names a path only in a file that uses CARGO_MANIFEST_DIR, relative to the member:
-    elsewhere `../` literals are data (relationship targets, hrefs) that tests feed to parsers."""
-    if '../' not in text:
+    elsewhere `../` literals are data (relationship targets, hrefs) that tests feed to parsers.
+    Literals are decoded first, so escapes count."""
+    if not may_climb(text):
         return
     manifest_relative = 'CARGO_MANIFEST_DIR' in text
     if code is None:
         code = blank_literals(text)
-    for match in RELATIVE.finditer(text):
-        if code[match.start()] != '"':
+    for match in STRING_LITERAL.finditer(code):
+        token = text[match.start():match.end()].lstrip('bc')
+        if '../' not in token and not PATH_ESCAPE.search(token):
             continue
-        literal = match[1]
-        before = max(0, match.start() - 40)
-        if PATH_ATTRIBUTE.search(text, before, match.start()):
+        literal = path_literal(token)
+        if literal is None or not RELATIVE.match(literal):
+            continue
+        quote = text.index('"', match.start())
+        before = max(0, quote - 40)
+        if PATH_ATTRIBUTE.search(text, before, quote):
             continue
         if literal.startswith('/'):
             base, literal = directory, literal[1:]
-        elif INCLUDE.search(text, before, match.start()):
+        elif INCLUDE.search(text, before, quote):
             base = posixpath.dirname(path)
         elif manifest_relative:
             base = directory
@@ -180,9 +212,10 @@ def include_paths(path, text, code=None):
             yield resolved
 
 
-def blank_literals(text):
+def blank_literals(text, comments_only=False):
     """`text` with the contents of its comments and string and character literals replaced by
-    spaces (newlines and string delimiters kept), so every offset points at the same source."""
+    spaces (newlines and string delimiters kept), so every offset points at the same source. With
+    `comments_only`, literals and doc comments are kept and only the other comments are blanked."""
     out, pos = [], 0
     while (match := LEXEMES.search(text, pos)) is not None:
         out.append(text[pos:match.start()])
@@ -203,6 +236,10 @@ def blank_literals(text):
         elif match[0].endswith('"') and not match[0].startswith('//'):
             keep_start, keep_end = match[0].index('"') + 1, 1
         token = text[start:end]
+        if comments_only and (not token.startswith(('//', '/*')) or is_doc_comment(token)):
+            out.append(token)
+            pos = end
+            continue
         contents = token[keep_start:len(token) - keep_end]
         inner = ('\n'.join(' ' * len(line) for line in contents.split('\n'))
                  if '\n' in contents else ' ' * len(contents))
@@ -210,6 +247,14 @@ def blank_literals(text):
         pos = end
     out.append(text[pos:])
     return ''.join(out)
+
+
+def is_doc_comment(token):
+    """Whether the comment `token` is a doc comment: `///`, `//!`, `/**` or `/*!`, but not `////`,
+    `/***` or `/**/`."""
+    if token.startswith('//'):
+        return token.startswith(('///', '//!')) and not token.startswith('////')
+    return token.startswith(('/**', '/*!')) and not token.startswith('/***') and token != '/**/'
 
 
 def module_declarations(code, pattern):
@@ -332,12 +377,13 @@ class Workspace:
                     best = name
         return best
 
-    def platform_crates(self, files):
-        """Members with a platform cfg in a tracked .rs file or Cargo.toml."""
+    def platform_crates(self, files, compiled=None):
+        """Members whose Cargo.toml has a platform cfg, and members that compile a tracked Rust
+        source with one: their own .rs files, their crate roots whatever the extension, and the
+        files their module declarations name, wherever those are (see compiled_sources)."""
         found = set()
         for path in files:
-            name = PurePosixPath(path).name
-            if not (name.endswith('.rs') or name == 'Cargo.toml'):
+            if PurePosixPath(path).name != 'Cargo.toml':
                 continue
             owner = self.owner(path)
             if owner is None or owner in found:
@@ -346,8 +392,14 @@ class Workspace:
                 text = Path(path).read_text(encoding='utf-8', errors='replace')
             except OSError:
                 continue
-            if has_platform_cfg(text):
+            if has_platform_cfg(text, manifest=True):
                 found.add(owner)
+        if compiled is None:
+            compiled = self.compiled_sources(files)
+        for path, text in compiled['sources'].items():
+            members = compiled['compilers'][path]
+            if not members <= found and has_platform_cfg(text):
+                found |= members
         return found
 
     def declares(self, name, path):
@@ -416,19 +468,12 @@ class Workspace:
                  else self.crate_roots)
         return module_paths(path, text, roots, sources, path_module, code, ordinary_modules)
 
-    def undeclared_reads(self, files):
-        """(file, path, member) for each path into another member's directory that a tracked Rust
-        source names and the `reads` of a member that compiles the file does not cover (an
-        include_str!/include_bytes! or `#[path]` path, or a `../` literal in a file that uses
-        CARGO_MANIFEST_DIR), plus (manifest, path, member) for each declared read that matches no
-        tracked file."""
+    def compiled_sources(self, files):
+        """The tracked Rust sources in `files` and how they compile, as a dict: `sources` ({file:
+        text}: every .rs file, every crate root and every file a module declaration names, followed
+        to any depth), `codes` (blanked sources), `path_targets`, `targets` and `compilers` ({file:
+        the members that compile it})."""
         files = set(files)
-        problems = []
-        for name, reads in self.reads.items():
-            for declared in reads:
-                parts = declared.split('/')
-                if not declared or '..' in parts or '.' in parts or not any(covers(declared, f) for f in files):
-                    problems.append((self.manifest(name), declared, name))
         sources = {}
         for path in files:
             if path.endswith('.rs') or path in self.crate_roots:
@@ -437,7 +482,7 @@ class Workspace:
                 except OSError:
                     continue
         codes = {path: blank_literals(text) for path, text in sources.items()
-                 if 'include_' in text or '../' in text or MODULE_CANDIDATE.search(text)}
+                 if 'include_' in text or may_climb(text) or MODULE_CANDIDATE.search(text)}
         path_targets = {}
         targets = self.module_targets(sources, codes, path_targets)
         attempted = set(sources)
@@ -457,8 +502,28 @@ class Workspace:
                 loaded = True
             if loaded:
                 targets = self.module_targets(sources, codes, path_targets)
+        return {'sources': sources, 'codes': codes, 'path_targets': path_targets, 'targets': targets,
+                'compilers': self.compilers(sources, targets)}
+
+    def undeclared_reads(self, files, compiled=None):
+        """(file, path, member) for each path into another member's directory that a tracked Rust
+        source names and the `reads` of a member that compiles the file does not cover (an
+        include_str!/include_bytes! or `#[path]` path, or a `../` literal in a file that uses
+        CARGO_MANIFEST_DIR), plus (manifest, path, member) for each declared read that matches no
+        tracked file."""
+        files = set(files)
+        problems = []
+        for name, reads in self.reads.items():
+            for declared in reads:
+                parts = declared.split('/')
+                if not declared or '..' in parts or '.' in parts or not any(covers(declared, f) for f in files):
+                    problems.append((self.manifest(name), declared, name))
+        if compiled is None:
+            compiled = self.compiled_sources(files)
+        sources, codes, path_targets, targets = (compiled['sources'], compiled['codes'],
+                                                 compiled['path_targets'], compiled['targets'])
         owners = {}
-        for path, readers in self.compilers(sources, targets).items():
+        for path, readers in compiled['compilers'].items():
             text = sources[path]
             code = codes.get(path)
             shared = (path_targets[path] & files) | set(include_paths(path, text, code))
@@ -499,7 +564,7 @@ class Repository:
     """The workspace and tracked files of the checkout, read once and only when a rule needs them."""
 
     def __init__(self):
-        self._workspace = self._tracked = None
+        self._workspace = self._tracked = self._compiled = None
 
     @property
     def workspace(self):
@@ -513,6 +578,12 @@ class Repository:
             self._tracked = [p for p in git('ls-files', '-z').decode().split('\0') if p]
         return self._tracked
 
+    @property
+    def compiled(self):
+        if self._compiled is None:
+            self._compiled = self.workspace.compiled_sources(self.tracked)
+        return self._compiled
+
 
 def platform_change(changed, paths, crates, docs, repo):
     """(platform, reason) for the changed files of a pull request."""
@@ -524,7 +595,7 @@ def platform_change(changed, paths, crates, docs, repo):
     unknown = sorted(set(crates) - set(workspace.dirs))
     if unknown:
         raise SystemExit(f'select-crates names crates that are not workspace members: {", ".join(unknown)}')
-    affected = workspace.with_dependents(workspace.platform_crates(repo.tracked) | set(crates))
+    affected = workspace.with_dependents(workspace.platform_crates(repo.tracked, repo.compiled) | set(crates))
     for path in changed:
         owner = workspace.owner(path)
         if owner is None:
@@ -574,7 +645,7 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
         return {**result, 'platform': True, 'reason': f'event {event}', 'tests_reason': f'event {event}'}
     repo = Repository()
     if select_tests:
-        problems = repo.workspace.undeclared_reads(repo.tracked)
+        problems = repo.workspace.undeclared_reads(repo.tracked, repo.compiled)
         if problems:
             for where, read, member in problems:
                 print(f'::error file={where}::{where}: {read} is not declared in {repo.workspace.manifest(member)} '
