@@ -135,8 +135,8 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         self.assertFalse(self.archive.is_symlink())
         self.assertEqual(target.read_bytes(), ARCHIVE)
 
-    def test_version_or_digest_change_rolls_cache_identity(self):
-        def prepare(version, digest, home, arch="X64"):
+    def test_version_digest_platform_and_relative_layout_separate_cache_keys(self):
+        def prepare(version, digest, home, workspace, arch="X64"):
             output = self.workspace / "output"
             output.unlink(missing_ok=True)
             result = self.run_helper(
@@ -150,23 +150,28 @@ class VerifiedToolDownloadTests(unittest.TestCase):
                 URL=URL,
                 SHA256=digest,
                 TEST_HOME=home,
+                GITHUB_WORKSPACE=workspace,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
-        original = prepare("1.2.3", DIGEST, "/arc-home")
-        hosted = prepare("1.2.3", DIGEST, "/hosted-home")
+        arc_workspace = "/arc-home/_work/fixture/fixture"
+        hosted_workspace = "/hosted-home/work/fixture/fixture"
+        original = prepare("1.2.3", DIGEST, "/arc-home", arc_workspace)
+        hosted = prepare("1.2.3", DIGEST, "/hosted-home", hosted_workspace)
         self.assertEqual(original["key"], hosted["key"])
         self.assertEqual(original["path"], hosted["path"])
         self.assertTrue(original["path"].startswith("~/"))
         self.assertNotEqual(original["archive"], hosted["archive"])
-        arm = prepare("1.2.3", DIGEST, "/hosted-home", arch="ARM64")
+        arm = prepare("1.2.3", DIGEST, "/hosted-home", hosted_workspace, arch="ARM64")
         self.assertNotEqual(original["key"], arm["key"])
+        nested = prepare("1.2.3", DIGEST, "/arc-home", "/arc-home/_work/nested/fixture/fixture")
+        self.assertNotEqual(original["key"], nested["key"])
 
         changed_digest = hashlib.sha256(b"next release contents").hexdigest()
         for version, digest in (("1.2.4", DIGEST), ("1.2.3", changed_digest)):
             with self.subTest(version=version, digest=digest):
-                changed = prepare(version, digest, "/arc-home")
+                changed = prepare(version, digest, "/arc-home", arc_workspace)
                 self.assertEqual(changed["digest"], digest)
                 self.assertNotEqual(original["key"], changed["key"])
                 self.assertNotEqual(original["path"], changed["path"])

@@ -1,10 +1,12 @@
 # The calling action supplies the pinned release identity and checksum.
-# Use a home-relative cache path so different Linux runners get the same cache version.
+# Cache archives record paths relative to the workspace. Match that layout when sharing.
 prepare_tool_archive() {
-  local tool="$1" version="$2" asset="$3" digest="$4" identity key path
-  identity=$(printf '%s\n' "$tool" "$version" "$asset" "$digest" | sha256sum)
+  local tool="$1" version="$2" asset="$3" digest="$4" cache_root layout identity key path
+  cache_root=".cache/craft-tool-archives"
+  layout=$(realpath -ms --relative-to="$GITHUB_WORKSPACE" -- "$HOME/$cache_root")
+  identity=$(printf '%s\n' "$tool" "$version" "$asset" "$digest" "$layout" | sha256sum)
   key="craft-tool-archive-v1-$RUNNER_OS-$RUNNER_ARCH-${identity%% *}"
-  path=".cache/craft-tool-archives/$key"
+  path="$cache_root/$key"
   printf 'key=%s\npath=~/%s\narchive=%s/%s\ndigest=%s\n' \
     "$key" "$path" "$HOME" "$path" "$digest" >> "$GITHUB_OUTPUT"
 }

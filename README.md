@@ -1075,7 +1075,9 @@ commit SHA that contains the download action:
 ```
 
 Keep the SHA-256 of the exact asset in reviewed source. The cache key includes the tool,
-version, asset, runner OS and architecture, and digest. The action checks the digest on a restore
+version, asset, runner OS and architecture, digest, and the layout of the cache directory
+relative to the workspace. Runners with different absolute paths can share an archive when
+their relative layouts match. The action checks the digest on a restore
 and downloads from the official HTTPS URL on a miss or bad restore, with HTTPS redirects only.
 Set `retry-download: 'true'` to use packaging lint's bounded download retries. The caller owns
 extraction and installation. Trunk and actionlint overrides without a reviewed pin use their
