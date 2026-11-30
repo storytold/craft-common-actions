@@ -460,7 +460,8 @@ class SonarCloudTests(unittest.TestCase):
         ignore = re.compile(workflow['env']['COVERAGE_IGNORE'])
         combine = next(step for step in workflow['jobs']['sonarcloud']['steps']
                        if step.get('name') == 'Combine shard coverage')
-        self.assertIn('-ignore-filename-regex="$COVERAGE_IGNORE"', combine['run'])
+        self.assertIn('ignore="$COVERAGE_IGNORE"', combine['run'])
+        self.assertIn('-ignore-filename-regex="$ignore"', combine['run'])
         ws = '/home/runner/work/app/app'
         for path in ('tests/it.rs', 'crates/fonts-tests/tests/fonts.rs', 'crates/ui/src/i18n/tests.rs',
                      'crates/ui/src/parser_tests.rs', 'crates/ui/src/io-tests.rs',

@@ -773,6 +773,19 @@ jobs:
           set -euo pipefail
           toolchain="$(cat archive/rustc-release.txt)"
           llvm_bin="$(rustup run "$toolchain" rustc --print sysroot)/lib/rustlib/$(rustup run "$toolchain" rustc -vV | sed -n 's/^host: //p')/bin"
+          target_dir="$(cat archive/target-dir.txt)"
+          if [[ "$target_dir" != /* || "$target_dir" == *$'\n'* || "$target_dir" == */../* ]]; then
+            echo "::error::archive/target-dir.txt must hold one absolute path, got '$target_dir'"
+            exit 1
+          fi
+          # cargo llvm-cov report also leaves out dependency, standard library, toolchain and build
+          # output sources; llvm-cov export applies only the regex it is given.
+          regex_escape() { printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'; }
+          ignore="$COVERAGE_IGNORE"
+          ignore+="|^$(regex_escape "${CARGO_HOME:-$HOME/.cargo}")/(registry|git)/"
+          ignore+='|/rustc/([0-9a-f]+|[0-9]+\.[0-9]+\.[0-9]+)/'
+          ignore+="|^$(regex_escape "${RUSTUP_HOME:-$HOME/.rustup}")/toolchains(\$|/)"
+          ignore+="|^$(regex_escape "$target_dir")(\$|/)"
           df -h . "$RUNNER_TEMP"
           # Each shard merged its own raw profiles; combine those. Retain the shard profiles
           # until the merge succeeds, then release them before unpacking the test binaries.
@@ -797,7 +810,7 @@ jobs:
           extra=()
           for object in "${objects[@]:1}"; do extra+=(-object "$object"); done
           "$llvm_bin/llvm-cov" export -format=lcov -instr-profile=coverage.profdata \
-            "${objects[0]}" "${extra[@]}" -ignore-filename-regex="$COVERAGE_IGNORE" >lcov.info
+            "${objects[0]}" "${extra[@]}" -ignore-filename-regex="$ignore" >lcov.info
           rm -f coverage.profdata
       - name: Generate Python coverage
         if: steps.token.outputs.available == 'true' && (inputs.python-coverage-source != '' || inputs.python-coverage-script != '')
