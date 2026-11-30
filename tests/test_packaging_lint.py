@@ -112,7 +112,7 @@ class PackagingDownloadTests(unittest.TestCase):
                         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
                         env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                              "RUNNER_TEMP": str(work), "ACTIONLINT_VERSION": "0.0.1",
-                             "GITHUB_ACTION_PATH": str(ACTION.parent), "DIGEST": "",
+                             "GITHUB_ACTION_PATH": str(ACTION.parent),
                              "FIXTURE_DOWNLOAD": str(work / "download.sh"),
                              "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
                         text=True, capture_output=True, timeout=30,
@@ -181,16 +181,13 @@ class PackagingDownloadTests(unittest.TestCase):
             closed_port.bind(("127.0.0.1", 0))
             port = closed_port.getsockname()[1]
             script = loopback_install_script(Path(directory))
-            setup = [
-                line for line in script.splitlines()
-                if line.startswith(("source ", "download_options="))
-            ]
+            source_helper = next(line for line in script.splitlines() if line.startswith("source "))
             download = next(
                 line for line in script.splitlines()
                 if line.strip().startswith("download_tool_file ")
             )
             result = subprocess.run(
-                ["bash", "-e", "-c", "\n".join([*setup, download])],
+                ["bash", "-e", "-c", "\n".join([source_helper, download])],
                 env={**os.environ, "RUNNER_TEMP": directory,
                      "ARCHIVE": str(Path(directory) / "archive.tar.gz"),
                      "FIXTURE_DOWNLOAD": str(Path(directory) / "download.sh"),
@@ -206,9 +203,9 @@ class PackagingDownloadTests(unittest.TestCase):
         script = install_script()
         curl = next(line for line in DOWNLOAD.read_text().splitlines()
                     if line.strip().startswith("curl "))
-        retry = next(line for line in script.splitlines()
-                     if line.startswith("download_options="))
-        args = shlex.split(curl) + shlex.split(retry.removeprefix("download_options=(")[:-1])
+        retry = next(line for line in DOWNLOAD.read_text().splitlines()
+                     if line.startswith("tool_download_retry_options="))
+        args = shlex.split(curl) + shlex.split(retry.removeprefix("tool_download_retry_options=(")[:-1])
         expected = {"--proto": "=https", "--proto-redir": "=https", "--retry": "3",
                     "--retry-max-time": "120", "--connect-timeout": "15", "--max-time": "60"}
         for option, value in expected.items():
@@ -218,9 +215,9 @@ class PackagingDownloadTests(unittest.TestCase):
         self.assertIn("-fsSL", args)
         self.assertIn("--retry-connrefused", args)
         transfers = [line for line in script.splitlines()
-                     if line.strip().startswith(("download_tool_file ", "fetch_verified_tool_archive "))]
-        self.assertEqual(len(transfers), 3)
-        self.assertTrue(all('"${download_options[@]}"' in line for line in transfers))
+                     if line.strip().startswith("download_tool_file ")]
+        self.assertEqual(len(transfers), 2)
+        self.assertTrue(all('"${tool_download_retry_options[@]}"' in line for line in transfers))
 
 
 if __name__ == "__main__":

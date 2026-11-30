@@ -8,8 +8,10 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
 
 HELPER = Path(__file__).resolve().parents[1] / "actions/verified-tool-download/download.sh"
+ACTION = HELPER.with_name("action.yml")
 ARCHIVE = b"verified fixture archive\n"
 DIGEST = hashlib.sha256(ARCHIVE).hexdigest()
 URL = "https://example.invalid/releases/v1.2.3/archive.tar.gz"
@@ -35,6 +37,11 @@ curl() {
 """
 
 
+def action_script(name):
+    action = yaml.load(ACTION.read_text(), Loader=yaml.BaseLoader)
+    return next(step["run"] for step in action["runs"]["steps"] if step["name"] == name)
+
+
 class VerifiedToolDownloadTests(unittest.TestCase):
     def setUp(self):
         self.workspace = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -46,8 +53,8 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         return subprocess.run(
             [shutil.which("bash") or "bash", "--noprofile", "--norc", "-euo", "pipefail", "-s"],
             cwd=self.workspace,
-            env={**os.environ, "TEST_HELPER": HELPER.as_posix(), **env},
-            input='source "$TEST_HELPER"\n' + script,
+            env={**os.environ, "GITHUB_ACTION_PATH": HELPER.parent.as_posix(), **env},
+            input=script,
             capture_output=True,
             text=True,
             timeout=15,
@@ -56,13 +63,12 @@ class VerifiedToolDownloadTests(unittest.TestCase):
     def fetch(self, response):
         (self.workspace / "response").write_bytes(response)
         return self.run_helper(
-            FAKE_CURL + r"""
-fetch_verified_tool_archive "$ARCHIVE_PATH" "$EXPECTED" "$RELEASE_URL" --connect-timeout 10
-printf 'verified\n' > ready
-""",
+            FAKE_CURL + action_script("Verify or fetch the archive") + "\nprintf 'verified\\n' > ready\n",
+            ARCHIVE=self.relative_archive,
             ARCHIVE_PATH=self.relative_archive,
-            EXPECTED=DIGEST,
-            RELEASE_URL=URL,
+            DIGEST=DIGEST,
+            URL=URL,
+            RETRY_DOWNLOAD="true",
         )
 
     def assert_fetched_once(self):
@@ -71,7 +77,9 @@ printf 'verified\n' > ready
         for option, value in (
             ("--proto", "=https"),
             ("--proto-redir", "=https"),
-            ("--connect-timeout", "10"),
+            ("--connect-timeout", "15"),
+            ("--max-time", "60"),
+            ("--retry", "3"),
         ):
             self.assertIn(option, arguments)
             self.assertEqual(arguments[arguments.index(option) + 1], value)
@@ -128,17 +136,19 @@ printf 'verified\n' > ready
         self.assertEqual(target.read_bytes(), ARCHIVE)
 
     def test_version_or_digest_change_rolls_cache_identity(self):
-        def prepare(version, digest, home):
+        def prepare(version, digest, home, arch="X64"):
             output = self.workspace / "output"
             output.unlink(missing_ok=True)
             result = self.run_helper(
-                'export HOME="$TEST_HOME"\n'
-                'prepare_tool_archive fixture "$VERSION" archive.tar.gz "$EXPECTED"',
+                'export HOME="$TEST_HOME"\n' + action_script("Prepare the archive request"),
                 GITHUB_OUTPUT="output",
                 RUNNER_OS="Linux",
-                RUNNER_ARCH="X64",
+                RUNNER_ARCH=arch,
+                TOOL="fixture",
                 VERSION=version,
-                EXPECTED=digest,
+                ASSET="archive.tar.gz",
+                URL=URL,
+                SHA256=digest,
                 TEST_HOME=home,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -150,6 +160,8 @@ printf 'verified\n' > ready
         self.assertEqual(original["path"], hosted["path"])
         self.assertTrue(original["path"].startswith("~/"))
         self.assertNotEqual(original["archive"], hosted["archive"])
+        arm = prepare("1.2.3", DIGEST, "/hosted-home", arch="ARM64")
+        self.assertNotEqual(original["key"], arm["key"])
 
         changed_digest = hashlib.sha256(b"next release contents").hexdigest()
         for version, digest in (("1.2.4", DIGEST), ("1.2.3", changed_digest)):

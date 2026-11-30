@@ -1,12 +1,15 @@
 # The calling action supplies the pinned release identity and checksum.
 # Use a home-relative cache path so different Linux runners get the same cache version.
 prepare_tool_archive() {
-  local tool="$1" version="$2" asset="$3" digest="$4" key path
-  key="craft-tool-archive-v1-$RUNNER_OS-$RUNNER_ARCH-$tool-$version-$asset-$digest"
+  local tool="$1" version="$2" asset="$3" digest="$4" identity key path
+  identity=$(printf '%s\n' "$tool" "$version" "$asset" "$digest" | sha256sum)
+  key="craft-tool-archive-v1-$RUNNER_OS-$RUNNER_ARCH-${identity%% *}"
   path=".cache/craft-tool-archives/$key"
   printf 'key=%s\npath=~/%s\narchive=%s/%s\ndigest=%s\n' \
     "$key" "$path" "$HOME" "$path" "$digest" >> "$GITHUB_OUTPUT"
 }
+
+tool_download_retry_options=(--retry 3 --retry-connrefused --retry-max-time 120 --connect-timeout 15 --max-time 60)
 
 download_tool_file() {
   curl --proto '=https' --proto-redir =https -fsSL "$@"
