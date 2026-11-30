@@ -104,12 +104,13 @@ class SelectPlatformsTests(unittest.TestCase):
         self.git('commit', '-q', '-m', 'change')
 
     def invoke(self, event='pull_request', labels=(), crates='', paths='', docs='', select=SELECT,
-               select_tests='true'):
+               select_tests='true', shard_members=''):
         output = Path(self.temp.name, 'output')
         output.write_text('')
         result = subprocess.run(
             [sys.executable, str(SCRIPT), '--os', EVERY, '--select-os', select, '--label', 'full-ci',
-             '--crates', crates, '--paths', paths, '--docs', docs, '--select-tests', select_tests],
+             '--crates', crates, '--paths', paths, '--docs', docs, '--select-tests', select_tests,
+             '--shard-members', shard_members],
             cwd=self.repo, capture_output=True, text=True,
             env={**os.environ, 'PATH': self.path, 'EVENT': event, 'LABELS': json.dumps(list(labels)),
                  'GITHUB_OUTPUT': str(output)})
@@ -392,6 +393,72 @@ class SelectPlatformsTests(unittest.TestCase):
                       result.stdout)
         self.change('Cargo.lock')
         self.assertNotIn('tests skipped', self.invoke()[0].stdout)
+
+    # Shard selection (--shard-members).
+
+    SHARDS = 'leaf web\ngeom shape\n(rest)\n(always)'
+
+    def shards(self, members=SHARDS, **kwargs):
+        return json.loads(self.run_select(shard_members=members, **kwargs)['shards'])
+
+    def test_a_shard_runs_when_it_tests_a_selected_member(self):
+        # leaf selects checker, leaf, opt and web: shard 1 for leaf and web, (rest) for checker and opt.
+        self.change('crates/leaf/src/lib.rs')
+        self.assertEqual(self.shards(), [1, 3, 4])
+        self.assertIn('test shards: 1 3 4 of 4 run\ntest shards skipped: 2 (none of geom shape selected)\n',
+                      self.invoke(shard_members=self.SHARDS)[0].stdout)
+        self.change('crates/geom/src/lib.rs')
+        self.assertEqual(self.shards(), [2, 4])
+        self.assertIn('3 (no selected member outside the other shards)',
+                      self.invoke(shard_members=self.SHARDS)[0].stdout)
+        self.change('crates/old/src/lib.rs')
+        self.assertEqual(self.shards(), [3, 4])
+
+    def test_a_repeated_line_splits_its_members_across_shards(self):
+        split = 'web leaf\nleaf web\ngeom shape\n(rest)'
+        self.change('crates/web/src/lib.rs')
+        self.assertEqual(self.shards(split), [1, 2])
+        self.change('crates/geom/src/lib.rs')
+        self.assertEqual(self.shards(split), [3])
+
+    def test_documentation_runs_only_the_always_shards(self):
+        self.change('docs/guide.md')
+        self.assertEqual(self.shards(), [4])
+        self.assertEqual(self.shards('leaf web\n(rest)'), [])
+        self.assertIn('test shards: none of 2 run', self.invoke(shard_members='leaf web\n(rest)')[0].stdout)
+
+    def test_every_shard_runs_when_every_test_does(self):
+        self.change('Cargo.lock')
+        self.assertEqual(self.shards(), [1, 2, 3, 4])
+        self.change('crates/leaf/src/lib.rs')
+        self.assertEqual(self.shards(labels=['full-ci']), [1, 2, 3, 4])
+        # Other events read no workspace, so the names are not checked there.
+        self.assertEqual(self.shards('nope\n(always)', event='push'), [1, 2])
+
+    def test_without_shard_members_there_is_no_shards_output(self):
+        self.change('crates/leaf/src/lib.rs')
+        self.assertEqual(self.run_select()['shards'], '')
+        self.assertNotIn('test shards', self.invoke()[0].stdout)
+
+    def test_bad_shard_members_fail(self):
+        self.change('crates/leaf/src/lib.rs')
+        for members, message in (
+                ('leaf web nope\n(rest)', 'not workspace members: nope'),
+                ('leaf web\nweb geom\n(rest)', 'names web on lines 1 and 2; shards that split the same members '
+                                               'repeat the whole line'),
+                ('leaf web\nleaf\n(rest)', 'names leaf on lines 1 and 2'),
+                ('(rest)\n(rest)', 'more than one (rest) line'),
+                ('leaf (rest)', '(rest) must be alone on its line'),
+                ('(other)', '(other) must be alone on its line'),
+                ('leaf web geom shape\nchecker opt plat user\n(always)',
+                 'puts these members in no shard; add them to a line or add a (rest) line: old, reader')):
+            with self.subTest(members=members):
+                result, _ = self.invoke(shard_members=members)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        result, _ = self.invoke(shard_members='leaf web\n(rest)', select_tests='false')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('shard-members needs select-tests: true', result.stderr)
 
 
 class PlatformCfgTests(unittest.TestCase):
@@ -774,13 +841,35 @@ class GateSelectJobTests(unittest.TestCase):
                 self.assertEqual(job['strategy']['matrix']['os'], '${{ fromJSON(needs.select.outputs.os || inputs.os) }}')
                 self.assertTrue(job['if'].startswith("${{ !cancelled() && needs.select.result != 'failure'"), job['if'])
 
-    def test_select_runs_only_with_select_os_shards_or_an_archive(self):
+    def test_select_runs_only_with_select_os_select_tests_shards_or_an_archive(self):
         select = GATE['jobs']['select']
-        self.assertEqual(select['if'], "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.test-shards != 0"
+        self.assertEqual(select['if'], "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
+                                       " || inputs.shard-members != '' || inputs.test-shards != 0"
                                        " || inputs.archive-command != '' || inputs.shard-archives")
-        self.assertEqual(GATE['on']['workflow_call']['inputs']['select-os']['default'], '[]')
+        inputs = GATE['on']['workflow_call']['inputs']
+        self.assertEqual(inputs['select-os']['default'], '[]')
+        self.assertEqual((inputs['select-tests']['type'], inputs['select-tests']['default']), ('boolean', 'false'))
+        self.assertEqual(inputs['shard-members']['default'], '')
         checkout = next(s for s in select['steps'] if 'actions/checkout' in s.get('uses', ''))
         self.assertEqual(checkout['with']['fetch-depth'], '2')
+        # select-tests alone checks out the pull request and runs the selection.
+        runs = "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
+        self.assertEqual(checkout['if'], f"github.event_name == 'pull_request' && ({runs})")
+        step = next(s for s in select['steps'] if s.get('id') == 'select')
+        self.assertEqual(step['if'], runs)
+        self.assertEqual((step['with']['select-tests'], step['with']['shard-members']),
+                         ('${{ inputs.select-tests }}', '${{ inputs.shard-members }}'))
+        self.assertEqual({k: v for k, v in select['outputs'].items() if k.startswith('test')}, {
+            'tests': '${{ steps.select.outputs.tests }}', 'test-filter': '${{ steps.select.outputs.filter }}',
+            'test-skip': '${{ steps.select.outputs.skip }}'})
+
+    def test_the_action_passes_shard_members_and_returns_the_shards(self):
+        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(action['inputs']['shard-members']['default'], '')
+        self.assertEqual(action['outputs']['shards']['value'], '${{ steps.select.outputs.shards }}')
+        step = action['runs']['steps'][0]
+        self.assertEqual(step['env']['SHARD_MEMBERS'], '${{ inputs.shard-members }}')
+        self.assertIn('--shard-members "$SHARD_MEMBERS"', step['run'])
 
 
 if __name__ == '__main__':
