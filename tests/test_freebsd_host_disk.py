@@ -55,6 +55,17 @@ class FreeBSDHostDiskTests(unittest.TestCase):
         self.assertNotIn("if", step)
         self.assertEqual(step["run"].splitlines(), [BYTES, INODES])
 
+    def test_release_job_runs_the_same_cleanup_before_swap_vm_and_cache(self):
+        release = yaml.load((ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
+        steps = release["jobs"]["freebsd"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        cleanup = names.index("Reclaim unused hosted toolchains")
+        # Same shell, no condition and the same allowlisted command contract as freebsd.yml.
+        self.assertEqual(steps[cleanup], CLEANUP)
+        self.assertLess(cleanup, names.index("Add host swap for the VM"))
+        self.assertLess(cleanup, names.index("Start the FreeBSD VM"))
+        self.assertLess(cleanup, names.index("Restore FreeBSD release Cargo cache"))
+
 
 if __name__ == "__main__":
     unittest.main()

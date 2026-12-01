@@ -20,6 +20,11 @@ are preserved. Compilation jobs receive no signing secrets; packaging still veri
 architectures, signs, notarizes and verifies the resulting universal artifacts. A failed
 architecture build prevents draft creation and publication. Other callers keep the existing
 single-job build by default.
+
+The Rust build jobs restore their Cargo cache entry when one exists and save none by default.
+Pass `save-cargo-cache: true` to save them. One release writes 1.2 to 1.7 GB per job, more than
+the repository's 10 GB cache budget, so GitHub evicts the entries before the next release and
+also evicts the pull request gate's entries. The FreeBSD jobs keep their own cache.
 - **Windows** (x64, ARM64 MSI installer with WiX v5, CLI, Azure Trusted Signing)
 - **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm)
 - **Flatpak** (x86_64, aarch64 bundle generation)
@@ -412,13 +417,17 @@ release job kept only its build scripts and compiled everything else cold. `rele
 keys its cache on the inputs that change the FreeBSD build (app name, architecture,
 craft-fonts ref and FreeBSD release), not on all its inputs: `contributors-artifact`
 names the run, so a key that held it could never be restored, and a `dry-run` shares
-the release's entry, so a dry run warms the cache a release restores. Successful non-PR runs save caches on a best-effort basis; PRs
-only restore. Restore, checkpoint and save failures are non-blocking; each phase has a 10-minute
-time budget. A failed
+the release's entry, so a dry run restores the cache a release saved and saves none. Non-PR runs save caches on a
+best-effort basis, after a failed build too; PRs only restore. A run whose restore failed and whose build then failed saves
+nothing. The build step stops after 260 minutes, 40 minutes before the job's limit, and a step then kills the process groups of `cargo`
+and `rustc` in the guest, linkers and build scripts included, so the save can copy what the build compiled; the next run continues from it. Restore, checkpoint and save
+failures are non-blocking; each phase has a 10-minute time budget. A failed
 restore discards partial guest data before building; a failed checkpoint discards
 the partial release profile before packaging. Required build/package steps reclaim
 debug disk space independently of the optional checkpoint. GitHub's normal repository and branch cache access rules apply.
-The VM's base image cache is separate from this Cargo cache.
+The VM's base image cache is separate from this Cargo cache. PR runs turn the VM action's
+image and apt caches off (`disable-cache`), so they download the image each time and save no
+entry; other runs restore and save it as before.
 
 For package checks, debug artifacts are checkpointed on the host before freeing
 guest disk space and loading the cached release profile. Release jobs keep their
@@ -573,6 +582,46 @@ get the leg. Give the command the build the gate does (same features, profile an
 the entry holds what that build compiled; the leg has the same setup, environment and
 `setup-command` as the gate. With `archive-command` the build job saves the entry and no warm leg
 runs.
+
+With `test-shards`, `warm-command` and `warm-split: true`, the warm build runs as one
+`cache warm <k>/<N> (<os>)` leg per shard, in parallel. Each leg runs `warm-command` with
+`GATE_SHARD` and `GATE_SHARDS` set, so the command builds only what shard k builds. A warm leg
+restores the `gate` entry, saves none, and uploads the files its build wrote in the target
+directory, with the unit record its build appended to `CRAFT_CACHE_UNITS`, as the
+`gate-warm-<os>-<namespace>-<k>` artifact (kept for one day). With `cache-name`, or when the
+runner label holds a character other than letters, digits, `.`, `_` and `-`, the artifact is named
+`gate-warm-~<hash>-<namespace>-<k>` instead, where `<hash>` is the first 40 hex digits of the
+SHA-256 of the cache name, a NUL byte and the label. `<namespace>` is a random 32-digit hex value
+that each call of the workflow makes once, so two calls in one run do not share artifact names. The archive also holds the recorded files directly in a
+profile directory with their hard
+links under `deps/` and `build/`, and every file of a `build/<package>/<hash>/` unit directory
+that has a file newer than the build's start. Each artifact also records the commit and run ID
+of the entry the leg restored (`.ci-cache-meta/commit` and `.ci-cache-meta/entry`, empty when
+absent), the resolved craft-i18n and craft-fonts commits, its absolute target directory and the
+build's start time. `Cargo.lock` must be committed. Neither `setup-command` nor the warm build
+may change it. Each warm leg checks that `Cargo.lock` is unchanged after its build.
+`warm-command` must build each workspace member with
+the same features in every shard, since Cargo writes a member's profile-level file (for example
+`target/debug/libfoo.rlib`) at one path for every feature set.
+
+When every warm leg has passed, `cache warm (<os>)` requires one artifact for every shard, and
+requires all legs to have restored the same entry and used the same external checkout commits
+as the merge leg. It restores the newest entry, unpacks each leg's files over it
+(actions/warm-merge; a file two legs wrote keeps the older copy, and a hard
+link stays a link when its target came from the same archive; in a `build/` unit directory that a
+leg packed, a restored file that no leg packed is removed), and saves one entry trimmed to the
+legs' recorded units, without building. Unit paths in the records are moved to this leg's target
+directory. The merge leg must restore the same commit as the warm legs, unless they restored
+nothing and built every unit they use. With overlapping main runs, a merge leg whose base was
+replaced saves nothing; the next main run saves.
+The warm legs' artifacts are kept for one day, so rerunning the merge job after they expire
+requires rerunning all jobs.
+
+The command must build only shard k when `GATE_SHARD` is set, and record its units when
+`CRAFT_CACHE_UNITS` is set. Every registry, source replacement and git source the workspace
+resolves must also be configured for the merge job through checked-in Cargo configuration,
+the `env` inputs or `setup-command`.
+`cache warm (<os>)` does not run `warm-command`.
 
 With `lint-command`, each runner in `os` also gets a `lint (<os>)` leg beside its `gate (<os>)`
 leg. It has the same setup except `setup-command`, runs `lint-command` (fmt, clippy, other checks
@@ -736,6 +785,43 @@ problem they would have caught shows up in the next push to main, which runs eve
     with:
       os: '["ubuntu-latest","windows-latest","macos-latest"]'
       select-os: '["windows-latest","macos-latest"]'
+```
+
+With `select-tests: true`, the `select legs` job also selects the tests a pull request needs, by
+the rules of `actions/select-platforms` (below): the crates that own a changed file or declare a
+read of it, and every crate that depends on them. The build and gate legs get `GATE_TESTS` (`all`,
+`some` or `none`), `GATE_TEST_FILTER` (a nextest filterset) and `GATE_TEST_SKIP` (the crates whose
+tests do not run); the lint leg does not. Pushes, schedules, manual runs and the `select-label` label run every test.
+
+With `test-shards`, `shard-members` names each shard's crates, one line per shard in shard order:
+crate names separated by spaces, `(rest)` for every crate no other line names, or `(always)` for a
+shard that runs on every event, such as one that runs the checks that are not tests. Shards that
+split one crate's tests repeat its line. Shards must be split by crate: each shard's command runs
+only the tests of the crates on its line, which the leg gets as `GATE_SHARD_MEMBERS` (`(rest)` and
+`(always)` lines pass through unchanged). A shard that also runs other crates' tests, or splits the
+whole workspace with `NEXTEST_PARTITION`, is skipped when those crates change. `NEXTEST_PARTITION`
+counts every shard (`hash:<k>/<N>`), so shards that repeat one line must not pass it unchanged: with
+the lines `app-ui`, `app-ui` and `app-engine`, the `app-ui` tests that hash to bucket 3 would never
+run. Those shards pass their own partition over the group instead, `hash:1/2` and `hash:2/2` here. A crate on one line
+only runs all its tests on that shard, so its command omits `NEXTEST_PARTITION` or passes
+`hash:1/1`: passed unchanged, `hash:3/5` would run about a fifth of `app-engine`'s tests. A pull request then runs only the shards that test a
+selected crate, and the `(always)` shards. The `select legs` log lists the other shards and why,
+and `gate (<os>)` passes on the shards that ran. The step fails when a line names a crate that is
+not a workspace member (checked on pull requests only, since other events do not read the
+workspace), when a crate is on two different lines, when a crate is in no shard and no
+line is `(rest)`, and when the line count differs from `test-shards`.
+
+```yaml
+    with:
+      select-tests: true
+      test-shards: 5
+      shard-command: cargo xtask ci shard
+      shard-members: |
+        app-ui
+        app-ui
+        app-engine
+        (rest)
+        (always)
 ```
 
 Set `artifact-name` and `artifact-path` to upload outputs after the command and lockfile checks pass.
@@ -1035,19 +1121,20 @@ Individual actions are also available for composing custom pipelines:
   ```
 - `actions/cache-trim`: For a leg that saves the dependency cache (gate.yml runs it). Trims the target directory's build units (`<profile>/build/<package>/<hash>/`, Cargo's unit layout) using the build's record in `CRAFT_CACHE_UNITS`, before rust-cache's post step saves. `actions/rust-cache` sets `CRAFT_CACHE_UNITS` in a leg that saves; the build appends Cargo's JSON messages to it: run cargo with `--message-format json-render-diagnostics` (nextest: `--cargo-message-format json-render-diagnostics`), which keeps the diagnostics readable on stderr, and append the stdout lines that start with `{"reason":`. Record every cargo command of the leg, the one that builds a cargo-alias tool included. When an unrecorded unit was built in this job (a file newer than the start time actions/rust-cache writes beside the record), the trim keeps it and warns with the unit name. It still removes unrecorded units from earlier jobs, so an incomplete record does not save all restored units. An unrecorded command that used one of those restored units will rebuild it on the next run. Without a record it changes nothing. A trim that fails warns and exits 1; gate.yml runs it with `continue-on-error`, since the failure leaves a usable cache.
 - `actions/rust-channel`: Names the toolchain, targets and components a job installs: those of the checkout's `rust-toolchain.toml` (`channel`, `targets`, `components`) when it has one, merged with the caller's `targets` and `components`, else the caller's `toolchain` (default `stable`). Pass its outputs to the toolchain action (`toolchain`, `targets`, `components`) right after the checkout. rustup runs cargo with the file's channel, so a job that installs `stable` beside a file that names another release would make rustup fetch that release without the job's targets. Apps without the file get what they asked for. release.yml and windows-arm64.yml use it.
-- `actions/cache-prune`: For a caller job with `permissions: actions: write`. Deletes a branch's cache entries that no run will restore again: all but the newest rolling `cache-workspace-crates` entry per job, OS and architecture; and of the other rust-cache entries, and of `<name>-<sha256>` entries for the names in `content-keys`, each older entry once nothing has used it since the newest of its family was created. Other entries (apt packages, tool caches) stay. Families leave out the environment and lockfile hashes, so a toolchain or lockfile update replaces the old entry; two jobs sharing one key name with different toolchains or environments would count as one family. `watch: true` runs beside the run's jobs and prunes each time one of `saving-jobs` (regular expressions on the jobs API's names, matching the skipped job's name too) finishes, ending when none is queued or running, once the cache list shows an entry created after the last one started (at most three more 30-second polls), or after `watch-minutes`, with one more pass; `dry-run: true` only lists. A failed pass warns and the next one tries again; a failure that stops the script warns and exits 1, so run it with `continue-on-error: true`.
+- `actions/cache-prune`: For a caller job with `permissions: actions: write`. Deletes a branch's cache entries that no run will restore again: all but the newest rolling `cache-workspace-crates` entry per job, OS and architecture; and of the other rust-cache entries, and of `<name>-<sha256>` entries for the names in `content-keys`, each older entry once nothing has used it since the newest of its family was created. A job's rolling entry also replaces its plain rust-cache entries for the same OS and architecture (the ones written before the job turned `cache-workspace-crates` on), each once nothing has used it since the newest rolling entry was created; a plain entry never replaces a rolling one. Other entries (apt packages, tool caches) stay. Families leave out the environment and lockfile hashes, so a toolchain or lockfile update replaces the old entry; two jobs sharing one key name with different toolchains or environments would count as one family. `watch: true` runs beside the run's jobs and prunes each time one of `saving-jobs` (regular expressions on the jobs API's names, matching the skipped job's name too) finishes, ending when none is queued or running, once the cache list shows an entry created after the last one started (at most three more 30-second polls), or after `watch-minutes`, with one more pass; `dry-run: true` only lists. A failed pass warns and the next one tries again; a failure that stops the script warns and exits 1, so run it with `continue-on-error: true`.
 - `actions/restore-mtimes`: For a `cache-workspace-crates` entry. `mode: record`, in the job that saves the entry, writes the commit it was built from and the commits of the craft-i18n and craft-fonts checkouts to `.ci-cache-meta`, which the entry keeps. `mode: restore`, after the restore, gives every tracked file an old mtime and touches the files that differ between that commit and HEAD, so Cargo rebuilds only the units that read a changed file; the external checkouts get old mtimes only while they are at the recorded commits. Without a marker, or when the commit cannot be fetched, it changes nothing and Cargo rebuilds every workspace crate.
 - `actions/gate-setup`: The setup a `gate.yml` job runs after its checkout: craft-fonts and craft-i18n, the caller's environment, Linux packages, the Rust toolchain and cargo tools, the dependency cache through `actions/rust-cache` (with `actions/restore-mtimes` for `cache-workspace-crates`), sccache, and the caller's setup command and its cache. It takes `gate.yml`'s inputs plus which parts a job needs; other workflows have no use for it.
 - `actions/gate-run`: Runs one of `gate.yml`'s commands with bash; with `timeout-minutes`, GNU `timeout` stops the command after that many minutes, and the log lists the processes still running a minute before.
-- `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation alone runs none. Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
+- `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. With `shard-members` (one line per test shard, as `gate.yml` takes it) it also writes `shards`, a JSON array of the shards that run. Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
 
   ```toml
   [package.metadata.craft]
   reads = ["crates/cms/profiles"]
   ```
 
-  The same step fails when a crate's sources name a path into another crate's directory (an `include_str!`/`include_bytes!` path, or a `../` literal in a file that uses `CARGO_MANIFEST_DIR`) that `reads` does not cover, or when a declared path matches no tracked file.
+  The same step fails when a crate's sources name a path into another crate's directory (an `include!`/`include_str!`/`include_bytes!` or `#[path]` path, a `../` literal in a file that uses `CARGO_MANIFEST_DIR`, or a `../` literal that names a tracked file in a build script or test code, which Cargo runs from the crate's directory; test code is a file under `tests/` or `benches/`, a file with a `#[test]`, `#[cfg(test)]` or path-qualified test attribute such as `#[tokio::test]`, and the files that test roots and `#[cfg(test)] mod` declarations name; a read of the repository root is declared as `"."`) that `reads` does not cover, or a path to documentation outside every crate (`*.md`, `docs/`, `LICENSE*` and the `docs` globs) that `reads` does not cover, or when a declared path matches no tracked file. A change to a file in a root package runs every test, except documentation, which runs the root package's tests and the crates that declare reading it. A crate's sources include the files its `#[path]` modules and literal `include!` calls name, in any crate, and the files those name in turn. A crate whose tests read the files of every crate (a source audit that walks the tree from the root) sets `reads-every-member = true` in the same table; its own tests then run for a change in any crate (the crates that depend on it are not selected for that change), and the step does not check its reads of other member crates' files. Its reads of documentation outside every crate, and of the root package's documentation when the crate is not the root package, still need `reads` entries. The step cannot see such a walk, so the crate declares it by hand.
 - `actions/house-rules`: The check `house-rules.yml` runs. `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
+- `actions/sonar-lcov`: The step `sonarcloud.yml` runs on `lcov.info` after either Rust coverage path. Records whose `SF:` paths name the same file once `..` is resolved (a source that two crates compile through `#[path]`) are merged into one, with line, function and branch counts summed and `LF`/`LH`, `FNF`/`FNH` and `BRF`/`BRH` recounted. Counts above 2147483647 are lowered to 2147483647. Other records are written back byte for byte. SonarCloud's Rust sensor keeps only one record per file and reports `Duplicate file`, and it reports `Number format error` for a count that does not fit a 32-bit integer and drops that line's coverage. A report it cannot parse fails the step and is left unchanged.
 
 ### Verified release archives
 
@@ -1208,7 +1295,7 @@ using `uses` cannot set `timeout-minutes`.
 | Release macOS, Windows, Linux, Flatpak, web, RISC-V and server builds | 90 |
 | Release FreeBSD | 300 |
 | Standalone FreeBSD build, test and optional package | 300 |
-| Windows ARM64 package / install | 90 / 30 |
+| Windows ARM64 package / install | 150 / 30 |
 | CI gate, per leg (`timeout-minutes` input) | 60 |
 | Changed paths | 5 |
 | Git sources | 5 |
@@ -1263,6 +1350,8 @@ Sharded runs skip doctests, because nextest does not run them.
 The instrumented archive build and the unsharded `cargo llvm-cov` path default to two
 parallel rustc jobs (`build-jobs`, 1–4). A cold llvm-cov workspace build can otherwise
 start enough jobs to exhaust a hosted runner and shut it down mid-compile (exit 143).
+Both paths also add a 16 GiB swap file (on `/mnt`, or `$RUNNER_TEMP` when `/mnt` is not
+writable) before compiling, and print `free -h` before and after.
 Each shard links the build job's target directory to its extracted copy of the
 archive, so tests that run a workspace binary through
 `env!("CARGO_BIN_EXE_<name>")` find it as they do in the gate.
@@ -1276,8 +1365,9 @@ coverage merges and removes the shard profiles before extracting the test archiv
 releases the compressed archive and temporary binaries as they are consumed.
 Disk-space snapshots in the logs show headroom before cleanup and aggregation.
 
-The new limits leave headroom over sampled Craft app job timings; the existing
-FreeBSD and ARM64 limits are retained. Treat these as initial limits, review
+The new limits leave headroom over sampled Craft app job timings. The existing
+FreeBSD limits and the ARM64 install limit are retained, and the ARM64 package
+limit is 150 minutes. Treat these as initial limits, review
 successful cold builds after rollout and lower them when the evidence supports it.
 These are per-job limits, not a total workflow duration or spend budget.
 
@@ -1311,7 +1401,9 @@ secrets never pass through the action:
 The script prefers a PFX (`WINDOWS_CERTIFICATE`) and falls back to Azure Trusted Signing. Before
 loading the Trusted Signing client it checks the downloaded package against a pinned SHA-256;
 upgrading the client means changing the version and hash together. With neither kind of secret it
-warns and leaves the files unsigned.
+warns and leaves the files unsigned. A job that builds unsigned output on purpose sets
+`CRAFT_ALLOW_UNSIGNED=1` in the packaging step's environment, and the script prints a notice instead
+of the warning; `windows-arm64.yml` does this. Any other non-empty value fails the script.
 
 The shared `release.yml` and `windows-arm64.yml` run this action before `package.ps1`, with the
 app's `app-title` as the product name (`windows-arm64.yml` falls back to `app-dir`), so

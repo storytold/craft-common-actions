@@ -116,6 +116,11 @@ env:
   # examples/, benches/, tests.rs, *_tests.rs): the sharded merge calls llvm-cov export directly,
   # which would otherwise report that test code as covered source.
   COVERAGE_IGNORE: '(^|/)(vendor|xtask|tests|examples|benches)/|/(tests\.rs|[0-9a-zA-Z_-]+[_-]tests\.rs)$'
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 
 jobs:
   plan:
@@ -275,6 +280,23 @@ jobs:
       - name: Free disk space
         run: |
           nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL </dev/null >/dev/null 2>&1 &
+      # A cold instrumented build of a large workspace can exceed the runner's RAM; without
+      # swap the runner shuts down mid-build (exit 143).
+      - name: Add swap space
+        shell: bash
+        run: |
+          set -euo pipefail
+          free -h
+          dir=/mnt
+          if ! sudo test -w "$dir"; then dir="$RUNNER_TEMP"; fi
+          file="$dir/craft-swapfile"
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G "$file"
+          sudo chmod 600 "$file"
+          sudo mkswap "$file" >/dev/null
+          sudo swapon "$file"
+          free -h
       - name: Install Linux build dependencies
         uses: storytold/craft-common-actions/actions/install-apt-packages@main
         with:
@@ -286,7 +308,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component llvm-tools-preview
           rustup default stable
-      - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov,cargo-nextest@0.9.150
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -430,7 +452,7 @@ jobs:
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
-      - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.150
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -686,6 +708,23 @@ jobs:
           df -h . "$RUNNER_TEMP"
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h . "$RUNNER_TEMP"
+      # The single-job path compiles the instrumented workspace here, as the build job does.
+      - name: Add swap space
+        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          free -h
+          dir=/mnt
+          if ! sudo test -w "$dir"; then dir="$RUNNER_TEMP"; fi
+          file="$dir/craft-swapfile"
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G "$file"
+          sudo chmod 600 "$file"
+          sudo mkswap "$file" >/dev/null
+          sudo swapon "$file"
+          free -h
       - name: Install Linux build dependencies
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         uses: storytold/craft-common-actions/actions/install-apt-packages@main
@@ -787,6 +826,19 @@ jobs:
           set -euo pipefail
           toolchain="$(cat archive/rustc-release.txt)"
           llvm_bin="$(rustup run "$toolchain" rustc --print sysroot)/lib/rustlib/$(rustup run "$toolchain" rustc -vV | sed -n 's/^host: //p')/bin"
+          target_dir="$(cat archive/target-dir.txt)"
+          if [[ "$target_dir" != /* || "$target_dir" == *$'\n'* || "$target_dir" == */../* ]]; then
+            echo "::error::archive/target-dir.txt must hold one absolute path, got '$target_dir'"
+            exit 1
+          fi
+          # cargo llvm-cov report also leaves out dependency, standard library, toolchain and build
+          # output sources; llvm-cov export applies only the regex it is given.
+          regex_escape() { printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'; }
+          ignore="$COVERAGE_IGNORE"
+          ignore+="|^$(regex_escape "${CARGO_HOME:-$HOME/.cargo}")/(registry|git)/"
+          ignore+='|/rustc/([0-9a-f]+|[0-9]+\.[0-9]+\.[0-9]+)/'
+          ignore+="|^$(regex_escape "${RUSTUP_HOME:-$HOME/.rustup}")/toolchains(\$|/)"
+          ignore+="|^$(regex_escape "$target_dir")(\$|/)"
           df -h . "$RUNNER_TEMP"
           # Each shard merged its own raw profiles; combine those. Retain the shard profiles
           # until the merge succeeds, then release them before unpacking the test binaries.
@@ -818,8 +870,17 @@ jobs:
           extra=()
           for object in "${objects[@]:1}"; do extra+=(-object "$object"); done
           "$llvm_bin/llvm-cov" export -format=lcov -instr-profile=coverage.profdata \
-            "${objects[0]}" "${extra[@]}" -ignore-filename-regex="$COVERAGE_IGNORE" >lcov.info
+            "${objects[0]}" "${extra[@]}" -ignore-filename-regex="$ignore" >lcov.info
           rm -f coverage.profdata
+      # Both Rust coverage paths write llvm-cov's LCOV, which lists a #[path] source once per crate and
+      # can hold counts above the sensor's 32-bit limit.
+      - name: Prepare Rust LCOV for the sensor
+        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && hashFiles('lcov.info') != ''
+        # A report it cannot read is left unchanged, and the scan still runs to publish diagnostics.
+        continue-on-error: true
+        uses: storytold/craft-common-actions/actions/sonar-lcov@main
+        with:
+          path: lcov.info
       - name: Generate Python coverage
         if: steps.token.outputs.available == 'true' && (inputs.python-coverage-source != '' || inputs.python-coverage-script != '')
         shell: bash

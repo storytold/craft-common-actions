@@ -1,9 +1,9 @@
 name: "Restore mtimes"
 description: >-
   Makes Cargo's fingerprints match a cache that keeps workspace build artifacts. `restore` reads
-  the commit the cache was built from (.ci-cache-meta/commit), gives every tracked file an old
-  mtime, and touches the files that differ between that commit and HEAD, so Cargo rebuilds exactly
-  the units that read a changed file. `record` writes the marker for the next run. Without a marker
+  the commit the cache was built from (.ci-cache-meta/commit), gives every tracked file and
+  directory an old mtime, and touches the files that differ between that commit and HEAD (and the
+  nearest directory that holds each), so Cargo rebuilds exactly the units that read a changed file. `record` writes the marker for the next run. Without a marker
   or when the old commit cannot be fetched, `restore` does nothing and Cargo rebuilds everything.
 
 inputs:
@@ -45,9 +45,17 @@ runs:
           echo "::warning::cache commit $base cannot be fetched: Cargo builds everything"
           exit 0
         fi
+        # Directories get an old mtime too: Cargo reads a directory's own mtime when a build script
+        # watches it (cargo::rerun-if-changed=<dir>), and the checkout gave every directory a new one.
         git ls-files -z | xargs -0 touch -d "@$OLD"
-        git diff --name-only -z "$base" HEAD | while IFS= read -r -d '' f; do
+        git ls-tree -r -d -z --name-only HEAD | xargs -0 -r touch -d "@$OLD"
+        # A changed file looks new, and so does the nearest directory that still exists above it,
+        # which is the only trace a deleted file leaves. --no-renames lists a moved file's old path too.
+        git diff --no-renames --name-only -z "$base" HEAD | while IFS= read -r -d '' f; do
           [ -e "$f" ] && touch -- "$f" || true
+          d=$(dirname -- "$f")
+          while [ "$d" != . ] && [ ! -d "$d" ]; do d=$(dirname -- "$d"); done
+          [ "$d" = . ] || touch -- "$d"
         done > /dev/null
         changed=$(git diff --name-only "$base" HEAD | wc -l)
         echo "cache commit $base, $changed changed files touched"
@@ -55,7 +63,7 @@ runs:
         # External checkouts: old mtimes when their pins are unchanged, else left new.
         if [ -f "$META/pins" ] && [ "$(pins)" = "$(cat "$META/pins")" ]; then
           for d in craft-i18n craft-fonts; do
-            [ -d "$d" ] && find "$d" -path "$d/.git" -prune -o -type f -exec touch -d "@$OLD" {} + || true
+            [ -d "$d" ] && find "$d" -path "$d/.git" -prune -o -exec touch -h -d "@$OLD" {} + || true
           done
           echo "external checkouts: pins unchanged, old mtimes set"
         else
