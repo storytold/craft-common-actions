@@ -334,7 +334,7 @@ def path_reader_names(code, position=None):
 
 def _use_bindings(imported):
     """The (path, name) pairs that the tree of one `use` declaration brings into scope."""
-    imported = imported.strip()
+    imported = re.sub(r'\br#', '', imported.strip())
     group = re.fullmatch(r'(.*?)\{(.*)\}', imported, re.S)
     if group:
         prefix, items, depth, item = group[1], [], 0, ''
@@ -372,16 +372,63 @@ def _shadowed(code, name, standard, position):
     call_scope = scope(position)
 
     def visible(at):
+        # An inline `mod` block between the declaration and the call starts a new module scope.
         declaration_scope = scope(at)
-        return call_scope[:len(declaration_scope)] == declaration_scope
+        return (call_scope[:len(declaration_scope)] == declaration_scope
+                and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+                            for brace in call_scope[len(declaration_scope):]))
 
-    if any(visible(module.start()) for module in
-           re.finditer(r'\bmod\s+' + re.escape(name) + r'\b', code)):
-        return True
-    return any(bound == name and re.sub(r'\s+', '', path).removeprefix('::') != standard
-               for use in re.finditer(r'\buse\b([^;]*);', code)
-               if visible(use.start())
-               for path, bound in _use_bindings(use[1]))
+    def conditional(at):
+        attributes = re.search(r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', code[:at])
+        return bool(attributes and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0]))
+
+    uses = [(len(scope(use.start())), re.sub(r'\s+', '', path), bound, conditional(use.start()))
+            for use in re.finditer(r'\buse\b([^;]*);', code)
+            if visible(use.start())
+            for path, bound in _use_bindings(use[1])]
+    modules = [(len(scope(module.start())), None, module[1], conditional(module.start()))
+               for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code) if visible(module.start())]
+
+    def candidates(bound, depth, with_modules=True):
+        # A module is a candidate only for a path prefix; it is in another namespace than a function.
+        # `use std;` or `use std::{self}` binds the crate itself.
+        declarations = [(level, path, maybe) for level, path, name, maybe in uses + (modules if with_modules else [])
+                        if name == bound and level <= depth and path != bound]
+        for level in sorted({level for level, _, _ in declarations}, reverse=True):
+            bindings = [(path, maybe) for other_level, path, maybe in declarations if other_level == level]
+            for path, _ in bindings:
+                yield level, path
+            if not all(maybe for _, maybe in bindings):
+                return
+        if not declarations:
+            yield None, bound
+
+    def resolved(path, depth, seen=frozenset()):
+        if path is None or (path, depth) in seen:
+            return {None}
+        if path.startswith('::'):
+            return {path[2:]}
+        first, _, rest = path.partition('::')
+        targets = set()
+        for other_depth, target in candidates(first, depth):
+            prefixes = {first} if other_depth is None else resolved(target, other_depth, seen | {(path, depth)})
+            targets.update(prefix + ('::' + rest if rest else '') if prefix is not None else None
+                           for prefix in prefixes)
+        return targets
+
+    def other(target):
+        if target is None:
+            return True
+        if target == standard:
+            return False
+        # Any standard reader of one path stands for another, as `use std::fs::read_to_string as read`.
+        parent, _, item = target.rpartition('::')
+        return not (standard.startswith('std::fs::') and parent == 'std::fs'
+                    and item != 'canonicalize' and FILESYSTEM_READ_CALL.search(item))
+
+    return any(other(target) for depth, path in candidates(name, len(call_scope), not standard.startswith('std::fs::'))
+               if depth is not None
+               for target in resolved(path, depth))
 
 
 def is_path_reader(code, call, position=None):
@@ -413,33 +460,105 @@ def _closure_flags(code):
         earlier = _visible(closures[:index], flags, start)
         params = set(re.findall(r'\b\w+\b', re.sub(r':[^,|]*', '', code[code.index('|', start) + 1:body - 1])))
         inner = code[body:end]
-        bindings = [(binding, True) for binding in re.finditer(
+
+        def split_top(text):
+            """The comma-separated parts of `text` outside brackets, without a trailing empty one."""
+            parts, depth, angles, part = [], 0, 0, ''
+            for offset, character in enumerate(text):
+                depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
+                # The generic arguments of a turbofish (`::<A, B<C>>`) are one element.
+                if character == '<' and (angles or text[:offset].rstrip().endswith('::')):
+                    angles += 1
+                elif character == '>' and angles and text[offset - 1:offset] != '-':
+                    angles -= 1
+                if character == ',' and not depth and not angles:
+                    parts.append(part)
+                    part = ''
+                else:
+                    part += character
+            parts.append(part)
+            if len(parts) > 1 and not parts[-1].strip():
+                parts.pop()
+            return parts
+
+        def tuple_targets(text):
+            return [re.sub(r'\A(?:(?:mut|ref)\s+)*', '', part.strip()) for part in split_top(text)]
+
+        bindings = [(binding.start(), binding.end(), [binding[1]], binding[2], True) for binding in re.finditer(
             r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?(?:=([^;]*))?', inner)]
-        bindings += [(assignment, False) for assignment in re.finditer(
-            r'(?:\A|(?<=[;{}]))\s*(\w+)\s*=(?![=>])([^;]*)', inner)]
-        bindings.sort(key=lambda item: item[0].start())
+        bindings += [(binding.start(), binding.end(), tuple_targets(binding[1]), binding[2], True)
+                     for binding in re.finditer(r'\blet\s+\(([\w\s,]*)\)\s*(?::[^=;]+)?(?:=([^;]*))?', inner)]
+        bindings += [(assignment.start(), assignment.end(), [assignment[1]], assignment[2], False)
+                     for assignment in re.finditer(r'(?:\A|(?<=[;{}]))\s*(\w+)\s*=(?![=>])([^;]*)', inner)]
+        bindings += [(assignment.start(), assignment.end(), tuple_targets(assignment[1]), assignment[2], False)
+                     for assignment in re.finditer(r'(?:\A|(?<=[;{}]))\s*\(([\w\s,]*)\)\s*=(?![=>])([^;]*)', inner)]
+        # Each value runs to the end of its statement, past the semicolons of blocks inside it.
+        for binding_index, (start, end, targets, value, declaration) in enumerate(bindings):
+            depth, finish = 0, len(inner)
+            for offset in range(start, len(inner)):
+                character = inner[offset]
+                depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
+                if character == ';' and not depth:
+                    finish = offset + 1
+                    break
+            value = inner[end - len(value):finish - 1] if value is not None else None
+            bindings[binding_index] = (start, finish, targets, value, declaration)
+        bindings.sort(key=lambda item: item[0])
+
+        def block_end(at):
+            """The offset in `inner` where the block holding `at` closes."""
+            depth = 0
+            for offset in range(at, len(inner)):
+                depth += {'{': 1, '}': -1}.get(inner[offset], 0)
+                if depth < 0:
+                    return offset
+            return len(inner)
 
         def carried(position):
-            """The names that may hold a parameter at `position`: the parameters and the `let`
-            bindings whose value names one of them. A `let` with any other value shadows the
-            name until its block ends."""
-            held = set(params)
-            for binding, declaration in bindings:
-                if binding.start() >= position:
+            """The names that may hold a parameter at `position`: the parameters and the bindings
+            whose value named a name that held one when the binding ran. A `let` shadows the name
+            until its block ends. An assignment at the top of the closure's body replaces the
+            name's value; a nested one may not run, so it can only add the parameter."""
+            # Each name maps to its stack of (scope end, holds a parameter) entries.
+            stacks = {name: [(len(inner) + 1, True)] for name in params}
+
+            def expire(at):
+                for stack in stacks.values():
+                    while stack and stack[-1][0] < at:
+                        stack.pop()
+
+            def names_held(text):
+                return any(stack and stack[-1][1] and re.search(r'\b' + re.escape(name) + r'\b', text)
+                           for name, stack in stacks.items())
+
+            for start, end, targets, value, declaration in bindings:
+                if start >= position:
                     break
-                if binding[2] and any(re.search(r'\b' + re.escape(name) + r'\b', binding[2]) for name in held):
-                    held.add(binding[1])
+                # A binding takes effect after its value has run.
+                if end > position:
                     continue
-                if not declaration:
+                expire(start)
+                # A tuple of the same length binds each target to its own element.
+                tuple_value = re.fullmatch(r'\s*\((.*)\)\s*', value or '', re.S)
+                elements = split_top(tuple_value[1]) if len(targets) > 1 and tuple_value else None
+                if elements is None or len(elements) != len(targets):
+                    elements = [value or ''] * len(targets)
+                states = [bool(element) and names_held(element) for element in elements]
+                if declaration:
+                    scope_end = block_end(start)
+                    for target, state in zip(targets, states):
+                        stacks.setdefault(target, []).append((scope_end, state))
                     continue
-                depth = 0
-                for character in inner[binding.end():position]:
-                    depth += {'{': 1, '}': -1}.get(character, 0)
-                    if depth < 0:
-                        break
-                if depth >= 0:
-                    held.discard(binding[1])
-            return held
+                depth = sum({'{': 1, '}': -1}.get(character, 0) for character in inner[:start])
+                top_level = depth == (1 if inner.lstrip().startswith('{') else 0)
+                for target, state in zip(targets, states):
+                    stack = stacks.setdefault(target, [])
+                    if not stack:
+                        stack.append((len(inner) + 1, state))
+                    elif state or top_level:
+                        stack[-1] = (stack[-1][0], state)
+            expire(position)
+            return {name for name, stack in stacks.items() if stack and stack[-1][1]}
 
         # The reading call must take one of the closure's parameters.
         flags.append(any(
@@ -742,8 +861,10 @@ def let_join_segments(code, text, start, end):
         # `fs::` names the standard library only when the file declares no other `fs`.
         if qualified == 'fs::' + helper and _shadowed(code, 'fs', 'std::fs', position):
             return None
-        # An unqualified `read_dir` is the standard one only when no other is imported.
-        if qualified == helper == 'read_dir' and _shadowed(code, 'read_dir', 'std::fs::read_dir', position):
+        # An unqualified reader is the standard one only when no other is imported under its name.
+        # A local function of that name is followed through its body below.
+        if (qualified == helper and FILESYSTEM_READ_CALL.search(call) and helper not in local_functions
+                and _shadowed(code, helper, 'std::fs::' + helper, position)):
             return None
         # A call that returns a path (canonicalize, read_link) leaves a result that is not followed.
         if helper in ('canonicalize', 'read_link'):

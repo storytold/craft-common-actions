@@ -1738,6 +1738,37 @@ class RunFromMemberReadTests(unittest.TestCase):
             'use crate::walk::read_dir; ' + prefix + 'read_dir(1, root.join("crates")); }',
             'use crate::walk::read_dir; ' + prefix + 'read_dir (root.join("crates")); }',
             'use crate::walk::{read_dir}; ' + prefix + 'read_dir(root.join("crates")); }',
+            # A raw identifier names the same item as the plain one.
+            'use crate::walk::scan as r#read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            'use crate::walk::r#read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            # Any reader name imported from another path.
+            'use crate::walkers::scan as read; ' + prefix + 'read(root.join("crates")); }',
+            'use crate::walkers::read_to_string; ' + prefix + 'read_to_string(root.join("crates")); }',
+            'use crate::walkers::{metadata}; ' + prefix + 'metadata(root.join("crates")); }',
+            # The innermost alias in scope at the import, and an outer import a `cfg` may leave in force.
+            'use std::fs as files; ' + prefix + 'use crate::walkers as files; use files::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use crate::walkers::read_dir; ' + prefix + '#[cfg(unix)] use std::fs::read_dir; '
+            'read_dir(root.join("crates")); }',
+            '#[cfg(unix)] use std::fs as files; #[cfg(not(unix))] use crate::walkers as files; '
+            'use files::read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            '#[cfg(unix)] use crate::walkers as files; #[cfg(not(unix))] use std::fs as files; '
+            'use files::read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            'use crate::walkers as files; ' + prefix + '#[cfg(unix)] use std::fs as files; '
+            'use files::read_dir; read_dir(root.join("crates")); }',
+            '#[cfg(unix)] use std::fs as files; #[cfg(not(unix))] use crate::walkers as files; '
+            'use files as readers; use readers::read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            'use std::fs as files; ' + prefix + 'mod files {} use files::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use std::fs as files; ' + prefix + 'mod r#files {} use files::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use std::fs as files; ' + prefix + '#[cfg(unix)] mod files {} use files::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use crate::walkers::read_dir; ' + prefix
+            + '#[cfg(unix)] #[allow(unused_imports)] use std::fs::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use second as files; use files as second; use files::read_dir; '
+            + prefix + 'read_dir(root.join("crates")); }',
             # A collection the helper declares, then hands back.
             'fn stash(path: PathBuf, out: &mut Option<HashSet<PathBuf>>) { let mut seen = HashSet::new(); '
             'seen.insert(path); *out = Some(seen); } '
@@ -1778,6 +1809,27 @@ class RunFromMemberReadTests(unittest.TestCase):
                   ('fn scan(path: &Path) { let mut seen = HashSet::new(); seen.insert(path.to_path_buf()); '
                    'std::fs::read_dir(path).unwrap(); } '
                    + prefix + 'scan(root.join("crates")); }', ['crates']),
+                  ('use std::fs::r#read_dir; ' + prefix + 'read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::fs::read; ' + prefix + 'read(root.join("crates")); }', ['crates']),
+                  ('use std::fs as files; use files::read; ' + prefix + 'read(root.join("crates")); }', ['crates']),
+                  ('use crate::walkers as files; ' + prefix + 'use std::fs as files; use files::read_dir; '
+                   'read_dir(root.join("crates")); }', ['crates']),
+                  ('#[cfg(unix)] use std::fs as files; #[cfg(not(unix))] use ::std::fs as files; '
+                   'use files::read_dir; ' + prefix + 'read_dir(root.join("crates")); }', ['crates']),
+                  ('use crate::walkers::read; ' + prefix + 'use std::fs::read; read(root.join("crates")); }',
+                   ['crates']),
+                  ('use std::fs::read_to_string as read; ' + prefix + 'read(root.join("crates")); }', ['crates']),
+                  # A module is not a function, `use std::{self}` names the crate, an inline module does
+                  # not see its parent's imports, and a local function is followed through its body.
+                  ('use std::fs::read; ' + prefix + 'mod read {} read(root.join("crates")); }', ['crates']),
+                  ('use std::{self, fs}; use std::fs::read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+                   ['crates']),
+                  ('use crate::rootwalk as std; mod child { use std::fs::read_dir; '
+                   + prefix + 'read_dir(root.join("crates")); } }', ['crates']),
+                  ('use crate::walkers::read; fn read(p: PathBuf) { std::fs::metadata(p).unwrap(); } '
+                   + prefix + 'read(root.join("crates")); }', ['crates']),
+                  ('use crate::custom as std; use ::std::fs::read_dir; '
+                   + prefix + 'read_dir(root.join("crates")); }', ['crates']),
                   ('use crate::helpers::fs::read_text; use std::fs; '
                    + prefix + 'fs::read_dir(root.join("crates")); }', ['crates'])]
         for text, expected in cases:
@@ -1791,17 +1843,36 @@ class RunFromMemberReadTests(unittest.TestCase):
         # A binding derived from the parameter, or a shadow that ends with its block, keeps the read.
         for body in ('{ let p = "."; } std::fs::read_dir(p).is_ok()',
                      'let input = p; let mut p = "."; p = input; std::fs::read_dir(p).is_ok()',
-                     'let p = p.trim(); std::fs::read_dir(p).is_ok()'):
+                     'let p = p.trim(); std::fs::read_dir(p).is_ok()',
+                     'let (p, _) = (".", std::fs::read_dir(p)); true',
+                     'let (p, _) = ({ let local = "."; local }, std::fs::read_dir(p)); true',
+                     'let p = { std::fs::read_dir(p); "." }; true',
+                     'let dir; (dir, _) = (p, 0); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, _) = (p, 0); std::fs::read_dir(dir).is_ok()',
+                     'let dir; { let alias = p; dir = alias; } std::fs::read_dir(dir).is_ok()',
+                     'let dir = { let tmp = p; tmp }; std::fs::read_dir(dir).is_ok()',
+                     'let mut dir = "."; dir = { let _ = 0; p }; std::fs::read_dir(dir).is_ok()',
+                     'let mut dir = p; (dir, _) = (".", std::fs::read_dir(dir)); true'):
             text = ('fn main() { let scan = |p: &str| { ' + body + ' }; '
                     'let root = "../".repeat(1); assert!(scan(&root)); }\n')
             with self.subTest(text=text):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
         # A later `let` of the alias shadows it.
-        text = ('fn main() { let scan = |p: &str| { let dir = p; let dir = "."; std::fs::read_dir(dir).is_ok() }; '
-                'let root = "../".repeat(1); assert!(scan(&root)); }\n')
-        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
-        self.assertEqual(workspace.undeclared_reads(sources), [])
+        # A later `let` of the alias shadows it, a `let` in a block that ended before the read does
+        # not bind it, and a closure that reads only the unchanged "." reads nothing.
+        for body in ('let dir = p; let dir = "."; std::fs::read_dir(dir).is_ok()',
+                     'let dir = "."; { let dir = p; } std::fs::read_dir(dir).is_ok()',
+                     'let dir; (dir, _) = (".", p); std::fs::read_dir(dir).is_ok()',
+                     'let mut dir; (dir, _) = (p, 0); (dir, _) = (".", 0); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, _) = (".", p,); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, mut other) = (".", p); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, _) = (".", pair::<&str, Vec<u8>>(p, true)); std::fs::read_dir(dir).is_ok()'):
+            text = ('fn main() { let scan = |p: &str| { ' + body + ' }; '
+                    'let root = "../".repeat(1); assert!(scan(&root)); }\n')
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
 
     def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
         text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
