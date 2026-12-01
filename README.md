@@ -660,7 +660,8 @@ above.
   under a `src/`, `tests/`, `benches/` or `examples/` directory at any depth, a symbolic link and a
   submodule count as code and run the legs. The
   `select-label` label, or a changed path that matches build setup or `select-paths`, runs the legs as usual.
-  This shortcut does not apply to pushes or closed pull requests, which run the legs as usual. Set it only when no build step or test reads the repository's `.md`
+  This shortcut does not apply to pushes or closed pull requests, which run the legs as usual. With
+  `select-tests: true`, the test selection decides which tests run and this input has no effect. Set it only when no build step or test reads the repository's `.md`
   files. The default, false, turns off only this shortcut.
 
 ```yaml
