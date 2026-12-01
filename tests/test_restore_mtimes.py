@@ -58,6 +58,43 @@ class RestoreMtimesTests(unittest.TestCase):
             self.run_step(app, 'restore')
             self.assertGreater(os.stat(fonts / 'font.ttf').st_mtime, OLD)
 
+    def test_directories_look_old_unless_a_file_in_them_changed(self):
+        # A build script that watches a directory (cargo::rerun-if-changed=<dir>) reruns when the
+        # directory or anything under it is newer than its last run, the directory's own mtime included.
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            for d in ('crates/kept', 'crates/changed', 'crates/deleted/sub', 'crates/moved', 'crates/target'):
+                Path(app, d).mkdir(parents=True)
+            commit(app, 'crates/kept/lib.rs', 'a')
+            commit(app, 'crates/changed/lib.rs', 'b')
+            commit(app, 'crates/deleted/lib.rs', 'c')
+            commit(app, 'crates/deleted/sub/gone.rs', 'd')
+            commit(app, 'crates/moved/lib.rs', 'g')
+            commit(app, 'crates/moved/data.txt', 'a file long enough for git to detect its move as a rename')
+            commit(app, 'crates/target/lib.rs', 'h')
+            fonts = app / 'craft-fonts'
+            Path(fonts, 'fonts/family').mkdir(parents=True)
+            git(tmp, 'init', '-q', str(fonts))
+            commit(fonts, 'fonts/family/font.ttf', 'f')
+            Path(app, '.git/info/exclude').write_text('craft-fonts\n.ci-cache-meta\n')
+            self.run_step(app, 'record')
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+            commit(app, 'crates/changed/lib.rs', 'e')
+            git(app, 'rm', '-q', 'crates/deleted/sub/gone.rs')
+            git(app, 'mv', 'crates/moved/data.txt', 'crates/target/data.txt')
+            git(app, 'commit', '-qm', 'delete and move')
+
+            self.run_step(app, 'restore')
+            for d in ('crates', 'crates/kept'):
+                self.assertEqual(os.stat(app / d).st_mtime, OLD, d)
+            for d in ('crates/changed', 'crates/deleted', 'crates/moved', 'crates/target'):
+                self.assertGreater(os.stat(app / d).st_mtime, OLD, d)
+            for d in ('', 'fonts', 'fonts/family'):
+                self.assertEqual(os.stat(fonts / d).st_mtime, OLD, f'craft-fonts/{d}')
+
     def test_a_long_list_of_changed_files_is_cut_without_failing_the_step(self):
         # More output than a pipe holds: printing the first lines must not end the step
         # with SIGPIPE under pipefail (a PR far from the cache commit, e.g. one into another branch).
