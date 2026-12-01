@@ -9,8 +9,13 @@ description: >-
   `units.jsonl` (Cargo's messages for every
   unit it built or found fresh), `base` (the restored workspace entry's commit, empty when absent),
   `entry` (the workspace entry's run ID, empty when absent, or the dependency cache's exact-hit
-  status and shared key), `target` (its absolute target directory) and `start`. A file that several legs wrote is
-  kept as the oldest copy. Hard links remain hard links when their target was extracted from the
+  status and shared key), `target` (its absolute target directory) and `start`. A
+  `build/<package>/<hash>/` unit directory is taken whole from one leg: the leg with the oldest
+  copy whose fingerprint dependencies match the kept copies' crate metadata (`.rmeta`, or a proc
+  macro's library). Two rustc runs of one unit can give different metadata, and a dependent next to
+  another leg's dependency then fails with "can't find crate" or "colliding StableCrateId values". A
+  unit that no leg supplies consistently is not extracted and its restored copy is removed, so Cargo
+  builds it again. Any other file that several legs wrote is kept as the oldest copy. Hard links remain hard links when their target was extracted from the
   same archive and is still the kept copy. Otherwise, they become regular files with their own
   archive's bytes, mode and mtime. The legs' unit records, with their paths moved to this
   leg's target directory, are appended to CRAFT_CACHE_UNITS for actions/cache-trim. The trim uses

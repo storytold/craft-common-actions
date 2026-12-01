@@ -3,6 +3,10 @@ name: SonarCloud
 on:
   workflow_call:
     inputs:
+      runner:
+        description: "Hosted Ubuntu label for the whole coverage workflow: ubuntu-latest (default) or ubuntu-24.04."
+        type: string
+        default: ubuntu-latest
       project-key:
         description: "SonarCloud project key (defaults to storytold_<repo>)"
         type: string
@@ -133,7 +137,7 @@ jobs:
   plan:
     name: Plan coverage shards
     if: inputs.coverage && inputs.shards > 1
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner] }}
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -213,7 +217,7 @@ jobs:
     name: Build instrumented test archive
     needs: plan
     if: inputs.coverage && needs.plan.outputs.matrix != '{"shard":[]}'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner] }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
@@ -321,6 +325,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.build-cache
         with:
+          # Match the existing Swatinem default unless the caller pins Ubuntu 24.04.
+          prefix-key: ${{ inputs.runner == 'ubuntu-24.04' && 'v0-rust-ubuntu24' || 'v0-rust' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Provision pinned PDF test fonts
         if: inputs.pdf-test-fonts
@@ -374,7 +380,7 @@ jobs:
     name: Tests ${{ matrix.shard }}/${{ inputs.shards }}
     needs: [plan, build]
     if: inputs.coverage && needs.plan.outputs.matrix != '{"shard":[]}'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner] }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     strategy:
       fail-fast: false
@@ -592,7 +598,7 @@ jobs:
     needs: [plan, build, coverage]
     # Scan unless a prerequisite failed outright; a red test shard still lets the scan measure what ran.
     if: ${{ !cancelled() && contains(fromJSON('["success","skipped"]'), needs.plan.result) && contains(fromJSON('["success","skipped"]'), needs.build.result) && contains(fromJSON('["success","skipped"]'), needs.coverage.result) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner] }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
@@ -753,6 +759,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         with:
+          # Match the existing Swatinem default unless the caller pins Ubuntu 24.04.
+          prefix-key: ${{ inputs.runner == 'ubuntu-24.04' && 'v0-rust-ubuntu24' || 'v0-rust' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Provision pinned PDF test fonts
         if: inputs.pdf-test-fonts && inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1

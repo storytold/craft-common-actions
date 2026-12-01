@@ -618,6 +618,10 @@ class NightlyOciAndPackagesTests(unittest.TestCase):
                          signer_run_id=102, signer_run_attempt=1, signer_source_commit=signer["source_commit"])
             self.assertEqual(oci.release_bindings(oci_release, oci_policy, req.digest(oci_receipts), **binds),
                              (oci_req, oci_support))
+            # The body as the publisher writes it, with the record in an HTML comment, binds the same.
+            hidden = {**oci_release, "body": "Notes\n" + oci.publisher.hidden_publication(rel.MARKER_V2, oci_pub)}
+            self.assertEqual(oci.release_bindings(hidden, oci_policy, req.digest(oci_receipts), **binds),
+                             (oci_req, oci_support))
             with self.assertRaisesRegex(n.InvalidNightly, "publisher run identity"):
                 oci.release_bindings(oci_release, oci_policy, req.digest(oci_receipts), **{**binds, "signer_run_attempt": 2})
             with self.assertRaisesRegex(n.InvalidNightly, "immutable"):
