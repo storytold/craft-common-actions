@@ -138,6 +138,11 @@ class RestoreMtimesTests(unittest.TestCase):
             self.skipTest('Cannot test non-writable parent as root')
         if Path('/home/runner/_work/_temp/rust-cache-cargo-home').exists():
             self.skipTest('ARC CARGO_HOME path already exists on this host')
+        probe = Path('/home/runner/_work/_temp')
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        if os.access(probe, os.W_OK):
+            self.skipTest('ARC CARGO_HOME parent is writable on this host')
         with tempfile.TemporaryDirectory() as tmp:
             origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
             git(tmp, 'init', '-q', '--bare', str(origin))

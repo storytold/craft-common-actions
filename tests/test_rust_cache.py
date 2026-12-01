@@ -128,7 +128,7 @@ class DefinitionTests(unittest.TestCase):
         # without caching arbitrary build-script outputs.
         self.assertEqual(ROLLING_RESTORE['with']['path'], ROLLING_SAVE['with']['path'])
         self.assertEqual(ROLLING_RESTORE['with']['path'].splitlines(), [
-            '${{ steps.target.outputs.relative }}/debug/.fingerprint',
+            '${{ steps.target.outputs.relative }}/*/.fingerprint',
             '${{ steps.target.outputs.relative }}/debug/build',
             '${{ steps.target.outputs.relative }}/debug/deps',
             '${{ steps.target.outputs.relative }}/release/.fingerprint',
