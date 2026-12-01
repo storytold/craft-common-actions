@@ -42,11 +42,16 @@ class DryRunTests(unittest.TestCase):
                 uses = step.get('uses', '')
                 if uses.startswith('Swatinem/rust-cache@'):
                     saving += 1
-                    self.assertEqual(step['with'].get('save-if'), '${{ !inputs.dry-run }}', name)
+                    self.assertEqual(step['with'].get('save-if'), '${{ inputs.save-cargo-cache && !inputs.dry-run }}', name)
                 if uses.startswith('storytold/craft-common-actions/actions/freebsd-cargo-cache@') and step['with'].get('phase') == 'save':
                     saving += 1
                     self.assertIn(DRY, step.get('if', ''), name)
         self.assertGreaterEqual(saving, 7)
+
+    def test_a_release_saves_no_rust_cache_unless_asked(self):
+        # One release writes more than the 10 GB budget, so its entries are evicted before the next.
+        spec = DATA['on']['workflow_call']['inputs']['save-cargo-cache']
+        self.assertEqual((spec['type'], spec['default']), ('boolean', 'false'))
 
 
 if __name__ == '__main__':

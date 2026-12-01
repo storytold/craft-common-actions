@@ -20,6 +20,11 @@ are preserved. Compilation jobs receive no signing secrets; packaging still veri
 architectures, signs, notarizes and verifies the resulting universal artifacts. A failed
 architecture build prevents draft creation and publication. Other callers keep the existing
 single-job build by default.
+
+The Rust build jobs restore their Cargo cache entry when one exists and save none by default.
+Pass `save-cargo-cache: true` to save them. One release writes 1.2 to 1.7 GB per job, more than
+the repository's 10 GB cache budget, so GitHub evicts the entries before the next release and
+also evicts the pull request gate's entries. The FreeBSD jobs keep their own cache.
 - **Windows** (x64, ARM64 MSI installer with WiX v5, CLI, Azure Trusted Signing)
 - **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm)
 - **Flatpak** (x86_64, aarch64 bundle generation)
