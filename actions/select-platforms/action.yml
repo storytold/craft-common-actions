@@ -42,6 +42,18 @@ inputs:
     description: "A pull request label that runs every leg and every test; empty: none"
     required: false
     default: "full-ci"
+  shard-members:
+    description: >-
+      With select-tests: one line per test shard, in shard order, naming the members whose tests
+      that shard runs (separated by spaces), `(rest)` for every member no other line names, or
+      `(always)` for a shard that runs on every event. Shards that split the same members repeat the
+      whole line. The shards output then lists the shards that test a selected member, and the
+      `(always)` ones. The step fails on a name that is not a workspace member (on pull requests only, since other
+      events do not read the workspace), a member on two
+      different lines, and a member that no line places when there is no `(rest)` line. Empty: no
+      shards output
+    required: false
+    default: ""
 
 outputs:
   os:
@@ -65,6 +77,9 @@ outputs:
   tests-reason:
     description: "Why: the first change that needs every test, the event or label, or the members selected"
     value: ${{ steps.select.outputs.tests-reason }}
+  shards:
+    description: "With shard-members: a JSON array of the shard numbers that run, for example [1,2,6]; empty without it"
+    value: ${{ steps.select.outputs.shards }}
 
 runs:
   using: composite
@@ -83,6 +98,7 @@ runs:
         DOCS: ${{ inputs.docs }}
         SELECT_TESTS: ${{ inputs.select-tests }}
         LABEL: ${{ inputs.label }}
+        SHARD_MEMBERS: ${{ inputs.shard-members }}
       run: >-
         python3 "$SCRIPT" --os "$OS" --select-os "$SELECT_OS" --paths "$PATHS" --crates "$CRATES"
-        --docs "$DOCS" --select-tests "$SELECT_TESTS" --label "$LABEL"
+        --docs "$DOCS" --select-tests "$SELECT_TESTS" --label "$LABEL" --shard-members "$SHARD_MEMBERS"

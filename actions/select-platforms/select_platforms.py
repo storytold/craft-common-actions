@@ -17,13 +17,16 @@ compiles a source that names a path into another member's directory that the mem
 not declare, so the declarations stay complete. A member compiles its own sources, its crate roots
 wherever its targets put them, the files its `#[path]` modules and literal `include!` calls name,
 and the modules those files declare, wherever they are. The job log lists the members whose tests
-do not run.
+do not run. With `--shard-members` (one line per test shard: the members it tests, `(rest)` or
+`(always)`), it also picks the shards that run: those that test a selected member, and the
+`(always)` ones; the log lists the others with the reason.
 
 A pull request labelled `--label`, and every other event, runs every leg and every test.
 
 Writes `os` (a JSON array for the matrix), `platform` (true/false), `reason`, `tests`
-(all/some/none), `filter` (a nextest filterset), `skip` (the members whose tests do not run) and
-`tests-reason` to GITHUB_OUTPUT.
+(all/some/none), `filter` (a nextest filterset), `skip` (the members whose tests do not run),
+`tests-reason` and `shards` (a JSON array of shard numbers, empty without `--shard-members`) to
+GITHUB_OUTPUT.
 """
 import argparse
 import fnmatch
@@ -1039,6 +1042,67 @@ def test_outputs(result):
     return ' | '.join(f'package(={m})' for m in sorted(selected)), skip
 
 
+REST = '(rest)'
+ALWAYS = '(always)'
+
+
+def shard_selection(lines, result):
+    """(the shards that run, numbered from 1; a line per shard that does not run, with the reason) for
+    `decide`'s result and `--shard-members`: one line per shard, each naming the members whose tests
+    that shard runs, `(rest)` for every member no other line names, or `(always)` for a shard that
+    runs on every event (one that runs checks other than tests). A shard runs when it names a
+    selected member. The names are checked against the workspace when `decide` read it (pull
+    requests), and every member must be in some shard. Members whose tests are split across several
+    shards repeat the same line on each."""
+    shards = []
+    named = {}
+    for number, line in enumerate(lines, 1):
+        words = line.split()
+        if words in ([REST], [ALWAYS]):
+            shards.append(words[0])
+            continue
+        for word in words:
+            if word.startswith('('):
+                raise SystemExit(f'shard-members line {number}: {word} must be alone on its line, and only '
+                                 f'{REST} and {ALWAYS} are allowed')
+            if word in named and shards[named[word] - 1] != set(words):
+                raise SystemExit(f'shard-members names {word} on lines {named[word]} and {number}; shards that '
+                                 'split the same members repeat the whole line')
+            named.setdefault(word, number)
+        shards.append(set(words))
+    if not shards:
+        raise SystemExit('shard-members names no shard')
+    if shards.count(REST) > 1:
+        raise SystemExit(f'shard-members has more than one {REST} line')
+    members = set(result['members'])
+    if members:
+        unknown = sorted(set(named) - members)
+        if unknown:
+            raise SystemExit(f'shard-members names crates that are not workspace members: {", ".join(unknown)}')
+        if REST not in shards:
+            unplaced = sorted(members - set(named))
+            if unplaced:
+                raise SystemExit(f'shard-members puts these members in no shard; add them to a line or add a '
+                                 f'{REST} line: {", ".join(unplaced)}')
+    if result['tests'] == 'all':
+        return list(range(1, len(shards) + 1)), []
+    selected = set(result['selected'] or ())
+    run, skipped = [], []
+    for number, shard in enumerate(shards, 1):
+        if shard == ALWAYS:
+            run.append(number)
+        elif shard == REST:
+            if selected - set(named):
+                run.append(number)
+            else:
+                skipped.append(f'{number} (no selected member outside the other shards)')
+        elif shard & selected:
+            run.append(number)
+        else:
+            skipped.append(f'{number} (none of {" ".join(sorted(shard))} selected)')
+    return run, skipped
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--os', required=True, help='JSON array of every leg')
@@ -1048,7 +1112,12 @@ def main(argv=None):
     parser.add_argument('--docs', default='', help='extra globs, one per line, of files outside every member that no build or test reads')
     parser.add_argument('--select-tests', default='false', choices=('true', 'false'), help='select the tests too')
     parser.add_argument('--label', default='', help='a pull request label that runs every leg and every test')
+    parser.add_argument('--shard-members', default='',
+                        help=f'one line per test shard: the members it tests, {REST} or {ALWAYS} (needs --select-tests)')
     args = parser.parse_args(argv)
+    shard_lines = split_lines(args.shard_members)
+    if shard_lines and args.select_tests != 'true':
+        raise SystemExit('shard-members needs select-tests: true')
 
     every = json.loads(args.os)
     selected = json.loads(args.select_os)
@@ -1071,11 +1140,17 @@ def main(argv=None):
     print(f'tests: {result["tests"]} ({tests_reason})')
     if skip:
         print(f'tests skipped for {len(skip.split())} of {len(result["members"])} members ({tests_reason}): {skip}')
+    shards, skipped_shards = shard_selection(shard_lines, result) if shard_lines else ([], [])
+    if shard_lines:
+        print(f'test shards: {" ".join(map(str, shards)) or "none"} of {len(shard_lines)} run')
+        if skipped_shards:
+            print(f'test shards skipped: {", ".join(skipped_shards)}')
     if 'GITHUB_OUTPUT' in os.environ:
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
             out.write(f'os={json.dumps(legs, separators=(",", ":"))}\nplatform={str(result["platform"]).lower()}\n'
                       f'reason={reason}\ntests={result["tests"]}\nfilter={test_filter}\nskip={skip}\n'
-                      f'tests-reason={tests_reason}\n')
+                      f'tests-reason={tests_reason}\n'
+                      f'shards={json.dumps(shards, separators=(",", ":")) if shard_lines else ""}\n')
     if 'GITHUB_STEP_SUMMARY' in os.environ:
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
             out.write(f'Gate legs: {", ".join(legs)}. {reason}.\n')
@@ -1083,6 +1158,8 @@ def main(argv=None):
                 out.write(f'\nTests: {result["tests"]}. {tests_reason}.\n')
                 if skip:
                     out.write(f'\nSkipped members: {skip}.\n')
+                if skipped_shards:
+                    out.write(f'\nSkipped test shards: {", ".join(skipped_shards)}.\n')
     return 0
 
 

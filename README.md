@@ -787,6 +787,43 @@ problem they would have caught shows up in the next push to main, which runs eve
       select-os: '["windows-latest","macos-latest"]'
 ```
 
+With `select-tests: true`, the `select legs` job also selects the tests a pull request needs, by
+the rules of `actions/select-platforms` (below): the crates that own a changed file or declare a
+read of it, and every crate that depends on them. The build and gate legs get `GATE_TESTS` (`all`,
+`some` or `none`), `GATE_TEST_FILTER` (a nextest filterset) and `GATE_TEST_SKIP` (the crates whose
+tests do not run); the lint leg does not. Pushes, schedules, manual runs and the `select-label` label run every test.
+
+With `test-shards`, `shard-members` names each shard's crates, one line per shard in shard order:
+crate names separated by spaces, `(rest)` for every crate no other line names, or `(always)` for a
+shard that runs on every event, such as one that runs the checks that are not tests. Shards that
+split one crate's tests repeat its line. Shards must be split by crate: each shard's command runs
+only the tests of the crates on its line, which the leg gets as `GATE_SHARD_MEMBERS` (`(rest)` and
+`(always)` lines pass through unchanged). A shard that also runs other crates' tests, or splits the
+whole workspace with `NEXTEST_PARTITION`, is skipped when those crates change. `NEXTEST_PARTITION`
+counts every shard (`hash:<k>/<N>`), so shards that repeat one line must not pass it unchanged: with
+the lines `app-ui`, `app-ui` and `app-engine`, the `app-ui` tests that hash to bucket 3 would never
+run. Those shards pass their own partition over the group instead, `hash:1/2` and `hash:2/2` here. A crate on one line
+only runs all its tests on that shard, so its command omits `NEXTEST_PARTITION` or passes
+`hash:1/1`: passed unchanged, `hash:3/5` would run about a fifth of `app-engine`'s tests. A pull request then runs only the shards that test a
+selected crate, and the `(always)` shards. The `select legs` log lists the other shards and why,
+and `gate (<os>)` passes on the shards that ran. The step fails when a line names a crate that is
+not a workspace member (checked on pull requests only, since other events do not read the
+workspace), when a crate is on two different lines, when a crate is in no shard and no
+line is `(rest)`, and when the line count differs from `test-shards`.
+
+```yaml
+    with:
+      select-tests: true
+      test-shards: 5
+      shard-command: cargo xtask ci shard
+      shard-members: |
+        app-ui
+        app-ui
+        app-engine
+        (rest)
+        (always)
+```
+
 Set `artifact-name` and `artifact-path` to upload outputs after the command and lockfile checks pass.
 Only the unsharded test/build leg uploads, never lint, cache-warm, or test-shard legs. Each OS uses
 `<artifact-name>-<matrix.os>`; missing files fail, retention is one day, and empty defaults do nothing.
@@ -1088,7 +1125,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/restore-mtimes`: For a `cache-workspace-crates` entry. `mode: record`, in the job that saves the entry, writes the commit it was built from and the commits of the craft-i18n and craft-fonts checkouts to `.ci-cache-meta`, which the entry keeps. `mode: restore`, after the restore, gives every tracked file an old mtime and touches the files that differ between that commit and HEAD, so Cargo rebuilds only the units that read a changed file; the external checkouts get old mtimes only while they are at the recorded commits. Without a marker, or when the commit cannot be fetched, it changes nothing and Cargo rebuilds every workspace crate.
 - `actions/gate-setup`: The setup a `gate.yml` job runs after its checkout: craft-fonts and craft-i18n, the caller's environment, Linux packages, the Rust toolchain and cargo tools, the dependency cache through `actions/rust-cache` (with `actions/restore-mtimes` for `cache-workspace-crates`), sccache, and the caller's setup command and its cache. It takes `gate.yml`'s inputs plus which parts a job needs; other workflows have no use for it.
 - `actions/gate-run`: Runs one of `gate.yml`'s commands with bash; with `timeout-minutes`, GNU `timeout` stops the command after that many minutes, and the log lists the processes still running a minute before.
-- `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
+- `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. With `shard-members` (one line per test shard, as `gate.yml` takes it) it also writes `shards`, a JSON array of the shards that run. Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
 
   ```toml
   [package.metadata.craft]
