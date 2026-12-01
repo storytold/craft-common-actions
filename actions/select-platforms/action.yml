@@ -29,10 +29,13 @@ inputs:
     default: ""
   select-tests:
     description: >-
-      'true' also selects the tests (the tests, filter, skip and tests-reason outputs) and checks
-      that every member whose sources name a path into another member's directory declares it in
-      its Cargo.toml under `[package.metadata.craft] reads` (repository paths, files or
-      directories); the step fails on an undeclared or stale read
+      'true' also selects the tests (the tests, filter, skip and tests-reason outputs, with the
+      skipped members listed in the log) and checks that every member whose sources, or the files
+      its `#[path]` modules and literal `include!` calls name, name a path into another member's
+      directory declares it in its
+      Cargo.toml under `[package.metadata.craft] reads` (repository paths, files or directories);
+      the step fails on an undeclared or stale read. A member whose tests read the files of every
+      member sets `reads-every-member = true` there instead
     required: false
     default: "false"
   label:

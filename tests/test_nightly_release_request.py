@@ -200,9 +200,12 @@ class RequestTests(unittest.TestCase):
         self.modify_run(200, 'created_at', '2026-11-22T00:00:02Z')
         with self.assertRaisesRegex(ValueError, 'run timestamps differ'): self.invoke()
 
-    def test_timestamp_exception_does_not_apply_to_producer_or_rerun(self):
+    def test_timestamp_exception_applies_to_first_attempt_producer_but_not_rerun(self):
         self.modify_run(100, 'created_at', '2026-11-22T00:00:01Z')
+        self.modify_run(100, 'run_started_at', '2026-11-22T00:00:01Z')
         self.api.rows['/actions/runs/100/attempts/1']['created_at'] = '2026-11-22T00:00:02Z'
+        self.invoke()
+        self.api.rows['/actions/runs/100/attempts/1']['created_at'] = '2026-11-22T00:00:03Z'
         with self.assertRaisesRegex(ValueError, 'run timestamps differ'): self.invoke()
 
         self.policy['manual_actors'] = ['approved']

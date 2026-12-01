@@ -169,10 +169,13 @@ def app_record(registry, app):
     record = registry["apps"][app]
     # display_name, env_prefix and entrypoints are the row's nightly names (scripts/nightly_app.py validates them).
     require(isinstance(record, dict) and {"repository", "default_branch", "targets", "note"} <= set(record) <=
-            {"repository", "default_branch", "targets", "note", "display_name", "env_prefix", "entrypoints"},
+            {"repository", "default_branch", "targets", "note", "display_name", "env_prefix", "entrypoints", "initial_nightly_version"},
             "invalid app registry fields")
     require(record["repository"] == "storytold/" + app and NAME.fullmatch(app), "repository must be catalog-bound")
     require(record["default_branch"] == "main", "unreviewed default branch")
+    if "initial_nightly_version" in record:
+        version = record["initial_nightly_version"]
+        require(isinstance(version, str) and BASE.fullmatch(version), "invalid reviewed initial nightly version")
     require(isinstance(record["targets"], list) and len(record["targets"]) <= MAX_ARTIFACTS, "too many target entries")
     return record
 
