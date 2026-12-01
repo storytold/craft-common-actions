@@ -583,6 +583,20 @@ the entry holds what that build compiled; the leg has the same setup, environmen
 `setup-command` as the gate. With `archive-command` the build job saves the entry and no warm leg
 runs.
 
+Without `warm-split`, the warm leg is a job of its own (`warm-single`), with no concurrency group, so by default it cancels
+nothing. With `cancel-superseded-warm: true`, push runs use the `warm-superseding` job instead,
+under the same `cache warm (<os>)` name. Its jobs with `run_attempt` 1 share a group for the same
+workflow ref, runner, `cache-name` and `cache-version`, and each arrival cancels the previous warm leg.
+GitHub compares group names without case, so opted-in calls whose `cache-name` or `cache-version`
+differ only in letter case share a group.
+A canceled warm leg makes the caller's workflow run conclude `cancelled` even when every test leg
+passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts
+later can cancel a newer one's. On a re-run, `warm-superseding` gets a per-attempt group and does
+not cancel a warm leg. Scheduled and manual runs use the `warm-single` job, and the gate's test legs are
+never canceled. With `warm-split`, the `cache warm (<os>)` merge legs follow the same rules: with the
+input on, a first-attempt push merge leg cancels the merge leg of an older push on the same runner.
+The `cache warm <k>/<N> (<os>)` legs have no shared group and cancel nothing.
+
 With `test-shards`, `warm-command` and `warm-split: true`, the warm build runs as one
 `cache warm <k>/<N> (<os>)` leg per shard, in parallel. Each leg runs `warm-command` with
 `GATE_SHARD` and `GATE_SHARDS` set, so the command builds only what shard k builds. A warm leg
