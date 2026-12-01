@@ -60,6 +60,7 @@ NAMED_SEGMENT = re.compile(r'(?:\A|/)(?!\.\.?(?:/|\Z))[^/]')
 PREFIX_TEST_BEFORE = re.compile(r'\b(?:starts_with|ends_with|strip_prefix|strip_suffix|trim_start_matches'
                                 r'|trim_end_matches)\s*\(\s*&?\s*\Z')
 NOT_A_READ_AFTER = re.compile(r'\s*\.\s*repeat\s*\(')
+REPEAT_BINDING = re.compile(r'\blet\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;]+)?=\s*\Z')
 JOIN_AFTER = re.compile(r'\s*,?\s*\)\s*\.\s*(?:join|push)\s*\(\s*')
 # A string literal in source with literal contents blanked: raw (group 1 holds its hashes) or not,
 # each plain, byte (`b`) or C (`c`).
@@ -330,9 +331,16 @@ def tuple_data_literals(code):
         names = [name.strip() for name in loop.group('names').split(',')]
         body_code = code[start:end - 1]
         safe_uses = set()
-        for call, macro, first, last in call_arguments(body_code):
-            if (macro and call.split('::')[-1].strip() not in DATA_MACROS
-                    or not macro and PATH_CALL.search(call)):
+        arguments = list(call_arguments(body_code))
+        data_spans = [(first, last) for call, macro, first, last in arguments
+                      if macro and call.split('::')[-1].strip() in DATA_MACROS]
+        for call, macro, first, last in arguments:
+            if macro and call.split('::')[-1].strip() not in DATA_MACROS:
+                continue
+            # A function's own argument is data only inside a data macro's argument, since an
+            # unknown function (an alias or a helper) may read the path.
+            if not macro and (PATH_CALL.search(call)
+                              or not any(low <= first and last <= high for low, high in data_spans)):
                 continue
             argument = re.fullmatch(r'\s*&?\s*(?:mut\s+)?(?P<name>\w+)\s*', body_code[first:last])
             if argument:
@@ -392,18 +400,26 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
         repeated = NOT_A_READ_AFTER.match(code, match.end()) is not None
         if repeated and path_arguments is None:
             # The argument starts of path calls, found only when a repeat needs them.
-            path_arguments = set()
+            path_arguments, path_names = set(), set()
             for call, macro, first, last in call_arguments(code):
                 if not macro and PATH_CALL.search(call):
                     argument = re.match(r'\s*&?\s*(?:mut\s+)?', code[first:last])
                     path_arguments.add(first + argument.end())
+                    name = re.fullmatch(r'[\s&(]*(?:mut\s+)?(\w+)[\s)]*', code[first:last])
+                    if name:
+                        path_names.add(name[1])
+        if repeated:
+            # A repeat is data only as the value of a `let` whose name no path call takes.
+            binding = REPEAT_BINDING.search(code, max(0, match.start() - 100), match.start())
+            repeated = (match.start() not in path_arguments and binding is not None
+                        and binding['name'] not in path_names)
         if match.start() in includes:
             if literal.startswith('/'):
                 continue
             base = posixpath.dirname(path)
         elif not NAMED_SEGMENT.search(literal) and (
                 PREFIX_TEST_BEFORE.search(code, max(0, match.start() - 100), match.start())
-                or (repeated and match.start() not in path_arguments)
+                or repeated
                 or match.start() in data_literals):
             continue
         elif literal.startswith('/'):

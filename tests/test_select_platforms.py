@@ -1470,16 +1470,18 @@ class RunFromMemberReadTests(unittest.TestCase):
     def test_literals_of_parent_steps_alone_are_not_reads(self):
         # Bare parent paths can cover every member's files.
         cases = (('a/tests/parse.rs', 'test', '#[test]\nfn t() { assert!(specifier.starts_with("../")); }\n'),
-                 ('a/tests/names.rs', 'test', '#[test]\nfn t() { for (n, w) in [("a", "a"), ("../.", "x")] { check(n, w); } }\n'),
+                 ('a/tests/names.rs', 'test', '#[test]\nfn t() { for (n, w) in [("a", "a"), ("../.", "x")] { assert_eq!(check(n), w); } }\n'),
                  ('a/tests/list.rs', 'test', '#[test]\nfn t() { assert!(["./", "../"].iter().any(|p| s.starts_with(p))); }\n'),
                  ('a/tests/list.rs', 'test',
                   r'#[test] fn t() { ["~/", "./", "../", "..\\"].iter().any(|p| t.starts_with(p)); }'),
                  ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { for (n, w) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { check(n, w); } }'),
+                  '#[test] fn t() { for (n, w) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { assert_ne!(check(n), w); } }'),
                  ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { for (title, name) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { let p = preview(title); assert_eq!(p, name); } }'),
+                  '#[test] fn t() { for (title, name) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { assert_eq!(preview(title), name, "{title}"); } }'),
                  ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { for (title, p) in [("../", "local")] { std::fs::read(p); preview(title); } }'),
+                  '#[test] fn t() { for (title, p) in [("../", "local")] { std::fs::read(p); assert_eq!(preview(title), "x"); } }'),
+                 ('a/tests/fonts.rs', 'test',
+                  '#[test] fn t() { let up = "../".repeat(depth()); let relative = format!("{up}x"); open(&relative); }'),
                  ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(2); }\n'),
                  ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(n); }\n'),
                  ('a/build.rs', 'custom-build', 'fn main() { crate_dir.join("../..").join(dir); }\n'),
@@ -1503,6 +1505,12 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'fn main() { std::fs::read_dir("../".repeat(1)).unwrap(); }\n',
                      'fn main() { for (p, label) in [("../", "workspace")] { let root = p; std::fs::read_dir(root).unwrap(); } }\n',
                      'fn main() { std::fs::read_dir("../".to_owned()).ok(); }\n',
+                     # An unknown function outside a data macro may read the path.
+                     'fn main() { for (p, label) in [("../", "workspace")] { scan(p).unwrap(); } }\n',
+                     # A repeat passed to a path call through a name or parentheses.
+                     'fn main() { let root = "../".repeat(1); std::fs::read_dir(root).unwrap(); }\n',
+                     'fn main() { std::fs::read_dir(("../".repeat(1))).unwrap(); }\n',
+                     'fn main() { consume("../".repeat(1)); }\n',
                      'fn main() { std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../")).ok(); }\n'):
             with self.subTest(text=text):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
