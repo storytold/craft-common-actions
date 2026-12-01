@@ -580,21 +580,8 @@ fi)
 }
 EOF
 
-# makepkg runs pacman to list installed packages for .BUILDINFO. A pacman.conf with only the
-# [options] section keeps pacman from opening the sync databases, which the build never downloads.
-# A caller's own PACMAN setting is kept as it is.
-makepkg_pacman="${PACMAN:-}"
-if [[ -z "$makepkg_pacman" && -f /etc/pacman.conf ]] && pacman_bin="$(command -v pacman)"; then
-  sed -n '/^[[:space:]]*\[options\]/,/^[[:space:]]*\[/{/^[[:space:]]*\[options\]/p;/^[[:space:]]*\[/!p}' /etc/pacman.conf > "$work/pacman.conf"
-  if grep -q '^[[:space:]]*\[options\]' "$work/pacman.conf"; then
-    printf '#!/usr/bin/env bash\nexec %q --config %q "$@"\n' "$pacman_bin" "$work/pacman.conf" > "$work/pacman-local"
-    chmod +x "$work/pacman-local"
-    makepkg_pacman="$work/pacman-local"
-  fi
-fi
-
 echo "==> Building Arch package $pkgname-$pkgver-$pkgrel for $arch with makepkg..."
-(cd "$work" && SOURCE_DATE_EPOCH="$epoch" PACMAN="${makepkg_pacman:-pacman}" makepkg --config "$work/makepkg.conf" --nodeps --clean --force)
+(cd "$work" && SOURCE_DATE_EPOCH="$epoch" makepkg --config "$work/makepkg.conf" --nodeps --clean --force)
 
 shopt -s nullglob
 built_pkgs=("$work"/*.pkg.tar.zst)
