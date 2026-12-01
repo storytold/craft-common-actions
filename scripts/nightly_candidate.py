@@ -257,9 +257,14 @@ def _run(reads, policy, producer, wanted):
     for row in rows:
         for key in ('id', 'run_attempt', 'run_number', 'workflow_id'): n.positive(row.get(key), 'quality run ' + key)
         n.require(row['workflow_id'] == wanted['workflow_id'] and legacy.run_workflow_path(row, 'main') == wanted['workflow_path'] and row.get('head_branch') == 'main' and row.get('head_sha') == producer['source_commit'] and row.get('event') in ('push', 'schedule', 'workflow_dispatch') and row.get('repository', {}).get('full_name') == policy['repository'] and row.get('head_repository', {}).get('full_name') == policy['repository'] and row['id'] != producer['run_id'], 'quality run identity/source differs')
-    newest = max(r['run_number'] for r in rows)
-    selected = [r for r in rows if r['run_number'] == newest]
+    # A push run carries the full job set. A scheduled or manual re-run of the same commit can run fewer jobs
+    # (photocraft's nightly CI re-run skips the Windows and web jobs), so it must not replace the push run as
+    # the evidence. It still revokes: a newer exact-C run that is not completed and successful refuses.
+    pool = [r for r in rows if r['event'] == 'push'] or rows
+    newest = max(r['run_number'] for r in pool)
+    selected = [r for r in pool if r['run_number'] == newest]
     n.require(len(selected) == 1, 'ambiguous newest exact-C run')
+    n.require(all(r.get('status') == 'completed' and r.get('conclusion') == 'success' for r in rows if r['run_number'] > newest), 'newer exact-C run not successful')
     run = reads.get('github', f"/actions/runs/{selected[0]['id']}")
     n.require(run == selected[0], 'quality run/attempt changed during selection')
     n.require(run.get('status') == 'completed' and run.get('conclusion') == 'success', 'newest required workflow not successful')
