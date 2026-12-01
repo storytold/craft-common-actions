@@ -58,6 +58,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   freebsd:
     name: FreeBSD 15 ${{ matrix.arch }} (build + test)
@@ -129,6 +136,19 @@ jobs:
           df -B1 / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
           df -i / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
           echo "::endgroup::"
+      # One rustc for a large lib-test crate peaks near 10 GB at -j 1, which a 12 GB guest
+      # cannot hold. The runner has about 16 GB of RAM, so the guest gets 20 GB and the host
+      # pages its cold memory to a swap file on ext4. FreeBSD itself keeps no swap on ZFS.
+      - name: Add host swap for the VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 16G /craft-vm-swap
+          sudo chmod 600 /craft-vm-swap
+          sudo mkswap /craft-vm-swap >/dev/null
+          sudo swapon /craft-vm-swap
+          swapon --show
+          free -b
       # The VM action runs every ssh command with UserKnownHostsFile=/dev/null, so ssh prints
       # "Permanently added '[127.0.0.1]:10022'" on each connection. The action appends its own
       # entries to ~/.ssh/config after this one, and ssh keeps the first value it reads.
@@ -148,8 +168,11 @@ jobs:
           # because an emulated aarch64 guest compiles about 23 times slower (#33).
           usesh: true
           cpu: 4
-          mem: 12288
+          mem: 20480
           copyback: false
+          # A pull request run neither restores nor saves the VM image and apt caches, so it adds
+          # no entry scoped to its merge ref.
+          disable-cache: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
           envs: "CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
@@ -159,10 +182,14 @@ jobs:
             # limit, so the ARC kept the target dir's pages. Cap it. (No swap file: swap on a
             # ZFS-backed file can hang FreeBSD under memory pressure; the image has a 1 GB swap
             # partition.) Print disk, swap and memory so the next OOM is easy to diagnose.
+            # With the guest's memory backed by host swap, the page daemon reclaims slowly, and
+            # at the default vm.pageout_oom_seq of 12 the kernel killed vectorcraft-engine's
+            # rustc with "failed to reclaim memory" at 20 GB. 120 lets it keep reclaiming.
             if [ "$(uname -s)" = FreeBSD ]; then
               if sysctl -n vfs.zfs.arc_max >/dev/null 2>&1; then
-                sysctl vfs.zfs.arc_max=2147483648 || echo "::warning::could not cap the ZFS ARC"
+                sysctl vfs.zfs.arc_max=1073741824 || echo "::warning::could not cap the ZFS ARC"
               fi
+              sysctl vm.pageout_oom_seq=120 || echo "::warning::could not set vm.pageout_oom_seq"
               df -h / /var/tmp || true
               swapctl -l || true
               sysctl -n hw.physmem || true

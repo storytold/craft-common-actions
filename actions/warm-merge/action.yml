@@ -1,0 +1,53 @@
+name: "Warm merge"
+description: >-
+  Puts the files of the gate's split `cache warm <k>/<N>` legs into the target directory of the
+  `cache warm (<os>)` leg that saves the entry. Each leg's artifact holds `warm.tar` (the files its
+  build wrote, recorded profile-level regular files and their hard links under `deps/` and `build/`,
+  and every regular file in a `build/<package>/<hash>/` unit directory or the older
+  `build/<package>-<hash>/` layout with a file newer than the build marker, without expanding
+  other variants of the package),
+  `units.jsonl` (Cargo's messages for every
+  unit it built or found fresh), `base` (the restored workspace entry's commit, empty when absent),
+  `entry` (the workspace entry's run ID, empty when absent, or the dependency cache's exact-hit
+  status and shared key), `target` (its absolute target directory) and `start`. A file that several legs wrote is
+  kept as the oldest copy. Hard links remain hard links when their target was extracted from the
+  same archive and is still the kept copy. Otherwise, they become regular files with their own
+  archive's bytes, mode and mtime. The legs' unit records, with their paths moved to this
+  leg's target directory, are appended to CRAFT_CACHE_UNITS for actions/cache-trim. The trim uses
+  the merge job's start time written by actions/rust-cache. It fails when a shard's artifact is missing or
+  incomplete or when the legs restored different commits or cache identities. The merge leg must restore
+  the same commit and cache identity as the warm legs. Workspace legs with empty cache metadata
+  may merge into any restored base; dependency legs require the same exact-hit status and shared key.
+  With overlapping main runs, a merge leg whose base was replaced saves nothing; the next main run saves.
+  warm-command must build each workspace member with the same features in every shard, since Cargo
+  writes a member's profile-level file (for example `target/debug/libfoo.rlib`) at one path for every feature set.
+  Obsolete files are pruned before extraction using the paths and directories in all archive headers.
+  Each archive is deleted after unpacking, before the next archive is unpacked.
+  The workflow downloads all artifacts before this action starts, so disk must initially hold all
+  archives and the restored target. During extraction it holds the remaining archives and the target,
+  including files extracted from the current leg and earlier legs.
+  On Windows, replacing or pruning a read-only file with multiple hard links requires
+  another link under the target directory. Otherwise, the action fails without changing its mode.
+
+inputs:
+  directory:
+    description: "Where download-artifact put all legs' artifacts; each warm.tar is deleted after unpacking"
+    required: true
+  prefix:
+    description: "The artifact names before the shard number, for example `gate-warm-ubuntu-24.04-`"
+    required: true
+  shards:
+    description: "The number of warm legs, one per shard"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Unpack the warm legs' files
+      shell: bash
+      env:
+        MERGE: ${{ github.action_path }}/merge.py
+        DIRECTORY: ${{ inputs.directory }}
+        PREFIX: ${{ inputs.prefix }}
+        SHARDS: ${{ inputs.shards }}
+      run: python "$MERGE"

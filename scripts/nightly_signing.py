@@ -151,7 +151,7 @@ def windows_unpack(archive, output):
                 n.require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name) and
                           name.casefold() not in names, 'unsafe/duplicate Windows ZIP member')
                 n.require(name in {exe, 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE',
-                                  'NOTICE', 'ATTRIBUTION.md'} or re.fullmatch('OFL-[A-Za-z0-9._-]+[.]txt', name),
+                                  'NOTICE', 'ATTRIBUTION.md', 'ASSETS.md', 'COPYRIGHT'} or re.fullmatch('OFL-[A-Za-z0-9._-]+[.]txt', name),
                           'unexpected Windows ZIP payload')
                 names.add(name.casefold()); total += member.file_size
                 n.require(0 < member.file_size <= n.MAX_ASSET_BYTES and total <= n.MAX_TOTAL_BYTES,

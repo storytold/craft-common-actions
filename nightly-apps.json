@@ -924,6 +924,7 @@
     },
     "stencilcraft": {
       "default_branch": "main",
+      "initial_nightly_version": "0.1.0",
       "display_name": "StencilCraft",
       "entrypoints": {
         "linux-x86_64": {
