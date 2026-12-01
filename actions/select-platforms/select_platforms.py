@@ -332,6 +332,58 @@ def path_reader_names(code, position=None):
     return set(names) | set(closures)
 
 
+def _use_bindings(imported):
+    """The (path, name) pairs that the tree of one `use` declaration brings into scope."""
+    imported = imported.strip()
+    group = re.fullmatch(r'(.*?)\{(.*)\}', imported, re.S)
+    if group:
+        prefix, items, depth, item = group[1], [], 0, ''
+        for character in group[2]:
+            depth += {'{': 1, '}': -1}.get(character, 0)
+            if character == ',' and not depth:
+                items.append(item)
+                item = ''
+            else:
+                item += character
+        items.append(item)
+        return [binding for item in items if item.strip()
+                for binding in _use_bindings(prefix + item.strip())]
+    renamed = re.fullmatch(r'(.*?)\s+as\s+(\w+)', imported, re.S)
+    path, name = (renamed[1], renamed[2]) if renamed else (imported, imported.split('::')[-1].strip())
+    if re.fullmatch(r'(.*?)::\s*self', path, re.S):
+        path = re.sub(r'::\s*self\Z', '', path)
+        name = renamed[2] if renamed else path.split('::')[-1].strip()
+    return [(path, name)]
+
+
+@functools.lru_cache(maxsize=256)
+def _shadowed(code, name, standard, position):
+    """Whether `code` declares `name` as something other than the standard item `standard`: a
+    `mod` of that name, or a `use` that binds the name to another path."""
+    def scope(at):
+        blocks = []
+        for brace in re.finditer(r'[{}]', code[:at]):
+            if brace[0] == '{':
+                blocks.append(brace.start())
+            elif blocks:
+                blocks.pop()
+        return blocks
+
+    call_scope = scope(position)
+
+    def visible(at):
+        declaration_scope = scope(at)
+        return call_scope[:len(declaration_scope)] == declaration_scope
+
+    if any(visible(module.start()) for module in
+           re.finditer(r'\bmod\s+' + re.escape(name) + r'\b', code)):
+        return True
+    return any(bound == name and re.sub(r'\s+', '', path).removeprefix('::') != standard
+               for use in re.finditer(r'\buse\b([^;]*);', code)
+               if visible(use.start())
+               for path, bound in _use_bindings(use[1]))
+
+
 def is_path_reader(code, call, position=None):
     """Whether `call` names a reader of paths at `position`. A qualified call never resolves to a
     `let` closure."""
@@ -361,11 +413,39 @@ def _closure_flags(code):
         earlier = _visible(closures[:index], flags, start)
         params = set(re.findall(r'\b\w+\b', re.sub(r':[^,|]*', '', code[code.index('|', start) + 1:body - 1])))
         inner = code[body:end]
+        bindings = [(binding, True) for binding in re.finditer(
+            r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?(?:=([^;]*))?', inner)]
+        bindings += [(assignment, False) for assignment in re.finditer(
+            r'(?:\A|(?<=[;{}]))\s*(\w+)\s*=(?![=>])([^;]*)', inner)]
+        bindings.sort(key=lambda item: item[0].start())
+
+        def carried(position):
+            """The names that may hold a parameter at `position`: the parameters and the `let`
+            bindings whose value names one of them. A `let` with any other value shadows the
+            name until its block ends."""
+            held = set(params)
+            for binding, declaration in bindings:
+                if binding.start() >= position:
+                    break
+                if binding[2] and any(re.search(r'\b' + re.escape(name) + r'\b', binding[2]) for name in held):
+                    held.add(binding[1])
+                    continue
+                if not declaration:
+                    continue
+                depth = 0
+                for character in inner[binding.end():position]:
+                    depth += {'{': 1, '}': -1}.get(character, 0)
+                    if depth < 0:
+                        break
+                if depth >= 0:
+                    held.discard(binding[1])
+            return held
+
         # The reading call must take one of the closure's parameters.
         flags.append(any(
             (FILESYSTEM_READ_CALL.search(call) or call.split('::')[-1].strip() in names
              or (call.strip() in earlier))
-            and params & set(re.findall(r'\b\w+\b', inner[first:last]))
+            and carried(first) & set(re.findall(r'\b\w+\b', inner[first:last]))
             for call, macro, first, last in call_arguments(inner) if not macro))
     return tuple(flags)
 
@@ -659,6 +739,12 @@ def let_join_segments(code, text, start, end):
         qualified = re.sub(r'\s+', '', call)
         if '::' in qualified and qualified not in ('std::fs::' + helper, 'fs::' + helper):
             return None
+        # `fs::` names the standard library only when the file declares no other `fs`.
+        if qualified == 'fs::' + helper and _shadowed(code, 'fs', 'std::fs', position):
+            return None
+        # An unqualified `read_dir` is the standard one only when no other is imported.
+        if qualified == helper == 'read_dir' and _shadowed(code, 'read_dir', 'std::fs::read_dir', position):
+            return None
         # A call that returns a path (canonicalize, read_link) leaves a result that is not followed.
         if helper in ('canonicalize', 'read_link'):
             return None
@@ -724,6 +810,59 @@ def let_join_segments(code, text, start, end):
                 if re.search(r'\b(?:parent|ancestors|pop|set_file_name|set_extension|with_file_name'
                              r'|with_extension|components|iter|canonicalize|read_link)\s*\(', body):
                     return None
+                # The path, or a binding made from it, must not be stored where the caller can reach
+                # it: assigned to a place or passed to a method that stores it.
+                # An assignment to a binding the helper declares itself stays local.
+                locals_ = set(re.findall(r'\blet\s+(?:mut\s+)?(\w+)', body))
+                assignments = [(assignment[1].strip(), assignment[2], assignment.start(2))
+                               for assignment in re.finditer(
+                    r'(?:\A|[;{}])(?!\s*let\b)([^;{}=]*[^;{}=!<>+\-*/%&|^])=(?![=>])([^;]*)', body)]
+                stores = list(re.finditer(
+                    r'(?P<receiver>[\w.*()\[\]]*?)\s*\.\s*(?:insert|replace|extend|set|get_or_insert'
+                    r'|get_or_insert_with|push_back|push_front|append|send)\s*\((?P<arguments>[^;]*)', body))
+                tainted = {parameter[1]}
+
+                def carries_path(value, offset):
+                    reads = []
+                    for reader, macro, low, high in call_arguments(value):
+                        qualified_reader = re.sub(r'\s+', '', reader)
+                        reader_name = qualified_reader.split('::')[-1]
+                        if macro or not FILESYSTEM_READ_CALL.search(reader) or reader_name == 'canonicalize':
+                            continue
+                        if qualified_reader != 'std::fs::' + reader_name:
+                            if qualified_reader not in (reader_name, 'fs::' + reader_name):
+                                continue
+                            bound = 'fs' if '::' in qualified_reader else reader_name
+                            standard = 'std::fs' if bound == 'fs' else 'std::fs::' + reader_name
+                            opening = re.search(r'(?:\w+\s*::\s*)*\w+\s*\(\s*\Z', value[:low])
+                            if (reader_name in local_functions or opening is None
+                                    or value[:opening.start()].rstrip().endswith('.')
+                                    or _shadowed(code, bound, standard, first + offset + low)):
+                                continue
+                        reads.append((low, high))
+                    return any(not any(low <= mention.start() < high for low, high in reads)
+                               for mention in mentions.finditer(value))
+
+                while True:
+                    mentions = re.compile(r'\b(?:' + '|'.join(re.escape(name) for name in tainted) + r')\b')
+                    grown = tainted | {binding[1] for binding in re.finditer(
+                        r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=([^;]*)', body)
+                        if carries_path(binding[2], binding.start(2))}
+                    grown |= {target for target, value, offset in assignments
+                              if target in locals_ and carries_path(value, offset)}
+                    # A collection the helper declares itself takes the path with it.
+                    grown |= {stored['receiver'] for stored in stores
+                              if stored['receiver'] in locals_
+                              and carries_path(stored['arguments'], stored.start('arguments'))}
+                    if grown == tainted:
+                        break
+                    tainted = grown
+                if (any(target not in locals_ and carries_path(value, offset)
+                        for target, value, offset in assignments)
+                        or any(stored['receiver'] not in locals_
+                               and carries_path(stored['arguments'], stored.start('arguments'))
+                               for stored in stores)):
+                    return None
                 # A path forwarded to another local helper is not followed.
                 if any(not macro and inner.strip() != helper and inner.split('::')[-1].strip() in local_functions
                        for inner, macro, _, _ in call_arguments(body)):
@@ -778,7 +917,9 @@ def let_join_segments(code, text, start, end):
                 for joined in re.finditer(r'\bjoin\s*\(\s*', body):
                     item = STRING_LITERAL.match(code, first + joined.end())
                     segment = path_literal(text[item.start():item.end()]) if item else None
-                    if segment is None or '..' in segment.replace('\\', '/').split('/'):
+                    # The literal is the whole argument.
+                    if (segment is None or '..' in segment.replace('\\', '/').split('/')
+                            or not re.match(r'\s*,?\s*\)', code[item.end():])):
                         return None
                 # A push on the path parameter must have a literal argument.
                 collections = {collection[1] for item in parameters
@@ -796,9 +937,10 @@ def let_join_segments(code, text, start, end):
                             or not re.match(r'\s*,?\s*\)', code[item.end():])):
                         return None
         elif helper == 'read_dir':
-            call_start = receiver_start - 1 - len(call)
+            opening = re.search(r'(?:\w+\s*::\s*)*\w+\s*\(\s*\Z', code[:receiver_start])
+            call_start = opening.start() if opening else None
             directory_end = _closing(code, receiver_start, '(', ')')
-            if (directory_end is None
+            if (directory_end is None or call_start is None
                     or not re.search(r'(?:\A|[;{}])\s*\Z', code[:call_start])
                     or not re.match(r'\s*(?:\.\s*(?:unwrap|ok|is_ok|count)\s*\(\s*\)\s*)*;',
                                     code[directory_end:])):

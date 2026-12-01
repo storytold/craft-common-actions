@@ -1719,6 +1719,90 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), expected)
 
+    def test_helpers_that_may_leave_the_joined_directory_keep_the_parent_read(self):
+        prefix = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+        kept = [
+            # A join argument that is more than one literal.
+            'fn scan(path: &Path) { read_dir(path.join("nested".replace("nested", ".."))); } '
+            + prefix + 'scan(root.join("crates")); }',
+            # A local module named fs.
+            'mod fs { pub fn read(p: PathBuf) { std::fs::read_dir(p.parent().unwrap()); } } '
+            + prefix + 'fs::read(root.join("crates")); }',
+            'use crate::helpers as fs; ' + prefix + 'fs::read(root.join("crates")); }',
+            'use crate::io::fs; ' + prefix + 'fs::read_dir (root.join("crates")); }',
+            'use crate::walkers::fs::{self}; ' + prefix + 'fs::read_dir (root.join("crates")); }',
+            prefix + 'mod fs {} fs::read_dir(root.join("crates")); }',
+            prefix + 'use crate::walkers::fs; fs::read_dir(root.join("crates")); }',
+            'use crate::{io, helpers::fs}; ' + prefix + 'fs::read_dir(root.join("crates")); }',
+            # A read_dir that takes the path after another argument.
+            'use crate::walk::read_dir; ' + prefix + 'read_dir(1, root.join("crates")); }',
+            'use crate::walk::read_dir; ' + prefix + 'read_dir (root.join("crates")); }',
+            'use crate::walk::{read_dir}; ' + prefix + 'read_dir(root.join("crates")); }',
+            # A collection the helper declares, then hands back.
+            'fn stash(path: PathBuf, out: &mut Option<HashSet<PathBuf>>) { let mut seen = HashSet::new(); '
+            'seen.insert(path); *out = Some(seen); } '
+            + prefix + 'let mut saved = None; stash(root.join("crates"), &mut saved); }',
+            # A helper that stores the path where the caller can reach it.
+            'fn stash(path: PathBuf, out: &mut Option<PathBuf>) { *out = Some(path); } '
+            + prefix + 'let mut saved = None; stash(root.join("crates"), &mut saved); '
+            'read_dir(saved.unwrap().parent().unwrap()); }',
+            'fn stash(path: PathBuf, out: &mut Option<PathBuf>) { let kept = path; *out = Some(kept); } '
+            + prefix + 'let mut saved = None; stash(root.join("crates"), &mut saved); }',
+            'fn stash(path: PathBuf, out: &mut PathBuf) { *out = path.clone(); } '
+            + prefix + 'let mut saved = PathBuf::new(); stash(root.join("crates"), &mut saved); }',
+            'fn stash(path: PathBuf, out: &mut HashSet<PathBuf>) { out.insert(path); } '
+            + prefix + 'let mut saved = HashSet::new(); stash(root.join("crates"), &mut saved); }',
+            'fn stash(path: PathBuf, out: &mut VecDeque<PathBuf>) { out.push_back(path); } '
+            + prefix + 'let mut saved = VecDeque::new(); stash(root.join("crates"), &mut saved); }']
+        cases = [(text, ['.']) for text in kept]
+        cases += [(prefix + 'std::fs::read_dir (root.join("crates")); }', ['crates']),
+                  (prefix + 'read_dir ( root.join("crates")).unwrap(); }', ['crates']),
+                  ('use std::fs as fs; ' + prefix + 'fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::{fs, io}; ' + prefix + 'fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::fs; mod helpers { mod fs {} } '
+                   + prefix + 'fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::fs; ' + prefix + '{ mod fs {} } fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::fs; ' + prefix + '{ use crate::walkers::fs; } '
+                   'fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('fn scan(path: &Path, data: &mut Vec<u8>) { *data = std::fs::read(path).unwrap(); } '
+                   + prefix + 'let mut data = Vec::new(); scan(root.join("crates"), &mut data); }', ['crates']),
+                  ('fn scan(path: &Path, data: &mut String) { let text = std::fs::read_to_string(path).unwrap(); '
+                   '*data = text; } ' + prefix
+                   + 'let mut data = String::new(); scan(root.join("crates"), &mut data); }', ['crates']),
+                  ('fn scan(path: &Path, data: &mut Option<Vec<u8>>) { '
+                   'data.replace(std::fs::read(path).unwrap()); } ' + prefix
+                   + 'let mut data = None; scan(root.join("crates"), &mut data); }', ['crates']),
+                  # An assignment to a binding the helper declares stays inside the helper.
+                  ('fn scan(path: &Path) { let dir; dir = path; std::fs::read_dir(dir).unwrap(); } '
+                   + prefix + 'scan(root.join("crates")); }', ['crates']),
+                  ('fn scan(path: &Path) { let mut seen = HashSet::new(); seen.insert(path.to_path_buf()); '
+                   'std::fs::read_dir(path).unwrap(); } '
+                   + prefix + 'scan(root.join("crates")); }', ['crates']),
+                  ('use crate::helpers::fs::read_text; use std::fs; '
+                   + prefix + 'fs::read_dir(root.join("crates")); }', ['crates'])]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), expected)
+        # A closure that passes its parameter to a read through a let alias.
+        text = ('fn main() { let scan = |p: &str| { let dir = p; std::fs::read_dir(dir).is_ok() }; '
+                'let root = "../".repeat(1); assert!(scan(&root)); }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        # A binding derived from the parameter, or a shadow that ends with its block, keeps the read.
+        for body in ('{ let p = "."; } std::fs::read_dir(p).is_ok()',
+                     'let input = p; let mut p = "."; p = input; std::fs::read_dir(p).is_ok()',
+                     'let p = p.trim(); std::fs::read_dir(p).is_ok()'):
+            text = ('fn main() { let scan = |p: &str| { ' + body + ' }; '
+                    'let root = "../".repeat(1); assert!(scan(&root)); }\n')
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        # A later `let` of the alias shadows it.
+        text = ('fn main() { let scan = |p: &str| { let dir = p; let dir = "."; std::fs::read_dir(dir).is_ok() }; '
+                'let root = "../".repeat(1); assert!(scan(&root)); }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+
     def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
         text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
         workspace, sources = self.two_members('a/tests/docs.rs', text, kind='test')
