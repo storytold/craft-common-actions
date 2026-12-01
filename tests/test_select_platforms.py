@@ -1467,6 +1467,68 @@ class RunFromMemberReadTests(unittest.TestCase):
         workspace, sources = self.two_members('a/src/lib.rs', 'pub const P: &str = "../b/data/x.txt";\n')
         self.assertEqual(workspace.undeclared_reads(sources), [])
 
+    def test_literals_of_parent_steps_alone_are_not_reads(self):
+        # Bare parent paths can cover every member's files.
+        cases = (('a/tests/parse.rs', 'test', '#[test]\nfn t() { assert!(specifier.starts_with("../")); }\n'),
+                 ('a/tests/names.rs', 'test', '#[test]\nfn t() { for (n, w) in [("a", "a"), ("../.", "x")] { check(n, w); } }\n'),
+                 ('a/tests/list.rs', 'test', '#[test]\nfn t() { assert!(["./", "../"].iter().any(|p| s.starts_with(p))); }\n'),
+                 ('a/tests/list.rs', 'test',
+                  r'#[test] fn t() { ["~/", "./", "../", "..\\"].iter().any(|p| t.starts_with(p)); }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (n, w) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { check(n, w); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (title, name) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { let p = preview(title); assert_eq!(p, name); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (title, p) in [("../", "local")] { std::fs::read(p); preview(title); } }'),
+                 ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(2); }\n'),
+                 ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(n); }\n'),
+                 ('a/build.rs', 'custom-build', 'fn main() { crate_dir.join("../..").join(dir); }\n'),
+                 ('a/build.rs', 'custom-build',
+                  'fn main() { let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join(dir()); }\n'))
+        for path, kind, text in cases:
+            with self.subTest(path=path):
+                workspace, sources = self.two_members(path, text, kind=kind)
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+                self.assertEqual(list(relative_paths(path, text, 'crates/a', cwd_relative=True)), [])
+        # A literal that names a file, or ends the path of a path call, is still a read.
+        workspace, sources = self.two_members('a/tests/parse.rs', '#[test]\nfn t() { read("../b/data/x.txt"); }\n',
+                                              kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/parse.rs', 'b/data/x.txt', 'a')])
+        for text in ('fn main() { std::fs::read_dir("../",).ok(); }\n',
+                     'fn main() { for (p, l) in [("../", "w")] { std::fs::read_to_string(format!("{}b/x", p)).ok(); } }\n',
+                     'fn main() { for p in ["../"] { std::fs::read_dir(p).unwrap(); } }\n',
+                     'fn main() { for p in ["../", "./"] { std::fs::read_dir(p).unwrap(); } }\n',
+                     'fn main() { crate_dir.join("../") }\n',
+                     'fn main() { std::fs::read_dir(&"../").ok(); }\n',
+                     'fn main() { std::fs::read_dir("../".repeat(1)).unwrap(); }\n',
+                     'fn main() { for (p, label) in [("../", "workspace")] { let root = p; std::fs::read_dir(root).unwrap(); } }\n',
+                     'fn main() { std::fs::read_dir("../".to_owned()).ok(); }\n',
+                     'fn main() { std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../")).ok(); }\n'):
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        for call, argument, names, row in (('std::fs::read_dir', 'p', 'p, label', '"../", "workspace"'),
+                                           ('crate_dir.join', '&p', 'label, p', '"workspace", "../"')):
+            text = f'fn main() {{ for ({names}) in [({row})] {{ if ready() {{ {call}({argument}); }} }} }}'
+            with self.subTest(call=call):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        # Tuple arrays outside a recognized loop still count as reads.
+        text = 'fn main() { let paths = [("../", "workspace")]; consume(paths); }'
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        for expression in ('Path::new("../").join("b/data/x.txt")',
+                           'crate_dir.join("../").join("b/data/x.txt")',
+                           'Path::new("../").join("b").join("data/x.txt")',
+                           'Path::new("../",).join("b",).join("data/x.txt",)',
+                           'Path::new(r"../").join(r#"b/data/x.txt"#)'):
+            with self.subTest(expression=expression):
+                text = f'fn main() {{ std::fs::read({expression}).unwrap(); }}\n'
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data/x.txt'])
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', 'b/data/x.txt', 'a')])
+
     def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
         text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
         workspace, sources = self.two_members('a/tests/docs.rs', text, kind='test')

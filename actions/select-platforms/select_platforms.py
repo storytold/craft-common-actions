@@ -54,9 +54,32 @@ PLATFORM = re.compile(r'\b(?:windows|unix|target_os|target_vendor)\b|\btarget_fa
 # A decoded string literal that climbs out of its directory: `"../x"`, or `"/../x"` as concat!'ed
 # onto CARGO_MANIFEST_DIR.
 RELATIVE = re.compile(r'/?(?:\.\./)+[^\n]*\Z')
+# A path segment other than `.` or `..`: a literal without one names no file.
+NAMED_SEGMENT = re.compile(r'(?:\A|/)(?!\.\.?(?:/|\Z))[^/]')
+# Prefix tests and repeats of literals of `..` steps alone do not name directories.
+PREFIX_TEST_BEFORE = re.compile(r'\b(?:starts_with|ends_with|strip_prefix|strip_suffix|trim_start_matches'
+                                r'|trim_end_matches)\s*\(\s*&?\s*\Z')
+NOT_A_READ_AFTER = re.compile(r'\s*\.\s*repeat\s*\(')
+JOIN_AFTER = re.compile(r'\s*,?\s*\)\s*\.\s*(?:join|push)\s*\(\s*')
 # A string literal in source with literal contents blanked: raw (group 1 holds its hashes) or not,
 # each plain, byte (`b`) or C (`c`).
 STRING_LITERAL = re.compile(r'(?<![\w#])(?:[bc]?r(\#*)"[^"]*"\1|[bc]?"[^"]*")')
+# Arrays used for prefix tests, and candidate arrays of literal test-data tuples.
+_DATA_LITERAL = r'(?:[bc]?r\#*"[^"]*"\#*|[bc]?"[^"]*")'
+_LITERAL_LIST = _DATA_LITERAL + r'(?:\s*,\s*' + _DATA_LITERAL + r')*\s*,?'
+PREFIX_TEST_LIST = re.compile(r'\[\s*' + _LITERAL_LIST + r'\s*\]\s*\.\s*iter\s*\(\s*\)'
+                              r'\s*\.\s*any\s*\(\s*\|\s*(?P<parameter>\w+)\s*\|\s*'
+                              r'\w+\s*\.\s*(?:starts_with|ends_with|strip_prefix|strip_suffix)'
+                              r'\s*\(\s*(?P=parameter)\s*\)\s*\)')
+TUPLE_DATA_LIST = re.compile(r'\[\s*(?:\(\s*' + _DATA_LITERAL + r'\s*,\s*' + _LITERAL_LIST
+                             + r'\s*\)\s*,?\s*)+\]')
+LOOP_BODY = re.compile(r'\s*\{')
+TUPLE_FOR = re.compile(r'\bfor\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+in\s*\Z')
+PATH_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize|join|push'
+                       r'|(?:Path|WalkDir)\s*::\s*new|PathBuf\s*::\s*from)\Z')
+CALL_ARGUMENTS = re.compile(r'\b(?P<call>\w+(?:\s*::\s*\w+)*)\s*(?P<macro>!)?\s*(?P<open>[(\[{])')
+DATA_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_assert_ne',
+                         'print', 'println', 'eprint', 'eprintln'))
 # An escape that can spell `.` or `/`, or a line continuation after a dot.
 PATH_ESCAPE = re.compile(r'\\(?:x2[eEfF]|u\{(?:0[0_]*)?2_*[eEfF]_*\})|\.\\\r?\n')
 # TOML strings and comments, for toml_code. A multi-line string may end with one or two quotes of
@@ -270,6 +293,65 @@ def toml_code(text):
     return TOML_LEXEMES.sub(lambda m: ' ' * len(m[0]) if m[0].startswith('#') else m[0], text)
 
 
+def call_arguments(code):
+    """Call names, macro flags and argument spans in blanked source."""
+    for call in CALL_ARGUMENTS.finditer(code):
+        opening = call['open']
+        if not call['macro'] and (opening != '(' or call['call'] in RUST_KEYWORDS
+                                  or call['call'] in ('if', 'for', 'loop', 'match', 'fn')):
+            continue
+        closing = {'(': ')', '[': ']', '{': '}'}[opening]
+        end = _closing(code, call.end(), opening, closing)
+        if end is None:
+            continue
+        start, stack = call.end(), []
+        for index in range(start, end):
+            character = code[index]
+            if character in '([{':
+                stack.append(character)
+            elif character in ')]}' and stack:
+                stack.pop()
+            elif (character == ',' and not stack) or index == end - 1:
+                yield call['call'], bool(call['macro']), start, index
+                start = index + 1
+
+
+def tuple_data_literals(code):
+    """Literal positions whose tuple-loop names have only recognized data uses."""
+    for data in TUPLE_DATA_LIST.finditer(code):
+        loop = TUPLE_FOR.search(code, max(0, data.start() - 200), data.start())
+        body = LOOP_BODY.match(code, data.end())
+        if loop is None or body is None:
+            continue
+        start = body.end()
+        end = _closing(code, start, '{', '}')
+        if end is None:
+            continue
+        names = [name.strip() for name in loop.group('names').split(',')]
+        body_code = code[start:end - 1]
+        safe_uses = set()
+        for call, macro, first, last in call_arguments(body_code):
+            if (macro and call.split('::')[-1].strip() not in DATA_MACROS
+                    or not macro and PATH_CALL.search(call)):
+                continue
+            argument = re.fullmatch(r'\s*&?\s*(?:mut\s+)?(?P<name>\w+)\s*', body_code[first:last])
+            if argument:
+                safe_uses.add(first + argument.start('name'))
+        data_names = {name for name in names
+                      if all(use.start() in safe_uses
+                             for use in re.finditer(r'\b' + re.escape(name) + r'\b', body_code))}
+        array = code[data.start():data.end()]
+        rows = [list(STRING_LITERAL.finditer(array, row.start(), row.end()))
+                for row in re.finditer(r'\([^)]*\)', array)]
+        # Row offsets are relative to the array.
+        if any(len(row) != len(names) for row in rows):
+            continue
+        for row in rows:
+            for name, literal in zip(names, row):
+                if name in data_names:
+                    yield data.start() + literal.start()
+
+
 def relative_paths(path, text, directory, code=None, cwd_relative=False):
     """The repository paths that the `../` literals in `text` (the file at `path`, in the member at
     `directory`) name, normalized; paths that leave the repository are left out. An include_str! or
@@ -291,7 +373,14 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     if 'cfg_attr' in text:
         attributes.update(start for _, start, _, _, _ in cfg_attr_paths(code))
     attributes.update(m.start('literal') for m in source_includes(code))
+    data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
+                     for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
+    data_literals.update(tuple_data_literals(code))
+    path_arguments = None
+    joined_literals = set()
     for match in STRING_LITERAL.finditer(code):
+        if match.start() in joined_literals:
+            continue
         token = text[match.start():match.end()].lstrip('bc')
         if '../' not in token and not PATH_ESCAPE.search(token):
             continue
@@ -300,16 +389,46 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
             continue
         if match.start() in attributes:
             continue
+        repeated = NOT_A_READ_AFTER.match(code, match.end()) is not None
+        if repeated and path_arguments is None:
+            # The argument starts of path calls, found only when a repeat needs them.
+            path_arguments = set()
+            for call, macro, first, last in call_arguments(code):
+                if not macro and PATH_CALL.search(call):
+                    argument = re.match(r'\s*&?\s*(?:mut\s+)?', code[first:last])
+                    path_arguments.add(first + argument.end())
         if match.start() in includes:
             if literal.startswith('/'):
                 continue
             base = posixpath.dirname(path)
+        elif not NAMED_SEGMENT.search(literal) and (
+                PREFIX_TEST_BEFORE.search(code, max(0, match.start() - 100), match.start())
+                or (repeated and match.start() not in path_arguments)
+                or match.start() in data_literals):
+            continue
         elif literal.startswith('/'):
             base, literal = directory, literal[1:]
         elif manifest_relative:
             base = directory
         else:
             continue
+        if match.start() not in includes and not NAMED_SEGMENT.search(literal):
+            end = match.end()
+            while (join := JOIN_AFTER.match(code, end)) is not None:
+                argument = STRING_LITERAL.match(code, join.end())
+                if argument is None or not re.match(r'\s*,?\s*\)', code[argument.end():]):
+                    literal = None
+                    break
+                segment = path_literal(text[argument.start():argument.end()].lstrip('bc'))
+                if segment is None:
+                    literal = None
+                    break
+                # Resolve literal joins; a variable leaves the base's destination unknown.
+                literal = posixpath.join(literal, segment)
+                joined_literals.add(argument.start())
+                end = argument.end()
+            if literal is None:
+                continue
         resolved = posixpath.normpath(posixpath.join(base, literal))
         if resolved != '..' and not resolved.startswith('../'):
             yield resolved
