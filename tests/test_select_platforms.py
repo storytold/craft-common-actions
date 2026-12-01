@@ -1485,6 +1485,8 @@ class RunFromMemberReadTests(unittest.TestCase):
                  ('a/tests/names.rs', 'test',
                   'use crate::normalize as check; #[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }'),
                  ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (p, expected) in [("../", "x")] { let template = "{p}"; assert_eq!(check(p), expected); } }'),
+                 ('a/tests/names.rs', 'test',
                   'fn check(p: &str) -> String { let mut result = String::new(); for c in p.chars() { result.push(c); } result } '
                   '#[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }'),
                  ('a/tests/fonts.rs', 'test',
@@ -1504,6 +1506,15 @@ class RunFromMemberReadTests(unittest.TestCase):
                                               kind='test')
         self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/parse.rs', 'b/data/x.txt', 'a')])
         for text in ('fn main() { std::fs::read_dir("../",).ok(); }\n',
+                     'fn main() { for (p, label) in [("../", "root")] { std::fs::read_dir(format!("{p}")).unwrap(); } }',
+                     'fn main() { let root = "../".repeat(1); let p = root; let q = &p; '
+                     'let r = q.clone(); let s = r.as_str(); std::fs::read_dir(s).unwrap(); }',
+                     'fn outer(p: &str) -> bool { inner(p) } '
+                     'fn inner(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+                     'fn main() { for (p, label) in [("../", "root")] { assert_eq!(outer(p), true); } }',
+                     '#[cfg(unix)] fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+                     '#[cfg(windows)] fn scan(p: &str) -> bool { p.is_empty() } '
+                     'fn main() { for (p, label) in [("../", "root")] { assert_eq!(scan(p), true); } }',
                      'fn main() { for (p, l) in [("../", "w")] { std::fs::read_to_string(format!("{}b/x", p)).ok(); } }\n',
                      'fn main() { for p in ["../"] { std::fs::read_dir(p).unwrap(); } }\n',
                      'fn main() { for p in ["../", "./"] { std::fs::read_dir(p).unwrap(); } }\n',

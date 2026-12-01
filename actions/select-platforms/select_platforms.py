@@ -325,16 +325,39 @@ def path_reader_names(code):
                for alias in re.finditer(r'\b(\w+(?:\s*::\s*\w+)*)\s+as\s+(\w+)', use[0])
                if PATH_CALL.search(alias[1])}
     path_names = set(aliases)
+    helpers = {}
     for function in re.finditer(r'\bfn\s+(\w+)\b[^{;]*\{', code):
         end = _closing(code, function.end(), '{', '}')
-        if end is not None and any(not macro and (FILESYSTEM_READ_CALL.search(call) or call in aliases)
-                                   for call, macro, _, _ in
-                                   call_arguments(code[function.end():end - 1])):
-            path_names.add(function[1])
+        if end is not None:
+            helpers.setdefault(function[1], []).extend(
+                call for call, macro, _, _ in
+                call_arguments(code[function.end():end - 1]) if not macro)
+    while True:
+        readers = {name for name, calls in helpers.items()
+                   if any(FILESYSTEM_READ_CALL.search(call) or call in path_names for call in calls)}
+        if readers <= path_names:
+            break
+        path_names.update(readers)
     return path_names
 
 
-def tuple_data_literals(code):
+def format_captures(code, text):
+    """Names and positions of implicit captures in literal first macro arguments."""
+    for _, macro, first, last in call_arguments(code):
+        # A first argument follows the opening delimiter; later ones follow a comma.
+        if not macro or code[first - 1] not in '([{':
+            continue
+        start = first + len(code[first:last]) - len(code[first:last].lstrip())
+        literal = STRING_LITERAL.match(code, start, last)
+        if literal is None or code[literal.end():last].strip():
+            continue
+        for capture in re.finditer(r'\{\{|\}\}|\{(?P<name>\w+)(?:\}|:)',
+                                   text[literal.start():literal.end()]):
+            if capture['name'] is not None:
+                yield capture['name'], literal.start() + capture.start('name')
+
+
+def tuple_data_literals(code, text):
     """Literal positions whose tuple-loop names have only recognized data uses."""
     path_names = path_reader_names(code)
     for data in TUPLE_DATA_LIST.finditer(code):
@@ -352,6 +375,7 @@ def tuple_data_literals(code):
         arguments = list(call_arguments(body_code))
         data_spans = [(first, last) for call, macro, first, last in arguments
                       if macro and call.split('::')[-1].strip() in DATA_MACROS]
+        captures = list(format_captures(body_code, text[start:end - 1]))
         for call, macro, first, last in arguments:
             if macro and call.split('::')[-1].strip() not in DATA_MACROS:
                 continue
@@ -365,7 +389,9 @@ def tuple_data_literals(code):
                 safe_uses.add(first + argument.start('name'))
         data_names = {name for name in names
                       if all(use.start() in safe_uses
-                             for use in re.finditer(r'\b' + re.escape(name) + r'\b', body_code))}
+                             for use in re.finditer(r'\b' + re.escape(name) + r'\b', body_code))
+                      and all(any(low <= position < high for low, high in data_spans)
+                              for captured, position in captures if captured == name)}
         array = code[data.start():data.end()]
         rows = [list(STRING_LITERAL.finditer(array, row.start(), row.end()))
                 for row in re.finditer(r'\([^)]*\)', array)]
@@ -401,7 +427,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     attributes.update(m.start('literal') for m in source_includes(code))
     data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
-    data_literals.update(tuple_data_literals(code))
+    data_literals.update(tuple_data_literals(code, text))
     path_arguments = None
     joined_literals = set()
     for match in STRING_LITERAL.finditer(code):
@@ -426,6 +452,16 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                     path_arguments.add(first + argument.end())
                     # Names in the argument, not method or field names after a dot.
                     path_names.update(re.findall(r'(?<![.\w])\w+', code[first:last]))
+                    path_names.update(name for name, _ in
+                                      format_captures(code[first:last], text[first:last]))
+            aliases = list(re.finditer(
+                r'\blet\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;]+)?=\s*&?\s*'
+                r'(?P<source>\w+)\s*(?:\.\s*(?:clone|as_str)\s*\(\s*\))?\s*;', code))
+            while True:
+                sources = {alias['source'] for alias in aliases if alias['name'] in path_names}
+                if sources <= path_names:
+                    break
+                path_names.update(sources)
         if repeated:
             # A repeat is data only as the value of a `let` whose name no path call takes.
             binding = REPEAT_BINDING.search(code, max(0, match.start() - 100), match.start())
