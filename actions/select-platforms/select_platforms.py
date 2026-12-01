@@ -68,6 +68,8 @@ INCLUDE_CALL = re.compile(r'\binclude_(?:str|bytes)\s*!\s*[(\[{]\s*' + _LITERAL)
 # A literal include! call, bare or as std::include!/core::include!: the named file compiles as part
 # of the including file. Other paths name other macros.
 INCLUDE_SOURCE = re.compile(r'(?<![\w:])(?:::\s*)?(?:(?:std|core)\s*::\s*)?include\s*!\s*[(\[{]\s*' + _LITERAL)
+# A test function or test module: test code runs from its member's directory.
+TEST_ATTRIBUTE = re.compile(r'#\s*\[\s*(?:test\b|cfg\s*\(\s*test\s*\))')
 
 
 # Keywords that can stand before an expression path such as `::std::include!`.
@@ -246,16 +248,17 @@ def toml_code(text):
     return TOML_LEXEMES.sub(lambda m: ' ' * len(m[0]) if m[0].startswith('#') else m[0], text)
 
 
-def relative_paths(path, text, directory, code=None):
+def relative_paths(path, text, directory, code=None, cwd_relative=False):
     """The repository paths that the `../` literals in `text` (the file at `path`, in the member at
     `directory`) name, normalized; paths that leave the repository are left out. An include_str! or
     include_bytes! path is relative to the file, and module_paths resolves a `#[path]` path. Any
-    other literal names a path only in a file that uses CARGO_MANIFEST_DIR, relative to the member:
-    elsewhere `../` literals are data (relationship targets, hrefs) that tests feed to parsers.
-    Literals are decoded first, so escapes count."""
+    other literal names a path only in a file that uses CARGO_MANIFEST_DIR, or with `cwd_relative`
+    in a build script or test code (Cargo runs both from the member's directory), relative to the
+    member: elsewhere `../` literals are data (relationship targets, hrefs) that tests feed to
+    parsers. Literals are decoded first, so escapes count."""
     if not may_climb(text):
         return
-    manifest_relative = 'CARGO_MANIFEST_DIR' in text
+    manifest_relative = cwd_relative or 'CARGO_MANIFEST_DIR' in text
     if code is None:
         code = blank_literals(text)
     # The literals of include_str!/include_bytes! calls and of `#[path]` attributes, found in the
@@ -574,6 +577,8 @@ class Workspace:
         # declaring member's directory.
         self.root_members = {}
         self.legacy_roots = set()
+        # Build script, test and bench roots: Cargo runs these from their member's directory.
+        self.run_roots = set()
         for p in packages:
             directory = Path(p['manifest_path']).resolve().parent
             relative = directory.relative_to(root).as_posix()
@@ -585,6 +590,8 @@ class Workspace:
                         relative_root = source.relative_to(root).as_posix()
                         self.crate_roots.add(relative_root)
                         self.root_members.setdefault(relative_root, set()).add(p['name'])
+                        if {'custom-build', 'test', 'bench'} & set(target.get('kind', ())):
+                            self.run_roots.add(relative_root)
             else:
                 self.legacy_roots.add(p['name'])
             craft = (p.get('metadata') or {}).get('craft') or {}
@@ -614,6 +621,34 @@ class Workspace:
                 if best is None or len(directory) > len(self.dirs[best]):
                     best = name
         return best
+
+    def is_root_package(self, name):
+        """Whether member `name` is the package in the workspace root."""
+        return name is not None and self.dirs.get(name) == ''
+
+    def run_sources(self, graph):
+        """The sources that build script, test and bench roots reach through module declarations and
+        include! files: Cargo runs them from their member's directory. `graph` is compiled_sources'."""
+        reached = set(self.run_roots)
+        stack = list(reached)
+        edges = {}
+        for (path, _), targets in graph.items():
+            edges.setdefault(path, set()).update(target for target, _ in targets)
+        while stack:
+            for target in edges.get(stack.pop(), ()):
+                if target not in reached:
+                    reached.add(target)
+                    stack.append(target)
+        return reached
+
+    def runs_from_member(self, path, text, reader, run_sources=()):
+        """Whether `path` is build script or test code, which Cargo runs from the directory of
+        `reader`, the member that compiles it."""
+        if path in run_sources or (reader in self.legacy_roots and posixpath.basename(path) == 'build.rs'):
+            return True
+        directory = self.dirs[reader]
+        relative = path[len(directory) + 1:] if directory and path.startswith(directory + '/') else path
+        return relative.startswith(('tests/', 'benches/')) or TEST_ATTRIBUTE.search(text) is not None
 
     def platform_crates(self, files, compiled=None):
         """Members whose Cargo.toml has a platform cfg, and members that compile a tracked Rust
@@ -842,12 +877,14 @@ class Workspace:
             compilers[path] |= members
         return {'sources': sources, 'codes': codes, 'graph': graph, 'nodes': nodes, 'compilers': compilers}
 
-    def undeclared_reads(self, files, compiled=None):
+    def undeclared_reads(self, files, compiled=None, docs=()):
         """(file, path, member) for each path into another member's directory that a tracked Rust
         source names and the `reads` of a member that compiles the file does not cover (an
-        include_str!/include_bytes! or `#[path]` path, or a `../` literal in a file that uses
-        CARGO_MANIFEST_DIR), plus (manifest, path, member) for each declared read that matches no
-        tracked file."""
+        include_str!/include_bytes! or `#[path]` path, a `../` literal in a file that uses
+        CARGO_MANIFEST_DIR, or a `../` literal naming a tracked file in a build script or test code),
+        and for each such path to tracked documentation (DOCUMENTATION or `docs`) outside every
+        member but the root package, plus (manifest, path, member) for each declared read that
+        matches no tracked file."""
         files = set(files)
         problems = []
         for name, reads in self.reads.items():
@@ -866,18 +903,45 @@ class Workspace:
             for reader in readers:
                 reads.setdefault((path, reader), set()).update(targets)
         owners = {}
+        run_sources = self.run_sources(graph)
         for (path, reader) in sorted(reads):
             text = sources[path]
             code = codes.get(path)
             found = reads[(path, reader)] | set(include_paths(path, text, code))
             found.update(relative_paths(path, text, self.dirs[reader], code))
+            if self.runs_from_member(path, code if code is not None else text, reader, run_sources):
+                # Literals in build scripts and tests count only when they name tracked files:
+                # many are data that the tests feed to parsers.
+                found.update(read for read in relative_paths(path, text, self.dirs[reader], code, cwd_relative=True)
+                             if any(covers(read, f) for f in files))
             for read in sorted(found):
                 if read not in owners:
                     owners[read] = self.owner(read + '/')
                 owner = owners[read]
-                if owner and owner != reader and not self.declares(reader, read):
+                if owner is None or self.is_root_package(owner):
+                    # A read outside every other member: it has to be declared when it covers
+                    # another member's files, or documentation (only documentation narrows the
+                    # selection there). A change to the root package's documentation runs the root
+                    # package's tests.
+                    if not self.declares(reader, read) and self._covers_selected(read, reader, files, docs):
+                        problems.append((path, read, reader))
+                elif owner != reader and not self.declares(reader, read):
                     problems.append((path, read, reader))
         return problems
+
+    def _covers_selected(self, read, reader, files, docs):
+        """Whether `read`, a path outside every member but the root package, covers a tracked file of
+        a member other than `reader` and the root package, or tracked documentation that `reader`
+        does not own."""
+        for f in files:
+            if not covers(read, f):
+                continue
+            holder = self.owner(f)
+            if holder is not None and holder != reader and not self.is_root_package(holder):
+                return True
+            if holder != reader and matches(f, DOCUMENTATION + tuple(docs)):
+                return True
+        return False
 
     def readers(self, path):
         return {name for name, reads in self.reads.items() if any(covers(d, path) for d in reads)}
@@ -964,15 +1028,20 @@ def test_selection(changed, paths, docs, workspace, compilers=None):
         owner = workspace.owner(path)
         # The members that compile this file: as a crate root, a module or an include! file.
         compiling = compilers.get(path, set())
-        if owner is None:
-            # Undeclared data reads of files outside every member go unchecked, so only
+        if owner is None or workspace.is_root_package(owner):
+            # The read check covers documentation outside every other member, so only
             # documentation narrows the selection here.
             if matches(path, DOCUMENTATION + tuple(docs)):
+                # The root package's own tests can read its documentation by a path the read
+                # check does not see, so they run too.
                 seeds |= workspace.readers(path) | compiling
+                if owner is not None:
+                    seeds.add(owner)
+                    tree_readers |= workspace.reads_every_member
                 continue
+            if owner is not None:
+                return 'all', f'{path} is in the root package', None
             return 'all', f'{path} is outside every workspace member', None
-        if owner == '':
-            return 'all', f'{path} is in the root package', None
         if path == workspace.manifest(owner):
             return 'all', f'{path} is a member manifest, whose features reach every crate of a unified build', None
         seeds.add(owner)
@@ -1004,7 +1073,7 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
         return {**result, 'platform': True, 'reason': f'event {event}', 'tests_reason': f'event {event}'}
     repo = Repository()
     if select_tests:
-        problems = repo.workspace.undeclared_reads(repo.tracked, repo.compiled)
+        problems = repo.workspace.undeclared_reads(repo.tracked, repo.compiled, docs)
         if problems:
             for where, read, member in problems:
                 print(f'::error file={where}::{where}: {read} is not declared in {repo.workspace.manifest(member)} '
