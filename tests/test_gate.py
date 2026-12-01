@@ -2586,7 +2586,7 @@ class MarkdownOnlyTests(unittest.TestCase):
                 self.assertEqual(exit.code, 0)
         if read_diff.called:
             read_diff.assert_called_once_with(['git', '-C', '/workspace', 'diff', '--raw', '-z', '--no-renames',
-                                               '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD'])
+                                               '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD', '--'])
         return output.getvalue().strip(), messages.getvalue()
 
     def test_the_label_check_runs_without_jq(self):
