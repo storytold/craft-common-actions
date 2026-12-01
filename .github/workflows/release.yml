@@ -166,6 +166,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   # Fails fast before any build: git dependencies must come from github.com/storytold, and the
   # lock file must not declare source replacement, patches or path overrides that could silently
@@ -989,6 +996,45 @@ jobs:
           ref: ${{ inputs.craft-fonts-ref }}
       - name: Check out craft-i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      # The swap file, the VM disk and the Cargo cache share the hosted Linux filesystem.
+      # Reclaim only unused image toolchains, as freebsd.yml does, before any of them grows.
+      # Wait for cleanup: background deletion can race VM/cache allocation (#266).
+      - name: Reclaim unused hosted toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::group::Host capacity before cleanup"
+          df -B1 / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          df -i / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          echo "::endgroup::"
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          echo "::group::Host capacity after cleanup"
+          df -B1 / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          df -i / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          echo "::endgroup::"
+      # The runner has about 16 GB of RAM, so the 20 GB guest's cold memory goes to a host
+      # swap file on ext4, as in freebsd.yml. FreeBSD itself keeps no swap on ZFS.
+      - name: Add host swap for the VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 16G /craft-vm-swap
+          sudo chmod 600 /craft-vm-swap
+          sudo mkswap /craft-vm-swap >/dev/null
+          sudo swapon /craft-vm-swap
+          swapon --show
+          free -b
+      # The VM action runs every ssh command with UserKnownHostsFile=/dev/null, so ssh prints
+      # "Permanently added '[127.0.0.1]:10022'" on each connection. The action appends its own
+      # entries to ~/.ssh/config after this one, and ssh keeps the first value it reads.
+      - name: Quiet ssh host key notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf 'Host *\n  LogLevel ERROR\n' >> ~/.ssh/config
+          chmod 600 ~/.ssh/config
       - name: Start the FreeBSD VM
         uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # v1.5.9
         with:
@@ -997,8 +1043,11 @@ jobs:
           # because an emulated aarch64 guest takes over 5 hours for most apps (#39).
           usesh: true
           cpu: 4
-          mem: 12288
+          mem: 20480
           copyback: false
+          # A pull request run neither restores nor saves the VM image and apt caches, so it adds
+          # no entry scoped to its merge ref.
+          disable-cache: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
           envs: "APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_PROFILE_RELEASE_CODEGEN_UNITS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION ARCH ${{ steps.app-env.outputs.names }}"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
@@ -1008,10 +1057,13 @@ jobs:
             # limit, so the ARC kept the target dir's pages. Cap it as freebsd.yml does. (No swap
             # file: swap on a ZFS-backed file can hang FreeBSD under memory pressure; the image has a
             # 1 GB swap partition.) Print disk, swap and memory so the next OOM is easy to diagnose.
+            # vm.pageout_oom_seq is raised from 12 to 120 as in freebsd.yml, so the kernel keeps
+            # reclaiming the host-swapped guest memory instead of killing rustc.
             if [ "$(uname -s)" = FreeBSD ]; then
               if sysctl -n vfs.zfs.arc_max >/dev/null 2>&1; then
-                sysctl vfs.zfs.arc_max=2147483648 || echo "::warning::could not cap the ZFS ARC"
+                sysctl vfs.zfs.arc_max=1073741824 || echo "::warning::could not cap the ZFS ARC"
               fi
+              sysctl vm.pageout_oom_seq=120 || echo "::warning::could not set vm.pageout_oom_seq"
               df -h / /var/tmp || true
               swapctl -l || true
               sysctl -n hw.physmem || true
@@ -1146,7 +1198,11 @@ jobs:
           configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release)) }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
+      # Ends 40 minutes before the job's 300, which leaves time to stop the guest build and
+      # save the Cargo cache when the build runs out of time.
       - name: Build and package
+        id: build
+        timeout-minutes: 260
         shell: freebsd {0}
         env:
           ARCH: ${{ matrix.arch }}
@@ -1227,8 +1283,34 @@ jobs:
           name: release-freebsd-${{ matrix.arch }}
           path: dist/release/*
           if-no-files-found: error
+      # A timed-out step ends only the host's ssh session, and cargo, rustc, linkers and build
+      # scripts can keep writing the target directory in the guest while the save copies it.
+      # The step kills the process group of every cargo and rustc and waits until each is empty.
+      - name: Stop the guest build
+        if: failure()
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          ssh freebsd sh <<'GUEST' || true
+          groups=$(ps -ax -o pgid= -o comm= | awk '$2 == "cargo" || $2 == "rustc" { print $1 }' | sort -u)
+          [ -n "$groups" ] || exit 0
+          for g in $groups; do kill -KILL -- "-$g" 2>/dev/null; done
+          i=0
+          while [ "$i" -lt 30 ]; do
+            left=0
+            for g in $groups; do pgrep -g "$g" >/dev/null && left=1; done
+            [ "$left" = 0 ] && exit 0
+            i=$((i + 1))
+            sleep 1
+          done
+          echo "::warning::build processes are still running in the guest"
+          GUEST
+      # Saves after a failed or timed-out build too, so the next run continues from the units
+      # this one compiled. A build that failed after its restore failed started from an empty
+      # target and is not saved.
       - name: Save FreeBSD release Cargo cache
-        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !inputs.dry-run && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && !inputs.dry-run && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 10
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main

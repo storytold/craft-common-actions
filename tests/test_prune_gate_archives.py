@@ -2,9 +2,8 @@
 
 from pathlib import Path
 import contextlib
+import importlib.util
 import io
-import json
-import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -13,8 +12,11 @@ import urllib.error
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "actions/prune-gate-archives"))
-import prune  # noqa: E402
+_SPEC = importlib.util.spec_from_file_location(
+    "prune_gate_archives", ROOT / "actions/prune-gate-archives/prune.py"
+)
+prune = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(prune)
 
 
 def artifact(id_, name, size=1024, expired=False):
@@ -175,6 +177,36 @@ class MainTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertEqual(out_file.read_text(encoding="utf-8"), "deleted-count=2\nfreed-bytes=2000\n")
+
+    def test_preserves_partial_totals_when_later_delete_fails(self):
+        for code, expected_rc in ((403, 0), (500, 1)):
+            with self.subTest(code=code):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_file = Path(tmp) / "github_output"
+                    env = {
+                        "GH_TOKEN": "tok",
+                        "PRUNE_REPO": "storytold/photocraft",
+                        "PRUNE_RUN_ID": "42",
+                        "PRUNE_PREFIXES": "gate-archive-,gate-build-",
+                        "PRUNE_DRY_RUN": "false",
+                        "GITHUB_OUTPUT": str(out_file),
+                    }
+                    artifacts = [
+                        artifact(1, "gate-archive-ubuntu", size=1500),
+                        artifact(2, "gate-build-ubuntu", size=500),
+                    ]
+                    err = urllib.error.HTTPError("https://api.github.com", code, "Error", None, None)
+                    try:
+                        with unittest.mock.patch.dict(prune.os.environ, env, clear=False), \
+                             unittest.mock.patch.object(prune.Api, "list_artifacts", return_value=artifacts), \
+                             unittest.mock.patch.object(prune.Api, "delete_artifact", side_effect=[True, err]), \
+                             contextlib.redirect_stdout(io.StringIO()):
+                            rc = prune.main()
+                    finally:
+                        err.close()
+
+                    self.assertEqual(rc, expected_rc)
+                    self.assertEqual(out_file.read_text(encoding="utf-8"), "deleted-count=1\nfreed-bytes=1500\n")
 
 
 class DefinitionTests(unittest.TestCase):

@@ -97,7 +97,7 @@ def select_artifacts(artifacts, prefixes):
     return selected
 
 
-def prune_run_artifacts(api, run_id, prefixes, dry_run=False):
+def prune_run_artifacts(api, run_id, prefixes, dry_run=False, totals=None):
     """List and delete matching non-expired artifacts for `run_id`.
 
     Returns `(deleted_count, freed_bytes)`.
@@ -118,6 +118,9 @@ def prune_run_artifacts(api, run_id, prefixes, dry_run=False):
             print(f"deleted {name} (id={artifact_id}, {format_bytes(size)})")
             deleted_count += 1
             freed_bytes += size
+            if totals is not None:
+                totals["deleted"] = deleted_count
+                totals["freed"] = freed_bytes
         else:
             print(f"already gone {name} (id={artifact_id})")
 
@@ -144,22 +147,25 @@ def main():
         return 0
 
     api = Api(repo, token)
+    totals = {"deleted": 0, "freed": 0}
     try:
-        deleted_count, freed_bytes = prune_run_artifacts(api, run_id, prefixes, dry_run=dry_run)
+        deleted_count, freed_bytes = prune_run_artifacts(
+            api, run_id, prefixes, dry_run=dry_run, totals=totals
+        )
     except urllib.error.HTTPError as error:
         if error.code in (401, 403):
             print(
                 f"::notice::prune-gate-archives: skipping artifact cleanup "
                 f"(HTTP {error.code}: {error.reason}); token lacks permission (e.g. fork PR)"
             )
-            write_outputs(0, 0)
+            write_outputs(totals["deleted"], totals["freed"])
             return 0
         print(f"::warning::prune-gate-archives failed: HTTP {error.code} {error.reason}")
-        write_outputs(0, 0)
+        write_outputs(totals["deleted"], totals["freed"])
         return 1
     except Exception as error:  # noqa: BLE001 - report unexpected errors cleanly
         print(f"::warning::prune-gate-archives failed: {error!r}")
-        write_outputs(0, 0)
+        write_outputs(totals["deleted"], totals["freed"])
         return 1
 
     write_outputs(deleted_count, freed_bytes)

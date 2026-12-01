@@ -36,6 +36,11 @@ on:
         type: string
         required: false
         default: ""
+      warm-split:
+        description: "With test-shards and warm-command: run the warm build as one `cache warm <k>/<N> (<os>)` leg per shard, in parallel, with `GATE_SHARD` (k) and `GATE_SHARDS` (N) set, so warm-command builds only what shard k builds. Each leg restores the `gate` entry and uploads the files its build wrote with its record of the units it used and the restored commit and entry run ID. All legs must agree on both identifiers. `cache warm (<os>)` then restores the same commit, unless the warm legs restored nothing, unpacks every leg's files over it without building, and saves one entry trimmed to the recorded units, the same size as an unsplit warm leg's. With overlapping main runs, a merge leg whose base was replaced saves nothing. warm-command must record its units in CRAFT_CACHE_UNITS, as the unsplit warm leg's does. Every registry, source replacement and git source the workspace resolves must also be configured for the merge job through checked-in Cargo configuration, the env inputs or setup-command. `cache warm (<os>)` does not run warm-command. Cargo.lock must be committed. Neither setup-command nor the warm build may change it. false (default) keeps the single warm leg"
+        type: boolean
+        required: false
+        default: false
       setup-command:
         description: "Optional setup script, run from the repository root before the gate (for example, fetch SHA-verified corpora)"
         type: string
@@ -242,23 +247,42 @@ on:
 permissions:
   contents: read
 
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   # Runs only with select-os or test-shards; otherwise it is skipped and the gate runs every leg
   # in `os`.
   select:
     name: select legs
-    if: (inputs.select-os != '' && inputs.select-os != '[]') || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives
+    if: (inputs.select-os != '' && inputs.select-os != '[]') || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       os: ${{ steps.select.outputs.os }}
       shards: ${{ steps.shards.outputs.shards }}
       exclude: ${{ steps.shards.outputs.exclude }}
+      warm-namespace: ${{ steps.warm-namespace.outputs.namespace }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+      - name: Name this call's warm artifacts
+        id: warm-namespace
+        if: inputs.warm-split
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import uuid
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'namespace={uuid.uuid4().hex}\n')
+          PY
       # The merge commit and its first parent. Other events run every leg without a checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request' && inputs.select-os != '' && inputs.select-os != '[]'
@@ -278,15 +302,21 @@ jobs:
       # per runner, as shard 1.
       - name: Shards
         id: shards
-        if: inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives
+        if: inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split
         shell: bash
         env:
           SHARDS: ${{ inputs.test-shards }}
           SHARD: ${{ inputs.shard-command }}
           ARCHIVE: ${{ inputs.archive-command }}
           SHARD_ARCHIVES: ${{ inputs.shard-archives }}
+          WARM_SPLIT: ${{ inputs.warm-split }}
+          WARM: ${{ inputs.warm-command }}
         run: |
           set -euo pipefail
+          if [ "${WARM_SPLIT:-false}" = true ] && { [ "$SHARDS" = 0 ] || [ -z "${WARM:-}" ] || [ -n "$ARCHIVE" ]; }; then
+            echo "::error::warm-split needs test-shards and warm-command, and no archive-command: it splits the warm leg by shard"
+            exit 1
+          fi
           if [ "$SHARD_ARCHIVES" = true ] && [ -z "$ARCHIVE" ]; then
             echo "::error::shard-archives needs archive-command: it writes the archives"
             exit 1
@@ -682,7 +712,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
         # One job definition for every part, so the shared setup is written once.
-        part: ${{ fromJSON(format('["{0}"{1}]', inputs.test-shards != 0 && 'shard' || 'test', inputs.warm-command != '' && inputs.archive-command == '' && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && ',"warm"' || '')) }}
+        part: ${{ fromJSON(format('["{0}"{1}]', inputs.test-shards != 0 && 'shard' || 'test', inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && ',"warm"' || '')) }}
         # With test-shards, 1..N for the shard part; the warm leg runs once, as shard 1. Otherwise 0.
         shard: ${{ fromJSON(needs.select.outputs.shards || '[0]') }}
         exclude: ${{ fromJSON(needs.select.outputs.exclude || '[]') }}
@@ -815,6 +845,379 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 1
+
+  # With warm-split: the warm build in parallel, one leg per shard. Each leg restores the gate's
+  # entry, saves none, runs warm-command for its own shard and uploads the files of the target
+  # directory its build wrote. `warm-merge` puts them into the one entry the shards restore.
+  warm:
+    needs: select
+    if: >-
+      ${{ !cancelled() && needs.select.result == 'success' && inputs.warm-split && inputs.warm-command != ''
+      && inputs.archive-command == '' && github.event_name != 'pull_request'
+      && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
+    name: cache warm ${{ matrix.shard }}/${{ inputs.test-shards }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+        shard: ${{ fromJSON(needs.select.outputs.shards || '[0]') }}
+    env:
+      CRAFT_CACHE_RESTORE_DIGEST: "true"
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    steps:
+      - *harden-runner
+      - *checkout
+
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
+          require-craft-fonts: ${{ inputs.require-craft-fonts }}
+          env: ${{ inputs.env }}
+          linux-env: ${{ inputs.linux-env }}
+          windows-env: ${{ inputs.windows-env }}
+          dev-debug: ${{ inputs.dev-debug }}
+          dev-strip: ${{ inputs.dev-strip }}
+          free-disk-space: ${{ inputs.free-disk-space }}
+          packages: ${{ inputs.packages }}
+          toolchain: ${{ inputs.toolchain }}
+          targets: ${{ inputs.targets }}
+          tools: ${{ inputs.tools }}
+          rust-cache: "true"
+          cache-version: ${{ inputs.cache-version }}
+          cache-job: ${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}
+          cache-save: "false"
+          cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
+          cold-build: ${{ inputs.cold-build }}
+          sccache: ${{ inputs.sccache }}
+          writes: "true"
+          cache-paths: ${{ inputs.cache-paths }}
+          cache-key: ${{ inputs.cache-key }}
+          cache-key-files: ${{ inputs.cache-key-files }}
+          setup-command: ${{ inputs.setup-command }}
+
+      # Files in the target directory newer than this marker are the ones this leg's build wrote.
+      # The build records every unit it built or found fresh in CRAFT_CACHE_UNITS.
+      - name: Mark the build's start
+        shell: bash
+        run: |
+          set -euo pipefail
+          touch "$RUNNER_TEMP/gate-warm-start"
+          out="$RUNNER_TEMP/gate-warm-out"
+          mkdir -p "$out"
+          date +%s > "$out/start"
+          : > "$out/units.jsonl"
+          if [ -f .ci-cache-meta/commit ]; then cp .ci-cache-meta/commit "$out/base"; else : > "$out/base"; fi
+          for name in craft-i18n craft-fonts; do
+            case "$name" in
+              craft-i18n) d="${CRAFT_I18N_DIR:-craft-i18n}" ;;
+              craft-fonts) d="${CRAFT_FONTS_DIR:-craft-fonts}" ;;
+            esac
+            commit=''
+            if [ -e "$d/.git" ]; then commit=$(git -C "$d" rev-parse HEAD); fi
+            printf '%s=%s\n' "$name" "$commit"
+          done > "$out/pins"
+          printf '%s' "$CRAFT_CACHE_RESTORED_ENTRY" > "$out/entry"
+          # The target directory's absolute path, as a Windows path on Windows (`pwd -W`).
+          target="${CARGO_TARGET_DIR:-target}"
+          mkdir -p "$target"
+          (cd "$target" && { pwd -W 2>/dev/null || pwd; }) > "$out/target"
+          echo "CRAFT_CACHE_UNITS=$out/units.jsonl" >> "$GITHUB_ENV"
+
+      - name: Shard environment
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.test-shards }}
+        run: |
+          {
+            echo "GATE_SHARD=$SHARD"
+            echo "GATE_SHARDS=$SHARDS"
+          } >> "$GITHUB_ENV"
+
+      - name: Gate
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ inputs.warm-command }}
+          timeout-minutes: ${{ inputs.gate-timeout-minutes }}
+
+      # A tar file keeps the modes (executables, build scripts) and mtimes that an artifact's zip
+      # does not. tar writes to stdout, since GNU tar reads a drive letter in `-f` as a remote host.
+      # The archive holds every file of each `build/` unit directory that has a file newer than the
+      # build's start, and `full-dirs` lists those directories. warm-merge removes a restored file
+      # in a listed directory when no leg packed it, so a file that a build script deleted from its
+      # OUT_DIR is not saved again. A file deleted anywhere else stays in the saved entry.
+      - name: Pack the build's files
+        shell: bash
+        env:
+          ARCHIVE: ${{ runner.temp }}/gate-warm-out/warm.tar
+        run: |
+          set -euo pipefail
+          # Every leg and the merge resolve from the committed Cargo.lock: untracked, staged and unstaged changes fail.
+          if ! git ls-files --error-unmatch -- Cargo.lock > /dev/null || ! git diff --exit-code -- Cargo.lock \
+            || ! git diff --exit-code HEAD -- Cargo.lock; then
+            echo "::error::warm-split needs a committed Cargo.lock that the build left unchanged; this leg uploads nothing"
+            exit 1
+          fi
+          # The external checkouts must still be at the commits recorded before the build.
+          for name in craft-i18n craft-fonts; do
+            case "$name" in
+              craft-i18n) d="${CRAFT_I18N_DIR:-craft-i18n}" ;;
+              craft-fonts) d="${CRAFT_FONTS_DIR:-craft-fonts}" ;;
+            esac
+            commit=''
+            if [ -e "$d/.git" ]; then commit=$(git -C "$d" rev-parse HEAD); fi
+            printf '%s=%s\n' "$name" "$commit"
+          done | cmp -s - "$RUNNER_TEMP/gate-warm-out/pins" || {
+            echo "::error::an external checkout moved during the build; this leg uploads nothing"
+            exit 1
+          }
+          target="${CARGO_TARGET_DIR:-target}"
+          mkdir -p "$(dirname "$ARCHIVE")" "$target"
+          (cd "$target" && find . -mindepth 1 -newer "$RUNNER_TEMP/gate-warm-start" \( -type f -o -type l -o \( -type d -empty \) \) -print0) > "$RUNNER_TEMP/gate-warm-files"
+          python - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path, PurePosixPath
+
+          def normalized(value):
+              value = str(value).replace('\\', '/')
+              if value.startswith('//?/UNC/'):
+                  value = '//' + value[8:]
+              elif value.startswith('//?/'):
+                  value = value[4:]
+              if re.match(r'^[A-Za-z]:/', value):
+                  value = value[0].lower() + value[1:]
+              return PurePosixPath(value)
+
+          runner = Path(os.environ['RUNNER_TEMP'])
+          artifact = runner / 'gate-warm-out'
+          target = Path((artifact / 'target').read_text(encoding='utf-8').strip())
+          root = normalized(target)
+          listing = runner / 'gate-warm-files'
+          selected = set(listing.read_bytes().split(b'\0'))
+          excluded = {'deps', 'build', 'incremental', '.fingerprint', 'examples'}
+          mates = {}
+          with listing.open('ab') as out:
+              def add(path, directories=False):
+                  name = os.fsencode('./' + path.as_posix())
+                  file = target / path
+                  if (file.is_file() or directories and file.is_dir()) and not file.is_symlink() and name not in selected:
+                      out.write(name + b'\0')
+                      selected.add(name)
+
+              builds = set()
+              for name in selected:
+                  if not name:
+                      continue
+                  path = PurePosixPath(os.fsdecode(name))
+                  for index in (1, 2):
+                      if len(path.parts) > index + 1 and path.parts[index] == 'build':
+                          end = index + 2
+                          if len(path.parts) > end and re.fullmatch(r'[0-9a-f]{16}', path.parts[end]):
+                              end += 1
+                          elif not re.fullmatch(r'.+-[0-9a-f]{16}', path.parts[index + 1]):
+                              continue
+                          builds.add(Path(*path.parts[:end]))
+              links = []
+              for build in sorted(builds):
+                  for file in [target / build, *sorted((target / build).rglob('*'))]:
+                      if file.is_symlink():
+                          links.append(file.relative_to(target).as_posix())
+                          name = os.fsencode('./' + file.relative_to(target).as_posix())
+                          if name not in selected:
+                              out.write(name + b'\0')
+                              selected.add(name)
+                      else:
+                          add(file.relative_to(target), directories=True)
+              # warm-merge removes the restored files and symlinks in these directories that no leg
+              # packed and no leg lists in `links`.
+              (artifact / 'full-dirs').write_text(''.join(f'{b.as_posix()}\n' for b in sorted(builds)), encoding='utf-8')
+              (artifact / 'links').write_bytes(b''.join(os.fsencode(link) + b'\0' for link in links))
+
+              for line in (artifact / 'units.jsonl').read_text(encoding='utf-8').splitlines():
+                  try:
+                      message = json.loads(line)
+                  except ValueError:
+                      continue
+                  if not isinstance(message, dict) or message.get('reason') != 'compiler-artifact':
+                      continue
+                  paths = list(message.get('filenames') or [])
+                  if message.get('executable'):
+                      paths.append(message['executable'])
+                  for value in paths:
+                      try:
+                          path = normalized(value).relative_to(root)
+                      except ValueError:
+                          continue
+                      if len(path.parts) not in (2, 3) or any(p in excluded or p == '..' for p in path.parts[:-1]):
+                          continue
+                      file = target / path.as_posix()
+                      if not file.is_file() or file.is_symlink():
+                          continue
+                      add(path)
+                      profile = path.parent
+                      if profile not in mates:
+                          identities = {}
+                          for directory in ('deps', 'build'):
+                              for alias in sorted((target / profile / directory).rglob('*')):
+                                  if alias.is_file() and not alias.is_symlink():
+                                      stat = os.stat(alias)
+                                      if stat.st_ino:
+                                          identities.setdefault((stat.st_dev, stat.st_ino), []).append(alias.relative_to(target))
+                          mates[profile] = identities
+                      stat = os.stat(file)
+                      for alias in mates[profile].get((stat.st_dev, stat.st_ino), []):
+                          add(alias)
+          PY
+          tar --no-recursion --null -C "$target" -T "$RUNNER_TEMP/gate-warm-files" -cf - > "$ARCHIVE"
+          echo "$(tr -cd '\0' < "$RUNNER_TEMP/gate-warm-files" | wc -c) files, $(du -h "$ARCHIVE" | cut -f1)"
+
+      # The warm and merge legs name the artifacts with this step. Without a cache name, and with a
+      # runner label of only letters, digits, `.`, `_` and `-`, the names are
+      # `gate-warm-<os>-<namespace>-<k>`. Otherwise they are `gate-warm-~<hash>-<namespace>-<k>`,
+      # where <hash> is the first 40 hex digits of the SHA-256 of the cache name, a NUL byte and the
+      # label. <namespace> is a random 32-digit hex value the select job makes once per workflow
+      # call, so two calls in one run never share artifact names.
+      - &warm-names
+        name: Name the warm legs' artifacts
+        id: warm-names
+        # MSYS2_ENV_CONV_EXCL keeps Git Bash on Windows from rewriting path-like values of these two.
+        shell: bash
+        env:
+          CACHE_NAME: ${{ inputs.cache-name }}
+          CALL_NAMESPACE: ${{ needs.select.outputs.warm-namespace }}
+          RUNNER_LABEL: ${{ matrix.os }}
+          MSYS2_ENV_CONV_EXCL: CACHE_NAME;RUNNER_LABEL
+        run: |
+          python - <<'PY'
+          import hashlib
+          import os
+          import re
+
+          name, label = os.environ['CACHE_NAME'], os.environ['RUNNER_LABEL']
+          namespace = os.environ['CALL_NAMESPACE']
+          if not re.fullmatch(r'[0-9a-f]{32}', namespace):
+              raise ValueError('missing or invalid warm artifact namespace')
+          if not name and re.fullmatch(r'[A-Za-z0-9._-]+', label):
+              prefix = f'gate-warm-{label}-'
+          else:
+              digest = hashlib.sha256(f'{name}\0{label}'.encode('utf-8', 'surrogateescape')).hexdigest()[:40]
+              prefix = f'gate-warm-~{digest}-'
+          prefix += namespace + '-'
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'prefix={prefix}\n')
+              out.write(f'pattern={prefix}+([0-9])\n')
+          PY
+
+      - name: Upload the build's files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.warm-names.outputs.prefix }}${{ matrix.shard }}
+          path: ${{ runner.temp }}/gate-warm-out
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 1
+          retention-days: 1
+
+  # With warm-split: the `cache warm (<os>)` leg that saves the gate's entry once every warm leg of
+  # every runner passed. It restores the entry the warm legs restored and unpacks their files over
+  # it (actions/warm-merge). Every shard must have restored the same entry.
+  warm-merge:
+    needs: [select, warm]
+    if: ${{ !cancelled() && needs.warm.result == 'success' }}
+    name: cache warm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+    env:
+      CRAFT_CACHE_RESTORE_DIGEST: "true"
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    steps:
+      - *harden-runner
+      - *checkout
+
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
+          require-craft-fonts: ${{ inputs.require-craft-fonts }}
+          env: ${{ inputs.env }}
+          linux-env: ${{ inputs.linux-env }}
+          windows-env: ${{ inputs.windows-env }}
+          dev-debug: ${{ inputs.dev-debug }}
+          dev-strip: ${{ inputs.dev-strip }}
+          free-disk-space: ${{ inputs.free-disk-space }}
+          packages: ${{ inputs.packages }}
+          toolchain: ${{ inputs.toolchain }}
+          targets: ${{ inputs.targets }}
+          tools: ${{ inputs.tools }}
+          rust-cache: "true"
+          cache-version: ${{ inputs.cache-version }}
+          cache-job: ${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}
+          cache-save: "true"
+          cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
+          cold-build: ${{ inputs.cold-build }}
+          sccache: ${{ inputs.sccache }}
+          writes: "true"
+          cache-paths: ${{ inputs.cache-paths }}
+          cache-key: ${{ inputs.cache-key }}
+          cache-key-files: ${{ inputs.cache-key-files }}
+          setup-command: ${{ inputs.setup-command }}
+
+      # The entry's key and rust-cache's post-job cleanup both read Cargo.lock, so setup must leave
+      # the committed one in place, as each warm leg's build must.
+      - name: Check the committed Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git ls-files --error-unmatch -- Cargo.lock > /dev/null || ! git diff --exit-code -- Cargo.lock \
+            || ! git diff --exit-code HEAD -- Cargo.lock; then
+            echo "::error::warm-split needs a committed Cargo.lock that setup left unchanged; this leg saves nothing"
+            exit 1
+          fi
+
+      - *warm-names
+
+      # All archives must fit before extraction; warm-merge deletes each after unpacking it.
+      - name: Download the warm legs' files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ steps.warm-names.outputs.pattern }}
+          path: ${{ runner.temp }}/gate-warm-in
+
+      # No build runs here: the entry is the restored one with every warm leg's files on top, and
+      # the legs' unit records tell the trim which units to keep. The restored commit must match
+      # theirs unless they restored nothing. A replaced base fails and this run saves nothing.
+      - name: Unpack the warm legs' files
+        uses: storytold/craft-common-actions/actions/warm-merge@main
+        with:
+          directory: ${{ runner.temp }}/gate-warm-in
+          prefix: ${{ steps.warm-names.outputs.prefix }}
+          shards: ${{ inputs.test-shards }}
+
+      - name: Record the cache commit
+        if: inputs.cache-workspace-crates
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: record
+
+      - name: Trim the cache entry to this build
+        if: env.CRAFT_CACHE_UNITS != ''
+        continue-on-error: true
+        uses: storytold/craft-common-actions/actions/cache-trim@main
 
   # With test-shards, the gate's result per runner under the `gate (<os>)` name the unsharded leg
   # has, so required checks stay as they are: it passes only when every one of that runner's shards

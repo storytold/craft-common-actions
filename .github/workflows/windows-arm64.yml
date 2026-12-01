@@ -53,12 +53,20 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 
 jobs:
   package:
     name: package (cross-compiled on x64)
     runs-on: windows-latest
-    timeout-minutes: 90
+    # The build is usually cold: an app whose repository is near the 10 GB cache limit loses
+    # this job's cache before the next nightly run. A cold VectorCraft build took 81 minutes on
+    # 2026-11-30, and 90 minutes stopped three of its nightly runs.
+    timeout-minutes: 150
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -105,8 +113,9 @@ jobs:
         with:
           wix-version: ${{ inputs.wix-version }}
       - name: Set up the shared signing script
-        # package.ps1 calls the same CRAFT_SIGN_SCRIPT as in a release; without secrets it warns
-        # and leaves the files unsigned.
+        # package.ps1 calls the same CRAFT_SIGN_SCRIPT as in a release. This job has no signing
+        # secrets, so the script leaves the files unsigned and, with CRAFT_ALLOW_UNSIGNED=1,
+        # prints a notice instead of a warning.
         uses: $/actions/setup-windows-signing
         with:
           product-name: ${{ inputs.app-title || inputs.app-dir }}
@@ -114,6 +123,7 @@ jobs:
         shell: pwsh
         env:
           DIST: ${{ github.workspace }}\dist\arm64
+          CRAFT_ALLOW_UNSIGNED: '1'
         run: ./packaging/windows/package.ps1 -Arch arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
