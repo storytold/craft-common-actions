@@ -373,8 +373,24 @@ def clear_rolling(api, ref, rolling, run, attempt, pattern, step, dry_run, me, m
     if failed:
         print(f"::error::{job['name']}: the step {failed!r} failed, so the {step} step saves no entry; nothing deleted")
         return 1
+    confirmed = None
+    if outcome == 'success':
+        # The save finished before it was first seen: confirm its entry before deleting the old one.
+        confirmed = saved_entry(api, ref, rolling, run, job, sleep, FINAL_POLLS)
+        if not confirmed:
+            print(f"::error::the {step} step succeeded, but the cache list shows no {rolling} entry that "
+                  f"{job['name']} saved; nothing deleted")
+            return 1
+        if overdue(job, began, minutes, now):
+            print(f"::error::{job['name']}'s entry was confirmed more than {minutes} minutes after the job started; "
+                  'nothing deleted')
+            return 1
     cutoff = min(when(api.run(run)['run_started_at']), when(job['started_at']))
-    old = rolling_before(api.caches(ref), rolling, cutoff)
+    caches = api.caches(ref)
+    if confirmed and not any(c['id'] == confirmed['id'] for c in caches):
+        print(f"::error::{confirmed['key']} is no longer in the cache list; nothing deleted")
+        return 1
+    old = rolling_before(caches, rolling, cutoff)
     for entry in old:
         print(f"{'would delete' if dry_run else 'delete'} {entry['key']} ({gb(entry['size_in_bytes'])}): "
               f"{job['name']} is saving its successor")
@@ -394,7 +410,7 @@ def clear_rolling(api, ref, rolling, run, attempt, pattern, step, dry_run, me, m
     if outcome != 'success':
         print(f'::error::{outcome}: no new {rolling} entry was saved{gone}')
         return 1
-    new = saved_entry(api, ref, rolling, run, job, sleep, FINAL_POLLS)
+    new = confirmed or saved_entry(api, ref, rolling, run, job, sleep, FINAL_POLLS)
     if new:
         print(f"saved {new['key']} ({gb(new['size_in_bytes'])})")
         return 0

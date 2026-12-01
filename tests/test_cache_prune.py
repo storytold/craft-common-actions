@@ -435,13 +435,15 @@ class ClearRollingTests(unittest.TestCase):
         self.assertIn('nothing deleted', out)
 
     def test_a_successful_step_that_saved_no_entry_fails(self):
-        # Another run's entry saved after the leg started does not count as the leg's.
+        # Another run's entry saved after the leg started does not count as the leg's. The save had
+        # already finished when it was first seen, so the old entry stays.
         polls = [[warm('in_progress', step('Post Setup', 'completed', 'success'))]]
         api = ClearApi(self.entries(), polls, late=[(1, entry(9, crates('300'), '10:40'))])
         status, out = self.clear(api)
-        self.assertEqual(status, 1)
-        self.assertEqual(api.listed, 2 + prune.FINAL_POLLS)
+        self.assertEqual((status, api.deleted), (1, []))
+        self.assertEqual(api.listed, 1 + prune.FINAL_POLLS)
         self.assertIn('shows no v2-rust-gate-crates-Linux-x64 entry', out)
+        self.assertIn('nothing deleted', out)
 
     def test_the_deadline_counts_from_the_saving_jobs_start(self):
         # It starts at 09:00 and the leg at 10:00: at 10:30 an hour has passed since the start,

@@ -764,7 +764,10 @@ compiled libraries and unit-test executables, so a change rebuilds only the crat
   run's `github.ref` is not `ref` (the default branch when `ref` is empty) or when `cache-save` is
   not `true`, so pass the saving job's own `cache-save` value. List the saving job's
   `continue-on-error` steps in `tolerated-steps`; a failure of any other step before the save
-  deletes nothing. Run this step without `continue-on-error`,
+  deletes nothing. When the save step had already finished when the step first saw it, the step
+  deletes only after the cache list shows the new entry. When the save step was still running, the
+  step deletes first, and a save that then lists no new entry leaves the branch with only the
+  rolling entries that other runs saved after this run started. In either case only this step fails, so use "Re-run all jobs" to save the entry again. Run this step without `continue-on-error`,
   so that "Re-run failed jobs" runs it again beside the re-run saving job. `watch-minutes` counts
   from the saving job's start, so give the caller job a `timeout-minutes` that also covers the
   wait before that job starts:

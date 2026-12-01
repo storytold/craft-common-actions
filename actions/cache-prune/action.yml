@@ -57,7 +57,9 @@ inputs:
       it (for example `^gate / cache warm \(ubuntu-`); a pattern that matches more than one job
       deletes nothing and fails. Set it only on a run that restores no rolling entry,
       such as a cold build: when that job's `save-step` starts, the `rolling-family` entries created
-      before the run started are deleted, and the step exits 1 unless the save succeeds. Empty
+      before the run started are deleted, and the step exits 1 unless the save succeeds. When the
+      save step has already finished when it is first seen, they are deleted only once the cache
+      list shows the new entry. Empty
       (default): off
     required: false
     default: ""
