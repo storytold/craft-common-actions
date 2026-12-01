@@ -15,10 +15,10 @@ inputs:
     required: true
 outputs:
   plan:
-    description: Advisory JSON plan or empty when inputs could not be validated.
+    description: Absolute path to the advisory JSON plan. Empty when ranking is disabled or unavailable.
     value: ${{ steps.rank.outputs.plan }}
   tool-config:
-    description: Priority-only Nextest tool config or empty for ordinary order.
+    description: Absolute path to the Nextest priority config. Empty when no priority is assigned.
     value: ${{ steps.rank.outputs.tool-config }}
 runs:
   using: composite

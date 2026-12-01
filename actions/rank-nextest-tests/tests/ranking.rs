@@ -126,12 +126,12 @@ fn overlay_ranks_only_current_runnable_exact_identities_and_respects_cap() {
     assert_eq!(unknown.priority, None);
     assert_eq!(unknown.relevance, None);
 
-    let cap = package.priority.unwrap();
+    let cap = 4;
     let capped = plan(input, &inventory, cap);
-    assert_eq!(
-        row(&capped, "engine::regression", "module::related").priority,
-        Some(cap)
-    );
+    let capped_exact = row(&capped, "engine::regression", "module::related");
+    let capped_package = row(&capped, "engine::regression", "module::other");
+    assert_eq!(capped_exact.priority, Some(cap));
+    assert!(capped_exact.priority.unwrap() > capped_package.priority.unwrap());
     let overlay = render_tool_config(&capped);
     assert!(overlay.contains("[[profile.default.overrides]]"));
     assert!(overlay.contains("binary_id(=engine::regression) & test(=module::related)"));
@@ -153,4 +153,31 @@ fn overlay_ranks_only_current_runnable_exact_identities_and_respects_cap() {
         assert_eq!(row.priority, None);
         assert_eq!(row.relevance, None);
     }
+}
+
+#[test]
+fn exact_relationships_rank_tests_outside_the_package_graph() {
+    let input = affected_input(
+        json!(["engine/src/lib.rs"]),
+        json!([{"package_id": "engine", "path": "engine/src/lib.rs", "relation": "changed-member"}]),
+        json!({}),
+        json!([{"binary_id": "client::regression", "test_name": "checks::contract", "path": "engine/src/lib.rs", "relation": "behavior-contract"}]),
+    );
+    let inventory = serde_json::from_value(json!({
+        "rust-suites": {
+            "client::regression": suite("client::regression", "client", json!({
+                "checks::contract": case(false, "matches"),
+                "checks::unrelated": case(false, "matches")
+            }))
+        }
+    }))
+    .unwrap();
+
+    let rows = plan(input, &inventory, 30);
+    let exact = row(&rows, "client::regression", "checks::contract");
+    let unrelated = row(&rows, "client::regression", "checks::unrelated");
+    assert_eq!(exact.eligibility, "selected");
+    assert_eq!(unrelated.eligibility, "selected");
+    assert!(exact.priority.is_some());
+    assert_eq!(unrelated.priority, None);
 }

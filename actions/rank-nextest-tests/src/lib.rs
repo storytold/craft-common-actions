@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+const MAX_PRIORITY: u8 = 30;
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct Source {
     pub merge: String,
@@ -179,7 +181,7 @@ pub fn build_plan(
     inventory: &Inventory,
     priority_cap: u8,
 ) -> Result<Vec<PlanRow>, String> {
-    if affected.version != 1 || !affected.source.is_complete() || priority_cap > 30 {
+    if affected.version != 1 || !affected.source.is_complete() || priority_cap > MAX_PRIORITY {
         return Err("unsupported plan version, source identity or priority cap".into());
     }
     let routes = package_routes(affected);
@@ -228,12 +230,11 @@ pub fn build_plan(
                 && priority_cap > 0
                 && can_render(key.0, true)
                 && can_render(key.1, false)
-                && let Some(route) = routes.get(suite.package_id.as_str())
             {
                 if let Some(item) = exact.get(&key) {
                     let (priority, relevance) = item.relation.weight();
                     row.status = "ranked";
-                    row.priority = Some(priority.min(priority_cap));
+                    row.priority = Some(priority);
                     row.relevance = Some(relevance);
                     row.reason = Some(Reason {
                         relation: item.relation.name(),
@@ -241,7 +242,7 @@ pub fn build_plan(
                         source_package: None,
                         hops: None,
                     });
-                } else {
+                } else if let Some(route) = routes.get(suite.package_id.as_str()) {
                     let (relation, priority, relevance) = match (route.hops, route.root.relation) {
                         (0, RootRelation::DeclaredInput) => ("declared-input", 20, 70),
                         (0, RootRelation::ChangedMember) => ("changed-member", 15, 55),
@@ -252,7 +253,7 @@ pub fn build_plan(
                         ),
                     };
                     row.status = "ranked";
-                    row.priority = Some(priority.min(priority_cap));
+                    row.priority = Some(priority);
                     row.relevance = Some(relevance);
                     row.reason = Some(Reason {
                         relation,
@@ -264,6 +265,23 @@ pub fn build_plan(
             }
             if rows.insert(key, row).is_some() {
                 return Err(format!("duplicate Nextest identity {key:?}"));
+            }
+        }
+    }
+
+    if priority_cap < MAX_PRIORITY {
+        let tiers: BTreeSet<_> = rows.values().filter_map(|row| row.priority).collect();
+        let mut bounded = [0; MAX_PRIORITY as usize + 1];
+        let mut ceiling = priority_cap;
+        for tier in tiers.into_iter().rev() {
+            let priority = tier.min(ceiling);
+            bounded[usize::from(tier)] = priority;
+            // Leave room for the next lower tier until only priority 1 remains.
+            ceiling = priority.saturating_sub(1).max(1);
+        }
+        for row in rows.values_mut() {
+            if let Some(priority) = &mut row.priority {
+                *priority = bounded[usize::from(*priority)];
             }
         }
     }
