@@ -262,8 +262,8 @@ runs:
           fi
           echo "SCCACHE_GHA_VERSION=" >> "$GITHUB_ENV"
           echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
-          if [ "$WRITES" != true ] && [ -z "${SCCACHE_S3_NO_CREDENTIALS:-}" ] && [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then
-            echo "SCCACHE_S3_NO_CREDENTIALS=true" >> "$GITHUB_ENV"
+          if [ -z "${SCCACHE_S3_RW_MODE:-}" ] && [ "$WRITES" != true ]; then
+            echo "SCCACHE_S3_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
           fi
         elif [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
           if [ -z "${SCCACHE_WEBDAV_KEY_PREFIX:-}" ]; then
