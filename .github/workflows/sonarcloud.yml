@@ -280,6 +280,23 @@ jobs:
       - name: Free disk space
         run: |
           nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL </dev/null >/dev/null 2>&1 &
+      # A cold instrumented build of a large workspace can exceed the runner's RAM; without
+      # swap the runner shuts down mid-build (exit 143).
+      - name: Add swap space
+        shell: bash
+        run: |
+          set -euo pipefail
+          free -h
+          dir=/mnt
+          if ! sudo test -w "$dir"; then dir="$RUNNER_TEMP"; fi
+          file="$dir/craft-swapfile"
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G "$file"
+          sudo chmod 600 "$file"
+          sudo mkswap "$file" >/dev/null
+          sudo swapon "$file"
+          free -h
       - name: Install Linux build dependencies
         uses: storytold/craft-common-actions/actions/install-apt-packages@main
         with:
@@ -691,6 +708,23 @@ jobs:
           df -h . "$RUNNER_TEMP"
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h . "$RUNNER_TEMP"
+      # The single-job path compiles the instrumented workspace here, as the build job does.
+      - name: Add swap space
+        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          free -h
+          dir=/mnt
+          if ! sudo test -w "$dir"; then dir="$RUNNER_TEMP"; fi
+          file="$dir/craft-swapfile"
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G "$file"
+          sudo chmod 600 "$file"
+          sudo mkswap "$file" >/dev/null
+          sudo swapon "$file"
+          free -h
       - name: Install Linux build dependencies
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         uses: storytold/craft-common-actions/actions/install-apt-packages@main

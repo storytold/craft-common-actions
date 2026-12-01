@@ -1268,6 +1268,8 @@ Sharded runs skip doctests, because nextest does not run them.
 The instrumented archive build and the unsharded `cargo llvm-cov` path default to two
 parallel rustc jobs (`build-jobs`, 1–4). A cold llvm-cov workspace build can otherwise
 start enough jobs to exhaust a hosted runner and shut it down mid-compile (exit 143).
+Both paths also add a 16 GiB swap file (on `/mnt`, or `$RUNNER_TEMP` when `/mnt` is not
+writable) before compiling, and print `free -h` before and after.
 Each shard links the build job's target directory to its extracted copy of the
 archive, so tests that run a workspace binary through
 `env!("CARGO_BIN_EXE_<name>")` find it as they do in the gate.
