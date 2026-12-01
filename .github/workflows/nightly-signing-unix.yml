@@ -75,6 +75,11 @@ permissions:
 env:
   TOOLING_REVISION: ${{ inputs.tooling-revision }}
   NIGHTLY_REVIEWED_POLICY_SHA256: ${{ vars.NIGHTLY_REVIEWED_POLICY_SHA256 }}
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 jobs:
   linux:
     if: >-
@@ -97,11 +102,11 @@ jobs:
       receipt-sha256: ${{ steps.sign.outputs.receipt-sha256 }}
     steps:
       - name: Select Python for nightly helpers
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - name: Check out exact trusted application source
@@ -238,11 +243,11 @@ jobs:
       receipt-sha256: ${{ steps.sign.outputs.receipt-sha256 }}
     steps:
       - name: Select Python for nightly helpers
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - name: Check out exact trusted application source

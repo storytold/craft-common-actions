@@ -16,6 +16,12 @@ permissions:
   contents: read
   packages: write
   actions: read
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 jobs:
   push-oci:
     if: >-
@@ -38,7 +44,7 @@ jobs:
       actions: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - name: Check out only the actual release execution source
@@ -59,11 +65,12 @@ jobs:
           TOOLING_REVISION: ${{ inputs.tooling-revision }}
           SIGNER_SHA: ${{ github.event.workflow_run.head_sha }}
           DEFINING_REPOSITORY: ${{ job.workflow_repository }}
+          DEFINING_REF: ${{ job.workflow_ref }}
           DEFINING_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
           test "$(git -C .release-source rev-parse HEAD)" = "$SIGNER_SHA"
-          python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; assert re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert os.environ['DEFINING_SHA']==p"
+          python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-oci.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
       - name: Resolve verified release target and exact producer package artifact IDs
         id: target
         env:

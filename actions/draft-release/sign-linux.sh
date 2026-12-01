@@ -32,7 +32,8 @@ check() { gpgv --quiet --keyring "$gpgv_keyring" "$@" 2>/dev/null || { echo "::e
 rpms=(*.rpm)
 if [[ "${#rpms[@]}" -gt 0 ]]; then
   # Ubuntu's rpm macros name /usr/bin/gpg2, which GnuPG 2.2+ no longer installs.
-  rpmsign --resign --define "__gpg $(command -v gpg)" --define "_gpg_name $SIGNING_FPR" --define "_gpg_path $GNUPGHOME" \
+  # rpm prints "Could not set GPG_TTY to stdin" when GPG_TTY is unset and stdin is not a terminal.
+  GPG_TTY="${GPG_TTY-}" rpmsign --resign --define "__gpg $(command -v gpg)" --define "_gpg_name $SIGNING_FPR" --define "_gpg_path $GNUPGHOME" \
     "${rpms[@]}" >/dev/null
   rpm --dbpath "$verify_home/rpmdb" --initdb
   rpmkeys --dbpath "$verify_home/rpmdb" --import release-signing-key.asc
@@ -64,10 +65,21 @@ for f in *-linux-*; do
   esac
 done
 
+# skopeo standalone-verify compares against the exact signing subkey fingerprint when a key has one.
+oci_verify_fpr="$(
+  GNUPGHOME="$verify_home" gpg --batch --with-colons --list-keys "$SIGNING_FPR" \
+    | awk -F: '
+      $1 == "sub" && $2 !~ /[er]/ && $12 ~ /s/ { want_sub = 1; next }
+      $1 == "fpr" && want_sub { sub_fpr = $10; want_sub = 0; next }
+      $1 == "pub" || $1 == "sub" { want_sub = 0 }
+      END { print (sub_fpr != "" ? sub_fpr : ENVIRON["SIGNING_FPR"]) }
+    '
+)"
+
 for f in *.oci-manifest.json; do
   sig="${f%.oci-manifest.json}.oci.sig"
   skopeo standalone-sign "$f" "${OCI_REGISTRY:?}" "$SIGNING_FPR" -o "$sig"
-  GNUPGHOME="$verify_home" skopeo standalone-verify "$f" "$OCI_REGISTRY" "$SIGNING_FPR" "$sig" >/dev/null \
+  GNUPGHOME="$verify_home" skopeo standalone-verify "$f" "$OCI_REGISTRY" "$oci_verify_fpr" "$sig" >/dev/null \
     || { echo "::error::bad signature: $sig" >&2; exit 1; }
 done
 
