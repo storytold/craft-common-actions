@@ -803,6 +803,8 @@ jobs:
       # can hold counts above the sensor's 32-bit limit.
       - name: Prepare Rust LCOV for the sensor
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && hashFiles('lcov.info') != ''
+        # A report it cannot read is left unchanged, and the scan still runs to publish diagnostics.
+        continue-on-error: true
         uses: storytold/craft-common-actions/actions/sonar-lcov@main
         with:
           path: lcov.info
