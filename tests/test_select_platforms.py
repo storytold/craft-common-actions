@@ -1311,6 +1311,37 @@ class RunFromMemberReadTests(unittest.TestCase):
         Path('a/helper.rs').write_text(sources['a/helper.rs'])
         self.assertEqual(workspace.undeclared_reads(sources), [('a/helper.rs', 'b/data/x.txt', 'a')])
 
+    def test_a_file_shared_with_a_build_script_is_run_code_only_for_the_build_scripts_member(self):
+        sources = {'a/src/lib.rs': '', 'a/build.rs': '#[path = "../b/src/shared.rs"]\nmod shared;\nfn main() {}\n',
+                   'a/data.txt': 'x\n', 'b/src/lib.rs': 'mod shared;\n',
+                   'b/src/shared.rs': 'pub const P: &str = "../a/data.txt";\n'}
+        members = {'a': ('a', [('lib', 'a/src/lib.rs'), ('custom-build', 'a/build.rs')]),
+                   'b': ('b', [('lib', 'b/src/lib.rs')])}
+        workspace = self.workspace(sources, members, {'a': ['b/src']})
+        # For b the literal is library data; for a's build script it names a's own file.
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_a_cfg_test_module_reads_relative_to_its_member(self):
+        workspace, sources = self.two_members('a/src/lib.rs', '#[cfg(test)]\nmod support;\nmod plain;\n')
+        for name in ('support', 'plain'):
+            sources[f'a/src/{name}.rs'] = 'pub fn f() { std::fs::read("../b/data/x.txt").ok(); }\n'
+            Path(f'a/src/{name}.rs').write_text(sources[f'a/src/{name}.rs'])
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/src/support.rs', 'b/data/x.txt', 'a')])
+
+    def test_a_path_qualified_test_attribute_marks_test_code(self):
+        text = '#[tokio::test]\nasync fn t() { std::fs::read("../b/data/x.txt").ok(); }\n'
+        workspace, sources = self.two_members('a/src/lib.rs', text)
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/src/lib.rs', 'b/data/x.txt', 'a')])
+
+    def test_a_read_of_the_repository_root_must_be_declared_as_a_dot(self):
+        text = '#[test]\nfn t() { std::fs::read_dir("../").ok(); }\n'
+        workspace, sources = self.two_members('a/tests/root.rs', text, kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/root.rs', '.', 'a')])
+        workspace, sources = self.two_members('a/tests/root.rs', text, {'a': ['.']}, kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        # The declaration selects a, so a change to b selects both members.
+        self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
     def test_a_test_reads_relative_to_its_member_without_the_manifest_dir(self):
         cases = (('a/tests/read.rs', 'test', '#[test]\nfn t() { std::fs::read_dir("../b/data").ok(); }\n', 'b/data'),
                  ('a/src/lib.rs', 'lib', '#[cfg(test)]\nmod t { const P: &str = "../b/data/x.txt"; }\n',
@@ -1331,6 +1362,9 @@ class RunFromMemberReadTests(unittest.TestCase):
     def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
         text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
         workspace, sources = self.two_members('a/tests/docs.rs', text, kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/docs.rs', 'docs/guide.md', 'a')])
+        # Test selection does not add reads-every-member readers for such documentation.
+        workspace.reads_every_member.add('a')
         self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/docs.rs', 'docs/guide.md', 'a')])
         workspace, sources = self.two_members('a/tests/docs.rs', text, {'a': ['docs']}, kind='test')
         self.assertEqual(workspace.undeclared_reads(sources), [])

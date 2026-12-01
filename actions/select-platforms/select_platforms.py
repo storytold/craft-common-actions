@@ -69,7 +69,11 @@ INCLUDE_CALL = re.compile(r'\binclude_(?:str|bytes)\s*!\s*[(\[{]\s*' + _LITERAL)
 # of the including file. Other paths name other macros.
 INCLUDE_SOURCE = re.compile(r'(?<![\w:])(?:::\s*)?(?:(?:std|core)\s*::\s*)?include\s*!\s*[(\[{]\s*' + _LITERAL)
 # A test function or test module: test code runs from its member's directory.
-TEST_ATTRIBUTE = re.compile(r'#\s*\[\s*(?:test\b|cfg\s*\(\s*test\s*\))')
+TEST_ATTRIBUTE = re.compile(r'#\s*\[\s*(?:(?:\w+\s*::\s*)*test\b|cfg\s*\(\s*test\s*\))')
+# A `#[cfg(test)]` outline module declaration, with any other attributes after the cfg, in source
+# with comments and literal contents blanked: the module's file compiles only for tests.
+TEST_MODULE = re.compile(r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\](?P<attributes>(?:\s*#\s*\[[^\]]*\])*)'
+                         r'\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(?P<name>\w+)\s*;')
 
 
 # Keywords that can stand before an expression path such as `::std::include!`.
@@ -215,7 +219,22 @@ def matches(path, patterns):
 
 
 def covers(declared, path):
-    return path == declared or path.startswith(declared + '/')
+    """Whether `declared`, a repository path or `.` for the repository root, covers `path`."""
+    return declared == '.' or path == declared or path.startswith(declared + '/')
+
+
+def test_module_targets(code, targets):
+    """The files among `targets` (a source's module targets) that the source's `#[cfg(test)]`
+    outline module declarations name by module name (`name.rs` or `name/mod.rs`). `code` is the
+    source with comments and literal contents blanked."""
+    found = set()
+    for match in TEST_MODULE.finditer(code):
+        name = match.group('name')
+        for target in targets:
+            file = PurePosixPath(target)
+            if file.stem == name or (file.name == 'mod.rs' and file.parent.name == name):
+                found.add(target)
+    return found
 
 
 def has_platform_cfg(text, manifest=False):
@@ -626,25 +645,34 @@ class Workspace:
         """Whether member `name` is the package in the workspace root."""
         return name is not None and self.dirs.get(name) == ''
 
-    def run_sources(self, graph):
-        """The sources that build script, test and bench roots reach through module declarations and
-        include! files: Cargo runs them from their member's directory. `graph` is compiled_sources'."""
-        reached = set(self.run_roots)
-        stack = list(reached)
+    def run_sources(self, graph, nodes=None, codes=None):
+        """{(source, member)} for the sources that `member`'s build script, test and bench roots, and
+        the `#[cfg(test)]` module declarations in the files it compiles, reach through module
+        declarations and include! files: Cargo runs them from that member's directory. `graph`,
+        `nodes` and `codes` are compiled_sources'."""
+        reached = {(root, member) for root in self.run_roots for member in self.root_members.get(root, ())}
         edges = {}
         for (path, _), targets in graph.items():
             edges.setdefault(path, set()).update(target for target, _ in targets)
+        for node, members in (nodes or {}).items():
+            code = (codes or {}).get(node[0])
+            if code is None or 'test' not in code:
+                continue
+            for target in test_module_targets(code, {target for target, _ in graph.get(node, ())}):
+                reached.update((target, member) for member in members)
+        stack = list(reached)
         while stack:
-            for target in edges.get(stack.pop(), ()):
-                if target not in reached:
-                    reached.add(target)
-                    stack.append(target)
+            path, member = stack.pop()
+            for target in edges.get(path, ()):
+                if (target, member) not in reached:
+                    reached.add((target, member))
+                    stack.append((target, member))
         return reached
 
     def runs_from_member(self, path, text, reader, run_sources=()):
         """Whether `path` is build script or test code, which Cargo runs from the directory of
-        `reader`, the member that compiles it."""
-        if path in run_sources or (reader in self.legacy_roots and posixpath.basename(path) == 'build.rs'):
+        `reader`, the member that compiles it. `run_sources` is run_sources'."""
+        if (path, reader) in run_sources or (reader in self.legacy_roots and posixpath.basename(path) == 'build.rs'):
             return True
         directory = self.dirs[reader]
         relative = path[len(directory) + 1:] if directory and path.startswith(directory + '/') else path
@@ -890,7 +918,9 @@ class Workspace:
         for name, reads in self.reads.items():
             for declared in reads:
                 parts = declared.split('/')
-                if not declared or '..' in parts or '.' in parts or not any(covers(declared, f) for f in files):
+                # `.` alone declares a read of the repository root.
+                if (not declared or '..' in parts or ('.' in parts and declared != '.')
+                        or not any(covers(declared, f) for f in files)):
                     problems.append((self.manifest(name), declared, name))
         if compiled is None:
             compiled = self.compiled_sources(files)
@@ -903,7 +933,7 @@ class Workspace:
             for reader in readers:
                 reads.setdefault((path, reader), set()).update(targets)
         owners = {}
-        run_sources = self.run_sources(graph)
+        run_sources = self.run_sources(graph, compiled['nodes'], codes)
         for (path, reader) in sorted(reads):
             text = sources[path]
             code = codes.get(path)
@@ -922,26 +952,32 @@ class Workspace:
                     # A read outside every other member: it has to be declared when it covers
                     # another member's files, or documentation (only documentation narrows the
                     # selection there). A change to the root package's documentation runs the root
-                    # package's tests.
-                    if not self.declares(reader, read) and self._covers_selected(read, reader, files, docs):
+                    # package's tests. Test selection adds only explicit readers for documentation,
+                    # so reads-every-member does not cover it.
+                    kinds = self._covers_selected(read, reader, files, docs)
+                    explicit = any(covers(d, read) for d in self.reads[reader])
+                    if ('documentation' in kinds and not explicit) or ('member' in kinds and not self.declares(reader, read)):
                         problems.append((path, read, reader))
                 elif owner != reader and not self.declares(reader, read):
                     problems.append((path, read, reader))
         return problems
 
     def _covers_selected(self, read, reader, files, docs):
-        """Whether `read`, a path outside every member but the root package, covers a tracked file of
-        a member other than `reader` and the root package, or tracked documentation that `reader`
-        does not own."""
+        """What `read`, a path outside every member but the root package, covers: `member` when it
+        covers a tracked file of a member other than `reader` and the root package, and
+        `documentation` when it covers tracked documentation that `reader` does not own."""
+        kinds = set()
         for f in files:
             if not covers(read, f):
                 continue
             holder = self.owner(f)
             if holder is not None and holder != reader and not self.is_root_package(holder):
-                return True
-            if holder != reader and matches(f, DOCUMENTATION + tuple(docs)):
-                return True
-        return False
+                kinds.add('member')
+            elif holder != reader and matches(f, DOCUMENTATION + tuple(docs)):
+                kinds.add('documentation')
+            if len(kinds) == 2:
+                break
+        return kinds
 
     def readers(self, path):
         return {name for name, reads in self.reads.items() if any(covers(d, path) for d in reads)}
