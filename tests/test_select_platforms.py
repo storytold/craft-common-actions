@@ -1515,10 +1515,13 @@ class RunFromMemberReadTests(unittest.TestCase):
                      # An unknown function outside a data macro may read the path.
                      'fn main() { for (p, label) in [("../", "workspace")] { scan(p).unwrap(); } }\n',
                      'use std::fs::read_dir as scan; fn main() { for (p, label) in [("../", "workspace")] { assert_eq!(scan(p).unwrap().count(), 2); } }\n',
+                     'use std::fs::read_dir as scan; fn check(p: &str) -> bool { scan(p).is_ok() } '
+                     'fn main() { for (p, label) in [("../", "workspace")] { assert_eq!(check(p), true); } }\n',
                      'fn scan(p: &str) -> usize { std::fs::read_dir(p).unwrap().count() }\n'
                      'fn main() { for (p, label) in [("../", "workspace")] { assert_eq!(scan(p), 2); } }\n',
                      # A repeat passed to a path call through a name or parentheses.
                      'fn main() { let root = "../".repeat(1); std::fs::read_dir(root).unwrap(); }\n',
+                     'use std::fs::read_dir as scan; fn main() { let root = "../".repeat(1); scan(root).unwrap(); }\n',
                      'fn main() { let root = "../".repeat(1); std::fs::read_dir(root.as_str()).unwrap(); }\n',
                      'fn main() { std::fs::read_dir(("../".repeat(1))).unwrap(); }\n',
                      'fn main() { consume("../".repeat(1)); }\n',

@@ -319,17 +319,24 @@ def call_arguments(code):
                 start = index + 1
 
 
-def tuple_data_literals(code):
-    """Literal positions whose tuple-loop names have only recognized data uses."""
-    path_names = {alias[2] for use in re.finditer(r'\buse\b[^;]*;', code)
-                  for alias in re.finditer(r'\b(\w+(?:\s*::\s*\w+)*)\s+as\s+(\w+)', use[0])
-                  if PATH_CALL.search(alias[1])}
+def path_reader_names(code):
+    """Aliases of path calls and local helpers that read paths."""
+    aliases = {alias[2] for use in re.finditer(r'\buse\b[^;]*;', code)
+               for alias in re.finditer(r'\b(\w+(?:\s*::\s*\w+)*)\s+as\s+(\w+)', use[0])
+               if PATH_CALL.search(alias[1])}
+    path_names = set(aliases)
     for function in re.finditer(r'\bfn\s+(\w+)\b[^{;]*\{', code):
         end = _closing(code, function.end(), '{', '}')
-        if end is not None and any(not macro and FILESYSTEM_READ_CALL.search(call)
+        if end is not None and any(not macro and (FILESYSTEM_READ_CALL.search(call) or call in aliases)
                                    for call, macro, _, _ in
                                    call_arguments(code[function.end():end - 1])):
             path_names.add(function[1])
+    return path_names
+
+
+def tuple_data_literals(code):
+    """Literal positions whose tuple-loop names have only recognized data uses."""
+    path_names = path_reader_names(code)
     for data in TUPLE_DATA_LIST.finditer(code):
         loop = TUPLE_FOR.search(code, max(0, data.start() - 200), data.start())
         body = LOOP_BODY.match(code, data.end())
@@ -412,8 +419,9 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
         if repeated and path_arguments is None:
             # The argument starts of path calls, found only when a repeat needs them.
             path_arguments, path_names = set(), set()
+            readers = path_reader_names(code)
             for call, macro, first, last in call_arguments(code):
-                if not macro and PATH_CALL.search(call):
+                if not macro and (PATH_CALL.search(call) or call in readers):
                     argument = re.match(r'\s*&?\s*(?:mut\s+)?', code[first:last])
                     path_arguments.add(first + argument.end())
                     # Names in the argument, not method or field names after a dot.
