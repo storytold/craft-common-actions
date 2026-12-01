@@ -67,7 +67,7 @@ class CacheTests(unittest.TestCase):
         install_sc = next(s for s in STEPS if s.get('name') == 'Install sccache')
         self.assertEqual(install_sc['with']['version'], 'v0.20.1')
         use_sc = next(s for s in STEPS if s.get('name') == 'Use sccache')
-        self.assertNotIn("hashFiles('**/Cargo.toml'", use_sc['env']['VERSION'])
+        self.assertIn("hashFiles('**/Cargo.toml', '**/build.rs')", use_sc['env']['VERSION'])
         self.assertIn('SCCACHE_BASEDIRS=$GITHUB_WORKSPACE', use_sc['run'])
         self.assertIn('SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH', use_sc['run'])
         self.assertIn('SCCACHE_BUCKET', use_sc['run'])

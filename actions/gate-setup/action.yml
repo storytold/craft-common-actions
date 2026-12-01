@@ -246,7 +246,11 @@ runs:
       shell: bash
       env:
         WRITES: ${{ inputs.writes }}
-        VERSION: ${{ inputs.cache-version }}-${{ runner.os }}-${{ runner.arch }}
+        # sccache leaves `--check-cfg` out of its key, so after a change to the expected cfgs a
+        # cached compile would replay its old `unexpected_cfgs` warnings. A change to the files
+        # that declare them (Cargo.toml lints, build scripts), or to cache-version, starts a
+        # fresh sccache cache instead.
+        VERSION: ${{ inputs.cache-version }}-${{ hashFiles('**/Cargo.toml', '**/build.rs') }}
         CACHE_VERSION: ${{ inputs.cache-version }}
       run: |
         echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"

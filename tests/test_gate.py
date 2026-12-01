@@ -531,6 +531,53 @@ class CallerEnvironmentTests(unittest.TestCase):
                 self.assertEqual(self.run_step(ALL=f'GOOD=1\n{line}')[0], 1)
 
 
+class UseSccacheTests(unittest.TestCase):
+    STEP = step('Use sccache')
+
+    def run_step(self, writes='false', **extra):
+        with tempfile.TemporaryDirectory() as directory:
+            github_env = Path(directory, 'github_env')
+            github_env.touch()
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(('SCCACHE_', 'AWS_'))}
+            env.update({
+                'WRITES': writes,
+                'VERSION': 'v2-abc',
+                'CACHE_VERSION': 'v2',
+                'GITHUB_WORKSPACE': directory,
+                'GITHUB_ENV': str(github_env),
+                **extra,
+            })
+            result = subprocess.run(
+                ['bash', '--noprofile', '--norc', '-euo', 'pipefail', '-c', self.STEP['run']],
+                cwd=directory, capture_output=True, text=True, env=env)
+            return result.returncode, github_env.read_text().splitlines()
+
+    def test_s3_bucket_disables_gha_and_defaults_readonly_on_pr(self):
+        rc, lines = self.run_step(writes='false', SCCACHE_BUCKET='my-r2-bucket')
+        self.assertEqual(rc, 0)
+        self.assertIn('SCCACHE_S3_KEY_PREFIX=sccache/v2', lines)
+        self.assertIn('SCCACHE_GHA_ENABLED=false', lines)
+        self.assertIn('SCCACHE_S3_NO_CREDENTIALS=true', lines)
+
+    def test_s3_bucket_allows_writes_when_enabled(self):
+        rc, lines = self.run_step(writes='true', SCCACHE_BUCKET='my-r2-bucket')
+        self.assertEqual(rc, 0)
+        self.assertIn('SCCACHE_S3_KEY_PREFIX=sccache/v2', lines)
+        self.assertNotIn('SCCACHE_S3_NO_CREDENTIALS=true', lines)
+
+    def test_webdav_and_gha_fallback_stay_unchanged(self):
+        rc_wd, lines_wd = self.run_step(writes='false', SCCACHE_WEBDAV_ENDPOINT='https://cache.local')
+        self.assertEqual(rc_wd, 0)
+        self.assertIn('SCCACHE_WEBDAV_KEY_PREFIX=sccache/v2', lines_wd)
+        self.assertIn('SCCACHE_WEBDAV_RW_MODE=READ_ONLY', lines_wd)
+        rc_gha, lines_gha = self.run_step(writes='false')
+        self.assertEqual(rc_gha, 0)
+        self.assertIn('SCCACHE_GHA_ENABLED=true', lines_gha)
+        self.assertIn('SCCACHE_GHA_VERSION=v2-abc', lines_gha)
+        self.assertIn('SCCACHE_GHA_RW_MODE=READ_ONLY', lines_gha)
+
+
 class CallerSetupTests(unittest.TestCase):
     STEP = step('Caller setup')
 
