@@ -966,6 +966,223 @@ class WarmSplitTests(unittest.TestCase):
                     merge.unpack(archive, target, kept)
             self.assertNotIn(link.name, kept)
 
+    def leg_archive(self, path, units, extra=()):
+        """Writes a warm.tar holding `units`: {(package, hash): (mtime, metadata bytes, dependency hashes)},
+        and an empty file at each `extra` path."""
+        import io
+        import json
+        import tarfile
+        with tarfile.open(path, 'w') as tar:
+            def add(name, data, mtime):
+                member = tarfile.TarInfo(name)
+                member.size, member.mtime = len(data), mtime
+                tar.addfile(member, io.BytesIO(data))
+            for (package, unit), (mtime, meta, deps) in units.items():
+                base = f'./debug/build/{package}/{unit}'
+                own = f'{unit[8:]}{unit[:8]}'
+                add(f'{base}/fingerprint/lib-{package}', own.encode(), mtime)
+                fingerprint = {'deps': [[1, name, False, int.from_bytes(bytes.fromhex(value), 'little')]
+                                        for name, value in deps]}
+                add(f'{base}/fingerprint/lib-{package}.json', json.dumps(fingerprint).encode(), mtime)
+                add(f'{base}/out/lib{package}-{unit}.rmeta', meta, mtime)
+                # The rlib is written after the rmeta, so its mtime is later in the same build.
+                add(f'{base}/out/lib{package}-{unit}.rlib', meta + b' code', mtime + 60)
+            for name in extra:
+                add(name, b'', 5000)
+
+    def warm_merge(self):
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        return merge
+
+    def test_dependencies_are_chosen_before_the_units_built_against_them(self):
+        merge = self.warm_merge()
+        root, middle, top = '00000000000000a1', '00000000000000a2', '00000000000000a3'
+        hashed = {key: key[8:] + key[:8] for key in (root, middle, top)}
+        # The dependent's name sorts first. Leg 2 has the older root, leg 1 the older middle unit,
+        # and only leg 2 built the top unit, against its own middle and root.
+        legs = [{('z-root', root): (1100, b'root one', []),
+                 ('y-middle', middle): (1200, b'middle one', [('root', hashed[root])])},
+                {('z-root', root): (1000, b'root two', []),
+                 ('y-middle', middle): (1300, b'middle two', [('root', hashed[root])]),
+                 ('a-top', top): (1400, b'top', [('middle', hashed[middle])])}]
+        with tempfile.TemporaryDirectory() as temp:
+            archives = []
+            for leg, units in enumerate(legs):
+                archives.append(Path(temp, f'{leg}.tar'))
+                self.leg_archive(archives[-1], units)
+            skip, dropped = merge.plan([merge.units(a) for a in archives])
+        self.assertEqual(dropped, [])
+        self.assertFalse(any('/a-top/' in name or '/y-middle/' in name or '/z-root/' in name for name in skip[1]))
+
+    def test_a_leg_with_only_some_files_of_a_unit_does_not_supply_it(self):
+        import io
+        import tarfile
+        merge = self.warm_merge()
+        dep = '00000000000000aa'
+        with tempfile.TemporaryDirectory() as temp:
+            partial = Path(temp, 'partial.tar')
+            with tarfile.open(partial, 'w') as tar:
+                member = tarfile.TarInfo(f'./debug/build/codecs/{dep}/out/libcodecs-{dep}.rlib')
+                member.size, member.mtime = 3, 10
+                tar.addfile(member, io.BytesIO(b'old'))
+            complete = Path(temp, 'complete.tar')
+            self.leg_archive(complete, {('codecs', dep): (1000, b'new', [])})
+            skip, dropped = merge.plan([merge.units(partial), merge.units(complete)])
+        self.assertEqual(dropped, [])
+        self.assertEqual(skip[0], {f'./debug/build/codecs/{dep}/out/libcodecs-{dep}.rlib'})
+        self.assertEqual(skip[1], set())
+
+    def test_an_uplifted_file_comes_from_the_leg_its_unit_comes_from(self):
+        import io
+        import tarfile
+        merge = self.warm_merge()
+        dep = '00000000000000aa'
+        own = dep[8:] + dep[:8]
+        with tempfile.TemporaryDirectory() as temp:
+            first, second = Path(temp, '1.tar'), Path(temp, '2.tar')
+            # Leg 1's older trace unit is rejected: it was built against leg 1's codecs, and leg 2's
+            # older codecs is kept.
+            self.leg_archive(second, {('codecs', dep): (900, b'two', []),
+                                      ('trace', '00000000000000bb'): (2000, b'trace', [('codecs', own)])})
+            self.leg_archive(first, {('codecs', dep): (1000, b'one', []),
+                                     ('trace', '00000000000000bb'): (1500, b'trace one', [('codecs', own)])})
+            with tarfile.open(first, 'a') as tar:
+                member = tarfile.TarInfo('./debug/libtrace.rlib')
+                member.size, member.mtime = 8, 1500
+                tar.addfile(member, io.BytesIO(b'leg one!'))
+                link = tarfile.TarInfo('./debug/build/trace/00000000000000bb/out/libtrace-uplift.rlib')
+                link.type, link.linkname, link.mtime = tarfile.LNKTYPE, './debug/libtrace.rlib', 1500
+                tar.addfile(link)
+            skip, dropped = merge.plan([merge.units(first), merge.units(second)])
+            self.assertEqual(dropped, [])
+            self.assertIn('./debug/libtrace.rlib', skip[0])
+
+    def test_a_restored_link_only_a_skipped_leg_listed_is_pruned(self):
+        dep = '00000000000000aa'
+        unit = f'debug/build/codecs/{dep}'
+        with tempfile.TemporaryDirectory() as temp:
+            self.leg_archive(self.artifact(temp, 1) / 'warm.tar', {('codecs', dep): (1000, b'same', [])})
+            self.leg_archive(self.artifact(temp, 2) / 'warm.tar', {('codecs', dep): (1030, b'same', [])})
+            for shard in (1, 2):
+                Path(temp, f'in/gate-warm-ubuntu-24.04-{shard}/full-dirs').write_text(unit + '\n')
+            Path(temp, 'in/gate-warm-ubuntu-24.04-2/links').write_bytes(f'{unit}/out/link'.encode() + b'\0')
+            link = Path(temp, 'out/target', unit, 'out/link')
+            link.parent.mkdir(parents=True)
+            link.symlink_to('elsewhere')
+            status, output, out = self.merge(temp)
+            self.assertEqual(status, 0, output)
+            self.assertFalse(os.path.lexists(out / 'target' / unit / 'out/link'))
+
+    def test_hard_linked_proc_macro_libraries_are_compared_by_their_bytes(self):
+        import io
+        import tarfile
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        digests = []
+        with tempfile.TemporaryDirectory() as temp:
+            for data in (b'first library', b'other library'):
+                archive = Path(temp, 'warm.tar')
+                with tarfile.open(archive, 'w') as tar:
+                    member = tarfile.TarInfo('./debug/libmac.so')
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+                    link = tarfile.TarInfo('./debug/build/mac/00000000000000aa/out/libmac.so')
+                    link.type, link.linkname = tarfile.LNKTYPE, './debug/libmac.so'
+                    tar.addfile(link)
+                digests.append(merge.units(archive)['debug/build/mac/00000000000000aa']['digest'])
+        self.assertIsNotNone(digests[0])
+        self.assertNotEqual(digests[0], digests[1])
+
+    def test_a_restored_file_only_a_skipped_leg_packed_is_pruned(self):
+        dep = '00000000000000aa'
+        unit = f'debug/build/codecs/{dep}'
+        with tempfile.TemporaryDirectory() as temp:
+            self.leg_archive(self.artifact(temp, 1) / 'warm.tar', {('codecs', dep): (1000, b'same', [])})
+            second = self.artifact(temp, 2)
+            self.leg_archive(second / 'warm.tar', {('codecs', dep): (1030, b'same', [])}, [f'./{unit}/out/stale'])
+            for shard in (1, 2):
+                Path(temp, f'in/gate-warm-ubuntu-24.04-{shard}/full-dirs').write_text(unit + '\n')
+            restored = Path(temp, 'out/target', unit, 'out/stale')
+            restored.parent.mkdir(parents=True)
+            restored.write_text('restored')
+            status, output, out = self.merge(temp)
+            self.assertEqual(status, 0, output)
+            self.assertFalse((out / 'target' / unit / 'out/stale').exists())
+            self.assertTrue((out / 'target' / unit / f'out/libcodecs-{dep}.rmeta').exists())
+
+    def test_a_unit_is_kept_whole_from_one_leg_and_next_to_the_dependency_copy_it_was_built_against(self):
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        dep = '00000000000000aa'
+        own = dep[8:] + dep[:8]
+        # Both legs built the dependency, with different metadata as separate rustc runs give it.
+        # Only leg 2 built the dependent, against its own copy; leg 1's copy is the older one.
+        legs = [{('codecs', dep): (1000, b'svh one', [])},
+                {('codecs', dep): (1030, b'svh two', []),
+                 ('trace', '00000000000000bb'): (2000, b'trace', [('codecs', own)])}]
+        with tempfile.TemporaryDirectory() as temp:
+            archives = []
+            for leg, units in enumerate(legs):
+                archive = Path(temp, f'{leg}.tar')
+                self.leg_archive(archive, units)
+                archives.append(archive)
+            skip, dropped = merge.plan([merge.units(a) for a in archives])
+            target, kept = Path(temp, 'target'), {}
+            for archive, names in zip(archives, skip):
+                merge.unpack(archive, target, kept, names)
+            out = target / 'debug/build/codecs' / dep / 'out'
+            rmeta = (out / f'libcodecs-{dep}.rmeta').read_bytes()
+            self.assertEqual((out / f'libcodecs-{dep}.rlib').read_bytes(), rmeta + b' code')
+            # The dependent next to the other leg's dependency would not compile; Cargo builds it again.
+            trace = target / 'debug/build/trace/00000000000000bb'
+            self.assertFalse(trace.exists() and rmeta != b'svh two')
+            self.assertEqual(dropped, ['debug/build/trace/00000000000000bb'])
+            self.assertFalse(trace.exists())
+
+    def test_the_merge_removes_a_restored_unit_no_leg_supplies_consistently(self):
+        dep = '00000000000000aa'
+        own = dep[8:] + dep[:8]
+        legs = [{('codecs', dep): (1000, b'svh one', [])},
+                {('codecs', dep): (1030, b'svh two', []),
+                 ('trace', '00000000000000bb'): (2000, b'trace', [('codecs', own)])}]
+        with tempfile.TemporaryDirectory() as temp:
+            for shard, units in enumerate(legs, 1):
+                self.leg_archive(self.artifact(temp, shard) / 'warm.tar', units)
+            restored = Path(temp, 'out/target/debug/build/trace/00000000000000bb/out/libtrace-old.rlib')
+            restored.parent.mkdir(parents=True)
+            restored.write_text('restored')
+            status, output, out = self.merge(temp)
+            self.assertEqual(status, 0, output)
+            self.assertIn('1 units left out', output)
+            self.assertFalse((out / 'target/debug/build/trace/00000000000000bb').exists())
+            self.assertEqual((out / f'target/debug/build/codecs/{dep}/out/libcodecs-{dep}.rmeta').read_bytes(),
+                             b'svh one')
+
+    def test_legs_with_the_same_dependency_metadata_keep_every_unit(self):
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        dep = '00000000000000aa'
+        own = dep[8:] + dep[:8]
+        legs = [{('codecs', dep): (1000, b'same', []), ('cad', '00000000000000cc'): (2000, b'cad', [('codecs', own)])},
+                {('codecs', dep): (1030, b'same', []), ('trace', '00000000000000bb'): (2000, b'trace', [('codecs', own)])}]
+        with tempfile.TemporaryDirectory() as temp:
+            archives = []
+            for leg, units in enumerate(legs):
+                archive = Path(temp, f'{leg}.tar')
+                self.leg_archive(archive, units)
+                archives.append(archive)
+            skip, dropped = merge.plan([merge.units(a) for a in archives])
+            self.assertEqual(dropped, [])
+            # The dependency comes from the leg with the older copy, all of its files from that leg.
+            self.assertFalse(any('cad' in name or 'trace' in name for names in skip for name in names))
+            self.assertTrue(all('/codecs/' in name for name in skip[1]) and skip[1])
+            self.assertEqual(skip[0], set())
+
     def test_windows_directory_symlink_fails_without_the_privilege(self):
         import io
         import tarfile
