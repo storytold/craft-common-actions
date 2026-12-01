@@ -619,7 +619,9 @@ the same features in every shard, since Cargo writes a member's profile-level fi
 When every warm leg has passed, `cache warm (<os>)` requires one artifact for every shard, and
 requires all legs to have restored the same entry and used the same external checkout commits
 as the merge leg. It restores the newest entry, unpacks each leg's files over it
-(actions/warm-merge; a file two legs wrote keeps the older copy, and a hard
+(actions/warm-merge; a `build/<package>/<hash>/` unit directory comes whole from one leg, the one
+with the oldest copy that was built against the dependency copies kept, and a unit no leg built
+against them is left out for Cargo to build again; any other file two legs wrote keeps the older copy, and a hard
 link stays a link when its target came from the same archive; in a `build/` unit directory that a
 leg packed, a restored file that no leg packed is removed), and saves one entry trimmed to the
 legs' recorded units, without building. Unit paths in the records are moved to this leg's target
