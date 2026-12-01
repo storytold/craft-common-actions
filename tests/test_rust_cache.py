@@ -129,11 +129,11 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual(ROLLING_RESTORE['with']['path'], ROLLING_SAVE['with']['path'])
         self.assertEqual(ROLLING_RESTORE['with']['path'].splitlines(), [
             '${{ steps.target.outputs.relative }}/*/.fingerprint',
-            '${{ steps.target.outputs.relative }}/debug/build',
-            '${{ steps.target.outputs.relative }}/debug/deps',
-            '${{ steps.target.outputs.relative }}/release/.fingerprint',
-            '${{ steps.target.outputs.relative }}/release/build',
-            '${{ steps.target.outputs.relative }}/release/deps',
+            '${{ steps.target.outputs.relative }}/*/build',
+            '${{ steps.target.outputs.relative }}/*/deps',
+            '${{ steps.target.outputs.relative }}/*/*/.fingerprint',
+            '${{ steps.target.outputs.relative }}/*/*/build',
+            '${{ steps.target.outputs.relative }}/*/*/deps',
             '${{ steps.target.outputs.relative }}/CACHEDIR.TAG',
             '.ci-cache-meta',
         ])
