@@ -22,6 +22,7 @@ import nightly_policy as p
 import nightly_release as release_tools
 import nightly_release_request as request_tools
 import nightly_signing as signing
+import publish_nightly as publisher
 
 ALLOWED_ARCHES = ("x86_64", "aarch64")
 OCI_ARCH_MAP = {"x86_64": "amd64", "aarch64": "arm64"}
@@ -98,8 +99,7 @@ def verify_release_target(
         n.require(tag == f"v{version}", "release tag does not match version")
     if producer_run_id is not None:
         body = release.get("body", "")
-        n.require(isinstance(body, str) and body.count(MARKER_V2) == 1, "missing or ambiguous release publication marker")
-        pub = json.loads(body.split(MARKER_V2, 1)[1])
+        pub = json.loads(publisher.publication_text(body, MARKER_V2))
         prod = pub.get("request", {}).get("producer", {})
         ident = pub.get("plan", {}).get("identity", {})
         n.require(prod.get("run_id") == producer_run_id, "release producer_run_id mismatch")
@@ -146,7 +146,7 @@ def release_bindings(release, policy, receipt_sha256, *, repository, release_id,
     verify_release_target(release, repository=repository, release_id=release_id, tag=tag,
                           version=version, source_commit=source_commit, producer_run_id=producer_run_id,
                           producer_run_attempt=producer_run_attempt)
-    pub = release_tools.loads(release["body"].split(MARKER_V2, 1)[1].encode())
+    pub = release_tools.loads(publisher.publication_text(release["body"], MARKER_V2).encode())
     n.fields(pub, {"schema", "request", "plan", "quality", "signing"}, "OCI publication")
     n.require(pub["schema"] == "craft-nightly-release-publication/v2", "wrong OCI publication schema")
     req = pub["request"]
