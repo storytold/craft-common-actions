@@ -78,6 +78,8 @@ LOOP_BODY = re.compile(r'\s*\{')
 TUPLE_FOR = re.compile(r'\bfor\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+in\s*\Z')
 PATH_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize|join|push'
                        r'|(?:Path|WalkDir)\s*::\s*new|PathBuf\s*::\s*from)\Z')
+FILESYSTEM_READ_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize'
+                                  r'|WalkDir\s*::\s*new)\Z')
 CALL_ARGUMENTS = re.compile(r'\b(?P<call>\w+(?:\s*::\s*\w+)*)\s*(?P<macro>!)?\s*(?P<open>[(\[{])')
 DATA_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_assert_ne',
                          'print', 'println', 'eprint', 'eprintln'))
@@ -319,6 +321,15 @@ def call_arguments(code):
 
 def tuple_data_literals(code):
     """Literal positions whose tuple-loop names have only recognized data uses."""
+    path_names = {alias[2] for use in re.finditer(r'\buse\b[^;]*;', code)
+                  for alias in re.finditer(r'\b(\w+(?:\s*::\s*\w+)*)\s+as\s+(\w+)', use[0])
+                  if PATH_CALL.search(alias[1])}
+    for function in re.finditer(r'\bfn\s+(\w+)\b[^{;]*\{', code):
+        end = _closing(code, function.end(), '{', '}')
+        if end is not None and any(not macro and FILESYSTEM_READ_CALL.search(call)
+                                   for call, macro, _, _ in
+                                   call_arguments(code[function.end():end - 1])):
+            path_names.add(function[1])
     for data in TUPLE_DATA_LIST.finditer(code):
         loop = TUPLE_FOR.search(code, max(0, data.start() - 200), data.start())
         body = LOOP_BODY.match(code, data.end())
@@ -339,7 +350,7 @@ def tuple_data_literals(code):
                 continue
             # A function's own argument is data only inside a data macro's argument, since an
             # unknown function (an alias or a helper) may read the path.
-            if not macro and (PATH_CALL.search(call)
+            if not macro and (PATH_CALL.search(call) or call in path_names
                               or not any(low <= first and last <= high for low, high in data_spans)):
                 continue
             argument = re.fullmatch(r'\s*&?\s*(?:mut\s+)?(?P<name>\w+)\s*', body_code[first:last])
@@ -405,9 +416,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                 if not macro and PATH_CALL.search(call):
                     argument = re.match(r'\s*&?\s*(?:mut\s+)?', code[first:last])
                     path_arguments.add(first + argument.end())
-                    name = re.fullmatch(r'[\s&(]*(?:mut\s+)?(\w+)[\s)]*', code[first:last])
-                    if name:
-                        path_names.add(name[1])
+                    # Names in the argument, not method or field names after a dot.
+                    path_names.update(re.findall(r'(?<![.\w])\w+', code[first:last]))
         if repeated:
             # A repeat is data only as the value of a `let` whose name no path call takes.
             binding = REPEAT_BINDING.search(code, max(0, match.start() - 100), match.start())

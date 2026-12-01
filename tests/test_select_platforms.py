@@ -1480,6 +1480,13 @@ class RunFromMemberReadTests(unittest.TestCase):
                   '#[test] fn t() { for (title, name) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { assert_eq!(preview(title), name, "{title}"); } }'),
                  ('a/tests/names.rs', 'test',
                   '#[test] fn t() { for (title, p) in [("../", "local")] { std::fs::read(p); assert_eq!(preview(title), "x"); } }'),
+                 ('a/build.rs', 'custom-build',
+                  'fn main() { let root = "../".repeat(2); assert_eq!(root.len(), 6); std::fs::read(config.root()).ok(); }\n'),
+                 ('a/tests/names.rs', 'test',
+                  'use crate::normalize as check; #[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }'),
+                 ('a/tests/names.rs', 'test',
+                  'fn check(p: &str) -> String { let mut result = String::new(); for c in p.chars() { result.push(c); } result } '
+                  '#[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }'),
                  ('a/tests/fonts.rs', 'test',
                   '#[test] fn t() { let up = "../".repeat(depth()); let relative = format!("{up}x"); open(&relative); }'),
                  ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(2); }\n'),
@@ -1507,8 +1514,12 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'fn main() { std::fs::read_dir("../".to_owned()).ok(); }\n',
                      # An unknown function outside a data macro may read the path.
                      'fn main() { for (p, label) in [("../", "workspace")] { scan(p).unwrap(); } }\n',
+                     'use std::fs::read_dir as scan; fn main() { for (p, label) in [("../", "workspace")] { assert_eq!(scan(p).unwrap().count(), 2); } }\n',
+                     'fn scan(p: &str) -> usize { std::fs::read_dir(p).unwrap().count() }\n'
+                     'fn main() { for (p, label) in [("../", "workspace")] { assert_eq!(scan(p), 2); } }\n',
                      # A repeat passed to a path call through a name or parentheses.
                      'fn main() { let root = "../".repeat(1); std::fs::read_dir(root).unwrap(); }\n',
+                     'fn main() { let root = "../".repeat(1); std::fs::read_dir(root.as_str()).unwrap(); }\n',
                      'fn main() { std::fs::read_dir(("../".repeat(1))).unwrap(); }\n',
                      'fn main() { consume("../".repeat(1)); }\n',
                      'fn main() { std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../")).ok(); }\n'):
