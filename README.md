@@ -656,7 +656,9 @@ above.
   (`gate-shard-<os>-<k>`), so a workflow run can hold one sharded gate call per runner label. A
   re-run replaces the status of every leg it runs.
 - With `markdown-only-skips-tests: true`, a pull request whose changed files all end in `.md` runs
-  no `build (<os>)` or shard legs, and `gate (<os>)` passes. A rename counts both names. The
+  no `build (<os>)` or shard legs, and `gate (<os>)` passes. A rename counts both names. A `.md` file
+  under a `src/`, `tests/`, `benches/` or `examples/` directory at any depth, a symbolic link and a
+  submodule count as code and run the legs. The
   `select-label` label, or a changed path that matches build setup or `select-paths`, runs the legs as usual.
   This shortcut does not apply to pushes or closed pull requests, which run the legs as usual. Set it only when no build step or test reads the repository's `.md`
   files. The default, false, turns off only this shortcut.

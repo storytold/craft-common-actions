@@ -132,7 +132,7 @@ on:
         required: false
         default: "full-ci"
       markdown-only-skips-tests:
-        description: "With test-shards: a pull request that changes only files ending in `.md` runs no build or test shards, and `gate (<os>)` passes. The `select-label` label, or a changed path matching build setup or `select-paths`, still runs them. Pushes run them always. With select-tests, the test selection decides instead and this input has no effect. false (default): turns off only this shortcut"
+        description: "With test-shards: a pull request that changes only files ending in `.md` (regular files outside any `src/`, `tests/`, `benches/` or `examples/` directory) runs no build or test shards, and `gate (<os>)` passes. The `select-label` label, or a changed path matching build setup or `select-paths`, still runs them. Pushes run them always. With select-tests, the test selection decides instead and this input has no effect. false (default): turns off only this shortcut"
         type: boolean
         required: false
         default: false
@@ -425,6 +425,7 @@ jobs:
 
           BUILD_SETUP = ('.github/*', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain', 'rust-toolchain.toml',
                          '.cargo/*', '.config/*')
+          CODE_DIRS = {'src', 'tests', 'benches', 'examples'}
           patterns = BUILD_SETUP + tuple(line.strip() for line in os.environ['PATHS'].splitlines() if line.strip())
           diff = subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], 'diff', '--raw', '-z', '--no-renames', '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD'])
           entries = diff.split(b'\0')[:-1]
@@ -432,7 +433,8 @@ jobs:
           for header, path in zip(entries[::2], entries[1::2], strict=True):
               old_mode, new_mode, *_ = header[1:].split()
               file = os.fsdecode(path)
-              if b'160000' in (old_mode, new_mode) or not file.endswith('.md'):
+              if (b'160000' in (old_mode, new_mode) or b'120000' in (old_mode, new_mode)
+                      or not file.endswith('.md') or not CODE_DIRS.isdisjoint(file.split('/')[:-1])):
                   result = False
                   break
               pattern = next((p for p in patterns if fnmatch.fnmatchcase(file, p)), None)

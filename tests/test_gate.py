@@ -2614,6 +2614,29 @@ class MarkdownOnlyTests(unittest.TestCase):
                 result, _ = self.run_decision(diff)
                 self.assertEqual(result, 'false')
 
+    def test_markdown_under_a_code_directory_runs_the_shards(self):
+        for path in ('src/guide.md', 'tests/fixture.md', 'benches/notes.md', 'examples/README.md',
+                     'crates/core/src/README.md', 'crates/core/tests/data/case.md'):
+            with self.subTest(path=path):
+                result, _ = self.run_decision(self.raw_entry('README.md') + self.raw_entry(path))
+                self.assertEqual(result, 'false')
+
+    def test_markdown_outside_code_directories_skips_the_shards(self):
+        diff = self.raw_entry('README.md') + self.raw_entry('docs/src.md') + self.raw_entry('crates/core/README.md')
+        result, _ = self.run_decision(diff)
+        self.assertEqual(result, 'true')
+
+    def test_a_symlink_at_a_markdown_path_runs_the_shards(self):
+        for old_mode, new_mode, status in (('000000', '120000', 'A'),
+                                           ('120000', '000000', 'D'),
+                                           ('120000', '120000', 'M'),
+                                           ('100644', '120000', 'T'),
+                                           ('120000', '100644', 'T')):
+            with self.subTest(old_mode=old_mode, new_mode=new_mode, status=status):
+                diff = self.raw_entry('README.md') + self.raw_entry('docs/guide.md', old_mode, new_mode, status)
+                result, _ = self.run_decision(diff)
+                self.assertEqual(result, 'false')
+
     def test_changed_path_diagnostics_stay_on_one_line(self):
         for path, paths, source in (('.github/line\nbreak\r.md', '', 'build setup'),
                                     ('docs/line\nbreak\r.md', 'docs/*', 'select-paths')):
