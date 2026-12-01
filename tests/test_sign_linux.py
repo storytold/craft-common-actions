@@ -13,6 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "actions/draft-release/sign-linux.sh"
 IMPORT = ROOT / "actions/import-signing-key/action.yml"
+SIGN_RPMS = yaml.load((ROOT / "actions/sign-rpms/action.yml").read_text(), Loader=yaml.BaseLoader)
 WORKFLOW = yaml.load((ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
 DRAFT = yaml.load((ROOT / "actions/draft-release/action.yml").read_text(), Loader=yaml.BaseLoader)
 
@@ -49,7 +50,9 @@ class SignLinuxTests(unittest.TestCase):
         self.gnupg = self.root / "gnupg"
         self.gnupg.mkdir(mode=0o700)
         require_agent_socket(self.gnupg)
-        self.env = dict(os.environ, GNUPGHOME=str(self.gnupg), OCI_REGISTRY="ghcr.io/storytold/demo")
+        # CI sets no GPG_TTY; a value from a local shell would hide rpm's warning.
+        self.env = dict({k: v for k, v in os.environ.items() if k != "GPG_TTY"},
+                        GNUPGHOME=str(self.gnupg), OCI_REGISTRY="ghcr.io/storytold/demo")
         self.addCleanup(subprocess.run, ["gpgconf", "--kill", "all"], env=self.env, capture_output=True)
         self.gpg("--passphrase", "", "--quick-gen-key", "Release Test <release@invalid>", "ed25519", "sign", "never")
         listing = self.gpg("--with-colons", "--list-secret-keys").stdout
@@ -61,7 +64,21 @@ class SignLinuxTests(unittest.TestCase):
         return subprocess.run(["gpg", "--batch", "--quiet", *args], env=self.env, capture_output=True, text=True, check=True)
 
     def sign(self, check=True):
-        return subprocess.run([str(SCRIPT), str(self.dist)], env=self.env, capture_output=True, text=True, check=check)
+        # CI runs the signing steps with no terminal on stdin.
+        return subprocess.run([str(SCRIPT), str(self.dist)], env=self.env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, check=check)
+
+    def build_rpm(self, name):
+        top = self.root / "rpm"
+        (top / "SPECS").mkdir(parents=True)
+        (top / "SPECS/demo.spec").write_text(
+            "Name: demo\nVersion: 1.0\nRelease: 1\nSummary: d\nLicense: MIT\nBuildArch: noarch\n%description\nd\n"
+            "%install\nmkdir -p %{buildroot}/usr/bin\necho hi > %{buildroot}/usr/bin/demo\n%files\n/usr/bin/demo\n")
+        subprocess.run(["rpmbuild", "-bb", "--quiet", "--define", f"_topdir {top}", str(top / "SPECS/demo.spec")],
+                       check=True, capture_output=True)
+        rpm = self.dist / name
+        shutil.copy(next((top / "RPMS/noarch").glob("*.rpm")), rpm)
+        return rpm
 
     def verify(self, signature, signed):
         keyring = self.root / "release.gpg"
@@ -114,22 +131,28 @@ class SignLinuxTests(unittest.TestCase):
 
     @unittest.skipUnless(have("rpmbuild", "rpmsign", "rpmkeys"), "needs rpm (rpmbuild, rpmsign)")
     def test_an_rpm_gets_an_embedded_signature_rpm_accepts(self):
-        top = self.root / "rpm"
-        (top / "SPECS").mkdir(parents=True)
-        (top / "SPECS/demo.spec").write_text(
-            "Name: demo\nVersion: 1.0\nRelease: 1\nSummary: d\nLicense: MIT\nBuildArch: noarch\n%description\nd\n"
-            "%install\nmkdir -p %{buildroot}/usr/bin\necho hi > %{buildroot}/usr/bin/demo\n%files\n/usr/bin/demo\n")
-        subprocess.run(["rpmbuild", "-bb", "--quiet", "--define", f"_topdir {top}", str(top / "SPECS/demo.spec")],
-                       check=True, capture_output=True)
-        rpm = self.dist / "demo-1.0-linux-x86_64.rpm"
-        shutil.copy(next((top / "RPMS/noarch").glob("*.rpm")), rpm)
-        self.sign()
+        rpm = self.build_rpm("demo-1.0-linux-x86_64.rpm")
+        self.assertNotIn("GPG_TTY", self.sign().stderr)
         db = self.root / "rpmdb"
         subprocess.run(["rpm", "--dbpath", str(db), "--initdb"], check=True)
         subprocess.run(["rpmkeys", "--dbpath", str(db), "--import", str(self.dist / "release-signing-key.asc")], check=True)
         out = subprocess.run(["rpmkeys", "--dbpath", str(db), "--checksig", str(rpm)], capture_output=True, text=True)
         self.assertIn("signatures OK", out.stdout)
         self.assertTrue(self.verify("demo-1.0-linux-x86_64.rpm.asc", "demo-1.0-linux-x86_64.rpm"))
+
+    @unittest.skipUnless(have("rpmbuild", "rpm", "rpmkeys"), "needs rpm (rpmbuild, rpmkeys)")
+    def test_the_sign_rpms_action_signs_with_no_terminal_and_no_warning(self):
+        self.build_rpm("demo-1.0-linux-x86_64.rpm")
+        # The step imports the key into rpm's default database; a macro file in HOME points it at a scratch one.
+        home = self.root / "home"
+        home.mkdir()
+        (home / ".rpmmacros").write_text(f"%_dbpath {self.root / 'action-rpmdb'}\n")
+        step = next(s for s in SIGN_RPMS["runs"]["steps"] if s["name"] == "Sign and verify")
+        env = dict(self.env, HOME=str(home), RPM_DIR=str(self.dist), RUNNER_TEMP=str(self.root))
+        proc = subprocess.run(["bash", "-c", step["run"]], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("signed demo-1.0-linux-x86_64.rpm", proc.stdout)
+        self.assertNotIn("GPG_TTY", proc.stderr)
 
     @unittest.skipUnless(have("dpkg-deb", "debsigs", "ar"), "needs dpkg-deb and debsigs")
     def test_a_deb_gets_an_origin_signature_and_a_detached_one(self):

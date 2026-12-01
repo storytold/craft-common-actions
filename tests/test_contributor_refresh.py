@@ -122,9 +122,9 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
                     self.assertEqual(step['if'], "inputs.contributors-artifact != ''")
 
     def test_every_source_build_consumes_one_snapshot_before_compilation(self):
-        """Install the named snapshot before all seven source builds start."""
+        """Install the named snapshot before every source build starts."""
         jobs = load('release.yml')['jobs']
-        for name in ('macos', 'windows', 'linux', 'freebsd', 'web', 'linux-riscv64', 'server'):
+        for name in ('macos-build', 'macos', 'windows', 'linux', 'freebsd', 'web', 'linux-riscv64', 'server'):
             with self.subTest(job=name):
                 steps = jobs[name]['steps']
                 download = next(i for i, s in enumerate(steps) if s.get('name') == 'Load refreshed contributor credits')
@@ -143,7 +143,7 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
             self.assertIn('linux', jobs[name]['needs'])
 
     def test_snapshots_stay_out_of_draft_release_assets_and_checksums(self):
-        """Exclude both rerun snapshots while collecting, checksumming and uploading packages."""
+        """Exclude rerun snapshots and unsigned intermediate binaries from release uploads."""
         refresh = load('refresh-contributors.yml')['jobs']['refresh']
         snapshot_name = refresh['steps'][-1]['with']['name']
         artifacts = {
@@ -158,8 +158,14 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
                 if step.get('uses', '').startswith('actions/upload-artifact@'):
                     name = step['with']['name'].replace('${{ matrix.arch }}', 'x86_64')
                     filename = f'fixture-{job}.tar.gz'
-                    packages[filename] = f'package from {job}'.encode()
-                    artifacts[name] = {filename: packages[filename]}
+                    data = f'package from {job}'.encode()
+                    artifacts[name] = {filename: data}
+                    # Split compilation uploads unsigned inputs for the signing job, not a
+                    # distributable package. Keep them in the download fixture so the exact
+                    # checksum/upload assertions below prove they cannot escape into a release.
+                    if job != 'macos-build':
+                        packages[filename] = data
+        self.assertTrue(any(name.startswith('macos-binaries-') for name in artifacts))
         self.assertTrue(packages, 'The fixture must include real release artifact producers')
 
         action = yaml.load((ROOT / 'actions/draft-release/action.yml').read_text(),
