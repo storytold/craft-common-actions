@@ -1198,7 +1198,11 @@ jobs:
           configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release)) }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
+      # Ends 40 minutes before the job's 300, which leaves time to stop the guest build and
+      # save the Cargo cache when the build runs out of time.
       - name: Build and package
+        id: build
+        timeout-minutes: 260
         shell: freebsd {0}
         env:
           ARCH: ${{ matrix.arch }}
@@ -1279,8 +1283,34 @@ jobs:
           name: release-freebsd-${{ matrix.arch }}
           path: dist/release/*
           if-no-files-found: error
+      # A timed-out step ends only the host's ssh session, and cargo, rustc, linkers and build
+      # scripts can keep writing the target directory in the guest while the save copies it.
+      # The step kills the process group of every cargo and rustc and waits until each is empty.
+      - name: Stop the guest build
+        if: failure()
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          ssh freebsd sh <<'GUEST' || true
+          groups=$(ps -ax -o pgid= -o comm= | awk '$2 == "cargo" || $2 == "rustc" { print $1 }' | sort -u)
+          [ -n "$groups" ] || exit 0
+          for g in $groups; do kill -KILL -- "-$g" 2>/dev/null; done
+          i=0
+          while [ "$i" -lt 30 ]; do
+            left=0
+            for g in $groups; do pgrep -g "$g" >/dev/null && left=1; done
+            [ "$left" = 0 ] && exit 0
+            i=$((i + 1))
+            sleep 1
+          done
+          echo "::warning::build processes are still running in the guest"
+          GUEST
+      # Saves after a failed or timed-out build too, so the next run continues from the units
+      # this one compiled. A build that failed after its restore failed started from an empty
+      # target and is not saved.
       - name: Save FreeBSD release Cargo cache
-        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !inputs.dry-run && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && !inputs.dry-run && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 10
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
