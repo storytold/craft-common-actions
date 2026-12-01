@@ -1374,12 +1374,16 @@ class ModulePathTests(unittest.TestCase):
 
 class GateSelectJobTests(unittest.TestCase):
     def test_every_job_reads_its_legs_from_the_select_job_or_os(self):
+        # Without test-shards no `result` job reports `gate (<os>)`, so the gate legs still start
+        # after a failed select and their `Selection passed` step fails them.
+        starts = {'gate': "${{ !cancelled() && (needs.select.result != 'failure' || inputs.test-shards == 0)"}
         for name in ('build', 'lint', 'gate'):
             with self.subTest(job=name):
                 job = GATE['jobs'][name]
                 self.assertIn('select', job['needs'])
                 self.assertEqual(job['strategy']['matrix']['os'], '${{ fromJSON(needs.select.outputs.os || inputs.os) }}')
-                self.assertTrue(job['if'].startswith("${{ !cancelled() && needs.select.result != 'failure'"), job['if'])
+                start = starts.get(name, "${{ !cancelled() && needs.select.result != 'failure'")
+                self.assertTrue(job['if'].startswith(start), job['if'])
 
     def test_select_runs_only_with_select_os_select_tests_shards_an_archive_or_a_split_warm(self):
         select = GATE['jobs']['select']
