@@ -123,10 +123,20 @@ class DefinitionTests(unittest.TestCase):
         self.assertLess(names.index(ROLLING_RESTORE['name']), names.index('Run entry'))
         self.assertLess(names.index('Run entry'), names.index(ROLLING_SAVE['name']))
         self.assertEqual(step('Run entry')['if'], ROLLING_SAVE['if'])
-        # Exact same relative path list on restore and save, independent of CARGO_HOME, so hosted
-        # PR runners and self-hosted cluster runners share one @actions/cache version hash.
+        # Exact same relative Cargo output path list on restore and save, independent of CARGO_HOME,
+        # so hosted PR runners and self-hosted cluster runners share one @actions/cache version hash
+        # without caching arbitrary build-script outputs.
         self.assertEqual(ROLLING_RESTORE['with']['path'], ROLLING_SAVE['with']['path'])
-        self.assertEqual(ROLLING_RESTORE['with']['path'].splitlines(), ['${{ steps.target.outputs.relative }}', '.ci-cache-meta'])
+        self.assertEqual(ROLLING_RESTORE['with']['path'].splitlines(), [
+            '${{ steps.target.outputs.relative }}/debug/.fingerprint',
+            '${{ steps.target.outputs.relative }}/debug/build',
+            '${{ steps.target.outputs.relative }}/debug/deps',
+            '${{ steps.target.outputs.relative }}/release/.fingerprint',
+            '${{ steps.target.outputs.relative }}/release/build',
+            '${{ steps.target.outputs.relative }}/release/deps',
+            '${{ steps.target.outputs.relative }}/CACHEDIR.TAG',
+            '.ci-cache-meta',
+        ])
         for s in (ROLLING_RESTORE, ROLLING_SAVE):
             self.assertNotIn('env', s)
 
@@ -150,9 +160,24 @@ class CacheEntryTests(unittest.TestCase):
 
     def test_workspace_crates_name_the_rolling_entry_and_its_runner_prefix(self):
         status, written, _ = self.run_step('p', 'gate', CRATES='true', RUNNER_OS='Linux', RUNNER_ARCH='X64')
-        self.assertEqual((status, written), (0, 'key=p-gate\ncrates=p-gate-crates\ncrates-os=p-gate-crates-Linux-x64\n'))
+        self.assertEqual(status, 0)
+        outputs = dict(line.split('=', 1) for line in written.splitlines())
+        self.assertEqual(outputs['key'], 'p-gate')
+        self.assertEqual(outputs['crates'], 'p-gate-crates')
+        self.assertRegex(outputs['os-abi'], r'^Linux-x64-[A-Za-z0-9._-]+$')
+        self.assertRegex(outputs['crates-os'], r'^p-gate-[A-Za-z0-9._-]+-crates-Linux-x64$')
+
+        status, written, _ = self.run_step('p', 'gate', CRATES='true', RUNNER_OS='macOS', RUNNER_ARCH='ARM64')
+        self.assertEqual(status, 0)
+        outputs = dict(line.split('=', 1) for line in written.splitlines())
+        self.assertRegex(outputs['os-abi'], r'^Darwin-arm64-[A-Za-z0-9._-]+$')
+        self.assertRegex(outputs['crates-os'], r'^p-gate-[A-Za-z0-9._-]+-crates-Darwin-arm64$')
+
         status, written, _ = self.run_step('p', 'gate', CRATES='true', RUNNER_OS='Windows', RUNNER_ARCH='X64')
+        self.assertEqual(status, 0)
+        self.assertIn('os-abi=Windows_NT-x64\n', written)
         self.assertIn('crates-os=p-gate-crates-Windows_NT-x64\n', written)
+
         status, _, out = self.run_step('p', 'gate', CRATES='true', RUNNER_OS='Plan9', RUNNER_ARCH='X64')
         self.assertEqual(status, 1)
         self.assertIn('::error::', out)
