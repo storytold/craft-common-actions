@@ -100,6 +100,13 @@ on:
         type: number
         required: false
         default: 2
+      coverage:
+        description: >-
+          Run instrumented Rust coverage (llvm-cov / sharded nextest) before the SonarCloud scan.
+          Set false to run static analysis only without building or running instrumented tests.
+        type: boolean
+        required: false
+        default: true
     secrets:
       SONAR_TOKEN:
         description: "Legacy or repository-level SonarCloud analysis token"
@@ -125,7 +132,7 @@ env:
 jobs:
   plan:
     name: Plan coverage shards
-    if: inputs.shards > 1
+    if: inputs.coverage && inputs.shards > 1
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -205,7 +212,7 @@ jobs:
   build:
     name: Build instrumented test archive
     needs: plan
-    if: needs.plan.outputs.matrix != '{"shard":[]}'
+    if: inputs.coverage && needs.plan.outputs.matrix != '{"shard":[]}'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
@@ -366,7 +373,7 @@ jobs:
   coverage:
     name: Tests ${{ matrix.shard }}/${{ inputs.shards }}
     needs: [plan, build]
-    if: needs.plan.outputs.matrix != '{"shard":[]}'
+    if: inputs.coverage && needs.plan.outputs.matrix != '{"shard":[]}'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout-minutes }}
     strategy:
@@ -684,16 +691,16 @@ jobs:
           fi
           printf 'key=%s\ncpd=%s\n' "$PROJECT_KEY" "$cpd" >>"$GITHUB_OUTPUT"
       - name: Check out craft-fonts
-        if: steps.token.outputs.available == 'true' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && inputs.shards <= 1
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
           ref: ${{ inputs.fonts-ref }}
       - name: Check out craft-i18n
-        if: steps.token.outputs.available == 'true' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && inputs.shards <= 1
         id: i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - name: Require requested craft-fonts
-        if: inputs.fonts-ref != '' && steps.token.outputs.available == 'true' && inputs.shards <= 1
+        if: inputs.fonts-ref != '' && inputs.coverage && steps.token.outputs.available == 'true' && inputs.shards <= 1
         shell: bash
         env:
           CRAFT_FONTS_PATH: ${{ github.workspace }}/craft-fonts
@@ -710,7 +717,7 @@ jobs:
           df -h . "$RUNNER_TEMP"
       # The single-job path compiles the instrumented workspace here, as the build job does.
       - name: Add swap space
-        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         shell: bash
         run: |
           set -euo pipefail
@@ -726,7 +733,7 @@ jobs:
           sudo swapon "$file"
           free -h
       - name: Install Linux build dependencies
-        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         uses: storytold/craft-common-actions/actions/install-apt-packages@main
         with:
           packages: >-
@@ -735,29 +742,29 @@ jobs:
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
       - name: Install Rust and cargo-llvm-cov
-        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         run: |
           rustup toolchain install stable --profile minimal --component llvm-tools-preview
           rustup default stable
       - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
-        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         with:
           tool: cargo-llvm-cov
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Provision pinned PDF test fonts
-        if: inputs.pdf-test-fonts && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        if: inputs.pdf-test-fonts && inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         shell: bash
         run: |
           python3 scripts/fetch-pdf-test-fonts.py "$RUNNER_TEMP/craft-pdf-test-fonts"
           echo "CRAFT_PDF_TEST_FONT_DIR=$RUNNER_TEMP/craft-pdf-test-fonts" >> "$GITHUB_ENV"
       - name: Fetch locked Rust dependencies
-        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         run: cargo fetch --locked
       - name: Validate build concurrency
-        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         shell: bash
         run: |
           case "$CARGO_BUILD_JOBS" in
@@ -766,7 +773,7 @@ jobs:
           esac
       - name: Generate Rust coverage
         id: coverage
-        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
+        if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         # A red test must not hide the static analysis, so keep going and scan what was measured.
         continue-on-error: true
         env:
@@ -801,7 +808,7 @@ jobs:
           cargo llvm-cov report --lcov --output-path lcov.info \
             --ignore-filename-regex "$COVERAGE_IGNORE"
       - name: Download shard profiles and archive
-        if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
+        if: inputs.coverage && steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # One merged profile per shard (shard-N.profdata), never the raw profiles.
@@ -809,16 +816,16 @@ jobs:
           path: profdata
           merge-multiple: true
       - name: Download test archive
-        if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
+        if: inputs.coverage && steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
           path: archive
       - name: Install LLVM tools for the archive's toolchain
-        if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
+        if: inputs.coverage && steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
         run: rustup toolchain install "$(cat archive/rustc-release.txt)" --profile minimal --component llvm-tools-preview
       - name: Combine shard coverage
-        if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
+        if: inputs.coverage && steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
         shell: bash
         env:
           COVERAGE_APPLICATION_BINARIES: ${{ inputs.coverage-application-binaries }}
@@ -875,7 +882,7 @@ jobs:
       # Both Rust coverage paths write llvm-cov's LCOV, which lists a #[path] source once per crate and
       # can hold counts above the sensor's 32-bit limit.
       - name: Prepare Rust LCOV for the sensor
-        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && hashFiles('lcov.info') != ''
+        if: inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && hashFiles('lcov.info') != ''
         # A report it cannot read is left unchanged, and the scan still runs to publish diagnostics.
         continue-on-error: true
         uses: storytold/craft-common-actions/actions/sonar-lcov@main
@@ -991,7 +998,7 @@ jobs:
           echo "::error::node-coverage-script exited with status $NODE_COVERAGE_STATUS"
           exit 1
       - name: Fail on Rust shard test failures
-        if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
+        if: inputs.coverage && steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
         shell: bash
         env:
           TOTAL_SHARDS: ${{ inputs.shards }}

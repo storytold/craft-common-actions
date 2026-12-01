@@ -126,7 +126,7 @@ class SonarCloudTests(unittest.TestCase):
         self.assertEqual(fetch['run'], 'cargo fetch --locked')
         self.assertEqual(
             fetch['if'],
-            "steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1",
+            "inputs.coverage && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1",
         )
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -390,7 +390,7 @@ class SonarCloudTests(unittest.TestCase):
         self.assertEqual(shards['default'], '4')
         coverage = next(step for step in self.steps if step.get('id') == 'coverage')
         self.assertIn('inputs.shards <= 1', coverage['if'])
-        self.assertEqual(workflow['jobs']['plan']['if'], 'inputs.shards > 1')
+        self.assertEqual(workflow['jobs']['plan']['if'], 'inputs.coverage && inputs.shards > 1')
         self.assertEqual(workflow['jobs']['coverage']['strategy']['fail-fast'], 'false')
 
     def test_the_archive_build_cache_can_be_turned_off(self):
@@ -499,6 +499,58 @@ class SonarCloudTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(output, f'available={available}\n')
                 self.assertNotIn('synthetic-token', result.stdout + result.stderr)
+
+    def test_workflow_is_valid_yaml_for_safe_load(self):
+        workflow = yaml.safe_load((ROOT / '.github/workflows/sonarcloud.yml').read_text())
+        self.assertIsInstance(workflow, dict)
+        self.assertIn('sonarcloud', workflow['jobs'])
+        coverage_input = workflow[True]['workflow_call']['inputs']['coverage']
+        self.assertEqual(coverage_input['type'], 'boolean')
+        self.assertIs(coverage_input['default'], True)
+
+    def test_coverage_toggle_defaults_true_and_gates_all_rust_coverage_work(self):
+        workflow = yaml.load(
+            (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
+        coverage_input = workflow['on']['workflow_call']['inputs']['coverage']
+        self.assertEqual(coverage_input['type'], 'boolean')
+        self.assertEqual(coverage_input['default'], 'true')
+
+        for job_name in ('plan', 'build', 'coverage'):
+            with self.subTest(job=job_name):
+                self.assertIn('inputs.coverage', workflow['jobs'][job_name]['if'])
+
+        # The scan job still runs when plan, build, and coverage are skipped.
+        scan_job_if = workflow['jobs']['sonarcloud']['if']
+        for job_name in ('plan', 'build', 'coverage'):
+            self.assertIn(f'needs.{job_name}.result', scan_job_if)
+        self.assertIn('"success","skipped"', scan_job_if)
+
+        gated_step_names = (
+            'Check out craft-fonts',
+            'Check out craft-i18n',
+            'Require requested craft-fonts',
+            'Add swap space',
+            'Install Linux build dependencies',
+            'Install Rust and cargo-llvm-cov',
+            'Provision pinned PDF test fonts',
+            'Fetch locked Rust dependencies',
+            'Validate build concurrency',
+            'Generate Rust coverage',
+            'Download shard profiles and archive',
+            'Download test archive',
+            'Install LLVM tools for the archive\'s toolchain',
+            'Combine shard coverage',
+            'Prepare Rust LCOV for the sensor',
+            'Fail on Rust shard test failures',
+        )
+        for name in gated_step_names:
+            with self.subTest(step=name):
+                step = next(s for s in self.steps if s.get('name') == name)
+                self.assertIn('inputs.coverage', step['if'])
+
+        # The scan itself and project-key validation do not require coverage=true.
+        self.assertNotIn('inputs.coverage', self.validation['if'])
+        self.assertNotIn('inputs.coverage', self.scan['if'])
 
 
 if __name__ == '__main__':
