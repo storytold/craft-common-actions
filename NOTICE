@@ -1,13 +1,17 @@
 Third-party notices for the Nextest test ranker
 
 ATTRIBUTION.md lists every locked crate and points to its original licence files.
-The following MIT terms apply under each crate's MIT option. The copyright line
-comes from memchr. Unicode data in unicode-ident also carries the Unicode licence
-printed below.
+The following MIT terms apply under each crate's MIT option. The zmij Rust package
+lists David Tolnay as its author and credits Victor Zverovich's C++ implementation.
+Unicode data in unicode-ident also carries the Unicode licence printed below.
 
 The MIT License (MIT)
 
+memchr
 Copyright (c) 2015 Andrew Gallant
+
+zmij upstream C++ implementation
+Copyright (c) 2025 Victor Zverovich
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

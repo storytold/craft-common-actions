@@ -17,3 +17,5 @@ The action uses the following unmodified crates. The version links point to the 
 | syn | [3.0.6](https://docs.rs/crate/syn/3.0.6/source/) | `MIT OR Apache-2.0` |
 | unicode-ident | [1.0.26](https://docs.rs/crate/unicode-ident/1.0.26/source/) | `(MIT OR Apache-2.0) AND Unicode-3.0` |
 | zmij | [1.0.23](https://docs.rs/crate/zmij/1.0.23/source/) | `MIT` |
+
+The zmij Rust package lists David Tolnay as author and credits Victor Zverovich's C++ implementation. [Rust release](https://github.com/dtolnay/zmij/tree/7b7cc48b58028e8af7be87e94c0c1c8936f1a57c) · [Upstream MIT notice](https://github.com/vitaut/zmij/blob/b32688a1849d1b8f092c1740c61a6b05ea4679ae/LICENSE)
