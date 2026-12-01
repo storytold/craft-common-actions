@@ -58,7 +58,10 @@ jobs:
   package:
     name: package (cross-compiled on x64)
     runs-on: windows-latest
-    timeout-minutes: 90
+    # The build is usually cold: an app whose repository is near the 10 GB cache limit loses
+    # this job's cache before the next nightly run. A cold VectorCraft build took 81 minutes on
+    # 2026-11-30, and 90 minutes stopped three of its nightly runs.
+    timeout-minutes: 150
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0

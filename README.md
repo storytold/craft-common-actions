@@ -1168,7 +1168,7 @@ using `uses` cannot set `timeout-minutes`.
 | Release macOS, Windows, Linux, Flatpak, web, RISC-V and server builds | 90 |
 | Release FreeBSD | 300 |
 | Standalone FreeBSD build, test and optional package | 300 |
-| Windows ARM64 package / install | 90 / 30 |
+| Windows ARM64 package / install | 150 / 30 |
 | CI gate, per leg (`timeout-minutes` input) | 60 |
 | Changed paths | 5 |
 | Git sources | 5 |
@@ -1236,8 +1236,9 @@ coverage merges and removes the shard profiles before extracting the test archiv
 releases the compressed archive and temporary binaries as they are consumed.
 Disk-space snapshots in the logs show headroom before cleanup and aggregation.
 
-The new limits leave headroom over sampled Craft app job timings; the existing
-FreeBSD and ARM64 limits are retained. Treat these as initial limits, review
+The new limits leave headroom over sampled Craft app job timings. The existing
+FreeBSD limits and the ARM64 install limit are retained, and the ARM64 package
+limit is 150 minutes. Treat these as initial limits, review
 successful cold builds after rollout and lower them when the evidence supports it.
 These are per-job limits, not a total workflow duration or spend budget.
 
