@@ -15,7 +15,9 @@ description: >-
   pass tries again; a failure that stops the script prints a warning and exits 1, so run the step
   with `continue-on-error: true` where the prune must not fail the run. With
   `clear-rolling-on-save`, for a run that restores no rolling entry (a cold build), it prunes
-  nothing else: it waits for that job's `save-step` to start, deletes the `rolling-family` entries
+  nothing else. It deletes nothing and fails when the run's `github.ref` is not `ref`, when
+  `cache-save` is not true or when `rolling-family` is empty. Otherwise it waits for that job's
+  `save-step` to start, deletes the `rolling-family` entries
   created before the run started, waits for the step's result and exits 1 unless the step succeeded
   and the cache list shows the new entry.
 
@@ -61,11 +63,24 @@ inputs:
     default: ""
   rolling-family:
     description: >-
-      With clear-rolling-on-save: the rolling entries to delete, as
+      Required with clear-rolling-on-save: the rolling entries to delete, as
       `<cache-version>-rust-<cache job>-crates-<os>-<arch>` (the key without its profile hash and
-      run numbers)
+      run numbers), for example `v2-rust-gate-crates-Linux-x64`
     required: false
-    default: "v2-rust-gate-crates-Linux-x64"
+    default: ""
+  cache-save:
+    description: >-
+      With clear-rolling-on-save: whether the saving job saves its dependency cache in this run
+      (pass the same value as its `cache-save`). Anything but true deletes nothing and fails
+    required: false
+    default: "false"
+  tolerated-steps:
+    description: >-
+      With clear-rolling-on-save: names of the saving job's steps that run with
+      `continue-on-error: true`, one per line, as the jobs API names them. A failure of any other
+      step before the save step deletes nothing
+    required: false
+    default: ""
   save-step:
     description: >-
       With clear-rolling-on-save: the saving job's step that saves the dependency cache, as the jobs
@@ -99,6 +114,9 @@ runs:
         PRUNE_CLEAR_ROLLING_ON_SAVE: ${{ inputs.clear-rolling-on-save }}
         PRUNE_ROLLING_FAMILY: ${{ inputs.rolling-family }}
         PRUNE_SAVE_STEP: ${{ inputs.save-step }}
+        PRUNE_CACHE_SAVE: ${{ inputs.cache-save }}
+        PRUNE_TOLERATED_STEPS: ${{ inputs.tolerated-steps }}
+        PRUNE_RUN_REF: ${{ github.ref }}
         PRUNE_RUN: ${{ github.run_id }}
         PRUNE_ATTEMPT: ${{ github.run_attempt }}
       run: python3 "$PRUNE"

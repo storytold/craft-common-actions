@@ -315,15 +315,48 @@ class ClearApi(FakeApi):
 class ClearRollingTests(unittest.TestCase):
     """A cold run deletes the old rolling entries when its saving job starts saving the new one."""
 
-    def clear(self, api, attempt='1', minutes=110, now=None, dry_run=False):
+    def clear(self, api, attempt='1', minutes=110, now=None, dry_run=False, run_ref='refs/heads/main', saves=True,
+              rolling=FAMILY):
         self.sleeps = 0
 
         def sleep(_):
             self.sleeps += 1
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            status = prune.clear_rolling(api, 'refs/heads/main', FAMILY, '1', attempt, re.compile(r'^gate / cache warm \('),
-                                         'Post Setup', dry_run, 'me', minutes, sleep=sleep, now=now or (lambda: at('10:05')))
+            status = prune.clear_rolling(api, 'refs/heads/main', rolling, '1', attempt, re.compile(r'^gate / cache warm \('),
+                                         'Post Setup', dry_run, 'me', minutes, run_ref, saves,
+                                         ('Trim the cache entry to this build',),
+                                         sleep=sleep, now=now or (lambda: at('10:05')))
         return status, out.getvalue()
+
+    def test_a_run_on_another_ref_deletes_nothing(self):
+        for run_ref in ('refs/heads/feature', 'refs/pull/7/merge', ''):
+            with self.subTest(run_ref):
+                api = ClearApi(self.entries(), [[SAVING_NOW], [warm('in_progress', step('Post Setup', 'completed', 'success'))]])
+                status, out = self.clear(api, run_ref=run_ref)
+                self.assertEqual((status, api.deleted), (1, []))
+                self.assertIn('nothing deleted', out)
+
+    def test_a_leg_that_does_not_save_deletes_nothing(self):
+        api = ClearApi(self.entries(), [[SAVING_NOW], [warm('in_progress', step('Post Setup', 'completed', 'success'))]])
+        status, out = self.clear(api, saves=False)
+        self.assertEqual((status, api.deleted), (1, []))
+        self.assertIn('cache-save is not true', out)
+
+    def test_an_empty_rolling_family_deletes_nothing(self):
+        api = ClearApi(self.entries(), [[SAVING_NOW]])
+        status, out = self.clear(api, rolling='')
+        self.assertEqual((status, api.deleted), (1, []))
+        self.assertIn('needs rolling-family', out)
+
+    def test_main_passes_the_run_ref_and_cache_save(self):
+        env = {'PRUNE_REPO': 'o/r', 'GH_TOKEN': 't', 'PRUNE_REF': 'refs/heads/main', 'PRUNE_RUN': '1',
+               'PRUNE_ATTEMPT': '1', 'PRUNE_CLEAR_ROLLING_ON_SAVE': 'warm', 'PRUNE_ROLLING_FAMILY': FAMILY,
+               'PRUNE_RUN_REF': 'refs/heads/feature', 'PRUNE_CACHE_SAVE': ' TRUE\n'}
+        with unittest.mock.patch.dict(prune.os.environ, env, clear=True), \
+                unittest.mock.patch.object(prune, 'clear_rolling', return_value=7) as clear:
+            self.assertEqual(prune.main(), 7)
+        args = clear.call_args.args
+        self.assertEqual((args[2], args[10], args[11], args[12]), (FAMILY, 'refs/heads/feature', True, []))
 
     def entries(self):
         return [entry(1, crates('100'), '09:00'),  # the entry the cold run replaces
@@ -509,7 +542,10 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual(action['inputs']['watch']['default'], 'false')
         self.assertEqual(action['inputs']['dry-run']['default'], 'false')
         self.assertEqual(action['inputs']['clear-rolling-on-save']['default'], '')
-        for name in ('clear-rolling-on-save', 'rolling-family', 'save-step'):
+        self.assertEqual(action['inputs']['rolling-family']['default'], '')
+        self.assertEqual(action['inputs']['cache-save']['default'], 'false')
+        self.assertEqual(env['PRUNE_RUN_REF'], '${{ github.ref }}')
+        for name in ('clear-rolling-on-save', 'rolling-family', 'save-step', 'cache-save', 'tolerated-steps'):
             self.assertEqual(env[f"PRUNE_{name.upper().replace('-', '_')}"], f'${{{{ inputs.{name} }}}}')
         self.assertNotIn('${{', action['runs']['steps'][0]['run'])
 
@@ -521,8 +557,9 @@ class DefinitionTests(unittest.TestCase):
             with self.subTest(name):
                 setup = [s for s in gate['jobs'][name]['steps'] if 'actions/gate-setup@' in s.get('uses', '')]
                 self.assertEqual([f"Post {s['name']}" for s in setup], [action['inputs']['save-step']['default']])
+                # The README's example lists these as the leg's tolerated-steps.
                 tolerated = {s['name'] for s in gate['jobs'][name]['steps'] if s.get('continue-on-error') == 'true'}
-                self.assertEqual(tolerated, set(prune.TOLERATED))
+                self.assertEqual(tolerated, {'Trim the cache entry to this build'})
 
 
 if __name__ == '__main__':

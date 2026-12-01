@@ -222,9 +222,6 @@ def watch(api, ref, content_names, dry_run, run, attempt, patterns, me, minutes,
 
 
 STOPPED = ('failure', 'cancelled', 'timed_out')
-# gate.yml's steps with continue-on-error in the jobs that save: their failure leaves the job's
-# status, and so the save, unchanged.
-TOLERATED = ('Trim the cache entry to this build',)
 
 
 def save_steps(job, step):
@@ -237,14 +234,15 @@ def saving(job, step):
                for s in save_steps(job, step))
 
 
-def failed_step(job, step):
+def failed_step(job, step, tolerated=()):
     """The first step before the save step that failed or was canceled, post steps included, or
-    None. rust-cache does not save after a failed step (gate-setup sets `cache-on-failure: false`),
+    None. Steps named in `tolerated` (steps with `continue-on-error: true`) do not count.
+    rust-cache does not save after a failed step (gate-setup sets `cache-on-failure: false`),
     even though the post step that holds its save still runs the other post actions."""
     for s in job.get('steps') or []:
         if s['name'] == step:
             return None
-        if s['name'] not in TOLERATED and s.get('conclusion') in STOPPED:
+        if s['name'] not in tolerated and s.get('conclusion') in STOPPED:
             return s['name']
     return None
 
@@ -312,7 +310,7 @@ def earlier_save(api, ref, rolling, run, attempt, pattern, step, sleep):
     return 1
 
 
-def clear_rolling(api, ref, rolling, run, attempt, pattern, step, dry_run, me, minutes,
+def clear_rolling(api, ref, rolling, run, attempt, pattern, step, dry_run, me, minutes, run_ref, saves, tolerated=(),
                   sleep=time.sleep, now=lambda: datetime.datetime.now(datetime.timezone.utc)):
     """For a run that restores no rolling entry: deletes the rolling family's older entries once the
     saving job's save step starts, and returns 0 only when that save then succeeds.
@@ -327,7 +325,20 @@ def clear_rolling(api, ref, rolling, run, attempt, pattern, step, dry_run, me, m
     (at most FINAL_POLLS more polls). Returns 1 with an error when the
     save did not run, did not succeed or saved no entry; after a deletion the branch then holds no
     rolling entry of the family, and the next run starts cold.
+
+    It deletes nothing and returns 1 when the run's ref is not `ref`, when the saving job does not
+    save its cache (`saves` false), or when `rolling` is empty.
     """
+    if not rolling:
+        print('::error::clear-rolling-on-save needs rolling-family; nothing deleted')
+        return 1
+    if run_ref != ref:
+        print(f'::error::this run is on {run_ref or "an unknown ref"}, not {ref}, so its save does not replace '
+              f"{ref}'s rolling entry; nothing deleted")
+        return 1
+    if not saves:
+        print('::error::cache-save is not true, so the saving job writes no new rolling entry; nothing deleted')
+        return 1
     began, idle, job = now(), 0, None
     while True:
         jobs = other_jobs(api, run, attempt, me)
@@ -358,7 +369,7 @@ def clear_rolling(api, ref, rolling, run, attempt, pattern, step, dry_run, me, m
     if outcome not in (None, 'success'):
         print(f'::error::{outcome}: no new {rolling} entry was saved; nothing deleted')
         return 1
-    failed = failed_step(job, step)
+    failed = failed_step(job, step, tolerated)
     if failed:
         print(f"::error::{job['name']}: the step {failed!r} failed, so the {step} step saves no entry; nothing deleted")
         return 1
@@ -401,10 +412,12 @@ def main():
     try:
         clear = env.get('PRUNE_CLEAR_ROLLING_ON_SAVE', '').strip()
         if clear:
-            return clear_rolling(api, ref, env.get('PRUNE_ROLLING_FAMILY') or 'v2-rust-gate-crates-Linux-x64',
+            tolerated = [line.strip() for line in env.get('PRUNE_TOLERATED_STEPS', '').splitlines() if line.strip()]
+            return clear_rolling(api, ref, env.get('PRUNE_ROLLING_FAMILY', '').strip(),
                                  env['PRUNE_RUN'], env['PRUNE_ATTEMPT'], re.compile(clear),
                                  env.get('PRUNE_SAVE_STEP') or 'Post Setup', dry_run, env.get('RUNNER_NAME'),
-                                 float(env.get('PRUNE_WATCH_MINUTES') or 110))
+                                 float(env.get('PRUNE_WATCH_MINUTES') or 110), env.get('PRUNE_RUN_REF', ''),
+                                 env.get('PRUNE_CACHE_SAVE', 'false').strip(' \t\r\n\f\v').lower() == 'true', tolerated)
         if env.get('PRUNE_WATCH', 'false') == 'true':
             patterns = [re.compile(line.strip()) for line in env.get('PRUNE_SAVING_JOBS', '').splitlines() if line.strip()]
             watch(api, ref, content_names, dry_run, env['PRUNE_RUN'], env['PRUNE_ATTEMPT'], patterns,
