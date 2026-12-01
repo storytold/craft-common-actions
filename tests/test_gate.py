@@ -253,7 +253,7 @@ def composite(action, given, context):
             if 'if' not in s or Expression.truthy(expression.evaluate(s['if'].strip().removeprefix('${{').removesuffix('}}')))]
 
 
-def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, **call):
+def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, **call):
     """The legs a call runs, as GitHub would expand them: (job, name, matrix, steps that run with
     their evaluated `with` and `env`, the shared setup's steps in its place). Every leg and step is
     assumed to pass. `selection` holds the outputs of the select job's select-platforms step."""
@@ -281,6 +281,8 @@ def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, **call):
         select = {'result': 'success', 'outputs': {name: expression.string(expression(value))
                                                    for name, value in jobs['select']['outputs'].items()}}
         del context['steps']
+        if select_failed:
+            select = {'result': 'failure', 'outputs': {}}
     needs = context['needs'] = {'select': select}
     legs = []
     for job_id in ('build', 'lint', 'gate', 'warm', 'warm-merge', 'result'):
@@ -2255,7 +2257,7 @@ class ShardTests(unittest.TestCase):
                 cache, _ = ran(steps, CACHE)
                 self.assertEqual((cache['job'], cache['save-if']), ('gate', 'true' if k == 1 else 'false'))
                 self.assertEqual(ran(steps, 'Gate')[0]['command'], SHARDED['shard_command'])
-                self.assertEqual(ran(steps, 'Shard environment')[1], {'SHARD': k, 'SHARDS': 3})
+                self.assertEqual(ran(steps, 'Shard environment')[1], {'SHARD': k, 'SHARDS': 3, 'SHARD_MEMBERS': ''})
                 self.assertEqual(ran(steps, "Upload the leg's result")[0]['name'], f'gate-shard-ubuntu-24.04-{k}')
         self.assertEqual({ran(leg(graph(event='pull_request', ref='x', **SHARDED), f'test {k}/3 (ubuntu-24.04)'),
                               CACHE)[0]['save-if'] for k in (1, 2, 3)}, {'false'})
@@ -2377,6 +2379,19 @@ class TestSelectionTests(unittest.TestCase):
         self.assertEqual(ran(leg(legs, 'gate (ubuntu-24.04)'), 'Test selection')[1],
                          {'TESTS': 'all', 'FILTER': 'all()', 'SKIP': ''})
 
+    def test_a_failed_selection_fails_the_gate_check(self):
+        # Unsharded, no result job reports `gate (<os>)`, so the gate leg itself runs and fails.
+        legs = graph(select_failed=True, event='pull_request', ref='x', select_tests=True)
+        self.assertEqual([(job, name) for job, name, _, _ in legs], [('gate', 'gate (ubuntu-24.04)')])
+        self.assertEqual([n for n, _, _ in leg(legs, 'gate (ubuntu-24.04)')][0], 'Selection passed')
+        # Sharded, the shard legs stay skipped and the result job reports the failure.
+        legs = graph(select_failed=True, selection=self.SOME, event='pull_request', ref='x', select_tests=True,
+                     shard_members=self.MEMBERS, **SHARDED)
+        self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
+        # A selection that passed skips the step.
+        legs = graph(selection={'tests': 'all', 'filter': 'all()', 'skip': ''}, select_tests=True)
+        self.assertNotIn('Selection passed', [n for n, _, _ in leg(legs, 'gate (ubuntu-24.04)')])
+
     def test_an_empty_select_os_reaches_the_selector_as_an_empty_array(self):
         step = next(s for s in JOBS['select']['steps'] if s.get('id') == 'select')
         for given, passed in (('', '[]'), ('[]', '[]'), ('["macos-latest"]', '["macos-latest"]')):
@@ -2394,7 +2409,16 @@ class TestSelectionTests(unittest.TestCase):
 class ShardEnvironmentTests(unittest.TestCase):
     def test_a_shard_leg_gets_its_partition(self):
         status, _, _, env = run_script(step('Shard environment')['run'], {'SHARD': '2', 'SHARDS': '3'})
-        self.assertEqual((status, env), (0, ['GATE_SHARD=2', 'GATE_SHARDS=3', 'NEXTEST_PARTITION=hash:2/3']))
+        self.assertEqual((status, env), (0, ['GATE_SHARD=2', 'GATE_SHARDS=3', 'GATE_SHARD_MEMBERS=',
+                                             'NEXTEST_PARTITION=hash:2/3']))
+
+    def test_a_shard_leg_gets_its_members_line(self):
+        members = 'app-ui  app-model\n\n app-engine\n(rest)\n'
+        for shard, line in (('1', 'app-ui app-model'), ('2', 'app-engine'), ('3', '(rest)')):
+            with self.subTest(shard=shard):
+                status, _, _, env = run_script(step('Shard environment')['run'],
+                                               {'SHARD': shard, 'SHARDS': '3', 'SHARD_MEMBERS': members})
+                self.assertEqual((status, env[2]), (0, f'GATE_SHARD_MEMBERS={line}'))
 
 
 class ResultTests(unittest.TestCase):

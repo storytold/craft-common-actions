@@ -791,7 +791,11 @@ tests do not run); the lint leg does not. Pushes, schedules, manual runs and the
 With `test-shards`, `shard-members` names each shard's crates, one line per shard in shard order:
 crate names separated by spaces, `(rest)` for every crate no other line names, or `(always)` for a
 shard that runs on every event, such as one that runs the checks that are not tests. Shards that
-split one crate's tests repeat its line. A pull request then runs only the shards that test a
+split one crate's tests repeat its line. Shards must be split by crate: each shard's command runs
+only the tests of the crates on its line, which the leg gets as `GATE_SHARD_MEMBERS` (`(rest)` and
+`(always)` lines pass through unchanged). A shard that also runs other crates' tests, or splits the
+whole workspace with `NEXTEST_PARTITION`, is skipped when those crates change. Use
+`NEXTEST_PARTITION` only between shards that repeat one line. A pull request then runs only the shards that test a
 selected crate, and the `(always)` shards. The `select legs` log lists the other shards and why,
 and `gate (<os>)` passes on the shards that ran. The step fails when a line names a crate that is
 not a workspace member (checked on pull requests only, since other events do not read the

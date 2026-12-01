@@ -137,7 +137,7 @@ on:
         required: false
         default: false
       shard-members:
-        description: "With select-tests and test-shards: one line per shard, in shard order, naming the workspace members whose tests that shard runs (separated by spaces), `(rest)` for every member no other line names, or `(always)` for a shard that runs on every event (checks other than tests); shards that split the same members repeat the whole line. A pull request runs only the shards that test a selected member, and the `(always)` ones; the `select legs` log lists the others with the reason, and `gate (<os>)` passes on the shards that ran. Empty (default): every shard runs"
+        description: "With select-tests and test-shards: one line per shard, in shard order, naming the workspace members whose tests that shard runs (separated by spaces), `(rest)` for every member no other line names, or `(always)` for a shard that runs on every event (checks other than tests); shards that split the same members repeat the whole line. Each shard's command must run only the tests of the members on its line (the leg gets the line as `GATE_SHARD_MEMBERS`), and `NEXTEST_PARTITION` may split only shards that repeat one line. A pull request runs only the shards that test a selected member, and the `(always)` ones; the `select legs` log lists the others with the reason, and `gate (<os>)` passes on the shards that ran. Empty (default): every shard runs"
         type: string
         required: false
         default: ""
@@ -755,8 +755,10 @@ jobs:
   gate:
     needs: [select, build]
     # A skipped select (no select-os, no test-shards) or build (no archive-command) still runs the
-    # gate; a failed one does not, and neither does a selection that runs no shard.
-    if: ${{ !cancelled() && needs.select.result != 'failure' && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs.select.outputs.shards != '[]' }}
+    # gate; a failed one does not, and neither does a selection that runs no shard. Without
+    # test-shards no `result` job reports `gate (<os>)`, so a failed select still starts the legs,
+    # and their first step fails them.
+    if: ${{ !cancelled() && (needs.select.result != 'failure' || inputs.test-shards == 0) && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs.select.outputs.shards != '[]' }}
     # The test part keeps the `gate (<os>)` check name callers already know. With test-shards the
     # shard legs take its place, and the `result` job reports `gate (<os>)`.
     name: ${{ matrix.part == 'warm' && 'cache warm' || matrix.part == 'shard' && format('test {0}/{1}', matrix.shard, inputs.test-shards) || 'gate' }} (${{ matrix.os }})
@@ -778,6 +780,12 @@ jobs:
       CARGO_NET_RETRY: 10
       RUST_BACKTRACE: 1
     steps:
+      - name: Selection passed
+        if: needs.select.result == 'failure'
+        shell: bash
+        run: |
+          echo "::error::select legs failed, so the gate cannot tell which tests to run"
+          exit 1
       - *harden-runner
       - *checkout
 
@@ -835,10 +843,14 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ inputs.test-shards }}
+          SHARD_MEMBERS: ${{ inputs.shard-members }}
         run: |
+          # With shard-members, this shard's line, so the shard command can run only those crates.
+          members=$(printf '%s\n' "$SHARD_MEMBERS" | grep '[^[:space:]]' | sed -n "${SHARD}p" | xargs || true)
           {
             echo "GATE_SHARD=$SHARD"
             echo "GATE_SHARDS=$SHARDS"
+            echo "GATE_SHARD_MEMBERS=$members"
             echo "NEXTEST_PARTITION=hash:$SHARD/$SHARDS"
           } >> "$GITHUB_ENV"
 
