@@ -593,7 +593,9 @@ A canceled warm leg makes the caller's workflow run conclude `cancelled` even wh
 passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts
 later can cancel a newer one's. On a re-run, `warm-superseding` gets a per-attempt group and does
 not cancel a warm leg. Scheduled and manual runs use the `warm-single` job, and the gate's test legs are
-never canceled. `cancel-superseded-warm` has no effect with `warm-split`.
+never canceled. With `warm-split`, the `cache warm (<os>)` merge legs follow the same rules: with the
+input on, a first-attempt push merge leg cancels the merge leg of an older push on the same runner.
+The `cache warm <k>/<N> (<os>)` legs have no shared group and cancel nothing.
 
 With `test-shards`, `warm-command` and `warm-split: true`, the warm build runs as one
 `cache warm <k>/<N> (<os>)` leg per shard, in parallel. Each leg runs `warm-command` with

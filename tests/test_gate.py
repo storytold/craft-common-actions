@@ -2588,6 +2588,40 @@ class WarmConcurrencyTests(unittest.TestCase):
                 self.assertEqual(self.jobs_that_run(warm_split=True, **inputs), [])
 
 
+class SplitWarmConcurrencyTests(unittest.TestCase):
+    def evaluate(self, field, namespace='a' * 32, event='push', attempt=1, os='ubuntu-24.04', cache_name='',
+                 **inputs):
+        context = WarmConcurrencyTests().context(event=event, attempt=attempt, os=os, cache_name=cache_name,
+                                                 warm_split=True, test_shards=3, **inputs)
+        context['needs'] = {'select': {'result': 'success', 'outputs': {'warm-namespace': namespace}}}
+        context['matrix'] = {'os': os}
+        return Expression(context)(JOBS['warm-merge']['concurrency'][field])
+
+    def test_the_warm_legs_have_no_concurrency_group(self):
+        self.assertNotIn('concurrency', JOBS['warm'])
+
+    def test_opted_in_push_merge_legs_cancel_the_merge_leg_of_an_older_push(self):
+        inputs = dict(cancel_superseded_warm=True)
+        self.assertEqual(self.evaluate('group', 'a' * 32, **inputs), self.evaluate('group', 'b' * 32, **inputs))
+        self.assertIs(self.evaluate('cancel-in-progress', **inputs), True)
+        self.assertNotEqual(self.evaluate('group', **inputs), self.evaluate('group', os='windows-latest', **inputs))
+        self.assertNotEqual(self.evaluate('group', **inputs), self.evaluate('group', cache_name='pdf', **inputs))
+        self.assertNotEqual(self.evaluate('group', **inputs), Expression(WarmConcurrencyTests().context(**inputs))(
+            JOBS['warm-superseding']['concurrency']['group']))
+
+    def test_without_opt_in_or_on_a_rerun_or_schedule_each_call_cancels_nothing(self):
+        # Each call of the gate has its own namespace, so two calls in one run with the same cache
+        # name and version do not share a group.
+        for case in (dict(), dict(cancel_superseded_warm=False), dict(cancel_superseded_warm=True, attempt=2),
+                     dict(cancel_superseded_warm=True, event='schedule'),
+                     dict(cancel_superseded_warm=True, event='workflow_dispatch')):
+            with self.subTest(case=case):
+                self.assertIs(self.evaluate('cancel-in-progress', **case), False)
+                self.assertNotEqual(self.evaluate('group', 'a' * 32, **case), self.evaluate('group', 'b' * 32, **case))
+                self.assertNotEqual(self.evaluate('group', **case), self.evaluate('group', os='windows-latest', **case))
+        self.assertNotEqual(self.evaluate('group', attempt=2), self.evaluate('group', attempt=3))
+
+
 class ShardInputTests(unittest.TestCase):
     STEP = next(s for s in JOBS['select']['steps'] if s.get('id') == 'shards')
 
@@ -2606,10 +2640,7 @@ class ShardInputTests(unittest.TestCase):
         members = 'a b\nc\n(always)\n'
         status, _, outputs = self.run_step(members=members, select_tests='true', selected='[1,3]')
         self.assertEqual(status, 0)
-        # The warm leg still runs as shard 1 alone (it runs only where every shard does).
-        self.assertEqual(outputs[0], 'shards=[1,3]')
-        self.assertEqual(json.loads(outputs[1].removeprefix('exclude=')),
-                         [{'part': 'warm', 'shard': 2}, {'part': 'warm', 'shard': 3}])
+        self.assertEqual(outputs, ['shards=[1,3]'])
         self.assertEqual(self.run_step(members=members, select_tests='true', selected='[]')[2][0], 'shards=[]')
 
     def test_rejects_shard_members_that_cannot_apply(self):
@@ -2633,13 +2664,12 @@ class ShardInputTests(unittest.TestCase):
         self.assertEqual((status, outputs), (1, []))
         self.assertIn('archive-command needs test-shards', out)
 
-    def test_outputs_the_shards_and_the_warm_legs_to_leave_out(self):
+    def test_outputs_only_the_shards(self):
         status, _, outputs = self.run_step()
         self.assertEqual(status, 0)
-        self.assertEqual(outputs[0], 'shards=[1,2,3]')
-        self.assertEqual(json.loads(outputs[1].removeprefix('exclude=')),
-                         [{'part': 'warm', 'shard': 2}, {'part': 'warm', 'shard': 3}])
-        self.assertEqual(self.run_step('1')[2], ['shards=[1]', 'exclude=[]'])
+        self.assertEqual(outputs, ['shards=[1,2,3]'])
+        self.assertEqual(self.run_step('1')[2], ['shards=[1]'])
+        self.assertNotIn('exclude', JOBS['select']['outputs'])
 
     def test_rejects_what_cannot_run(self):
         for case, message in ((dict(shards='2.5'), 'whole number'), (dict(shards='-1'), 'whole number'),

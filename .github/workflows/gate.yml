@@ -37,7 +37,7 @@ on:
         required: false
         default: ""
       cancel-superseded-warm:
-        description: "Cancel another warm leg in the same group on pushes with run_attempt 1. Default false runs the warm leg with no concurrency group, so it cancels nothing. A canceled warm leg makes the caller's workflow run conclude cancelled even when every test leg passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts later can cancel a newer one's. Has no effect with warm-split"
+        description: "Cancel another warm leg in the same group on pushes with run_attempt 1. Default false runs the warm leg with no concurrency group, so it cancels nothing. A canceled warm leg makes the caller's workflow run conclude cancelled even when every test leg passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts later can cancel a newer one's. With warm-split, each `cache warm (<os>)` merge leg cancels the merge leg of an older push in the same way, and the `cache warm <k>/<N> (<os>)` legs cancel nothing"
         type: boolean
         required: false
         default: false
@@ -280,7 +280,6 @@ jobs:
     outputs:
       os: ${{ steps.select.outputs.os }}
       shards: ${{ steps.shards.outputs.shards }}
-      exclude: ${{ steps.shards.outputs.exclude }}
       tests: ${{ steps.select.outputs.tests }}
       test-filter: ${{ steps.select.outputs.filter }}
       test-skip: ${{ steps.select.outputs.skip }}
@@ -383,12 +382,7 @@ jobs:
             fi
             shards=$SELECTED
           fi
-          exclude=
-          for shard in $(seq 2 "$SHARDS"); do
-            exclude+="${exclude:+,}{\"part\":\"warm\",\"shard\":$shard}"
-          done
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          echo "exclude=[$exclude]" >> "$GITHUB_OUTPUT"
 
   # With archive-command: the tests are built once per runner into a nextest archive, which the
   # shard legs download instead of building. Where the dependency cache saves, this job saves the
@@ -1248,6 +1242,13 @@ jobs:
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    # With cancel-superseded-warm, first-attempt push merge legs share a group per workflow ref,
+    # cache-name, cache-version and runner, and each arrival cancels the previous merge leg. The
+    # `cache warm <k>/<N>` legs have no group, so one push's legs never cancel another's. Otherwise
+    # the group holds this call's namespace and attempt, and cancels nothing.
+    concurrency:
+      group: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 && format('gate-warm-merge-{0}-{1}-{2}-{3}', github.workflow_ref, toJSON(inputs.cache-name), toJSON(inputs.cache-version), matrix.os) || format('gate-warm-merge-{0}-{1}-{2}', needs.select.outputs.warm-namespace, github.run_attempt, matrix.os) }}
+      cancel-in-progress: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 }}
     strategy:
       fail-fast: false
       matrix:
