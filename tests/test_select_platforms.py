@@ -1370,6 +1370,18 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(workspace.undeclared_reads(sources), [])
         self.assertEqual(choose_tests(['docs/guide.md'], (), (), workspace)[2], {'a'})
 
+    def test_a_reads_every_member_read_of_root_package_documentation_must_be_declared(self):
+        text = '#[test]\nfn t() { std::fs::read("../README.md").ok(); }\n'
+        sources = {'src/lib.rs': '', 'a/src/lib.rs': '', 'a/tests/docs.rs': text, 'README.md': 'r\n'}
+        members = {'root': ('', [('lib', 'src/lib.rs')]),
+                   'a': ('a', [('lib', 'a/src/lib.rs'), ('test', 'a/tests/docs.rs')])}
+        workspace = self.workspace(sources, members)
+        workspace.reads_every_member.add('a')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/docs.rs', 'README.md', 'a')])
+        workspace = self.workspace(sources, members, {'a': ['README.md']})
+        workspace.reads_every_member.add('a')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+
     def test_a_change_in_the_root_package_runs_every_test_unless_it_is_documentation(self):
         sources = {'src/lib.rs': '', 'a/src/lib.rs': '', 'audit/src/lib.rs': '', 'README.md': 'r\n'}
         workspace = self.workspace(sources, {'root': ('', [('lib', 'src/lib.rs')]),
