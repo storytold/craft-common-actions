@@ -1493,6 +1493,32 @@ class RunFromMemberReadTests(unittest.TestCase):
                   '#[test] fn t() { let up = "../".repeat(depth()); let relative = format!("{up}x"); open(&relative); }'),
                  ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(2); }\n'),
                  ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(n); }\n'),
+                 ('a/build.rs', 'custom-build',
+                  'fn main() { let scan = |p: &str| std::fs::read_dir(p).is_ok(); '
+                  'let up = "../".repeat(2); assert_eq!(up.len(), 6); }\n'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (p, label) in [("../", "root")] { assert_eq!(check(p), label, "{p}"); } }'),
+                 ('a/tests/names.rs', 'test',
+                  'fn other() { let scan = |p| std::fs::read_dir(p); } '
+                  '#[test] fn t() { let scan = |p: &str| p.len(); '
+                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } '
+                  'let scan = |p| std::fs::read_dir(p); }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { { let scan = |p| std::fs::read_dir(p); } '
+                  'let scan = |p: &str| p.len(); '
+                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { let scan = |p: &str| { std::fs::read_dir(".").ok(); p.len() }; '
+                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { let scan = |p| std::fs::read_dir(p); let scan = str::len; '
+                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
+                 ('a/tests/names.rs', 'test',
+                  'mod labels { pub fn scan(p: &str) -> usize { p.len() } } '
+                  '#[test] fn t() { let scan = |p| std::fs::read_dir(p); '
+                  'for (p, label) in [("../", "root")] { assert_eq!(labels::scan(p), 3); } }'),
                  ('a/build.rs', 'custom-build', 'fn main() { crate_dir.join("../..").join(dir); }\n'),
                  ('a/build.rs', 'custom-build',
                   'fn main() { let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join(dir()); }\n'))
@@ -1538,6 +1564,20 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'fn main() { let root = "../".repeat(1); std::fs::read_dir(root.as_str()).unwrap(); }\n',
                      'fn main() { std::fs::read_dir(("../".repeat(1))).unwrap(); }\n',
                      'fn main() { consume("../".repeat(1)); }\n',
+                     # A capture inside a data macro that is also inside a path call reads.
+                     'fn main() { for (p, label) in [("../", "root")] { '
+                     'assert_eq!(std::fs::read_dir(format!("{p}")).is_ok(), true); } }\n',
+                     # A closure that reads a path is a reader.
+                     'fn main() { let scan = |p: &str| std::fs::read_dir(p).is_ok(); '
+                     'let root = "../".repeat(1); assert!(scan(&root)); }\n',
+                     'fn main() { let scan = |p| std::fs::read_dir(p); '
+                     'for (p, label) in [("../", "root")] { assert_eq!(scan(p).is_ok(), true); } }\n',
+                     'mod helper { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } '
+                     'fn main() { let scan = |p: &str| p.len(); '
+                     'for (p, label) in [("../", "root")] { assert_eq!(helper::scan(p), true); } }\n',
+                     # A function whose body reads the path, called inside a data macro.
+                     'fn inspect(p: &str, label: &str) -> bool { std::fs::read_dir(p).is_ok() && !label.is_empty() } '
+                     'fn main() { for (p, label) in [("../", "root")] { assert_eq!(inspect(p, label), true); } }\n',
                      'fn main() { std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../")).ok(); }\n'):
             with self.subTest(text=text):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
@@ -1563,6 +1603,121 @@ class RunFromMemberReadTests(unittest.TestCase):
                                  ['b/data/x.txt'])
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', 'b/data/x.txt', 'a')])
+
+    def test_a_bound_parent_path_reads_only_the_directories_it_is_joined_with(self):
+        loop = ('fn sources(path: &Path, files: &mut Vec<PathBuf>) { '
+                'for entry in read_dir(path).unwrap() { let path = entry.unwrap().path(); '
+                'if path.is_dir() { sources(&path, files); } else { files.push(path); } } } '
+                '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); let mut files = Vec::new(); '
+                'for top in ["crates", "apps"] { sources(&root.join(top), &mut files); } '
+                'assert!(files.len() > 1, "{}", root.display()); '
+                'for file in &files { file.strip_prefix(&root).unwrap(); } }\n')
+        literal = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); read(root.join("b/x")); }\n'
+        other = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); consume(&root); }\n'
+        prefix = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+        # Uses that may leave the joined directory keep the parent read.
+        kept = [prefix + body + ' }\n' for body in (
+            'read_dir(root.join("b".replace("b", "c")));',
+            'read_dir(root.join("b").with_file_name("c"));',
+            'read_dir(root.display().to_string()); read_dir(root.join("b"));',
+            'for top in [OTHER, "b"] { read_dir(root.join(top)); }',
+            'for top in ["b"] { let top = other(); read_dir(root.join(top)); }',
+            'read_dir((root.join("crates")).with_file_name("apps"));',
+            'read_dir((false, root.join("crates/a")).1.with_file_name("b"));',
+            'helper::read(root.join("crates/a"));',
+            'for entry in read_dir(root.join("crates/a")).unwrap() { '
+            'read_dir(entry.unwrap().path().parent().unwrap()); }',
+            'for entry in read_dir(root.join("crates/a")).unwrap() { '
+            'read_dir(entry.unwrap().path().join("..")); }',
+            'for entry in read_dir(root.join("crates/a")).unwrap() { '
+            'read_dir(entry.unwrap().path().join("nested")); }',
+            'read_dir(PathBuf::from(root.join("crates/a")).with_file_name("b"));',
+            'let path = format!("{}", root.display()); read_dir(path); read_dir(root.join("crates/a"));',
+            'let p = root.join("b"); read_dir(p.with_file_name("c"));',
+            'unknown(root.join("crates/a"));',
+            'for top in ["crates"] { let (top, _) = other(); read_dir(root.join(top)); }',
+            'for top in ["crates"] { let top; top = other(); read_dir(root.join(top)); }',
+            'for top in ["crates"] { let Some(top) = other() else { return }; read_dir(root.join(top)); }',
+            'for top in ["crates"] { if let Some(top) = other() { read_dir(root.join(top)); } }',
+            'for top in ["crates"] { match other() { Some(top) => read_dir(root.join(top)), _ => () } }',
+            'for top in ["crates"] { let scan = |top| read_dir(root.join(top)); }',
+            r'read_dir(root.join(r"crates\..\apps"));',
+            r'for top in [r"crates\..\apps"] { read_dir(root.join(top)); }',
+            'read_dir(root.join("crates")); strip_prefix(&root);',
+            'read_dir(root.join("crates")); consume(format!("{root}"));',
+            'read_dir(root.join("crates")); let path = format!("{root:?}"); consume(path);',
+            'read_dir(root.join("crates")); custom!("{root:?}");',
+            'read_dir(root.join("crates")); assert!(consume(format!("{root}")));',
+            'assert!(read_dir(format!("{}", root.display())).is_ok()); read_dir(root.join("b"));')]
+        for body in ('read_dir(path.parent().unwrap());',
+                     'read_dir(Path::parent(path).unwrap());',
+                     'for p in path.ancestors() { read_dir(p); }',
+                     'path.pop(); read_dir(path);',
+                     'path.push(part); read_dir(path);',
+                     'read_dir(path.join(".."));'):
+            kept.append('fn scan(path: &Path) { ' + body + ' } '
+                        + prefix + 'scan(root.join("crates/a")); }')
+            kept.append(prefix + 'let scan = |path: &Path| { ' + body
+                        + ' }; scan(root.join("crates/a")); }')
+        kept.append('fn read(path: &Path) { read_dir(path.parent().unwrap()); } '
+                    + prefix + 'read(root.join("crates/a")); }')
+        kept.append('mod helper { pub fn read(path: PathBuf) { read_dir(path.parent().unwrap()); } } '
+                    + prefix + 'helper::read(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { for entry in read_dir(path).unwrap() { '
+                    'read_dir(entry.unwrap().path().join("..")); } } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { for entry in read_dir(path).unwrap() { '
+                    'read_dir(entry.unwrap().path().join("nested")); } } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { for entry in read_dir(path).unwrap() { '
+                    'consume(entry.unwrap().path()); } } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { let entries = read_dir(path); consume(entries); } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { for entry in read_dir(path).unwrap() { '
+                    'read_dir(entry.unwrap().path().ancestors().last().unwrap()); } } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { let mut path = path.to_path_buf(); path.set_file_name("b"); read_dir(path); } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(mut path: PathBuf) { path.push(".."); read_dir(path); } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append(prefix + 'let p = std::fs::canonicalize(root.join("crates/a")); }')
+        kept.append('fn identity(path: PathBuf) -> PathBuf { path } '
+                    + prefix + 'read_dir(identity(root.join("crates/a")).with_file_name("b")); }')
+        kept.append('fn other() { let scan = |p| read_dir(p); } '
+                    + prefix + 'scan(root.join("crates")); }')
+        kept.append('fn up(path: &Path) { read_dir(path.parent().unwrap()); } fn scan(path: &Path) { up(path); } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("sub").join("../.."); '
+                    'read_dir(root.join("b")); }\n')
+        kept.append('#[test] fn t() { let root = { let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); p }; '
+                    'read_dir(root.join("b")); }\n')
+        collector = ('fn sources(dir: &Path, out: &mut Vec<PathBuf>) { '
+                     'let Ok(entries) = std::fs::read_dir(dir) else { return }; '
+                     'for entry in entries.flatten() { let path = entry.path(); '
+                     'let name = entry.file_name().to_string_lossy().to_string(); '
+                     'if path.is_dir() { if !matches!(name.as_str(), "tests" | "target") { sources(&path, out); } } '
+                     'else if name.ends_with(".rs") { out.push(path); } } } '
+                     '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                     'let mut files = Vec::new(); for top in ["crates", "apps", "xtask"] { sources(&root.join(top), &mut files); } '
+                     'assert!(files.len() > 100, "found only {} source files under {}", files.len(), root.display()); '
+                     'for file in &files { let rel = file.strip_prefix(&root).unwrap(); } }\n')
+        kept.append(collector.replace('out.push(path);', 'out.push(path); read_dir(dir.parent().unwrap());'))
+        kept.append(collector.replace('sources(&path, out);', 'sources(&path.join(".."), out);'))
+        kept.append(collector.replace('out.push(path);', 'out.push(path); consume(dir);'))
+        cases = [(loop, ['crates', 'apps']), (collector, ['crates', 'apps', 'xtask']),
+                 (literal, ['crates/b/x']), (other, ['.']),
+                 ('fn scan(mut path: PathBuf) { path.push("nested"); read_dir(path); } '
+                  + prefix + 'scan(root.join("crates/a")); }', ['crates/a']),
+                 (prefix + 'std::fs::read_dir(root.join("crates")); }', ['crates']),
+                 (prefix + 'fs::read_dir(root.join("crates")); }', ['crates']),
+                 (prefix + 'let scan = |p| read_dir(p); scan(root.join("crates")); }', ['crates']),
+                 (prefix + 'read_dir(root.join("crates")); println!("{root:?}"); }', ['crates']),
+                 (prefix + 'read_dir(root.join("crates")); assert_eq!(format!("{root:?}"), "x"); }', ['crates'])]
+        cases += [(text, ['.']) for text in kept]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), expected)
 
     def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
         text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
