@@ -116,6 +116,11 @@ env:
   # examples/, benches/, tests.rs, *_tests.rs): the sharded merge calls llvm-cov export directly,
   # which would otherwise report that test code as covered source.
   COVERAGE_IGNORE: '(^|/)(vendor|xtask|tests|examples|benches)/|/(tests\.rs|[0-9a-zA-Z_-]+[_-]tests\.rs)$'
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 
 jobs:
   plan:

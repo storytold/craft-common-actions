@@ -4,6 +4,12 @@ on:
     paths: [.github/workflows/photo-target-inventory.yml]
 permissions:
   contents: read
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 jobs:
   inventory:
     runs-on: ubuntu-latest
