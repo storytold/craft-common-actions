@@ -498,7 +498,7 @@ class CallerEnvironmentTests(unittest.TestCase):
     STEP = step('Caller environment')
 
     def run_step(self, runner_os='Linux', **inputs):
-        env = {'ALL': '', 'LINUX': '', 'WINDOWS': '', 'DEV_DEBUG': '', 'DEV_STRIP': 'false', **inputs}
+        env = {'ALL': '', 'LINUX': '', 'WINDOWS': '', 'DEV_DEBUG': '', 'DEV_STRIP': 'false', 'DEV_CGU': '', **inputs}
         with tempfile.TemporaryDirectory() as directory:
             github_env = Path(directory, 'github_env')
             github_env.touch()
@@ -509,7 +509,10 @@ class CallerEnvironmentTests(unittest.TestCase):
             return result.returncode, github_env.read_text().splitlines()
 
     def test_the_step_reads_its_inputs_from_env(self):
-        self.assertEqual(set(self.STEP['env']), {'ALL', 'LINUX', 'WINDOWS', 'DEV_DEBUG', 'DEV_STRIP'})
+        self.assertEqual(set(self.STEP['env']), {'ALL', 'LINUX', 'WINDOWS', 'DEV_DEBUG', 'DEV_STRIP', 'DEV_CGU'})
+
+    def test_dev_cgu_sets_codegen_units(self):
+        self.assertEqual(self.run_step(DEV_CGU='32'), (0, ['CARGO_PROFILE_DEV_CODEGEN_UNITS=32']))
 
     def test_writes_shared_and_per_os_lines(self):
         inputs = {'ALL': 'A=1\n\nB=two words', 'LINUX': 'ONLY_LINUX=1', 'WINDOWS': 'ONLY_WINDOWS=1',
