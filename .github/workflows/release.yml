@@ -111,6 +111,16 @@ on:
         type: boolean
         required: false
         default: false
+      save-cargo-cache:
+        description: >-
+          Save each Rust build job's Cargo cache entry (1.2 to 1.7 GB each). Off by default: one
+          release writes more than the repository's 10 GB cache budget, so GitHub evicts the entries
+          before the next release can restore them, together with the pull request gate's entries.
+          The jobs still restore an entry when one exists. A dry run never saves. The FreeBSD jobs
+          keep their own cache.
+        type: boolean
+        required: false
+        default: false
 
     secrets:
       APPLE_CERTIFICATE:
@@ -316,7 +326,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-macos-${{ matrix.target }}
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
         if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
@@ -417,7 +427,7 @@ jobs:
           key: release-macos-universal
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
         if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
@@ -586,7 +596,7 @@ jobs:
           key: release-windows-${{ matrix.arch }}
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
         if: inputs.version != ''
         shell: bash
@@ -689,7 +699,7 @@ jobs:
           key: release-linux-${{ matrix.arch }}
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
         if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
@@ -1404,7 +1414,7 @@ jobs:
           key: release-web
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - uses: storytold/craft-common-actions/actions/install-trunk@main
         with:
           trunk-version: ${{ inputs.trunk-version }}
@@ -1497,7 +1507,7 @@ jobs:
           key: release-linux-riscv64
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
         if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
@@ -1598,7 +1608,7 @@ jobs:
           key: release-server-${{ matrix.arch }}
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
         if: inputs.version != ''
         run: cargo xtask version set "$VERSION" || cargo run --locked -q -p xtask -- version set "$VERSION" || true
