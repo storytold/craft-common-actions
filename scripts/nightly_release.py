@@ -318,7 +318,7 @@ def previous_publication(api, registry, policy, current_request, rows):
     n.require(isinstance(body, str), "invalid prior release body")
     if MARKER_V2 in body:
         n.require(body.count(MARKER_V2) == 1 and MARKER not in body, "ambiguous previous-publication marker")
-        prior = loads(body.split(MARKER_V2, 1)[1].encode())
+        prior = loads(pub.publication_text(body, MARKER_V2).encode())
         n.fields(prior, {"schema", "request", "plan", "quality", "signing"}, "published release policy")
         n.require(prior["schema"] == "craft-nightly-release-publication/v2", "unknown prior publication")
         request = prior["request"]; producer = request["producer"]
@@ -355,7 +355,7 @@ def previous_publication(api, registry, policy, current_request, rows):
         prior = p.verify_prior(api, registry, release)  # Frozen legacy historical parser, no process-env substitution.
         return {"identity": prior["identity"], "run": prior["run"]}
     n.require(body.count(MARKER) == 1, "ambiguous previous-publication marker")
-    prior = loads(body.split(MARKER, 1)[1].encode())
+    prior = loads(pub.publication_text(body, MARKER).encode())
     n.fields(prior, {"schema", "request", "plan", "quality", "signing"}, "published release policy")
     n.require(prior["schema"] == "craft-nightly-release-publication/v1", "unknown prior publication")
     request = prior["request"]; producer = request["producer"]
