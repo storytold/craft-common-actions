@@ -255,10 +255,10 @@ def composite(action, given, context):
             if 'if' not in s or Expression.truthy(expression.evaluate(s['if'].strip().removeprefix('${{').removesuffix('}}')))]
 
 
-def graph(workflow=WORKFLOW, warm_namespace='0' * 32, **call):
+def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, **call):
     """The legs a call runs, as GitHub would expand them: (job, name, matrix, steps that run with
     their evaluated `with` and `env`, the shared setup's steps in its place). Every leg and step is
-    assumed to pass."""
+    assumed to pass. `selection` holds the outputs of the select job's select-platforms step."""
     jobs = workflow['jobs']
     context = caller(**call)
     expression = Expression(context)
@@ -271,13 +271,20 @@ def graph(workflow=WORKFLOW, warm_namespace='0' * 32, **call):
 
     select = {'result': 'skipped', 'outputs': {}}
     if condition(jobs['select']['if']):
-        select = {'result': 'success', 'outputs': {'os': '', 'warm-namespace': warm_namespace}}
+        steps = context['steps'] = {'warm-namespace': {'outputs': {'namespace': warm_namespace}}}
         for s in jobs['select']['steps']:
+            if s.get('id') == 'select' and condition(s['if']):
+                steps['select'] = {'outputs': dict(selection or {})}
             if s.get('id') == 'shards' and condition(s['if']):
                 status, out, outputs, _ = run_script(s['run'], {k: expression.string(v) for k, v in fields(s['env']).items()})
                 if status:
                     raise AssertionError(out)
-                select['outputs'].update(line.split('=', 1) for line in outputs)
+                steps['shards'] = {'outputs': dict(line.split('=', 1) for line in outputs)}
+        select = {'result': 'success', 'outputs': {name: expression.string(expression(value))
+                                                   for name, value in jobs['select']['outputs'].items()}}
+        del context['steps']
+        if select_failed:
+            select = {'result': 'failure', 'outputs': {}}
     needs = context['needs'] = {'select': select}
     legs = []
     for job_id in ('build', 'lint', 'gate', 'warm-single', 'warm-superseding', 'warm', 'warm-merge', 'result'):
@@ -289,6 +296,10 @@ def graph(workflow=WORKFLOW, warm_namespace='0' * 32, **call):
         matrix = {key: expression(value) if isinstance(value, str) else [scalar(v) for v in value]
                   for key, value in job['strategy']['matrix'].items()}
         exclude = matrix.pop('exclude', [])
+        # GitHub fails a job whose matrix has an empty vector, so a job that may get one is skipped.
+        empty = [key for key, values in matrix.items() if not values]
+        if empty:
+            raise AssertionError(f'{job_id}: matrix vector {empty[0]} has no values')
         combos = [{}]
         for key, values in matrix.items():
             combos = [{**combo, key: value} for combo in combos for value in values]
@@ -649,12 +660,12 @@ class WarmSplitTests(unittest.TestCase):
     def test_split_is_off_by_default_and_keeps_the_single_warm_leg(self):
         self.assertEqual(INPUTS['warm-split']['default'], 'false')
         names = self.names(**dict(SPLIT, warm_split=False))
-        self.assertIn(('gate', 'cache warm (ubuntu-24.04)'), names)
+        self.assertIn(('warm-single', 'cache warm (ubuntu-24.04)'), names)
         self.assertFalse([n for n in names if n[0] in ('warm', 'warm-merge')])
 
     def test_one_warm_leg_per_shard_then_one_merge_leg_per_runner(self):
         names = self.names(os=TWO_RUNNERS, **SPLIT)
-        self.assertNotIn(('gate', 'cache warm (ubuntu-24.04)'), names)
+        self.assertNotIn(('warm-single', 'cache warm (ubuntu-24.04)'), names)
         warm = [n for n in names if n[0] in ('warm', 'warm-merge')]
         self.assertEqual(warm, [('warm', f'cache warm {k}/3 ({os})') for os in ('ubuntu-24.04', 'windows-latest')
                                 for k in (1, 2, 3)]
@@ -2149,7 +2160,8 @@ class WarmSplitTests(unittest.TestCase):
         # warm-split alone still runs the select job, so the check below reports it.
         self.assertIn('|| inputs.warm-split', JOBS['select']['if'])
         self.assertIn('|| inputs.warm-split', STEP['if'])
-        base = {'SHARDS': '3', 'SHARD': 's', 'ARCHIVE': '', 'SHARD_ARCHIVES': 'false', 'WARM_SPLIT': 'true', 'WARM': 'w'}
+        base = {'SHARDS': '3', 'SHARD': 's', 'ARCHIVE': '', 'SHARD_ARCHIVES': 'false', 'WARM_SPLIT': 'true', 'WARM': 'w',
+                'SHARD_MEMBERS': '', 'SELECT_TESTS': 'false', 'SELECTED': ''}
         self.assertEqual(run_script(STEP['run'], base)[0], 0)
         for change in ({'SHARDS': '0'}, {'WARM': ''}, {'ARCHIVE': 'a'}):
             with self.subTest(change=change):
@@ -2248,7 +2260,7 @@ class ShardTests(unittest.TestCase):
                 cache, _ = ran(steps, CACHE)
                 self.assertEqual((cache['job'], cache['save-if']), ('gate', 'true' if k == 1 else 'false'))
                 self.assertEqual(ran(steps, 'Gate')[0]['command'], SHARDED['shard_command'])
-                self.assertEqual(ran(steps, 'Shard environment')[1], {'SHARD': k, 'SHARDS': 3})
+                self.assertEqual(ran(steps, 'Shard environment')[1], {'SHARD': k, 'SHARDS': 3, 'SHARD_MEMBERS': ''})
                 self.assertEqual(ran(steps, "Upload the leg's result")[0]['name'], f'gate-shard-ubuntu-24.04-{k}')
         self.assertEqual({ran(leg(graph(event='pull_request', ref='x', **SHARDED), f'test {k}/3 (ubuntu-24.04)'),
                               CACHE)[0]['save-if'] for k in (1, 2, 3)}, {'false'})
@@ -2362,10 +2374,39 @@ class WarmConcurrencyTests(unittest.TestCase):
 class ShardInputTests(unittest.TestCase):
     STEP = next(s for s in JOBS['select']['steps'] if s.get('id') == 'shards')
 
-    def run_step(self, shards='3', shard='s', archive='', shard_archives='false'):
+    def run_step(self, shards='3', shard='s', archive='', shard_archives='false', members='', select_tests='false',
+                 selected=''):
         status, out, outputs, _ = run_script(self.STEP['run'], {'SHARDS': shards, 'SHARD': shard, 'ARCHIVE': archive,
-                                                                'SHARD_ARCHIVES': shard_archives})
+                                                                'SHARD_ARCHIVES': shard_archives,
+                                                                'SHARD_MEMBERS': members, 'SELECT_TESTS': select_tests,
+                                                                'SELECTED': selected})
         return status, out, outputs
+
+    def test_shard_members_give_the_selected_shards(self):
+        self.assertIn("inputs.shard-members != ''", JOBS['select']['if'])
+        self.assertIn("inputs.shard-members != ''", self.STEP['if'])
+        self.assertEqual(self.STEP['env']['SELECTED'], '${{ steps.select.outputs.shards }}')
+        members = 'a b\nc\n(always)\n'
+        status, _, outputs = self.run_step(members=members, select_tests='true', selected='[1,3]')
+        self.assertEqual(status, 0)
+        # The warm leg still runs as shard 1 alone (it runs only where every shard does).
+        self.assertEqual(outputs[0], 'shards=[1,3]')
+        self.assertEqual(json.loads(outputs[1].removeprefix('exclude=')),
+                         [{'part': 'warm', 'shard': 2}, {'part': 'warm', 'shard': 3}])
+        self.assertEqual(self.run_step(members=members, select_tests='true', selected='[]')[2][0], 'shards=[]')
+
+    def test_rejects_shard_members_that_cannot_apply(self):
+        for case, message in ((dict(members='a\nb'), 'shard-members needs select-tests: true'),
+                              (dict(members='a\nb\nc\n', shards='0', select_tests='true'),
+                               'shard-members needs test-shards'),
+                              (dict(members='a\n\nb\n', select_tests='true', selected='[1]'),
+                               'shard-members has 2 lines, one per shard, and test-shards is 3'),
+                              (dict(members='a\nb\nc', select_tests='true'),
+                               'select-platforms gave no shards for shard-members')):
+            with self.subTest(case=case):
+                status, out, outputs = self.run_step(**case)
+                self.assertEqual((status, outputs), (1, []))
+                self.assertIn(message, out)
 
     def test_an_archive_without_shards_is_an_error(self):
         # The select job runs for an archive-command alone, so the step can refuse it.
@@ -2395,25 +2436,118 @@ class ShardInputTests(unittest.TestCase):
                 self.assertEqual(outputs, [])
 
 
+class TestSelectionTests(unittest.TestCase):
+    MEMBERS = 'app-ui\napp-engine\n(always)'
+    SOME = {'tests': 'some', 'filter': 'package(=app-ui) | package(=app-model)', 'skip': 'app-engine', 'shards': '[1,3]'}
+
+    def call(self, selection, **call):
+        return graph(selection=selection, event='pull_request', ref='x', select_tests=True, shard_members=self.MEMBERS,
+                     **SHARDED, **call)
+
+    def test_off_by_default_and_no_leg_gets_the_variables(self):
+        legs = graph(**SHARDED)
+        self.assertTrue(legs)
+        for _, _, _, steps in legs:
+            self.assertNotIn('Test selection', [n for n, _, _ in steps])
+
+    def test_a_pull_request_runs_only_the_selected_shards_and_reports_the_gate(self):
+        legs = self.call(self.SOME)
+        self.assertEqual([(job, name) for job, name, _, _ in legs],
+                         [('gate', 'test 1/3 (ubuntu-24.04)'), ('gate', 'test 3/3 (ubuntu-24.04)'),
+                          ('result', 'gate (ubuntu-24.04)')])
+        for name in ('test 1/3 (ubuntu-24.04)', 'test 3/3 (ubuntu-24.04)'):
+            self.assertEqual(ran(leg(legs, name), 'Test selection')[1],
+                             {'TESTS': 'some', 'FILTER': self.SOME['filter'], 'SKIP': 'app-engine'})
+        self.assertEqual(ran(leg(legs, 'gate (ubuntu-24.04)'), 'Every leg passed')[1]['RAN'], '[1,3]')
+
+    def test_a_selection_of_no_shard_runs_no_build_and_no_gate_leg(self):
+        # No (always) shard, so a selection of no member gives no shard.
+        legs = graph(selection={**self.SOME, 'tests': 'none', 'filter': 'none()', 'shards': '[]'},
+                     event='pull_request', ref='x', select_tests=True, shard_members='app-ui\napp-engine\n(rest)',
+                     archive_command='cargo nextest archive', **SHARDED)
+        self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
+
+    def test_the_variables_reach_the_build_job_and_an_unsharded_gate(self):
+        legs = self.call(self.SOME, archive_command='cargo nextest archive')
+        self.assertEqual(ran(leg(legs, 'build (ubuntu-24.04)'), 'Test selection')[1]['TESTS'], 'some')
+        legs = graph(selection={'tests': 'all', 'filter': 'all()', 'skip': ''}, select_tests=True)
+        self.assertEqual(ran(leg(legs, 'gate (ubuntu-24.04)'), 'Test selection')[1],
+                         {'TESTS': 'all', 'FILTER': 'all()', 'SKIP': ''})
+
+    def test_a_failed_selection_fails_the_gate_check(self):
+        # Unsharded, no result job reports `gate (<os>)`, so the gate leg itself runs and fails.
+        legs = graph(select_failed=True, event='pull_request', ref='x', select_tests=True)
+        self.assertEqual([(job, name) for job, name, _, _ in legs], [('gate', 'gate (ubuntu-24.04)')])
+        self.assertEqual([n for n, _, _ in leg(legs, 'gate (ubuntu-24.04)')][0], 'Selection passed')
+        # Sharded, the shard legs stay skipped and the result job reports the failure.
+        legs = graph(select_failed=True, selection=self.SOME, event='pull_request', ref='x', select_tests=True,
+                     shard_members=self.MEMBERS, **SHARDED)
+        self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
+        # A selection that passed skips the step.
+        legs = graph(selection={'tests': 'all', 'filter': 'all()', 'skip': ''}, select_tests=True)
+        self.assertNotIn('Selection passed', [n for n, _, _ in leg(legs, 'gate (ubuntu-24.04)')])
+
+    def test_an_empty_select_os_reaches_the_selector_as_an_empty_array(self):
+        step = next(s for s in JOBS['select']['steps'] if s.get('id') == 'select')
+        for given, passed in (('', '[]'), ('[]', '[]'), ('["macos-latest"]', '["macos-latest"]')):
+            with self.subTest(select_os=given):
+                expression = Expression(caller(event='pull_request', ref='x', select_tests=True, select_os=given))
+                self.assertTrue(Expression.truthy(expression.evaluate(step['if'])))
+                self.assertEqual(expression(step['with']['select-os']), passed)
+
+    def test_the_step_writes_the_variables(self):
+        status, _, _, env = run_script(step('Test selection')['run'],
+                                       {'TESTS': 'some', 'FILTER': 'package(=a)', 'SKIP': 'b c'})
+        self.assertEqual((status, env), (0, ['GATE_TESTS=some', 'GATE_TEST_FILTER=package(=a)', 'GATE_TEST_SKIP=b c']))
+
+
 class ShardEnvironmentTests(unittest.TestCase):
     def test_a_shard_leg_gets_its_partition(self):
         status, _, _, env = run_script(step('Shard environment')['run'], {'SHARD': '2', 'SHARDS': '3'})
-        self.assertEqual((status, env), (0, ['GATE_SHARD=2', 'GATE_SHARDS=3', 'NEXTEST_PARTITION=hash:2/3']))
+        self.assertEqual((status, env), (0, ['GATE_SHARD=2', 'GATE_SHARDS=3', 'GATE_SHARD_MEMBERS=',
+                                             'NEXTEST_PARTITION=hash:2/3']))
+
+    def test_a_shard_leg_gets_its_members_line(self):
+        members = 'app-ui  app-model\n\n app-engine\n(rest)\n'
+        for shard, line in (('1', 'app-ui app-model'), ('2', 'app-engine'), ('3', '(rest)')):
+            with self.subTest(shard=shard):
+                status, _, _, env = run_script(step('Shard environment')['run'],
+                                               {'SHARD': shard, 'SHARDS': '3', 'SHARD_MEMBERS': members})
+                self.assertEqual((status, env[2]), (0, f'GATE_SHARD_MEMBERS={line}'))
 
 
 class ResultTests(unittest.TestCase):
     STEP = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
 
-    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false'):
+    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', ran='', log=False):
         with tempfile.TemporaryDirectory() as directory:
             for marker, leg_status in markers.items():
                 Path(directory, marker).write_text(leg_status + '\n')
             status, out, _, _ = run_script(self.STEP['run'], {'RESULT': directory, 'OS': os, 'SHARDS': shards,
-                                                              'BUILD': build})
-            return status, re.findall(r'::error::(.*)', out)
+                                                              'BUILD': build, 'RAN': ran})
+            return (status, re.findall(r'::error::(.*)', out)) + ((out,) if log else ())
 
     def test_passes_when_every_shard_passed(self):
         self.assertEqual(self.run_step({f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)}), (0, []))
+        self.assertEqual(self.run_step({f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)},
+                                       ran='[1,2,3]'), (0, []))
+
+    def test_counts_only_the_shards_the_selection_ran(self):
+        self.assertEqual(JOBS['result']['steps'][-1]['env']['RAN'], '${{ needs.select.outputs.shards }}')
+        status, errors, out = self.run_step({'gate-shard-ubuntu-24.04-1': 'success', 'gate-shard-ubuntu-24.04-3': 'success'},
+                                            ran='[1,3]', log=True)
+        self.assertEqual((status, errors), (0, []))
+        self.assertIn('test 2/3 (ubuntu-24.04) did not run: the change selects none of its tests', out)
+        # A shard the selection ran must still have passed, and shard 13 is not shard 3.
+        self.assertEqual(self.run_step({'gate-shard-ubuntu-24.04-1': 'success'}, shards='13', ran='[1,13]')[:2],
+                         (1, ['test 13/13 (ubuntu-24.04) did not pass']))
+        self.assertEqual(self.run_step({'gate-shard-ubuntu-24.04-1': 'success', 'gate-shard-ubuntu-24.04-3': 'failure'},
+                                       ran='[1,3]'), (1, ['test 3/3 (ubuntu-24.04) did not pass']))
+
+    def test_no_shard_run_needs_no_build(self):
+        self.assertEqual(self.run_step({}, ran='[]', build='true'), (0, []))
+        self.assertEqual(self.run_step({}, ran='[2]', build='true'),
+                         (1, ['build (ubuntu-24.04) did not pass', 'test 2/3 (ubuntu-24.04) did not pass']))
 
     def test_names_each_shard_that_did_not_pass(self):
         # A failed leg's status and markers of another runner whose label starts with this one's do not count.

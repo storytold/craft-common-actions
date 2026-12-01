@@ -106,12 +106,13 @@ class SelectPlatformsTests(unittest.TestCase):
         self.git('commit', '-q', '-m', 'change')
 
     def invoke(self, event='pull_request', labels=(), crates='', paths='', docs='', select=SELECT,
-               select_tests='true'):
+               select_tests='true', shard_members=''):
         output = Path(self.temp.name, 'output')
         output.write_text('')
         result = subprocess.run(
             [sys.executable, str(SCRIPT), '--os', EVERY, '--select-os', select, '--label', 'full-ci',
-             '--crates', crates, '--paths', paths, '--docs', docs, '--select-tests', select_tests],
+             '--crates', crates, '--paths', paths, '--docs', docs, '--select-tests', select_tests,
+             '--shard-members', shard_members],
             cwd=self.repo, capture_output=True, text=True,
             env={**os.environ, 'PATH': self.path, 'EVENT': event, 'LABELS': json.dumps(list(labels)),
                  'GITHUB_OUTPUT': str(output)})
@@ -402,6 +403,72 @@ class SelectPlatformsTests(unittest.TestCase):
                       result.stdout)
         self.change('Cargo.lock')
         self.assertNotIn('tests skipped', self.invoke()[0].stdout)
+
+    # Shard selection (--shard-members).
+
+    SHARDS = 'leaf web\ngeom shape\n(rest)\n(always)'
+
+    def shards(self, members=SHARDS, **kwargs):
+        return json.loads(self.run_select(shard_members=members, **kwargs)['shards'])
+
+    def test_a_shard_runs_when_it_tests_a_selected_member(self):
+        # leaf selects checker, leaf, opt and web: shard 1 for leaf and web, (rest) for checker and opt.
+        self.change('crates/leaf/src/lib.rs')
+        self.assertEqual(self.shards(), [1, 3, 4])
+        self.assertIn('test shards: 1 3 4 of 4 run\ntest shards skipped: 2 (none of geom shape selected)\n',
+                      self.invoke(shard_members=self.SHARDS)[0].stdout)
+        self.change('crates/geom/src/lib.rs')
+        self.assertEqual(self.shards(), [2, 4])
+        self.assertIn('3 (no selected member outside the other shards)',
+                      self.invoke(shard_members=self.SHARDS)[0].stdout)
+        self.change('crates/old/src/lib.rs')
+        self.assertEqual(self.shards(), [3, 4])
+
+    def test_a_repeated_line_splits_its_members_across_shards(self):
+        split = 'web leaf\nleaf web\ngeom shape\n(rest)'
+        self.change('crates/web/src/lib.rs')
+        self.assertEqual(self.shards(split), [1, 2])
+        self.change('crates/geom/src/lib.rs')
+        self.assertEqual(self.shards(split), [3])
+
+    def test_documentation_runs_only_the_always_shards(self):
+        self.change('docs/guide.md')
+        self.assertEqual(self.shards(), [4])
+        self.assertEqual(self.shards('leaf web\n(rest)'), [])
+        self.assertIn('test shards: none of 2 run', self.invoke(shard_members='leaf web\n(rest)')[0].stdout)
+
+    def test_every_shard_runs_when_every_test_does(self):
+        self.change('Cargo.lock')
+        self.assertEqual(self.shards(), [1, 2, 3, 4])
+        self.change('crates/leaf/src/lib.rs')
+        self.assertEqual(self.shards(labels=['full-ci']), [1, 2, 3, 4])
+        # Other events read no workspace, so the names are not checked there.
+        self.assertEqual(self.shards('nope\n(always)', event='push'), [1, 2])
+
+    def test_without_shard_members_there_is_no_shards_output(self):
+        self.change('crates/leaf/src/lib.rs')
+        self.assertEqual(self.run_select()['shards'], '')
+        self.assertNotIn('test shards', self.invoke()[0].stdout)
+
+    def test_bad_shard_members_fail(self):
+        self.change('crates/leaf/src/lib.rs')
+        for members, message in (
+                ('leaf web nope\n(rest)', 'not workspace members: nope'),
+                ('leaf web\nweb geom\n(rest)', 'names web on lines 1 and 2; shards that split the same members '
+                                               'repeat the whole line'),
+                ('leaf web\nleaf\n(rest)', 'names leaf on lines 1 and 2'),
+                ('(rest)\n(rest)', 'more than one (rest) line'),
+                ('leaf (rest)', '(rest) must be alone on its line'),
+                ('(other)', '(other) must be alone on its line'),
+                ('leaf web geom shape\nchecker opt plat user\n(always)',
+                 'puts these members in no shard; add them to a line or add a (rest) line: old, reader')):
+            with self.subTest(members=members):
+                result, _ = self.invoke(shard_members=members)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        result, _ = self.invoke(shard_members='leaf web\n(rest)', select_tests='false')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('shard-members needs select-tests: true', result.stderr)
 
 
 class PlatformCfgTests(unittest.TestCase):
@@ -933,6 +1000,22 @@ class ReadPathTests(unittest.TestCase):
         self.assertEqual(self.workspace.undeclared_reads(sources), [])
         self.assertEqual(self.workspace.compilers(sources)['b/c/x.rs'], {'b'})
 
+    def test_a_file_only_path_loads_has_no_ordinary_module_targets(self):
+        sources = {'a/src/lib.rs': '#[path = "shared.rs"] mod shared;', 'a/src/shared.rs': 'mod inner;',
+                   'a/src/inner.rs': '', 'a/src/shared/inner.rs': ''}
+        for path, source in sources.items():
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(source)
+        graph = self.workspace.module_graph(sources)
+        self.assertEqual(graph[('a/src/shared.rs', True)], [('a/src/inner.rs', False)])
+        self.assertNotIn(('a/src/shared.rs', False), graph)
+
+    def test_a_custom_include_macro_is_not_file_relative(self):
+        for open_, close in (('(', ')'), ('[', ']'), ('{', '}')):
+            with self.subTest(delimiter=open_):
+                source = f'const D: &str = env!("CARGO_MANIFEST_DIR");\ncustom_include_str!{open_}"../b/x.txt"{close};'
+                self.assertEqual(list(relative_paths('a/src/lib.rs', source, 'a')), ['b/x.txt'])
+
     def test_shared_sources_keep_ordinary_module_targets(self):
         sources = {
             **self.sources,
@@ -943,7 +1026,9 @@ class ReadPathTests(unittest.TestCase):
             'c/src/lib.rs': '#[path = "../../b/src/wrapper.rs"] mod wrapper;',
         }
         self.workspace.dirs['c'] = 'c'
-        self.workspace.reads['c'] = ['b/src/wrapper.rs', 'b/src/shared.rs', 'b/src/inner.rs']
+        # C compiles shared.rs as an ordinary module, so its `mod inner;` is b/src/shared/inner.rs
+        # alone; A loads shared.rs through #[path] and reads b/src/inner.rs.
+        self.workspace.reads['c'] = ['b/src/wrapper.rs', 'b/src/shared.rs']
         self.workspace.reads['a'] = ['b/src']
         for path, source in sources.items():
             target = Path(path)
@@ -1004,6 +1089,21 @@ class ReadPathTests(unittest.TestCase):
         self.assertEqual(blank_literals('b"xy" "z"'), 'b"  " " "')
         source = 'include_str!( // note "x"\n"../b/x.txt")'
         self.assertEqual(list(include_paths('a/src/lib.rs', source)), ['a/b/x.txt'])
+
+    def test_include_macros_take_every_delimiter(self):
+        for macro in ('include_str', 'include_bytes'):
+            for open_, close in (('(', ')'), ('[', ']'), ('{', '}')):
+                with self.subTest(macro=macro, delimiter=open_):
+                    source = f'{macro}!{open_}"../../b/readme.txt"{close};'
+                    self.assertEqual(list(include_paths('a/src/lib.rs', source)), ['b/readme.txt'])
+                    source = 'const D: &str = env!("CARGO_MANIFEST_DIR");\n' + source
+                    self.assertEqual(list(relative_paths('a/src/lib.rs', source, 'a')), ['b/readme.txt'])
+
+    def test_a_comment_before_an_include_literal_keeps_it_relative_to_the_file(self):
+        source = 'const D: &str = env!("CARGO_MANIFEST_DIR");\ninclude_str!(/* fixture */ "../b/x.txt");'
+        self.assertEqual(list(relative_paths('a/src/lib.rs', source, 'a')), ['a/b/x.txt'])
+        source = 'const D: &str = env!("CARGO_MANIFEST_DIR");\n#[path = /* shared */ "../b/x.rs"] mod x;'
+        self.assertEqual(list(relative_paths('a/src/lib.rs', source, 'a')), [])
 
     def test_include_paths_accept_every_macro_delimiter(self):
         for macro in ('include_str', 'include_bytes'):
@@ -1247,6 +1347,14 @@ class ModulePathTests(unittest.TestCase):
             ('a/tests/it.rs', 'mod t { #[path = "x.rs"] mod x; }\n'): ['a/tests/t/x.rs'],
             # In any other file the file's name comes first.
             ('a/src/m.rs', 'mod inner {\n    #[path = "z.rs"]\n    mod z;\n}\n'): ['a/src/m/inner/z.rs'],
+            # Unless the outermost inline module has its own #[path], which is relative to the file's
+            # directory.
+            ('a/src/outer.rs', '#[path = "../../b"]\nmod inline {\n    #[path = "x.rs"]\n    mod x;\n}\n'):
+                ['b/x.rs'],
+            ('a/src/outer.rs', '#[path = "d"]\nmod inline {\n    mod deep { #[path = "x.rs"] mod x; }\n}\n'):
+                ['a/src/d/deep/x.rs'],
+            ('a/src/outer.rs', 'mod inline {\n    #[path = "d"]\n    mod deep { #[path = "x.rs"] mod x; }\n}\n'):
+                ['a/src/outer/inline/d/x.rs'],
             # An inline module's own #[path] replaces its name, and nesting adds up.
             ('a/src/lib.rs', '#[path = "files"]\nmod thread {\n    mod deep { #[path = "tls.rs"] mod tls; }\n}\n'):
                 ['a/src/files/deep/tls.rs'],
@@ -1264,22 +1372,212 @@ class ModulePathTests(unittest.TestCase):
                 self.assertEqual(list(module_paths(path, text)), expected)
 
 
+class RunFromMemberReadTests(unittest.TestCase):
+    """Build scripts and tests run from their member's directory, the root package, and reads of
+    documentation outside every member."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        previous = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, previous)
+
+    def workspace(self, sources, members, reads=None):
+        """`members`: {name: (directory, [(kind, root)])}."""
+        for path, text in sources.items():
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        reads = reads or {}
+        packages = [{'name': name, 'id': name, 'manifest_path': str(self.root / directory / 'Cargo.toml'),
+                     'dependencies': [],
+                     'targets': [{'kind': [kind], 'src_path': str(self.root / root)} for kind, root in targets],
+                     'metadata': {'craft': {'reads': reads[name]}} if name in reads else None}
+                    for name, (directory, targets) in members.items()]
+        return Workspace(self.root, {'packages': packages, 'workspace_members': list(members)})
+
+    def two_members(self, path, text, reads=None, kind='lib'):
+        sources = {'a/src/lib.rs': '', 'b/src/lib.rs': '', 'b/data/x.txt': 'x\n', 'docs/guide.md': 'g\n',
+                   path: text}
+        targets = [('lib', 'a/src/lib.rs')] + ([(kind, path)] if path != 'a/src/lib.rs' else [])
+        members = {'a': ('a', targets), 'b': ('b', [('lib', 'b/src/lib.rs')])}
+        return self.workspace(sources, members, reads), sources
+
+    def test_a_build_script_reads_relative_to_its_member(self):
+        text = 'fn main() { std::fs::read("../b/data/x.txt").ok(); }\n'
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', 'b/data/x.txt', 'a')])
+        workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']}, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_a_module_of_a_build_script_reads_relative_to_its_member(self):
+        workspace, sources = self.two_members('a/build.rs', 'mod helper;\nfn main() { helper::run(); }\n',
+                                              kind='custom-build')
+        sources['a/helper.rs'] = 'pub fn run() { std::fs::read("../b/data/x.txt").ok(); }\n'
+        Path('a/helper.rs').write_text(sources['a/helper.rs'])
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/helper.rs', 'b/data/x.txt', 'a')])
+
+    def test_a_file_shared_with_a_build_script_is_run_code_only_for_the_build_scripts_member(self):
+        sources = {'a/src/lib.rs': '', 'a/build.rs': '#[path = "../b/src/shared.rs"]\nmod shared;\nfn main() {}\n',
+                   'a/data.txt': 'x\n', 'b/src/lib.rs': 'mod shared;\n',
+                   'b/src/shared.rs': 'pub const P: &str = "../a/data.txt";\n'}
+        members = {'a': ('a', [('lib', 'a/src/lib.rs'), ('custom-build', 'a/build.rs')]),
+                   'b': ('b', [('lib', 'b/src/lib.rs')])}
+        workspace = self.workspace(sources, members, {'a': ['b/src']})
+        # For b the literal is library data; for a's build script it names a's own file.
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_a_cfg_test_module_reads_relative_to_its_member(self):
+        workspace, sources = self.two_members('a/src/lib.rs', '#[cfg(test)]\nmod support;\nmod plain;\n')
+        for name in ('support', 'plain'):
+            sources[f'a/src/{name}.rs'] = 'pub fn f() { std::fs::read("../b/data/x.txt").ok(); }\n'
+            Path(f'a/src/{name}.rs').write_text(sources[f'a/src/{name}.rs'])
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/src/support.rs', 'b/data/x.txt', 'a')])
+
+    def test_a_path_qualified_test_attribute_marks_test_code(self):
+        text = '#[tokio::test]\nasync fn t() { std::fs::read("../b/data/x.txt").ok(); }\n'
+        workspace, sources = self.two_members('a/src/lib.rs', text)
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/src/lib.rs', 'b/data/x.txt', 'a')])
+
+    def test_a_read_of_the_repository_root_must_be_declared_as_a_dot(self):
+        text = '#[test]\nfn t() { std::fs::read_dir("../").ok(); }\n'
+        workspace, sources = self.two_members('a/tests/root.rs', text, kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/root.rs', '.', 'a')])
+        workspace, sources = self.two_members('a/tests/root.rs', text, {'a': ['.']}, kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        # The declaration selects a, so a change to b selects both members.
+        self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_a_test_reads_relative_to_its_member_without_the_manifest_dir(self):
+        cases = (('a/tests/read.rs', 'test', '#[test]\nfn t() { std::fs::read_dir("../b/data").ok(); }\n', 'b/data'),
+                 ('a/src/lib.rs', 'lib', '#[cfg(test)]\nmod t { const P: &str = "../b/data/x.txt"; }\n',
+                  'b/data/x.txt'))
+        for path, kind, text, read in cases:
+            with self.subTest(path=path):
+                workspace, sources = self.two_members(path, text, kind=kind)
+                self.assertEqual(workspace.undeclared_reads(sources), [(path, read, 'a')])
+
+    def test_test_data_literals_that_name_no_tracked_file_are_not_reads(self):
+        workspace, sources = self.two_members(
+            'a/tests/parse.rs', '#[test]\nfn t() { parse("../b/media/image1.png"); }\n', kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        # Outside build scripts and tests, a literal is data unless the file uses CARGO_MANIFEST_DIR.
+        workspace, sources = self.two_members('a/src/lib.rs', 'pub const P: &str = "../b/data/x.txt";\n')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
+        text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
+        workspace, sources = self.two_members('a/tests/docs.rs', text, kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/docs.rs', 'docs/guide.md', 'a')])
+        # Test selection does not add reads-every-member readers for such documentation.
+        workspace.reads_every_member.add('a')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/docs.rs', 'docs/guide.md', 'a')])
+        workspace, sources = self.two_members('a/tests/docs.rs', text, {'a': ['docs']}, kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        self.assertEqual(choose_tests(['docs/guide.md'], (), (), workspace)[2], {'a'})
+
+    def test_a_reads_every_member_read_of_root_package_documentation_must_be_declared(self):
+        text = '#[test]\nfn t() { std::fs::read("../README.md").ok(); }\n'
+        sources = {'src/lib.rs': '', 'a/src/lib.rs': '', 'a/tests/docs.rs': text, 'README.md': 'r\n'}
+        members = {'root': ('', [('lib', 'src/lib.rs')]),
+                   'a': ('a', [('lib', 'a/src/lib.rs'), ('test', 'a/tests/docs.rs')])}
+        workspace = self.workspace(sources, members)
+        workspace.reads_every_member.add('a')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/docs.rs', 'README.md', 'a')])
+        workspace = self.workspace(sources, members, {'a': ['README.md']})
+        workspace.reads_every_member.add('a')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_a_change_in_the_root_package_runs_every_test_unless_it_is_documentation(self):
+        sources = {'src/lib.rs': '', 'a/src/lib.rs': '', 'audit/src/lib.rs': '', 'README.md': 'r\n'}
+        workspace = self.workspace(sources, {'root': ('', [('lib', 'src/lib.rs')]),
+                                             'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                             'audit': ('audit', [('lib', 'audit/src/lib.rs')])})
+        workspace.reads_every_member.add('audit')
+        self.assertEqual(choose_tests(['src/lib.rs'], (), (), workspace)[:2],
+                         ('all', 'src/lib.rs is in the root package'))
+        self.assertEqual(choose_tests(['scripts/ci.sh'], (), (), workspace)[:2],
+                         ('all', 'scripts/ci.sh is in the root package'))
+        # The root package's tests can read its documentation.
+        self.assertEqual(choose_tests(['README.md'], (), (), workspace)[2], {'root', 'audit'})
+        self.assertEqual(choose_tests(['a/src/lib.rs'], (), (), workspace)[2], {'a', 'audit'})
+
+    def test_a_read_of_a_root_package_directory_holding_another_member_must_be_declared(self):
+        members = {'root': ('', [('lib', 'src/lib.rs')]), 'a': ('crates/a', [('lib', 'crates/a/src/lib.rs')]),
+                   'b': ('crates/b', [('lib', 'crates/b/src/lib.rs')])}
+        read = 'fn d() -> std::path::PathBuf { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../") }\n'
+        sources = {'src/lib.rs': '', 'crates/a/src/lib.rs': read, 'crates/b/src/lib.rs': ''}
+        workspace = self.workspace(sources, members)
+        self.assertEqual(workspace.undeclared_reads(sources), [('crates/a/src/lib.rs', 'crates', 'a')])
+        # A root-package directory with only the reader's own files needs no declaration.
+        members.pop('b')
+        sources.pop('crates/b/src/lib.rs')
+        Path('crates/b/src/lib.rs').unlink()
+        self.assertEqual(self.workspace(sources, members).undeclared_reads(sources), [])
+
+    def test_a_read_of_a_parent_directory_excludes_the_readers_own_documentation(self):
+        read = 'fn d() -> std::path::PathBuf { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../") }\n'
+        for root_package in (False, True):
+            with self.subTest(root_package=root_package):
+                members = {'a': ('crates/a', [('lib', 'crates/a/src/lib.rs')])}
+                sources = {'crates/a/src/lib.rs': read, 'crates/a/README.md': 'a\n'}
+                if root_package:
+                    members['root'] = ('', [('lib', 'src/lib.rs')])
+                    sources['src/lib.rs'] = ''
+                workspace = self.workspace(sources, members)
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+                # Documentation outside the reader still needs a declaration, whether
+                # it belongs to the root package or to no member.
+                sources['crates/README.md'] = 'workspace\n'
+                workspace = self.workspace(sources, members)
+                self.assertEqual(workspace.undeclared_reads(sources),
+                                 [('crates/a/src/lib.rs', 'crates', 'a')])
+
+
 class GateSelectJobTests(unittest.TestCase):
     def test_every_job_reads_its_legs_from_the_select_job_or_os(self):
+        # Without test-shards no `result` job reports `gate (<os>)`, so the gate legs still start
+        # after a failed select and their `Selection passed` step fails them.
+        starts = {'gate': "${{ !cancelled() && (needs.select.result != 'failure' || inputs.test-shards == 0)"}
         for name in ('build', 'lint', 'gate'):
             with self.subTest(job=name):
                 job = GATE['jobs'][name]
                 self.assertIn('select', job['needs'])
                 self.assertEqual(job['strategy']['matrix']['os'], '${{ fromJSON(needs.select.outputs.os || inputs.os) }}')
-                self.assertTrue(job['if'].startswith("${{ !cancelled() && needs.select.result != 'failure'"), job['if'])
+                start = starts.get(name, "${{ !cancelled() && needs.select.result != 'failure'")
+                self.assertTrue(job['if'].startswith(start), job['if'])
 
-    def test_select_runs_only_with_select_os_shards_an_archive_or_a_split_warm(self):
+    def test_select_runs_only_with_select_os_select_tests_shards_an_archive_or_a_split_warm(self):
         select = GATE['jobs']['select']
-        self.assertEqual(select['if'], "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.test-shards != 0"
+        self.assertEqual(select['if'], "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
+                                       " || inputs.shard-members != '' || inputs.test-shards != 0"
                                        " || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split")
-        self.assertEqual(GATE['on']['workflow_call']['inputs']['select-os']['default'], '[]')
+        inputs = GATE['on']['workflow_call']['inputs']
+        self.assertEqual(inputs['select-os']['default'], '[]')
+        self.assertEqual((inputs['select-tests']['type'], inputs['select-tests']['default']), ('boolean', 'false'))
+        self.assertEqual(inputs['shard-members']['default'], '')
         checkout = next(s for s in select['steps'] if 'actions/checkout' in s.get('uses', ''))
         self.assertEqual(checkout['with']['fetch-depth'], '2')
+        # select-tests alone checks out the pull request and runs the selection.
+        runs = "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
+        self.assertEqual(checkout['if'], f"github.event_name == 'pull_request' && ({runs})")
+        step = next(s for s in select['steps'] if s.get('id') == 'select')
+        self.assertEqual(step['if'], runs)
+        self.assertEqual((step['with']['select-tests'], step['with']['shard-members']),
+                         ('${{ inputs.select-tests }}', '${{ inputs.shard-members }}'))
+        self.assertEqual({k: v for k, v in select['outputs'].items() if k.startswith('test')}, {
+            'tests': '${{ steps.select.outputs.tests }}', 'test-filter': '${{ steps.select.outputs.filter }}',
+            'test-skip': '${{ steps.select.outputs.skip }}'})
+
+    def test_the_action_passes_shard_members_and_returns_the_shards(self):
+        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(action['inputs']['shard-members']['default'], '')
+        self.assertEqual(action['outputs']['shards']['value'], '${{ steps.select.outputs.shards }}')
+        step = action['runs']['steps'][0]
+        self.assertEqual(step['env']['SHARD_MEMBERS'], '${{ inputs.shard-members }}')
+        self.assertIn('--shard-members "$SHARD_MEMBERS"', step['run'])
 
 
 if __name__ == '__main__':
