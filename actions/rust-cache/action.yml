@@ -4,6 +4,8 @@ description: >-
   workspace. The restore prefix hashes the canonical root [profile] table without the wasm-only
   profiles, named web or wasm (a dependency, version, comment or web-profile edit keeps the cache), and rust-cache still keys on the lockfile, member manifests,
   toolchain and build environment. Restores by default and saves only where the caller allows it.
+  CRAFT_CACHE_RESTORED_ENTRY records the workspace entry's run ID or the dependency cache's
+  exact-hit status and shared key.
 
 inputs:
   cache-version:
@@ -256,6 +258,7 @@ runs:
     #   which uses the top-level @actions/glob instead).
     # Every rust-cache pin in this repository stays on this commit (tests/test_rust_cache.py).
     - name: Rust cache
+      id: dependencies
       if: inputs.cache-workspace-crates != 'true' && steps.cargo-home.outputs.mode == ''
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
@@ -270,6 +273,7 @@ runs:
     # (src/config.ts: `value &&` in the hash loop, `process.env.CARGO_HOME || path.join(HOME,
     # ".cargo")` for the paths). On a runner-provided cargo home it is the job-private directory.
     - name: Rust cache (aligned environment)
+      id: dependencies-aligned
       if: inputs.cache-workspace-crates != 'true' && steps.cargo-home.outputs.mode != ''
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       env:
@@ -347,7 +351,6 @@ runs:
           suffix=0-0
         fi
         mkdir -p "$META"
-        echo "$RUN_ID" > "$META/entry"
         echo "key=$PREFIX-$suffix" >>"$GITHUB_OUTPUT"
         echo "this run's entry: $PREFIX-$suffix"
 
@@ -384,6 +387,175 @@ runs:
         cache-workspace-crates: "true"
         save-if: "true"
         cache-on-failure: ${{ inputs.cache-on-failure }}
+
+    - name: Record the dependency cache restore
+      if: inputs.cache-workspace-crates != 'true'
+      shell: bash
+      env:
+        HIT: ${{ steps.dependencies.outputs.cache-hit || steps.dependencies-aligned.outputs.cache-hit }}
+        KEY: ${{ steps.entry.outputs.key }}
+      run: |
+        set -euo pipefail
+        # rust-cache v2.9.3 has no matched-key output. A false cache-hit covers both a fallback restore and a miss.
+        # Where CRAFT_CACHE_RESTORE_DIGEST is true (the warm-split legs and their merge), the identity of a
+        # false cache-hit also carries a digest of the restored target directory: each entry's path, mode,
+        # mtime in nanoseconds, contents and hard-link group. Windows junctions are recorded by their target, not followed.
+        # A target directory that holds only unchanged files git checked out (such as a .gitkeep) uses
+        # the digest of zero entries, as does a missing or empty target directory.
+        restored="deps-false-$KEY"
+        if [ "$HIT" = true ]; then
+          restored="deps-true-$KEY"
+        elif [ "${CRAFT_CACHE_RESTORE_DIGEST:-}" = true ]; then
+          digest=$(python - <<'PYTHON'
+        import hashlib
+        import os
+        import stat
+        import subprocess
+
+        def is_link(path, info):
+            if stat.S_ISLNK(info.st_mode):
+                return True
+            # A Windows junction is a mount-point reparse point.
+            return getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+        target = os.environ.get("CARGO_TARGET_DIR") or "target"
+
+        def walk_error(error):
+            if isinstance(error, FileNotFoundError) and os.path.abspath(error.filename) == os.path.abspath(target):
+                return
+            raise error
+
+        def key(path):
+            return os.path.normcase(os.path.abspath(path))
+
+        def confirmed_miss():
+            pathspec = ":(icase)" + target if os.name == "nt" else target
+            try:
+                listed = subprocess.run(["git", "ls-files", "-s", "-z", "--", pathspec], capture_output=True, check=True).stdout
+                clean = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", pathspec], capture_output=True).returncode == 0
+                tracked = set()
+                regular = []
+                expected = []
+                for entry in listed.split(b"\0"):
+                    if not entry:
+                        continue
+                    metadata, path = entry.split(b"\t", 1)
+                    mode, object_id, stage = metadata.split()
+                    if stage != b"0":
+                        return False
+                    tracked.add(key(os.fsdecode(path)))
+                    info = os.lstat(os.fsdecode(path))
+                    if is_link(os.fsdecode(path), info):
+                        if mode != b"120000":
+                            return False
+                    elif stat.S_ISREG(info.st_mode):
+                        if mode not in (b"100644", b"100755") or info.st_nlink != 1:
+                            return False
+                        quoted = path.replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+                        regular.append(b'"' + quoted + b'"\n')
+                        expected.append(object_id)
+                    else:
+                        return False
+                if regular:
+                    hashed = subprocess.run(["git", "hash-object", "--no-filters", "--stdin-paths"],
+                                            input=b"".join(regular), capture_output=True, check=True).stdout
+                    if hashed.splitlines() != expected:
+                        return False
+            except (OSError, ValueError, subprocess.CalledProcessError):
+                return False
+            if not clean:
+                return False
+            root = key(target)
+            folders = set()
+            for path in tracked:
+                folder = os.path.dirname(path)
+                while folder.startswith(root + os.sep) and folder not in folders:
+                    folders.add(folder)
+                    folder = os.path.dirname(folder)
+            for parent, subdirs, files in os.walk(target, followlinks=False, onerror=walk_error):
+                # A link to a directory (a symlink, or a Windows junction) is a leaf that git tracks as a file.
+                linked = [name for name in subdirs if is_link(os.path.join(parent, name), os.lstat(os.path.join(parent, name)))]
+                subdirs[:] = [name for name in subdirs if name not in linked]
+                if any(key(os.path.join(parent, name)) not in tracked for name in linked):
+                    return False
+                if any(key(os.path.join(parent, name)) not in folders for name in subdirs):
+                    return False
+                if any(key(os.path.join(parent, name)) not in tracked for name in files):
+                    return False
+            return True
+
+        miss = confirmed_miss()
+        entries = []
+        hard_links = {}
+        file_groups = {}
+        for parent, subdirs, files in [] if miss else os.walk(target, followlinks=False, onerror=walk_error):
+            linked = []
+            for name in subdirs:
+                path = os.path.join(parent, name)
+                if is_link(path, os.lstat(path)):
+                    linked.append(name)
+            subdirs[:] = [name for name in subdirs if name not in linked]
+            # Directories are recorded by path and mode, without mtimes, which change as files are restored into them.
+            for name in subdirs:
+                path = os.path.join(parent, name)
+                entries.append((os.path.relpath(path, target).replace(os.sep, "/"), os.lstat(path).st_mode, 0, "dir"))
+            for name in files + linked:
+                path = os.path.join(parent, name)
+                info = os.lstat(path)
+                content = hashlib.sha256()
+                mtime = info.st_mtime_ns
+                if is_link(path, info):
+                    content.update(b"link:" + os.fsencode(os.readlink(path)))
+                    mtime = 0
+                elif not stat.S_ISREG(info.st_mode):
+                    # A pipe, socket or device is recorded by its type without being opened.
+                    content.update(b"special:%o" % stat.S_IFMT(info.st_mode))
+                else:
+                    if info.st_nlink > 1:
+                        group = (info.st_dev, info.st_ino)
+                        relative = os.path.relpath(path, target).replace(os.sep, "/")
+                        hard_links.setdefault(group, []).append(relative)
+                        file_groups[relative] = group
+                    with open(path, "rb") as data:
+                        for chunk in iter(lambda: data.read(1 << 20), b""):
+                            content.update(chunk)
+                entries.append((os.path.relpath(path, target).replace(os.sep, "/"), info.st_mode, mtime,
+                                content.hexdigest()))
+        digest = hashlib.sha256()
+        hard_links = {group: tuple(sorted(paths)) for group, paths in hard_links.items()}
+        for entry in sorted(entries):
+            entry += (hard_links.get(file_groups.get(entry[0]), ()),)
+            digest.update(repr(entry).encode("utf-8") + b"\n")
+        print(digest.hexdigest())
+        PYTHON
+          )
+          restored="deps-false-$KEY-restored-$digest"
+        fi
+        echo "CRAFT_CACHE_RESTORED_ENTRY=$restored" >> "$GITHUB_ENV"
+
+    # Every leg exports the restored identity. Only saving legs write this run's metadata.
+    - name: Record the restored cache entry
+      if: inputs.cache-workspace-crates == 'true'
+      shell: bash
+      env:
+        SAVE: ${{ steps.save.outputs.save }}
+        RUN_ID: ${{ github.run_id }}
+        RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        META=.ci-cache-meta
+        restored=""
+        if [ -s "$META/identity" ]; then
+          restored=$(cat "$META/identity")
+        elif [ -s "$META/entry" ]; then
+          restored=$(cat "$META/entry")
+        fi
+        echo "CRAFT_CACHE_RESTORED_ENTRY=$restored" >> "$GITHUB_ENV"
+        if [ "$SAVE" = true ]; then
+          mkdir -p "$META"
+          echo "$RUN_ID" > "$META/entry"
+          echo "$RUN" > "$META/identity"
+        fi
 
     # A saving leg's build records the units it used in this file (Cargo's JSON messages), and
     # actions/cache-trim trims the target directory to them before the post step saves. The name

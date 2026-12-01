@@ -1,0 +1,23 @@
+name: "Sonar LCOV"
+description: >-
+  Rewrites an llvm-cov LCOV report so that SonarCloud's Rust sensor reads every record. Records
+  whose SF paths name one file once `..` is resolved (a source compiled into two crates through
+  `#[path]`) are merged, with their counts summed; the sensor otherwise keeps only one of them.
+  Counts above 2147483647, which the sensor cannot read, are clamped to that value. Other records
+  are left unchanged. A report it cannot parse fails the step and is left as it was.
+
+inputs:
+  path:
+    description: "The LCOV report to rewrite in place"
+    required: false
+    default: "lcov.info"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Merge duplicate records and clamp counts
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/sonar_lcov.py
+        LCOV_PATH: ${{ inputs.path }}
+      run: python3 "$SCRIPT" "$LCOV_PATH"

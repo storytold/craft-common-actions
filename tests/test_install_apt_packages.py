@@ -322,8 +322,25 @@ class ConfigureAptMirrorsTests(unittest.TestCase):
             'https://archive.ubuntu.com/ubuntu/',
             'https://security.ubuntu.com/ubuntu/',
         ])
-        self.assertIn('::warning::configure-apt-mirrors: http://azure.archive.ubuntu.com/ubuntu/ did not serve '
+        self.assertIn('::notice::configure-apt-mirrors: http://azure.archive.ubuntu.com/ubuntu/ did not serve '
                       'noble/InRelease (curl: (6) Could not resolve host: azure.archive.ubuntu.com', res.stdout)
+        self.assertNotIn('::warning::', res.stdout)
+
+    def test_no_mirror_answering_is_a_warning(self):
+        res, out = self.configure({'etc/apt/apt-mirrors.txt': IMAGE_MIRRORS,
+                                   'etc/apt/sources.list.d/ubuntu.sources': NOBLE_SOURCES},
+                                  down=f'{UBUNTU_HOSTS} mirrors.edge.kernel.org mirrors.dotsrc.org')
+        self.assertEqual([line.split('\t')[0] for line in out['list']], [
+            'http://azure.archive.ubuntu.com/ubuntu/',
+            'https://archive.ubuntu.com/ubuntu/',
+            'https://security.ubuntu.com/ubuntu/',
+            'https://mirrors.edge.kernel.org/ubuntu/',
+            'https://mirrors.dotsrc.org/ubuntu/',
+        ])
+        self.assertEqual(res.stdout.count('::warning::configure-apt-mirrors: '), 5)
+        self.assertIn('::warning::configure-apt-mirrors: https://mirrors.dotsrc.org/ubuntu/ did not serve '
+                      'noble/InRelease (curl: (6) Could not resolve host: mirrors.dotsrc.org', res.stdout)
+        self.assertNotIn('::notice::', res.stdout)
 
     def test_cloud_init_rewriting_the_sources_is_waited_out(self):
         res, out = self.configure({'etc/apt/apt-mirrors.txt': IMAGE_MIRRORS,

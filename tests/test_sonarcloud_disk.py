@@ -1,4 +1,4 @@
-"""Exercise disk headroom and input lifetimes in sharded Sonar coverage."""
+"""Exercise disk headroom, input lifetimes and export filters in sharded Sonar coverage."""
 
 import json
 import os
@@ -65,7 +65,7 @@ class SonarCloudDiskTests(unittest.TestCase):
                 f'df -h . {root}/runner temp',
             ])
 
-    def run_combine(self, failure=''):
+    def run_combine(self, failure='', target_dir='/home/runner/work/app/app/target\n', **env):
         with tempfile.TemporaryDirectory(prefix='sonar merge ') as temp:
             root = Path(temp)
             workspace = root / 'workspace'
@@ -81,15 +81,19 @@ class SonarCloudDiskTests(unittest.TestCase):
             archive = workspace / 'archive'
             archive.mkdir()
             (archive / 'rustc-release.txt').write_text('1.99.1\n')
+            (archive / 'target-dir.txt').write_text(target_dir)
             source = root / 'source'
             metadata = source / 'target/nextest/binaries-metadata.json'
             metadata.parent.mkdir(parents=True)
             metadata.write_text(json.dumps({'rust-binaries': {
                 'test': {'build-platform': 'target', 'binary-path': '/target/debug/test-bin'},
-            }}))
+            }, 'rust-build-meta': {'non-test-binaries': {'workspace': [
+                {'name': 'desktop', 'kind': 'bin-exe', 'path': 'debug/desktop', 'build-platform': 'target'},
+            ]}}}))
             binary = source / 'target/debug/test-bin'
             binary.parent.mkdir(parents=True)
             binary.write_text('test binary')
+            (binary.parent / 'desktop').write_text('application binary')
             archive_file = archive / 'nextest-archive.tar.zst'
             subprocess.run(['tar', '--zstd', '-cf', str(archive_file), '-C', str(source),
                             'target'], check=True, capture_output=True)
@@ -122,10 +126,14 @@ elif name == 'tar':
         sys.exit(8)
     sys.exit(subprocess.run([os.environ['REAL_TAR'], *args]).returncode)
 elif name == 'llvm-cov':
+    app = pathlib.Path(args[args.index('-object') + 1])
+    assert app.name == 'desktop' and app.read_text() == 'application binary'
     assert pathlib.Path('coverage.profdata').is_file()
     assert not pathlib.Path('archive/nextest-archive.tar.zst').exists()
     if failure == 'export':
         sys.exit(9)
+    [ignore] = [arg.split('=', 1)[1] for arg in args if arg.startswith('-ignore-filename-regex=')]
+    pathlib.Path(os.environ['IGNORE_OUT']).write_text(ignore)
     print('TN:\\nSF:src/lib.rs\\nDA:1,2\\nend_of_record')
 ''')
             fake_tool.chmod(0o755)
@@ -134,15 +142,18 @@ elif name == 'llvm-cov':
             for name in ('llvm-profdata', 'llvm-cov'):
                 (llvm / name).symlink_to(fake_tool)
             calls = root / 'calls'
+            ignore = root / 'ignore'
             result = self.run_shell(
                 self.combine['run'], workspace,
-                PATH=f'{tools}{os.pathsep}{os.environ["PATH"]}', RUNNER_TEMP=str(runner_temp),
+                COVERAGE_APPLICATION_BINARIES='desktop', PATH=f'{tools}{os.pathsep}{os.environ["PATH"]}', RUNNER_TEMP=str(runner_temp),
                 SYSROOT=str(root / 'toolchain'), CALLS=str(calls), FAIL_STAGE=failure,
-                REAL_TAR=shutil.which('tar'), COVERAGE_IGNORE='tests/',
+                REAL_TAR=shutil.which('tar'), COVERAGE_IGNORE='tests/', IGNORE_OUT=str(ignore),
+                **env,
             )
             return {
                 'result': result,
                 'calls': calls.read_text().splitlines(),
+                'ignore': ignore.read_text() if ignore.exists() else None,
                 'shard_profiles': sorted(path.name for path in profiles.glob('*.profdata')),
                 'archive_exists': archive_file.exists(),
                 'merged_exists': (workspace / 'coverage.profdata').exists(),
@@ -187,6 +198,45 @@ elif name == 'llvm-cov':
         self.assertTrue(observed['merged_exists'])
         self.assertEqual(observed['extracted'], [])
         self.assertEqual(observed['sentinel'], 'keep')
+
+    def test_export_leaves_out_dependency_toolchain_and_build_sources(self):
+        # The dots and the space check that the paths are escaped, not read as regex syntax.
+        cargo_home, rustup_home = '/home/run.ner/.cargo home', '/home/run.ner/.rustup'
+        observed = self.run_combine(target_dir='/home/runner/work/app/app/tar.get\n',
+                                    CARGO_HOME=cargo_home, RUSTUP_HOME=rustup_home)
+        self.assertEqual(observed['result'].returncode, 0, observed['result'].stderr)
+        ws = '/home/runner/work/app/app'
+
+        def ignored(path):
+            # llvm-cov reads -ignore-filename-regex as a POSIX extended regex, as grep -E does.
+            return subprocess.run(['grep', '-qE', '--', observed['ignore']],
+                                  input=path, text=True).returncode == 0
+
+        for path in (f'{cargo_home}/registry/src/index.crates.io-1949cf8c6b5b557f/dep-1.0.0/src/lib.rs',
+                     f'{cargo_home}/git/checkouts/dep-0123456789abcdef/6b3a6b8/src/lib.rs',
+                     '/rustc/20ddd01b5b1a9f3e0a2c4d6e8f0a1b2c3d4e5f60/library/std/src/io/mod.rs',
+                     '/rustc/1.95.0/library/core/src/option.rs',
+                     f'{rustup_home}/toolchains/1.95.0-x86_64-unknown-linux-gnu/lib/rustlib/src/lib.rs',
+                     f'{ws}/tar.get/debug/build/dep-0123/out/generated.rs',
+                     f'{ws}/crates/ui/tests/it.rs'):
+            with self.subTest(excluded=path):
+                self.assertTrue(ignored(path))
+        for path in (f'{ws}/src/lib.rs', f'{ws}/crates/rustc/src/lib.rs',
+                     f'{ws}/tar.get-tools/src/lib.rs', f'{ws}/tarXget/debug/out.rs',
+                     '/home/runXner/.cargo home/registry/src/lib.rs',
+                     f'{ws}/vendored/registry/src/lib.rs'):
+            with self.subTest(kept=path):
+                self.assertFalse(ignored(path))
+
+    def test_target_dir_that_is_not_one_absolute_path_stops_before_the_merge(self):
+        for target_dir in ('target\n', '/a/target\n/b/target\n', '/a/../target\n'):
+            with self.subTest(target_dir=target_dir):
+                observed = self.run_combine(target_dir=target_dir)
+                self.assertEqual(observed['result'].returncode, 1)
+                self.assertIn('::error::archive/target-dir.txt must hold one absolute path',
+                              observed['result'].stdout)
+                self.assertNotIn('llvm-profdata', observed['calls'])
+                self.assertEqual(observed['shard_profiles'], ['shard-1.profdata', 'shard-2.profdata'])
 
 
 if __name__ == '__main__':

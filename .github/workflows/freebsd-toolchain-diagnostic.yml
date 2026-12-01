@@ -4,6 +4,12 @@ name: FreeBSD toolchain setup diagnostic
   workflow_dispatch: null
 permissions:
   contents: read
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 jobs:
   setup:
     runs-on: ubuntu-latest
@@ -33,10 +39,14 @@ jobs:
           # limit, so the ARC kept the target dir's pages. Cap it. (No swap file: swap on a
           # ZFS-backed file can hang FreeBSD under memory pressure; the image has a 1 GB swap
           # partition.) Print disk, swap and memory so the next OOM is easy to diagnose.
+          # With the guest's memory backed by host swap, the page daemon reclaims slowly, and
+          # at the default vm.pageout_oom_seq of 12 the kernel killed vectorcraft-engine's
+          # rustc with "failed to reclaim memory" at 20 GB. 120 lets it keep reclaiming.
           if [ "$(uname -s)" = FreeBSD ]; then
             if sysctl -n vfs.zfs.arc_max >/dev/null 2>&1; then
-              sysctl vfs.zfs.arc_max=2147483648 || echo "::warning::could not cap the ZFS ARC"
+              sysctl vfs.zfs.arc_max=1073741824 || echo "::warning::could not cap the ZFS ARC"
             fi
+            sysctl vm.pageout_oom_seq=120 || echo "::warning::could not set vm.pageout_oom_seq"
             df -h / /var/tmp || true
             swapctl -l || true
             sysctl -n hw.physmem || true

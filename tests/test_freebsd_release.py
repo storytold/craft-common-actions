@@ -153,9 +153,11 @@ def arc_block(prepare):
 class FreeBSDReleaseMemoryTests(unittest.TestCase):
     def test_release_guest_caps_the_zfs_arc_like_ci_before_any_build(self):
         prepare = VM['with']['prepare']
-        self.assertIn('sysctl vfs.zfs.arc_max=2147483648', prepare)
+        self.assertIn('sysctl vfs.zfs.arc_max=1073741824', prepare)
+        self.assertIn('sysctl vm.pageout_oom_seq=120', arc_block(prepare))
         self.assertEqual(arc_block(prepare), arc_block(CI_VM['with']['prepare']))
         self.assertLess(prepare.index('vfs.zfs.arc_max'), prepare.index('pkg install'))
+        self.assertLess(prepare.index('vm.pageout_oom_seq'), prepare.index('pkg install'))
 
     def test_only_freebsd_codegen_units_override_reaches_the_guest(self):
         # The one release-profile change: 16 codegen units for the FreeBSD guest's lower link memory.
@@ -174,12 +176,34 @@ class FreeBSDReleaseMemoryTests(unittest.TestCase):
         self.assertNotIn('LTO', ' '.join(env))
 
     def test_vm_size_build_jobs_and_release_profile_are_unchanged(self):
-        self.assertEqual((VM['with']['cpu'], VM['with']['mem']), ('4', '12288'))  # Host runner keeps its headroom.
+        self.assertEqual((VM['with']['cpu'], VM['with']['mem']), ('4', '20480'))
         self.assertEqual(DATA['jobs']['freebsd']['env']['CARGO_BUILD_JOBS'], '4')
         for text in (VM['with']['prepare'], BUILD):
             text = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
             for forbidden in ('mdconfig', 'swapon', 'CARGO_PROFILE_RELEASE', 'codegen-units', 'lto', 'thinlto'):
                 self.assertNotIn(forbidden, text)  # No ZFS-backed swap file; LTO settings stay the app's.
+
+    def test_host_swap_backs_the_guest_memory_in_both_workflows(self):
+        # The 20 GB guest is larger than the runner's RAM: a host swap file on ext4 must be
+        # enabled before the VM starts, in the release job and in the shared CI job.
+        for steps, vm in ((STEPS, VM), (CI['jobs']['freebsd']['steps'], CI_VM)):
+            self.assertEqual(vm['with']['mem'], '20480')
+            names = [step.get('name') for step in steps]
+            swap = names.index('Add host swap for the VM')
+            self.assertLess(swap, steps.index(vm))
+            # Unused toolchains are reclaimed before the swap file takes 16 GB of the root filesystem.
+            self.assertLess(names.index('Reclaim unused hosted toolchains'), swap)
+            # The whole script, in order: the file is formatted and enabled, and nothing else runs.
+            lines = [line.strip() for line in steps[swap]['run'].splitlines() if line.strip()]
+            self.assertEqual(lines, [
+                'set -euo pipefail',
+                'sudo fallocate -l 16G /craft-vm-swap',
+                'sudo chmod 600 /craft-vm-swap',
+                'sudo mkswap /craft-vm-swap >/dev/null',
+                'sudo swapon /craft-vm-swap',
+                'swapon --show',
+                'free -b',
+            ])
 
 if __name__ == '__main__':
     unittest.main()
