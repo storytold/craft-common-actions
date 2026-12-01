@@ -576,6 +576,46 @@ the entry holds what that build compiled; the leg has the same setup, environmen
 `setup-command` as the gate. With `archive-command` the build job saves the entry and no warm leg
 runs.
 
+With `test-shards`, `warm-command` and `warm-split: true`, the warm build runs as one
+`cache warm <k>/<N> (<os>)` leg per shard, in parallel. Each leg runs `warm-command` with
+`GATE_SHARD` and `GATE_SHARDS` set, so the command builds only what shard k builds. A warm leg
+restores the `gate` entry, saves none, and uploads the files its build wrote in the target
+directory, with the unit record its build appended to `CRAFT_CACHE_UNITS`, as the
+`gate-warm-<os>-<namespace>-<k>` artifact (kept for one day). With `cache-name`, or when the
+runner label holds a character other than letters, digits, `.`, `_` and `-`, the artifact is named
+`gate-warm-~<hash>-<namespace>-<k>` instead, where `<hash>` is the first 40 hex digits of the
+SHA-256 of the cache name, a NUL byte and the label. `<namespace>` is a random 32-digit hex value
+that each call of the workflow makes once, so two calls in one run do not share artifact names. The archive also holds the recorded files directly in a
+profile directory with their hard
+links under `deps/` and `build/`, and every file of a `build/<package>/<hash>/` unit directory
+that has a file newer than the build's start. Each artifact also records the commit and run ID
+of the entry the leg restored (`.ci-cache-meta/commit` and `.ci-cache-meta/entry`, empty when
+absent), the resolved craft-i18n and craft-fonts commits, its absolute target directory and the
+build's start time. `Cargo.lock` must be committed. Neither `setup-command` nor the warm build
+may change it. Each warm leg checks that `Cargo.lock` is unchanged after its build.
+`warm-command` must build each workspace member with
+the same features in every shard, since Cargo writes a member's profile-level file (for example
+`target/debug/libfoo.rlib`) at one path for every feature set.
+
+When every warm leg has passed, `cache warm (<os>)` requires one artifact for every shard, and
+requires all legs to have restored the same entry and used the same external checkout commits
+as the merge leg. It restores the newest entry, unpacks each leg's files over it
+(actions/warm-merge; a file two legs wrote keeps the older copy, and a hard
+link stays a link when its target came from the same archive; in a `build/` unit directory that a
+leg packed, a restored file that no leg packed is removed), and saves one entry trimmed to the
+legs' recorded units, without building. Unit paths in the records are moved to this leg's target
+directory. The merge leg must restore the same commit as the warm legs, unless they restored
+nothing and built every unit they use. With overlapping main runs, a merge leg whose base was
+replaced saves nothing; the next main run saves.
+The warm legs' artifacts are kept for one day, so rerunning the merge job after they expire
+requires rerunning all jobs.
+
+The command must build only shard k when `GATE_SHARD` is set, and record its units when
+`CRAFT_CACHE_UNITS` is set. Every registry, source replacement and git source the workspace
+resolves must also be configured for the merge job through checked-in Cargo configuration,
+the `env` inputs or `setup-command`.
+`cache warm (<os>)` does not run `warm-command`.
+
 With `lint-command`, each runner in `os` also gets a `lint (<os>)` leg beside its `gate (<os>)`
 leg. It has the same setup except `setup-command`, runs `lint-command` (fmt, clippy, other checks
 that need no test build), and keeps a rust-cache entry of its own, since a check build's

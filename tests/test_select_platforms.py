@@ -1273,10 +1273,10 @@ class GateSelectJobTests(unittest.TestCase):
                 self.assertEqual(job['strategy']['matrix']['os'], '${{ fromJSON(needs.select.outputs.os || inputs.os) }}')
                 self.assertTrue(job['if'].startswith("${{ !cancelled() && needs.select.result != 'failure'"), job['if'])
 
-    def test_select_runs_only_with_select_os_shards_or_an_archive(self):
+    def test_select_runs_only_with_select_os_shards_an_archive_or_a_split_warm(self):
         select = GATE['jobs']['select']
         self.assertEqual(select['if'], "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.test-shards != 0"
-                                       " || inputs.archive-command != '' || inputs.shard-archives")
+                                       " || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split")
         self.assertEqual(GATE['on']['workflow_call']['inputs']['select-os']['default'], '[]')
         checkout = next(s for s in select['steps'] if 'actions/checkout' in s.get('uses', ''))
         self.assertEqual(checkout['with']['fetch-depth'], '2')
