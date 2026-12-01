@@ -989,6 +989,34 @@ jobs:
           ref: ${{ inputs.craft-fonts-ref }}
       - name: Check out craft-i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      # The swap file, the VM disk and the Cargo cache share the hosted Linux filesystem.
+      # Reclaim only unused image toolchains, as freebsd.yml does, before any of them grows.
+      # Wait for cleanup: background deletion can race VM/cache allocation (#266).
+      - name: Reclaim unused hosted toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::group::Host capacity before cleanup"
+          df -B1 / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          df -i / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          echo "::endgroup::"
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          echo "::group::Host capacity after cleanup"
+          df -B1 / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          df -i / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          echo "::endgroup::"
+      # The runner has about 16 GB of RAM, so the 20 GB guest's cold memory goes to a host
+      # swap file on ext4, as in freebsd.yml. FreeBSD itself keeps no swap on ZFS.
+      - name: Add host swap for the VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 16G /craft-vm-swap
+          sudo chmod 600 /craft-vm-swap
+          sudo mkswap /craft-vm-swap >/dev/null
+          sudo swapon /craft-vm-swap
+          swapon --show
+          free -b
       - name: Start the FreeBSD VM
         uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # v1.5.9
         with:
@@ -997,7 +1025,7 @@ jobs:
           # because an emulated aarch64 guest takes over 5 hours for most apps (#39).
           usesh: true
           cpu: 4
-          mem: 12288
+          mem: 20480
           copyback: false
           envs: "APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_PROFILE_RELEASE_CODEGEN_UNITS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION ARCH ${{ steps.app-env.outputs.names }}"
           prepare: |
@@ -1008,10 +1036,13 @@ jobs:
             # limit, so the ARC kept the target dir's pages. Cap it as freebsd.yml does. (No swap
             # file: swap on a ZFS-backed file can hang FreeBSD under memory pressure; the image has a
             # 1 GB swap partition.) Print disk, swap and memory so the next OOM is easy to diagnose.
+            # vm.pageout_oom_seq is raised from 12 to 120 as in freebsd.yml, so the kernel keeps
+            # reclaiming the host-swapped guest memory instead of killing rustc.
             if [ "$(uname -s)" = FreeBSD ]; then
               if sysctl -n vfs.zfs.arc_max >/dev/null 2>&1; then
-                sysctl vfs.zfs.arc_max=2147483648 || echo "::warning::could not cap the ZFS ARC"
+                sysctl vfs.zfs.arc_max=1073741824 || echo "::warning::could not cap the ZFS ARC"
               fi
+              sysctl vm.pageout_oom_seq=120 || echo "::warning::could not set vm.pageout_oom_seq"
               df -h / /var/tmp || true
               swapctl -l || true
               sysctl -n hw.physmem || true
