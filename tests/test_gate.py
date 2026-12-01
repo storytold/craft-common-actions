@@ -2667,7 +2667,8 @@ class MarkdownOnlyTests(unittest.TestCase):
         status, out, outputs, _ = run_script(script, {'LABEL': '', 'LABELS': '[]', 'PATHS': 'docs/*'})
         self.assertIn('Matcher failed', out)
         self.assertNotIn('markdown-only=true', outputs, out)
-        self.assertTrue(status != 0 or outputs == ['markdown-only=false'], out)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(outputs, ['markdown-only=false'], out)
 
     def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False):
         with tempfile.TemporaryDirectory() as directory:

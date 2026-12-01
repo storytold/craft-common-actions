@@ -409,7 +409,8 @@ jobs:
           PATHS: ${{ inputs.select-paths }}
         run: |
           set -euo pipefail
-          result=$(python3 -I - <<'PY'
+          # When the check itself fails, the step reports false and the test shards run.
+          if ! result=$(python3 -I - <<'PY'
           import fnmatch
           import json
           import os
@@ -446,7 +447,10 @@ jobs:
                   break
           print('true' if result else 'false')
           PY
-          )
+          ); then
+            echo "::warning::The Markdown-only check failed; the test shards run."
+            result=false
+          fi
           if [ "$result" = true ]; then
             echo "Only Markdown files changed; the test shards do not run."
           fi
