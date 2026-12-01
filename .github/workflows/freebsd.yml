@@ -149,6 +149,17 @@ jobs:
           sudo swapon /craft-vm-swap
           swapon --show
           free -b
+      # The VM action runs every ssh command with UserKnownHostsFile=/dev/null, so ssh prints
+      # "Permanently added '[127.0.0.1]:10022'" on each connection. The action appends its own
+      # entries to ~/.ssh/config after this one, and ssh keeps the first value it reads.
+      - name: Quiet ssh host key notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf 'Host *\n  LogLevel ERROR\n' >> ~/.ssh/config
+          chmod 600 ~/.ssh/config
       - name: Start the FreeBSD VM
         uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # v1.5.9
         with:
