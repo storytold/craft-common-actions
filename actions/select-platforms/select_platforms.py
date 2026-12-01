@@ -334,7 +334,8 @@ def path_reader_names(code):
                 call_arguments(code[function.end():end - 1]) if not macro)
     while True:
         readers = {name for name, calls in helpers.items()
-                   if any(FILESYSTEM_READ_CALL.search(call) or call in path_names for call in calls)}
+                   if any(FILESYSTEM_READ_CALL.search(call) or call.split('::')[-1].strip() in path_names
+                          for call in calls)}
         if readers <= path_names:
             break
         path_names.update(readers)
@@ -381,7 +382,7 @@ def tuple_data_literals(code, text):
                 continue
             # A function's own argument is data only inside a data macro's argument, since an
             # unknown function (an alias or a helper) may read the path.
-            if not macro and (PATH_CALL.search(call) or call in path_names
+            if not macro and (PATH_CALL.search(call) or call.split('::')[-1].strip() in path_names
                               or not any(low <= first and last <= high for low, high in data_spans)):
                 continue
             argument = re.fullmatch(r'\s*&?\s*(?:mut\s+)?(?P<name>\w+)\s*', body_code[first:last])
@@ -447,7 +448,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
             path_arguments, path_names = set(), set()
             readers = path_reader_names(code)
             for call, macro, first, last in call_arguments(code):
-                if not macro and (PATH_CALL.search(call) or call in readers):
+                if not macro and (PATH_CALL.search(call) or call.split('::')[-1].strip() in readers):
                     argument = re.match(r'\s*&?\s*(?:mut\s+)?', code[first:last])
                     path_arguments.add(first + argument.end())
                     # Names in the argument, not method or field names after a dot.

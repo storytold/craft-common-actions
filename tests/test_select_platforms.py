@@ -1512,6 +1512,8 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'fn outer(p: &str) -> bool { inner(p) } '
                      'fn inner(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
                      'fn main() { for (p, label) in [("../", "root")] { assert_eq!(outer(p), true); } }',
+                     'mod helper { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } '
+                     'fn main() { for (p, label) in [("../", "root")] { assert_eq!(helper::scan(p), true); } }',
                      '#[cfg(unix)] fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
                      '#[cfg(windows)] fn scan(p: &str) -> bool { p.is_empty() } '
                      'fn main() { for (p, label) in [("../", "root")] { assert_eq!(scan(p), true); } }',
