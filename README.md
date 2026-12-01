@@ -797,7 +797,9 @@ only the tests of the crates on its line, which the leg gets as `GATE_SHARD_MEMB
 whole workspace with `NEXTEST_PARTITION`, is skipped when those crates change. `NEXTEST_PARTITION`
 counts every shard (`hash:<k>/<N>`), so shards that repeat one line must not pass it unchanged: with
 the lines `app-ui`, `app-ui` and `app-engine`, the `app-ui` tests that hash to bucket 3 would never
-run. Those shards pass their own partition over the group instead, `hash:1/2` and `hash:2/2` here. A pull request then runs only the shards that test a
+run. Those shards pass their own partition over the group instead, `hash:1/2` and `hash:2/2` here. A crate on one line
+only runs all its tests on that shard, so its command omits `NEXTEST_PARTITION` or passes
+`hash:1/1`: passed unchanged, `hash:3/5` would run about a fifth of `app-engine`'s tests. A pull request then runs only the shards that test a
 selected crate, and the `(always)` shards. The `select legs` log lists the other shards and why,
 and `gate (<os>)` passes on the shards that ran. The step fails when a line names a crate that is
 not a workspace member (checked on pull requests only, since other events do not read the
