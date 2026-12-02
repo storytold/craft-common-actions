@@ -401,8 +401,9 @@ def _let_shadowed(code, name, position):
     import_depth = max(imports, default=-1)
     word = r'\b(?:r#)?' + re.escape(name) + r'\b'
     pattern_word = r'(?<![\w:])(?:r#)?' + re.escape(name) + r'\b(?!\s*(?::[^:]|::|[({]))'
+    # The standard assertions evaluate their arguments as expressions, also when named by path.
     macro_spans = [(first, last) for call, macro, first, last in call_arguments(code)
-                   if macro and call.strip() not in
+                   if macro and re.sub(r'\A(?:::)?(?:std|core)::', '', re.sub(r'\s+', '', call)) not in
                    ('assert', 'assert_eq', 'assert_ne', 'debug_assert', 'debug_assert_eq', 'debug_assert_ne')]
 
     for binding in re.finditer(r'\bfor\s+([^;{}]*?)\s+in\b'
@@ -417,13 +418,19 @@ def _let_shadowed(code, name, position):
         pattern = re.sub(r'(?<!:):(?!:)[^,]*', '', pattern) if binding[3] is not None else pattern
         if not re.search(pattern_word, pattern):
             continue
-        start = binding.end()
+        start, chain = binding.end(), None
         if binding[1] is not None or binding[2] is not None:
             segment_start = start
             while start < len(code):
                 character = code[start]
                 if character == '{' and code[segment_start:start].strip():
                     break
+                # In a let chain, the binding is in scope from the condition after its initializer.
+                if (binding[2] is not None and chain is None and code.startswith('&&', start)
+                        and code[segment_start:start].strip()):
+                    chain = start + 2
+                    start += 2
+                    continue
                 if character in '([{':
                     start = _closing(code, start + 1, character, {'(': ')', '[': ']', '{': '}'}[character])
                     if start is None:
@@ -449,6 +456,8 @@ def _let_shadowed(code, name, position):
                         break
                 else:
                     end += 1
+        if chain is not None:
+            start = chain
         if end is None or not start <= position < end:
             continue
         declaration_scope = _block_scopes(code, start)
@@ -612,6 +621,9 @@ def _shadowed(code, name, standard, position):
         module_scope = [brace for brace in call_scope[:depth]
                         if re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])]
         if path == 'crate::*':
+            # Outside the crate root, the root's items (a `mod std` among them) are not in `code`.
+            if not _crate_root:
+                return False
             module_scope = []
         for _ in range(path.split('::').count('super')):
             if not module_scope:
@@ -1079,6 +1091,26 @@ def _file_readers(code):
         readers = {name.split('::')[-1] for name in reading_functions}
         # A reader imported under another name reads under that name too.
         for original, alias, at in renames:
+            # A path through a renamed module (`use files as active; use active::scan;`) names the
+            # module's own function.
+            # Only a rename in scope at the import counts, and a nearer `mod` of the name hides it.
+            import_scope = _block_scopes(code, at)
+
+            def in_scope(declared):
+                scope = _block_scopes(code, declared)
+                return (import_scope[:len(scope)] == scope
+                        and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+                                    for brace in import_scope[len(scope):]))
+            for _ in range(len(renames)):
+                head, _, rest = original.partition('::')
+                candidates = [(len(_block_scopes(code, other_at)), path) for path, bound, other_at in renames
+                              if bound == head and path != head and in_scope(other_at)]
+                modules = [len(_block_scopes(code, module.start()))
+                           for module in re.finditer(r'\bmod\s+(?:r#)?' + re.escape(head) + r'\b', code)
+                           if in_scope(module.start())]
+                if not rest or not candidates or max(modules, default=-1) >= max(candidates)[0]:
+                    break
+                original = max(candidates)[1] + '::' + rest
             targets = _function_targets(code, original, at)
             resolved = [target for target in targets if target in helpers]
             same_named = {target for target in helpers if target.split('::')[-1] == original.split('::')[-1]}
@@ -1152,8 +1184,17 @@ def format_captures(code, text, binding_code=None, offset=None):
                     if any(bound == '*' and visible(at, first) for at, _, bound in uses):
                         crate_overrides[key].append(True)
                 overrides = crate_overrides[key]
-            # A glob in scope may supply another bare write!, so either argument may be the format string.
-            elif compact == name and (any(bound == '*' and visible(at, first) for at, _, bound in uses)
+            # A glob in scope, or an import of `write` from outside std and core, may supply another
+            # bare write!, so either argument may be the format string. An import of the standard
+            # macro, or of a std or core item below the crate root such as the function
+            # `std::fs::write`, leaves the standard macro in place while `std` and `core` name the
+            # standard crates.
+            elif compact == name and (any(visible(at, first) and (
+                    bound == '*' or bound == name and not (
+                        re.match(r'(?:::)?(?:std|core)::(?:(?:r#)?\w+::|' + name + r'\Z)', re.sub(r'\s+', '', path))
+                        and (re.match(r'\s*::', path) or not re.search(
+                            r'\bmod\s+(?:r#)?(?:std|core)\b|\bas\s+(?:r#)?(?:std|core)\b', binding_code))))
+                    for at, path, bound in uses)
                                       or re.search(r'#\s*\[\s*macro_use\b', binding_code)):
                 overrides = [True]
         format_index = (1 if name in ('write', 'writeln')
@@ -1163,11 +1204,7 @@ def format_captures(code, text, binding_code=None, offset=None):
                         # A bare `write!` resolves through the imports and macro_rules! in scope; a
                         # qualified one names the crate's macro.
                         and (compact != name or (
-                            not any(bound == name and path
-                                    not in ('std::' + name, 'core::' + name,
-                                            '::std::' + name, '::core::' + name)
-                                    for at, path, bound in uses if visible(at, first))
-                            and not any(visible(declaration.start(), first, textual=True)
+                            not any(visible(declaration.start(), first, textual=True)
                                         and (offset is None or declaration.start() < offset + first)
                                         for declaration in re.finditer(
                                             r'\bmacro_rules\s*!\s*(?:r#)?' + name + r'\b', binding_code)))) else 0)
@@ -1230,8 +1267,6 @@ def repeat_is_data(code, text, name, after):
                                                            'core::mem::drop', '::core::mem::drop',
                                                            'str::len', 'str::is_empty', 'String::len',
                                                            'String::is_empty')
-                    # A value bound to a `_` pattern is dropped.
-                    and not re.search(r'\blet\s[^;=]*\b_\b[^;=]*=[^;]*\Z', body[:low])
                     and (argument := re.fullmatch(r'\s*&?\s*(?:mut\s+)?(\w+)\s*', body[low:high]))
                     and argument[1] in names
                     # A `let` of the name before the call rebinds it.
@@ -1323,7 +1358,31 @@ def tuple_data_literals(code, text):
                     yield data.start() + literal.start()
 
 
-def relative_paths(path, text, directory, code=None, cwd_relative=False):
+# Whether the file being read is a crate root, where `crate::*` names the file's own items.
+_crate_root = True
+
+
+def _is_crate_root(path):
+    location = PurePosixPath(path)
+    return (location.name in ('lib.rs', 'main.rs', 'build.rs')
+            or location.parent.name in ('tests', 'examples', 'benches', 'bin'))
+
+
+def relative_paths(path, text, directory, code=None, cwd_relative=False, crate_root=None):
+    """See `_relative_paths`; the paths are found before the first one is returned. `crate_root`
+    says whether the file is a target's root; without it, the file's name decides."""
+    global _crate_root
+    root = _is_crate_root(path) if crate_root is None else crate_root
+    if root != _crate_root:
+        # The cached scope checks depend on the crate-root setting.
+        for cached in (_let_shadowed, _local_function_binds, _closure_flags, _readers_at,
+                       _function_calls, _file_readers, _format_bindings):
+            cached.cache_clear()
+        _crate_root = root
+    yield from list(_relative_paths(path, text, directory, code, cwd_relative))
+
+
+def _relative_paths(path, text, directory, code=None, cwd_relative=False):
     """The repository paths that the `../` literals in `text` (the file at `path`, in the member at
     `directory`) name, normalized; paths that leave the repository are left out. An include_str! or
     include_bytes! path is relative to the file, and module_paths resolves a `#[path]` path. Any
@@ -1439,6 +1498,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                                  r'(?:\s*\.\s*(?:join|push)\s*\(\s*"(?![^"]*\.\.)[^"/\\][^"\\]*"\s*,?\s*\))*'
                                  r'\s*\.\s*(?:join|push)\s*\(\s*\Z', text[:match.start()]))
                 index, stop = 0, len(chain) if conversion is None else conversion
+                dynamic_join = False
                 while index < stop and above < limit:
                     method, low, high = chain[index]
                     index += 1
@@ -1476,6 +1536,12 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                         else:
                             unresolved = True
                             destination_known = False
+                            dynamic_join = True
+                    # A segment that is not a literal may be rooted and replace the path, so a later
+                    # climb can reach any directory.
+                    if climbs and dynamic_join:
+                        above = limit
+                        break
                     removed = min(climbs, len(components))
                     del components[len(components) - removed:]
                     if not relative:
@@ -1489,7 +1555,16 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                 if above and (climbed == '..' or climbed.startswith(('../', '/'))):
                     yield '.'
                     continue
-                if destination_known and (climbed == '..' or climbed.startswith('../')):
+                # Only a literal passed straight to a standard path constructor, or joined onto a
+                # path, starts the walk: another call, such as `locate("../")`, may return any path.
+                # An import may rename Path or PathBuf.
+                constructors = ['Path', 'PathBuf'] + re.findall(
+                    r'\buse\s+(?:::\s*)?std\s*::\s*path\s*::\s*(?:Path|PathBuf)\s+as\s+(?:r#)?(\w+)\s*;', code)
+                if (destination_known and (climbed == '..' or climbed.startswith('../'))
+                        and re.search(r'(?:(?<![\w:])(?:(?:::\s*)?std\s*::\s*path\s*::\s*)?(?:'
+                                      + '|'.join(re.escape(name) for name in constructors)
+                                      + r')\s*::\s*(?:new|from)(?:\s*::\s*<[^;{}()]*?>)?'
+                                      r'|\.\s*(?:join|push))\s*\(\s*\Z', code[:match.start()])):
                     continue
             # A join of anything but a literal leaves the destination unknown: the base stays a read.
             if unresolved:
@@ -1840,11 +1915,38 @@ def let_join_segments(code, text, start, end):
                     return any(not any(low <= mention.start() < high for low, high in reads)
                                for mention in mentions.finditer(value))
 
+                def elements(group, offset):
+                    """The top-level comma-separated parts of a parenthesized `group` with their offsets."""
+                    stripped = group.strip()
+                    start = offset + group.index(stripped) if stripped else offset
+                    if (not stripped.startswith('(')
+                            or _closing(stripped, 1, '(', ')') != len(stripped)):
+                        return None
+                    parts, depth, low = [], 0, 1
+                    for index, character in enumerate(stripped[1:-1], 1):
+                        depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
+                        if character == ',' and not depth:
+                            parts.append((stripped[low:index], start + low))
+                            low = index + 1
+                    parts.append((stripped[low:-1], start + low))
+                    return [(part, at) for part, at in parts if part.strip()]
+
+                def bound_carriers(pattern, value, offset):
+                    pattern = re.sub(r'(?<!:):(?!:)[^=;]*\Z', '', pattern)
+                    names = re.compile(r'\b(?!(?:mut|ref)\b)[A-Za-z_]\w*\b')
+                    patterns, values = elements(pattern, 0), elements(value, offset)
+                    if patterns and values and len(patterns) == len(values) and '..' not in pattern:
+                        return {name for (part, _), (element, at) in zip(patterns, values)
+                                if carries_path(element, at) for name in names.findall(part)}
+                    return set(names.findall(pattern)) if carries_path(value, offset) else set()
+
                 while True:
                     mentions = re.compile(r'\b(?:' + '|'.join(re.escape(name) for name in tainted) + r')\b')
-                    grown = tainted | {binding[1] for binding in re.finditer(
-                        r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=([^;]*)', body)
-                        if carries_path(binding[2], binding.start(2))}
+                    # The names of a tuple pattern matched against a tuple take their own element; in
+                    # any other tuple or slice pattern, every name may hold the path.
+                    grown = tainted | {name for binding in re.finditer(
+                        r'\blet\s+((?:mut\s+)?\w+\s*(?::[^=;]+)?|[(\[][^=;]*?)\s*=(?!=)([^;]*)', body)
+                        for name in bound_carriers(binding[1], binding[2], binding.start(2))}
                     grown |= {target for target, value, offset in assignments
                               if target in locals_ and carries_path(value, offset)}
                     # A collection the helper declares itself takes the path with it.
@@ -1867,6 +1969,19 @@ def let_join_segments(code, text, start, end):
                        for method in re.finditer(r'(?<![\w.])(' + '|'.join(re.escape(name) for name in tainted) + r')'
                                                  + r'\s*\.\s*(\w+)\s*(?:::\s*<[^;{}()]*?>\s*)?\(', body)):
                     return None
+                # Conversions that return the path itself pass it on to the next method in the chain.
+                for mention in re.finditer(r'(?<![\w.])(?:' + '|'.join(re.escape(name) for name in tainted)
+                                           + r')\b', body):
+                    # A `let` of the parameter before the mention binds another value.
+                    if mention[0] == parameter[1] and re.search(
+                            r'\blet\s[^=;]*\b' + re.escape(parameter[1]) + r'\b', body[:mention.start()]):
+                        continue
+                    at = mention.end()
+                    while (call := re.match(r'\s*\.\s*(as_path|as_ref|to_path_buf|clone|to_owned)\s*\(\s*\)', body[at:])):
+                        at += call.end()
+                        following = re.match(r'\s*\.\s*(\w+)\s*(?:::\s*<[^;{}()]*?>\s*)?\(', body[at:])
+                        if following and following[1] not in HELPER_PATH_METHODS:
+                            return None
                 # A path forwarded to another local helper is not followed.
                 if any(not macro and inner.strip() != helper and inner.split('::')[-1].strip() in local_functions
                        and (inner.strip() in tainted or carries_path(body[low:high], low)
@@ -2667,11 +2782,13 @@ class Workspace:
             text = sources[path]
             code = codes.get(path)
             found = reads[(path, reader)] | set(include_paths(path, text, code))
-            found.update(relative_paths(path, text, self.dirs[reader], code))
+            crate_root = path in self.crate_roots or _is_crate_root(path)
+            found.update(relative_paths(path, text, self.dirs[reader], code, crate_root=crate_root))
             if self.runs_from_member(path, code if code is not None else text, reader, run_sources):
                 # Literals in build scripts and tests count only when they name tracked files:
                 # many are data that the tests feed to parsers.
-                found.update(read for read in relative_paths(path, text, self.dirs[reader], code, cwd_relative=True)
+                found.update(read for read in relative_paths(path, text, self.dirs[reader], code, cwd_relative=True,
+                                                             crate_root=crate_root)
                              if any(covers(read, f) for f in files))
             for read in sorted(found):
                 if read not in owners:
