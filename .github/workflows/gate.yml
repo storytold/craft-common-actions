@@ -36,6 +36,11 @@ on:
         type: string
         required: false
         default: ""
+      cancel-superseded-warm:
+        description: "Cancel another warm leg in the same group on pushes with run_attempt 1. Default false runs the warm leg with no concurrency group, so it cancels nothing. A canceled warm leg makes the caller's workflow run conclude cancelled even when every test leg passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts later can cancel a newer one's. With warm-split, each `cache warm (<os>)` merge leg cancels the merge leg of an older push in the same way, and the `cache warm <k>/<N> (<os>)` legs cancel nothing"
+        type: boolean
+        required: false
+        default: false
       warm-split:
         description: "With test-shards and warm-command: run the warm build as one `cache warm <k>/<N> (<os>)` leg per shard, in parallel, with `GATE_SHARD` (k) and `GATE_SHARDS` (N) set, so warm-command builds only what shard k builds. Each leg restores the `gate` entry and uploads the files its build wrote with its record of the units it used and the restored commit and entry run ID. All legs must agree on both identifiers. `cache warm (<os>)` then restores the same commit, unless the warm legs restored nothing, unpacks every leg's files over it without building, and saves one entry trimmed to the recorded units, the same size as an unsplit warm leg's. With overlapping main runs, a merge leg whose base was replaced saves nothing. warm-command must record its units in CRAFT_CACHE_UNITS, as the unsplit warm leg's does. Every registry, source replacement and git source the workspace resolves must also be configured for the merge job through checked-in Cargo configuration, the env inputs or setup-command. `cache warm (<os>)` does not run warm-command. Cargo.lock must be committed. Neither setup-command nor the warm build may change it. false (default) keeps the single warm leg"
         type: boolean
@@ -280,7 +285,6 @@ jobs:
     outputs:
       os: ${{ steps.select.outputs.os }}
       shards: ${{ steps.shards.outputs.shards }}
-      exclude: ${{ steps.shards.outputs.exclude }}
       markdown-only: ${{ steps.markdown.outputs.markdown-only }}
       tests: ${{ steps.select.outputs.tests }}
       test-filter: ${{ steps.select.outputs.filter }}
@@ -387,12 +391,7 @@ jobs:
             fi
             shards=$SELECTED
           fi
-          exclude=
-          for shard in $(seq 2 "$SHARDS"); do
-            exclude+="${exclude:+,}{\"part\":\"warm\",\"shard\":$shard}"
-          done
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          echo "exclude=[$exclude]" >> "$GITHUB_OUTPUT"
       # With markdown-only-skips-tests, a pull request that changes only `.md` files runs no build or
       # test shards, and the `result` job reports `gate (<os>)` as passed. A rename counts both names.
       # The select-label label and a changed path matching build setup or select-paths run the shards.
@@ -840,17 +839,16 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
-        # One job definition for every part, so the shared setup is written once.
-        part: ${{ fromJSON(format('["{0}"{1}]', inputs.test-shards != 0 && 'shard' || 'test', inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && ',"warm"' || '')) }}
-        # With test-shards, 1..N for the shard part; the warm leg runs once, as shard 1. Otherwise 0.
+        # The `warm-single` and `warm-superseding` jobs run these steps too, as the warm part.
+        part: ${{ fromJSON(format('["{0}"]', inputs.test-shards != 0 && 'shard' || 'test')) }}
+        # With test-shards, 1..N for the shard part. Otherwise 0.
         shard: ${{ fromJSON(needs.select.outputs.shards || '[0]') }}
-        exclude: ${{ fromJSON(needs.select.outputs.exclude || '[]') }}
-    env:
+    env: &gate-env
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_NET_RETRY: 10
       RUST_BACKTRACE: 1
-    steps:
+    steps: &gate-steps
       - name: Selection passed
         if: needs.select.result == 'failure'
         shell: bash
@@ -986,6 +984,45 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 1
+
+  # The `cache warm (<os>)` leg without warm-split: the gate job's steps as the warm part, where the
+  # dependency cache saves and there is no archive-command. The `warm-single` job has no concurrency
+  # group, so it cancels nothing. With cancel-superseded-warm, push runs use `warm-superseding`
+  # instead. Its first-attempt jobs share a group per workflow ref, cache-name, cache-version and
+  # runner, and each arrival cancels the previous job; on a re-run it gets a per-attempt group and
+  # cancels nothing. The gate's test legs have no concurrency group.
+  warm-single:
+    needs: [select, build]
+    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
+    name: cache warm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+        part: [warm]
+        shard: [1]
+    env: *gate-env
+    steps: *gate-steps
+
+  warm-superseding:
+    needs: [select, build]
+    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
+    name: cache warm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    concurrency:
+      group: ${{ github.run_attempt == 1 && format('gate-warm-{0}-{1}-{2}-{3}', github.workflow_ref, toJSON(inputs.cache-name), toJSON(inputs.cache-version), matrix.os) || format('gate-warm-{0}-{1}-{2}-{3}-{4}', github.run_id, github.run_attempt, toJSON(inputs.cache-name), toJSON(inputs.cache-version), matrix.os) }}
+      cancel-in-progress: ${{ github.run_attempt == 1 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+        part: [warm]
+        shard: [1]
+    env: *gate-env
+    steps: *gate-steps
 
   # With warm-split: the warm build in parallel, one leg per shard. Each leg restores the gate's
   # entry, saves none, runs warm-command for its own shard and uploads the files of the target
@@ -1276,6 +1313,13 @@ jobs:
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    # With cancel-superseded-warm, first-attempt push merge legs share a group per workflow ref,
+    # cache-name, cache-version and runner, and each arrival cancels the previous merge leg. The
+    # `cache warm <k>/<N>` legs have no group, so one push's legs never cancel another's. Otherwise
+    # the group holds this call's namespace and attempt, and cancels nothing.
+    concurrency:
+      group: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 && format('gate-warm-merge-{0}-{1}-{2}-{3}', github.workflow_ref, toJSON(inputs.cache-name), toJSON(inputs.cache-version), matrix.os) || format('gate-warm-merge-{0}-{1}-{2}', needs.select.outputs.warm-namespace, github.run_attempt, matrix.os) }}
+      cancel-in-progress: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 }}
     strategy:
       fail-fast: false
       matrix:

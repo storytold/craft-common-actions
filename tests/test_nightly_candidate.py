@@ -489,6 +489,20 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not successful'): self.admit()
         self.assertIn(('github', '/actions/runs/610'), self.f.calls)
 
+    def test_newer_scheduled_rerun_does_not_replace_the_push_run_as_evidence(self):
+        # A scheduled CI run of the same commit runs fewer jobs; run 610 has no job inventory at all here.
+        self.f.runs.append({**self.f.run, 'id': 610, 'run_number': 21, 'event': 'schedule'})
+        self.assertEqual(self.admit()['workflows'][0]['run_id'], 600)
+
+    def test_newer_non_push_run_still_revokes_unless_completed_and_green(self):
+        for field, value in (('conclusion', 'failure'), ('conclusion', 'cancelled'), ('status', 'in_progress')):
+            self.f.runs[:] = [self.f.run, {**self.f.run, 'id': 610, 'run_number': 21, 'event': 'schedule', field: value}]
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'newer exact-C run not successful'): self.admit()
+
+    def test_older_scheduled_run_never_outranks_the_newest_push_run(self):
+        self.f.runs[:] = [{**self.f.run, 'id': 590, 'run_number': 19, 'event': 'schedule'}, self.f.run]
+        self.assertEqual(self.admit()['workflows'][0]['run_id'], 600)
+
     def test_required_pending_failed_skipped_and_paused_refuse(self):
         for field, value in (('status', 'in_progress'), ('conclusion', 'failure'), ('conclusion', 'cancelled'), ('conclusion', 'skipped')):
             original = self.f.run[field]; self.f.run[field] = value

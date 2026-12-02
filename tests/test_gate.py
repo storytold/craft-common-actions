@@ -62,7 +62,7 @@ def all_steps():
 
 class Expression:
     """The part of GitHub's expression language the gate uses: literals, contexts, `!`, comparisons,
-    `&&`/`||` (which return an operand), and format, fromJSON, cancelled, always. Strings compare without
+    `&&`/`||` (which return an operand), and format, fromJSON, toJSON, cancelled, always. Strings compare without
     case and mixed types compare as numbers, as on GitHub."""
 
     TOKEN = re.compile(r"\s*(?:(?P<str>'(?:[^']|'')*')|(?P<num>-?\d+(?:\.\d+)?)|(?P<op>&&|\|\||==|!=|>=|<=|[!<>(),\[\]])"
@@ -164,6 +164,8 @@ class Expression:
             return re.sub(r'\{(\d+)\}', lambda m: self.string(args[int(m.group(1)) + 1]), args[0])
         if name == 'fromJSON':
             return json.loads(args[0])
+        if name == 'toJSON':
+            return json.dumps(args[0])
         if name == 'cancelled':
             return self.context.get('cancelled', False)
         if name == 'always':
@@ -291,7 +293,7 @@ def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_fai
             select = {'result': 'failure', 'outputs': {}}
     needs = context['needs'] = {'select': select}
     legs = []
-    for job_id in ('build', 'lint', 'gate', 'warm', 'warm-merge', 'result'):
+    for job_id in ('build', 'lint', 'gate', 'warm-single', 'warm-superseding', 'warm', 'warm-merge', 'result'):
         job = jobs.get(job_id)
         runs = job is not None and condition(job['if'])
         needs[job_id] = {'result': 'success' if runs else 'skipped'}
@@ -608,8 +610,10 @@ class WarmPartTests(unittest.TestCase):
 
     def test_the_warm_leg_exists_only_where_the_cache_saves_and_without_an_archive(self):
         self.assertEqual(INPUTS['warm-command']['default'], '')
-        part = re.sub(r'\s+', ' ', self.JOB['strategy']['matrix']['part'])
-        self.assertIn(f"inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && {WRITES} && ',\"warm\"'", part)
+        for job in ('warm-single', 'warm-superseding'):
+            condition = re.sub(r'\s+', ' ', JOBS[job]['if'])
+            self.assertIn(f"inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && {WRITES}", condition)
+        self.assertNotIn('warm', self.JOB['strategy']['matrix']['part'])
 
     def test_the_warm_leg_runs_its_command_and_saves_the_gate_entry(self):
         self.assertTrue(step('Gate')['with']['command'].startswith(
@@ -662,12 +666,12 @@ class WarmSplitTests(unittest.TestCase):
     def test_split_is_off_by_default_and_keeps_the_single_warm_leg(self):
         self.assertEqual(INPUTS['warm-split']['default'], 'false')
         names = self.names(**dict(SPLIT, warm_split=False))
-        self.assertIn(('gate', 'cache warm (ubuntu-24.04)'), names)
+        self.assertIn(('warm-single', 'cache warm (ubuntu-24.04)'), names)
         self.assertFalse([n for n in names if n[0] in ('warm', 'warm-merge')])
 
     def test_one_warm_leg_per_shard_then_one_merge_leg_per_runner(self):
         names = self.names(os=TWO_RUNNERS, **SPLIT)
-        self.assertNotIn(('gate', 'cache warm (ubuntu-24.04)'), names)
+        self.assertNotIn(('warm-single', 'cache warm (ubuntu-24.04)'), names)
         warm = [n for n in names if n[0] in ('warm', 'warm-merge')]
         self.assertEqual(warm, [('warm', f'cache warm {k}/3 ({os})') for os in ('ubuntu-24.04', 'windows-latest')
                                 for k in (1, 2, 3)]
@@ -2404,8 +2408,8 @@ class LintPartTests(unittest.TestCase):
         names = [name for _, name, _, _ in graph(lint_command='cargo clippy', warm_command='cargo test --no-run',
                                                  os='["ubuntu-24.04","windows-latest"]')]
         self.assertEqual(names, ['lint (ubuntu-24.04)', 'lint (windows-latest)',
-                                 'gate (ubuntu-24.04)', 'cache warm (ubuntu-24.04)',
-                                 'gate (windows-latest)', 'cache warm (windows-latest)'])
+                                 'gate (ubuntu-24.04)', 'gate (windows-latest)',
+                                 'cache warm (ubuntu-24.04)', 'cache warm (windows-latest)'])
 
     def test_lint_runs_its_own_command_and_skips_the_test_setup(self):
         steps = leg(graph(lint_command='cargo clippy', cache_paths='corpus', cache_key='k', setup_command='true'),
@@ -2464,9 +2468,8 @@ class ShardTests(unittest.TestCase):
         self.assertEqual([(job, name) for job, name, _, _ in legs], [
             ('lint', 'lint (ubuntu-24.04)'), ('lint', 'lint (windows-latest)'),
             ('gate', 'test 1/3 (ubuntu-24.04)'), ('gate', 'test 2/3 (ubuntu-24.04)'), ('gate', 'test 3/3 (ubuntu-24.04)'),
-            ('gate', 'cache warm (ubuntu-24.04)'),
             ('gate', 'test 1/3 (windows-latest)'), ('gate', 'test 2/3 (windows-latest)'), ('gate', 'test 3/3 (windows-latest)'),
-            ('gate', 'cache warm (windows-latest)'),
+            ('warm-single', 'cache warm (ubuntu-24.04)'), ('warm-single', 'cache warm (windows-latest)'),
             ('result', 'gate (ubuntu-24.04)'), ('result', 'gate (windows-latest)')])
         # Without archive-command the build job is skipped, so the shards wait only for `select`.
         self.assertEqual(JOBS['gate']['needs'], ['select', 'build'])
@@ -2499,6 +2502,132 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(ran(leg(legs, 'test 1/3 (ubuntu-24.04)'), 'Gate')[0]['command'], SHARDED['shard_command'])
 
 
+class WarmConcurrencyTests(unittest.TestCase):
+    CONCURRENCY = JOBS['warm-superseding']['concurrency']
+
+    def context(self, run_id=1, event='push', attempt=1, os='ubuntu-24.04', cache_name='', workflow='ci.yml',
+                **inputs):
+        context = caller(event=event, cache_name=cache_name, warm_command='cargo test --no-run',
+                         cache_save_on_dispatch=True)
+        context['inputs'].update({name.replace('_', '-'): value for name, value in inputs.items()})
+        context['github'].update({'workflow_ref': f'storytold/app/.github/workflows/{workflow}@refs/heads/main',
+                                  'run_id': run_id, 'run_attempt': attempt})
+        context['needs'] = {'select': {'result': 'success'}}
+        context['matrix'] = {'os': os, 'part': 'warm', 'shard': 1}
+        return context
+
+    def evaluate(self, field, run_id, **case):
+        return Expression(self.context(run_id, **case))(self.CONCURRENCY[field])
+
+    def jobs_that_run(self, **case):
+        expression = Expression(self.context(**case))
+        return [job for job in ('warm-single', 'warm-superseding')
+                if Expression.truthy(expression.evaluate(JOBS[job]['if'].strip().removeprefix('${{').removesuffix('}}')))]
+
+    def test_without_opt_in_only_the_warm_job_runs_and_it_has_no_concurrency_group(self):
+        self.assertNotIn('concurrency', JOBS['warm-single'])
+        for inputs in ({}, dict(cancel_superseded_warm=False)):
+            for event in ('push', 'schedule', 'workflow_dispatch'):
+                for attempt in (1, 2):
+                    with self.subTest(inputs=inputs, event=event, attempt=attempt):
+                        self.assertEqual(self.jobs_that_run(event=event, attempt=attempt, **inputs), ['warm-single'])
+
+    def test_opted_in_push_arrivals_cancel_the_previous_warm_leg(self):
+        inputs = dict(cancel_superseded_warm=True)
+        self.assertEqual(self.jobs_that_run(**inputs), ['warm-superseding'])
+        self.assertEqual(self.evaluate('group', 1, **inputs), self.evaluate('group', 2, **inputs))
+        for run_id in (1, 2):
+            self.assertIs(self.evaluate('cancel-in-progress', run_id, **inputs), True)
+        self.assertNotEqual(self.evaluate('group', 1, **inputs),
+                            self.evaluate('group', 1, os='windows-latest', **inputs))
+        self.assertNotEqual(self.evaluate('group', 1, **inputs),
+                            self.evaluate('group', 2, cache_name='pdf', **inputs))
+        self.assertNotEqual(self.evaluate('group', 1, **inputs),
+                            self.evaluate('group', 2, workflow='nightly.yml', **inputs))
+        # Two calls in one push with different cache versions write separate caches.
+        self.assertNotEqual(self.evaluate('group', 1, cache_version='1', **inputs),
+                            self.evaluate('group', 1, cache_version='2', **inputs))
+        self.assertNotEqual(self.evaluate('group', 1, attempt=2, cache_version='1', **inputs),
+                            self.evaluate('group', 1, attempt=2, cache_version='2', **inputs))
+        for attempt in (1, 2):
+            self.assertNotEqual(self.evaluate('group', 1, attempt=attempt, cache_name='docs-v2', cache_version='web', **inputs),
+                                self.evaluate('group', 1, attempt=attempt, cache_name='docs', cache_version='v2-web', **inputs))
+
+    def test_an_opted_in_rerun_keeps_the_same_job_and_cancels_nothing(self):
+        # Re-run job reruns the selected job, so a later attempt must keep it eligible.
+        inputs = dict(cancel_superseded_warm=True)
+        for attempt in (2, 3):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(self.jobs_that_run(attempt=attempt, **inputs), ['warm-superseding'])
+                self.assertIs(self.evaluate('cancel-in-progress', 2, attempt=attempt, **inputs), False)
+                self.assertNotEqual(self.evaluate('group', 2, attempt=attempt, **inputs),
+                                    self.evaluate('group', 1, **inputs))
+                self.assertNotEqual(self.evaluate('group', 2, attempt=attempt, **inputs),
+                                    self.evaluate('group', 3, attempt=attempt, **inputs))
+        self.assertNotEqual(self.evaluate('group', 2, attempt=2, **inputs),
+                            self.evaluate('group', 2, attempt=3, **inputs))
+
+    def test_opted_in_schedules_and_dispatches_use_the_warm_job(self):
+        for event in ('schedule', 'workflow_dispatch'):
+            with self.subTest(event=event):
+                self.assertEqual(self.jobs_that_run(event=event, cancel_superseded_warm=True), ['warm-single'])
+
+    def test_pull_requests_run_no_warm_job(self):
+        for inputs in ({}, dict(cancel_superseded_warm=True)):
+            self.assertEqual(self.jobs_that_run(event='pull_request', **inputs), [])
+
+    def test_test_legs_have_no_concurrency_group(self):
+        for job in ('select', 'build', 'lint', 'gate', 'result'):
+            self.assertNotIn('concurrency', JOBS[job], job)
+
+    def test_the_warm_jobs_run_the_gate_steps_under_one_name(self):
+        for job in ('warm-single', 'warm-superseding'):
+            self.assertIs(JOBS[job]['steps'], JOBS['gate']['steps'])
+            self.assertEqual(JOBS[job]['env'], JOBS['gate']['env'])
+            self.assertEqual(JOBS[job]['name'], 'cache warm (${{ matrix.os }})')
+        for key in ('needs', 'runs-on', 'timeout-minutes', 'strategy'):
+            self.assertEqual(JOBS['warm-single'][key], JOBS['warm-superseding'][key], key)
+
+    def test_warm_split_runs_neither_single_warm_job(self):
+        for inputs in ({}, dict(cancel_superseded_warm=True)):
+            with self.subTest(inputs=inputs):
+                self.assertEqual(self.jobs_that_run(warm_split=True, **inputs), [])
+
+
+class SplitWarmConcurrencyTests(unittest.TestCase):
+    def evaluate(self, field, namespace='a' * 32, event='push', attempt=1, os='ubuntu-24.04', cache_name='',
+                 **inputs):
+        context = WarmConcurrencyTests().context(event=event, attempt=attempt, os=os, cache_name=cache_name,
+                                                 warm_split=True, test_shards=3, **inputs)
+        context['needs'] = {'select': {'result': 'success', 'outputs': {'warm-namespace': namespace}}}
+        context['matrix'] = {'os': os}
+        return Expression(context)(JOBS['warm-merge']['concurrency'][field])
+
+    def test_the_warm_legs_have_no_concurrency_group(self):
+        self.assertNotIn('concurrency', JOBS['warm'])
+
+    def test_opted_in_push_merge_legs_cancel_the_merge_leg_of_an_older_push(self):
+        inputs = dict(cancel_superseded_warm=True)
+        self.assertEqual(self.evaluate('group', 'a' * 32, **inputs), self.evaluate('group', 'b' * 32, **inputs))
+        self.assertIs(self.evaluate('cancel-in-progress', **inputs), True)
+        self.assertNotEqual(self.evaluate('group', **inputs), self.evaluate('group', os='windows-latest', **inputs))
+        self.assertNotEqual(self.evaluate('group', **inputs), self.evaluate('group', cache_name='pdf', **inputs))
+        self.assertNotEqual(self.evaluate('group', **inputs), Expression(WarmConcurrencyTests().context(**inputs))(
+            JOBS['warm-superseding']['concurrency']['group']))
+
+    def test_without_opt_in_or_on_a_rerun_or_schedule_each_call_cancels_nothing(self):
+        # Each call of the gate has its own namespace, so two calls in one run with the same cache
+        # name and version do not share a group.
+        for case in (dict(), dict(cancel_superseded_warm=False), dict(cancel_superseded_warm=True, attempt=2),
+                     dict(cancel_superseded_warm=True, event='schedule'),
+                     dict(cancel_superseded_warm=True, event='workflow_dispatch')):
+            with self.subTest(case=case):
+                self.assertIs(self.evaluate('cancel-in-progress', **case), False)
+                self.assertNotEqual(self.evaluate('group', 'a' * 32, **case), self.evaluate('group', 'b' * 32, **case))
+                self.assertNotEqual(self.evaluate('group', **case), self.evaluate('group', os='windows-latest', **case))
+        self.assertNotEqual(self.evaluate('group', attempt=2), self.evaluate('group', attempt=3))
+
+
 class ShardInputTests(unittest.TestCase):
     STEP = next(s for s in JOBS['select']['steps'] if s.get('id') == 'shards')
 
@@ -2517,10 +2646,7 @@ class ShardInputTests(unittest.TestCase):
         members = 'a b\nc\n(always)\n'
         status, _, outputs = self.run_step(members=members, select_tests='true', selected='[1,3]')
         self.assertEqual(status, 0)
-        # The warm leg still runs as shard 1 alone (it runs only where every shard does).
-        self.assertEqual(outputs[0], 'shards=[1,3]')
-        self.assertEqual(json.loads(outputs[1].removeprefix('exclude=')),
-                         [{'part': 'warm', 'shard': 2}, {'part': 'warm', 'shard': 3}])
+        self.assertEqual(outputs, ['shards=[1,3]'])
         self.assertEqual(self.run_step(members=members, select_tests='true', selected='[]')[2][0], 'shards=[]')
 
     def test_rejects_shard_members_that_cannot_apply(self):
@@ -2544,13 +2670,12 @@ class ShardInputTests(unittest.TestCase):
         self.assertEqual((status, outputs), (1, []))
         self.assertIn('archive-command needs test-shards', out)
 
-    def test_outputs_the_shards_and_the_warm_legs_to_leave_out(self):
+    def test_outputs_only_the_shards(self):
         status, _, outputs = self.run_step()
         self.assertEqual(status, 0)
-        self.assertEqual(outputs[0], 'shards=[1,2,3]')
-        self.assertEqual(json.loads(outputs[1].removeprefix('exclude=')),
-                         [{'part': 'warm', 'shard': 2}, {'part': 'warm', 'shard': 3}])
-        self.assertEqual(self.run_step('1')[2], ['shards=[1]', 'exclude=[]'])
+        self.assertEqual(outputs, ['shards=[1,2,3]'])
+        self.assertEqual(self.run_step('1')[2], ['shards=[1]'])
+        self.assertNotIn('exclude', JOBS['select']['outputs'])
 
     def test_rejects_what_cannot_run(self):
         for case, message in ((dict(shards='2.5'), 'whole number'), (dict(shards='-1'), 'whole number'),
