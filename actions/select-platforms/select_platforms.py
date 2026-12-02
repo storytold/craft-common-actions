@@ -605,10 +605,40 @@ def _shadowed(code, name, standard, position):
                     and FILESYSTEM_READ_CALL.fullmatch(standard[len('std::fs::'):])
                     and item != 'canonicalize' and FILESYSTEM_READ_CALL.search(item))
 
+    def unrelated_local_glob(path, depth):
+        if (not re.fullmatch(r'(?:(?:super::)+|(?:self|crate)::)\*', path)
+                or re.search(r'#\s*!?\s*\[\s*(?!cfg\s*\(|test\b)', code)):
+            return False
+        module_scope = [brace for brace in call_scope[:depth]
+                        if re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])]
+        if path == 'crate::*':
+            module_scope = []
+        for _ in range(path.split('::').count('super')):
+            if not module_scope:
+                return False
+            module_scope.pop()
+        start = module_scope[-1] + 1 if module_scope else 0
+        stop = _closing(code, start, '{', '}') if module_scope else len(code)
+        if stop is None:
+            return False
+        declarations = []
+        while start < stop:
+            opening = code.find('{', start, stop)
+            if opening < 0:
+                declarations.append(code[start:stop])
+                break
+            declarations.append(code[start:opening])
+            end = _closing(code, opening + 1, '{', '}')
+            if end is None:
+                return False
+            start = end
+        return not re.search(r'\b(?:use|' + re.escape(name) + r')\b|!', ' '.join(declarations))
+
     if ((standard.startswith('std::fs') or standard == 'std')
             # A glob of std::fs supplies the standard item under its own name.
             # A glob of a standard module binds no other `std`; `std::*` imports `fs`.
-            and any(bound == '*' and not (standard in ('std', 'std::fs')
+            and any(bound == '*' and not unrelated_local_glob(glob_path, level)
+                    and not (standard in ('std', 'std::fs')
                                           and all(target is not None and target.startswith(('std::', 'core::'))
                                                   for target in resolved(glob_path, level))
                                           and (standard == 'std' or resolved(glob_path, level) == {'std::*'})
@@ -1079,7 +1109,7 @@ def format_captures(code, text, binding_code=None, offset=None):
     if binding_code is None:
         binding_code, offset = code, 0
 
-    def visible(at, call_at):
+    def visible(at, call_at, textual=False):
         # A declaration is visible from its own block and the blocks inside it, up to an inline
         # `mod`. Without the slice's offset, every declaration counts as visible.
         if offset is None:
@@ -1087,8 +1117,8 @@ def format_captures(code, text, binding_code=None, offset=None):
         declaration_scope = _block_scopes(binding_code, at)
         call_scope = _block_scopes(binding_code, offset + call_at)
         return (call_scope[:len(declaration_scope)] == declaration_scope
-                and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', binding_code[:brace])
-                            for brace in call_scope[len(declaration_scope):]))
+                and (textual or not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', binding_code[:brace])
+                                       for brace in call_scope[len(declaration_scope):])))
 
     def conditional(at):
         attributes = re.search(r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', binding_code[:at])
@@ -1137,7 +1167,7 @@ def format_captures(code, text, binding_code=None, offset=None):
                                     not in ('std::' + name, 'core::' + name,
                                             '::std::' + name, '::core::' + name)
                                     for at, path, bound in uses if visible(at, first))
-                            and not any(visible(declaration.start(), first)
+                            and not any(visible(declaration.start(), first, textual=True)
                                         and (offset is None or declaration.start() < offset + first)
                                         for declaration in re.finditer(
                                             r'\bmacro_rules\s*!\s*(?:r#)?' + name + r'\b', binding_code)))) else 0)
@@ -1831,16 +1861,18 @@ def let_join_segments(code, text, start, end):
                                for stored in stores)):
                     return None
                 # A method on the path other than a known one may read from anywhere it derives.
-                # Only the parameter itself is checked, until a `let` rebinds its name.
-                if any(method[1] not in HELPER_PATH_METHODS
-                       and not re.search(r'\blet\s[^=;]*\b' + re.escape(parameter[1]) + r'\b', body[:method.start()])
-                       for method in re.finditer(r'(?<![\w.])' + re.escape(parameter[1])
+                if any(method[2] not in HELPER_PATH_METHODS
+                       and (method[1] != parameter[1] or not re.search(
+                           r'\blet\s[^=;]*\b' + re.escape(parameter[1]) + r'\b', body[:method.start()]))
+                       for method in re.finditer(r'(?<![\w.])(' + '|'.join(re.escape(name) for name in tainted) + r')'
                                                  + r'\s*\.\s*(\w+)\s*(?:::\s*<[^;{}()]*?>\s*)?\(', body)):
                     return None
                 # A path forwarded to another local helper is not followed.
                 if any(not macro and inner.strip() != helper and inner.split('::')[-1].strip() in local_functions
-                       and (inner.strip() in tainted or carries_path(body[low:high], low))
-                       for inner, macro, low, high in call_arguments(body)):
+                       and (inner.strip() in tainted or carries_path(body[low:high], low)
+                            or ((receiver := re.search(r'([^;{}]*)\.\s*\Z', body[:site.start()]))
+                                and carries_path(receiver[1], receiver.start(1))))
+                       for inner, macro, low, high, site in call_arguments(body, with_call=True)):
                     return None
                 # So is a path passed to a function whose body is not in this file.
                 for inner, macro, low, high in call_arguments(body):

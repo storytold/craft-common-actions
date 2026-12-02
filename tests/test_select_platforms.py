@@ -2056,6 +2056,15 @@ class RunFromMemberReadTests(unittest.TestCase):
                 'std::fs::read(p).ok(); }')
         workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
         self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        for name in ('write', 'writeln', 'r#write'):
+            with self.subTest(parent_macro=name):
+                text = ('mod parent { macro_rules! ' + name + ' { ($($t:tt)*) => { format!($($t)*) } } '
+                        'mod child { pub fn load() { let up = "../".repeat(1); '
+                        'let p = ' + name + '!("{up}b/data/x.txt"); std::fs::read(p).ok(); } } } '
+                        'fn main() {}')
+                workspace, sources = self.two_members(
+                    'a/build.rs', text, {'a': ['b/data/x.txt']}, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
         text = ('fn main() { let up = "../".repeat(1); let p = crate::support::write!("{up}b/data/x.txt"); '
                 'std::fs::read(p).ok(); }')
         workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
@@ -2498,6 +2507,31 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(qualified=glob):
                 text = glob + ' ' + prefix + 'std::fs::read(root.join("crates/b/data.txt")); }'
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        for opening, closing in (
+                ('const LABEL: &str = "fixture"; mod tests { use super::*; ', '}'),
+                ('const LABEL: &str = "fixture"; mod outer { mod tests { use super::super::*; ', '} }'),
+                ('const LABEL: &str = "fixture"; mod tests { use crate::*; ', '}')):
+            with self.subTest(qualified_local_glob=opening):
+                text = opening + prefix + 'std::fs::read(root.join("crates/b/data.txt")); } ' + closing
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        for parent in ('mod std{pub use crate::support::fs;}',
+                       'use crate::support as std;', 'use crate::support::*;',
+                       'supply_bindings!();'):
+            with self.subTest(uncertain_parent_glob=parent):
+                text = (parent + ' mod tests { use super::*; ' + prefix
+                        + 'std::fs::read(root.join("crates/b/data.txt")); } }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        with self.subTest(qualified_local_glob='declared fixture'):
+            text = ('const LABEL: &str = "fixture"; #[cfg(test)] mod tests { use super::*; '
+                    '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(".."); '
+                    'std::fs::read(root.join("b/data/x.txt")); } }')
+            workspace, sources = self.two_members('a/src/lib.rs', text, {'a': ['b/data/x.txt']})
+            self.assertEqual(workspace.undeclared_reads(sources), [])
+        with self.subTest(qualified_local_glob='module attribute'):
+            text = ('#[supply_bindings] mod parent { const LABEL: &str = "fixture"; '
+                    'mod tests { use super::*; ' + prefix
+                    + 'std::fs::read(root.join("crates/b/data.txt")); } } }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
         with self.subTest(glob='unrelated standard module with external fs'):
             text = 'use std::fmt::*; ' + prefix + 'fs::read(root.join("crates/b")); }'
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
@@ -2510,6 +2544,16 @@ class RunFromMemberReadTests(unittest.TestCase):
         with self.subTest(helper='method on the path'):
             text = ('fn load(path: PathBuf) { path.read_up(); } ' + prefix + 'load(root.join("crates/b")); }')
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        for receiver in ('let alias = path.clone(); alias',
+                         'let first = path.clone(); let alias = first; alias',
+                         'let alias = path.clone(); alias.as_path()'):
+            with self.subTest(helper_method_receiver=receiver):
+                text = ('trait Scan { fn scan_fixture(&self); } '
+                        'impl<T: AsRef<Path>> Scan for T { fn scan_fixture(&self) { '
+                        'std::fs::read(self.as_ref().with_added_extension("txt")).ok(); } } '
+                        'fn load(path: PathBuf) { ' + receiver + '.scan_fixture(); } '
+                        + prefix + 'load(root.join("crates/b/data")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
         with self.subTest(helper='literal child path'):
             text = ('fn load(path: PathBuf) { std::fs::read(path.join("fixture.bin")); } '
                     + prefix + 'load(root.join("crates/b")); }')
