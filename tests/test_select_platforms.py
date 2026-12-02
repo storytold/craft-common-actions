@@ -2042,7 +2042,9 @@ class GateSelectJobTests(unittest.TestCase):
         self.assertEqual(checkout['with']['fetch-depth'], '2')
         # select-tests alone checks out the pull request and runs the selection.
         runs = "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
-        self.assertEqual(checkout['if'], f"github.event_name == 'pull_request' && ({runs})")
+        # markdown-only-skips-tests with test-shards also checks out the pull request, for the Markdown-only step.
+        markdown = "(inputs.test-shards != 0 && inputs.markdown-only-skips-tests && github.event.action != 'closed')"
+        self.assertEqual(checkout['if'], f"github.event_name == 'pull_request' && ({runs} || {markdown})")
         step = next(s for s in select['steps'] if s.get('id') == 'select')
         self.assertEqual(step['if'], runs)
         self.assertEqual((step['with']['select-tests'], step['with']['shard-members']),

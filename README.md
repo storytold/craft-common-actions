@@ -669,6 +669,18 @@ above.
 - Each shard leg records its status in an artifact and a file named after the runner label
   (`gate-shard-<os>-<k>`), so a workflow run can hold one sharded gate call per runner label. A
   re-run replaces the status of every leg it runs.
+- With `markdown-only-skips-tests: true`, a pull request whose changed files all end in `.md` runs
+  no `build (<os>)` or shard legs, and `gate (<os>)` passes. A rename counts both names. A `.md` file
+  under a `src/`, `tests/`, `benches/`, `examples/`, `fixtures/`, `testdata/`, `test-data/` or
+  `test_data/` directory at any depth, a symbolic link and a submodule count as code and run the legs.
+  So does a `.md` file that a `.rs` file reads with `include_str!` or `include_bytes!` (a crate README
+  in `#![doc = include_str!("../README.md")]`, for example) or that a `build.rs` names. An include
+  whose path is not a plain string literal counts as reading every changed file whose name appears in
+  that `.rs` file. The
+  `select-label` label, or a changed path that matches build setup or `select-paths`, runs the legs as usual.
+  This shortcut does not apply to pushes or closed pull requests, which run the legs as usual. With
+  `select-tests: true`, the test selection decides which tests run and this input has no effect. Set it only when no build step or test reads the repository's `.md`
+  files. The default, false, turns off only this shortcut.
 
 ```yaml
     with:

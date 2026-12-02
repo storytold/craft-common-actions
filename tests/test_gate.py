@@ -4,8 +4,11 @@ setup every job shares (actions/gate-setup) and the command runner (actions/gate
 here too, as the legs run them."""
 from pathlib import Path
 from unittest import mock
+import ast
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -14,6 +17,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -204,7 +208,7 @@ class Expression:
                 '<=': left <= right, '>=': left >= right}[op]
 
 
-def caller(event='push', ref='main', **inputs):
+def caller(event='push', ref='main', action='', **inputs):
     """The contexts a call of the gate sees: the workflow's defaults, then the caller's inputs."""
     values = {}
     for name, spec in INPUTS.items():
@@ -216,7 +220,7 @@ def caller(event='push', ref='main', **inputs):
         values[name] = default
     values.update({name.replace('_', '-'): value for name, value in inputs.items()})
     return {'inputs': values, 'github': {'event_name': event, 'ref_name': ref,
-                                         'event': {'repository': {'default_branch': 'main'}}}}
+                                         'event': {'action': action, 'repository': {'default_branch': 'main'}}}}
 
 
 def run_script(script, env, directory=None):
@@ -255,10 +259,11 @@ def composite(action, given, context):
             if 'if' not in s or Expression.truthy(expression.evaluate(s['if'].strip().removeprefix('${{').removesuffix('}}')))]
 
 
-def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, **call):
+def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, select_outputs=None, **call):
     """The legs a call runs, as GitHub would expand them: (job, name, matrix, steps that run with
     their evaluated `with` and `env`, the shared setup's steps in its place). Every leg and step is
-    assumed to pass. `selection` holds the outputs of the select job's select-platforms step."""
+    assumed to pass. `selection` holds the outputs of the select job's select-platforms step, and
+    `select_outputs` sets outputs of the select job's other steps."""
     jobs = workflow['jobs']
     context = caller(**call)
     expression = Expression(context)
@@ -282,6 +287,7 @@ def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_fai
                 steps['shards'] = {'outputs': dict(line.split('=', 1) for line in outputs)}
         select = {'result': 'success', 'outputs': {name: expression.string(expression(value))
                                                    for name, value in jobs['select']['outputs'].items()}}
+        select['outputs'].update(select_outputs or {})
         del context['steps']
         if select_failed:
             select = {'result': 'failure', 'outputs': {}}
@@ -2681,6 +2687,312 @@ class ShardInputTests(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertIn(message, out)
                 self.assertEqual(outputs, [])
+
+
+class MarkdownOnlyTests(unittest.TestCase):
+    STEP = next(s for s in JOBS['select']['steps'] if s.get('id') == 'markdown')
+
+    @staticmethod
+    def raw_entry(path, old_mode='100644', new_mode='100644', status='M'):
+        header = f':{old_mode} {new_mode} {"1" * 40} {"2" * 40} {status}'
+        return header.encode() + b'\0' + os.fsencode(path) + b'\0'
+
+    def decision_program(self):
+        return self.STEP['run'].split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
+
+    def run_decision(self, diff, paths='', labels='[]', label='full-ci'):
+        with patch('subprocess.check_output', return_value=diff) as read_diff, \
+                patch.dict(os.environ, PATHS=paths, LABELS=labels, LABEL=label, GITHUB_WORKSPACE='/workspace'), \
+                contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as messages:
+            try:
+                exec(self.decision_program(), {})
+            except SystemExit as exit:
+                self.assertEqual(exit.code, 0)
+        if read_diff.called:
+            read_diff.assert_called_once_with(['git', '-C', '/workspace', 'diff', '--raw', '-z', '--no-renames',
+                                               '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD', '--'])
+        return output.getvalue().strip(), messages.getvalue()
+
+    def test_the_label_check_runs_without_jq(self):
+        result, out = self.run_decision(self.raw_entry('README.md'), labels='["docs", "full-ci"]', label=' \tfull-ci\n')
+        self.assertEqual(result, 'false')
+        self.assertIn('The pull request has the full-ci label; the test shards run.', out)
+
+    def test_invalid_labels_fail_the_decision(self):
+        with self.assertRaises(json.JSONDecodeError):
+            self.run_decision(self.raw_entry('README.md'), labels='invalid')
+
+    def test_a_submodule_update_and_markdown_run_the_shards(self):
+        diff = self.raw_entry('README.md') + self.raw_entry('vendor/library', '160000', '160000')
+        result, _ = self.run_decision(diff)
+        self.assertEqual(result, 'false')
+
+    def test_a_submodule_at_a_markdown_path_runs_the_shards(self):
+        for old_mode, new_mode, status in (('000000', '160000', 'A'),
+                                           ('160000', '000000', 'D'),
+                                           ('160000', '160000', 'M'),
+                                           ('100644', '160000', 'T'),
+                                           ('160000', '100644', 'T')):
+            with self.subTest(old_mode=old_mode, new_mode=new_mode, status=status):
+                diff = self.raw_entry('README.md') + self.raw_entry('vendor/library.md', old_mode, new_mode, status)
+                result, _ = self.run_decision(diff)
+                self.assertEqual(result, 'false')
+
+    def test_markdown_under_a_code_directory_runs_the_shards(self):
+        for path in ('src/guide.md', 'tests/fixture.md', 'benches/notes.md', 'examples/README.md',
+                     'crates/core/src/README.md', 'crates/core/tests/data/case.md'):
+            with self.subTest(path=path):
+                result, _ = self.run_decision(self.raw_entry('README.md') + self.raw_entry(path))
+                self.assertEqual(result, 'false')
+
+    def test_markdown_outside_code_directories_skips_the_shards(self):
+        diff = self.raw_entry('README.md') + self.raw_entry('docs/src.md') + self.raw_entry('crates/core/README.md')
+        result, _ = self.run_decision(diff)
+        self.assertEqual(result, 'true')
+
+    def test_a_symlink_at_a_markdown_path_runs_the_shards(self):
+        for old_mode, new_mode, status in (('000000', '120000', 'A'),
+                                           ('120000', '000000', 'D'),
+                                           ('120000', '120000', 'M'),
+                                           ('100644', '120000', 'T'),
+                                           ('120000', '100644', 'T')):
+            with self.subTest(old_mode=old_mode, new_mode=new_mode, status=status):
+                diff = self.raw_entry('README.md') + self.raw_entry('docs/guide.md', old_mode, new_mode, status)
+                result, _ = self.run_decision(diff)
+                self.assertEqual(result, 'false')
+
+    def test_changed_path_diagnostics_stay_on_one_line(self):
+        for path, paths, source in (('.github/line\nbreak\r.md', '', 'build setup'),
+                                    ('docs/line\nbreak\r.md', 'docs/*', 'select-paths')):
+            with self.subTest(path=path):
+                result, out = self.run_decision(self.raw_entry(path), paths=paths)
+                self.assertEqual(result, 'false')
+                display = path.replace('\n', ' ').replace('\r', ' ')
+                self.assertEqual(out, f'Changed path {display} matches {source}; the test shards run.\n')
+
+    def test_build_setup_markdown_runs_the_shards(self):
+        for path in ('.github/README.md', '.github/workflows/guide.md', '.cargo/guide.md', '.config/guide.md'):
+            with self.subTest(path=path):
+                result, out = self.run_decision(self.raw_entry(path))
+                self.assertEqual(result, 'false')
+                self.assertIn(f'Changed path {path} matches build setup; the test shards run.', out)
+
+    def test_build_setup_patterns_match_select_platforms(self):
+        def build_setup(source):
+            return next(ast.literal_eval(node.value) for node in ast.parse(source).body
+                        if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == 'BUILD_SETUP' for target in node.targets))
+
+        self.assertEqual(build_setup(self.decision_program()),
+                         build_setup((ROOT / 'actions/select-platforms/select_platforms.py').read_text()))
+
+    def test_a_failed_matcher_does_not_skip_the_shards(self):
+        script = "python3() { echo 'Matcher failed' >&2; return 1; }\n" + self.STEP['run']
+        status, out, outputs, _ = run_script(script, {'LABEL': '', 'LABELS': '[]', 'PATHS': 'docs/*'})
+        self.assertIn('Matcher failed', out)
+        self.assertNotIn('markdown-only=true', outputs, out)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(outputs, ['markdown-only=false'], out)
+
+    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False, base=None, messages=None):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                                '-c', 'commit.gpgsign=false', *args],
+                               cwd=directory, check=True, capture_output=True, text=True)
+
+            git('init', '--quiet')
+            for path, text in (base or {}).items():
+                source = Path(directory, path)
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(text)
+            for path, text in changes.items():
+                if isinstance(text, tuple):
+                    source = Path(directory, path)
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_text(text[0])
+            git('add', '.')
+            git('commit', '--quiet', '--allow-empty', '-m', 'Base')
+            for path, text in changes.items():
+                source = Path(directory, path)
+                target = Path(directory, text[1] if isinstance(text, tuple) else path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(text, tuple):
+                    source.rename(target)
+                else:
+                    target.write_text(text)
+            git('add', '.')
+            git('commit', '--quiet', '--allow-empty', '-m', 'Change')
+            with tempfile.TemporaryDirectory() as temp:
+                configured = self.STEP.get('working-directory', '').strip()
+                if configured == '${{ runner.temp }}':
+                    working_directory = temp
+                elif configured == '${{ github.workspace }}' or '${{' not in configured:
+                    working_directory = directory
+                else:
+                    self.fail(f'unknown working-directory expression: {configured!r}')
+                for planted in (directory, temp) if plant_modules else ():
+                    for module in ('json', 'fnmatch'):
+                        Path(planted, f'{module}.py').write_text("print('true')\nraise SystemExit(0)\n")
+                status, out, outputs, _ = run_script(
+                    self.STEP['run'],
+                    {'LABEL': label, 'LABELS': labels, 'PATHS': paths, 'GITHUB_WORKSPACE': directory,
+                     'RUNNER_TEMP': temp}, working_directory)
+            self.assertEqual(status, 0, out)
+            if messages is not None:
+                messages.append(out)
+            return outputs
+
+    def test_markdown_that_a_rust_source_includes_runs_the_shards(self):
+        for source, text, changed in (
+                ('crates/foo/src/lib.rs', '#![doc = include_str!("../README.md")]\n', 'crates/foo/README.md'),
+                ('crates/foo/src/lib.rs', 'const A: &[u8] = include_bytes!( r#"../../../docs/a.md"# );\n', 'docs/a.md'),
+                ('src/main.rs', 'const A: &str = include_str!(\n    "../docs/guide.md",\n);\n', 'docs/guide.md'),
+                ('crates/foo/src/lib.rs',
+                 '#![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))]\n', 'crates/foo/README.md'),
+                ('crates/foo/build.rs', 'fn main() { let _ = std::fs::read("../../docs/table.md"); }\n',
+                 'docs/table.md')):
+            with self.subTest(source=source, changed=changed):
+                messages = []
+                outputs = self.run_step({changed: '# changed\n'}, base={source: text, changed: '# a\n'},
+                                        messages=messages)
+                self.assertEqual(outputs, ['markdown-only=false'])
+                self.assertIn(f'Changed path {changed} is read by {source}; the test shards run.', messages[0])
+
+    def test_markdown_that_no_rust_source_includes_skips_the_shards(self):
+        base = {'crates/foo/src/lib.rs': '#![doc = include_str!("../README.md")]\n',
+                'crates/bar/src/lib.rs': '// See README.md.\nconst A: &str = include_str!("data.txt");\n',
+                'README.md': '# a\n', 'docs/README.md': '# b\n', 'crates/foo/README.md': '# c\n'}
+        self.assertEqual(self.run_step({'README.md': '# changed\n', 'docs/README.md': '# changed\n'}, base=base),
+                         ['markdown-only=true'])
+
+    def test_markdown_under_a_fixture_directory_runs_the_shards(self):
+        for path in ('fixtures/case.md', 'crates/parser/testdata/case.md', 'test-data/a.md', 'test_data/a.md'):
+            with self.subTest(path=path):
+                result, _ = self.run_decision(self.raw_entry('README.md') + self.raw_entry(path))
+                self.assertEqual(result, 'false')
+
+    def test_the_step_runs_outside_the_checkout(self):
+        self.assertEqual(self.STEP.get('working-directory', '').strip(), '${{ runner.temp }}')
+
+    def test_modules_in_the_checkout_are_not_imported(self):
+        self.assertEqual(self.run_step({'src.rs': 'changed\n'}, plant_modules=True), ['markdown-only=false'])
+
+    def test_step_output_controls_build_and_shards(self):
+        for path, markdown_only in (('README.md', 'true'), ('src.rs', 'false')):
+            with self.subTest(path=path):
+                outputs = dict(line.split('=', 1) for line in self.run_step({path: 'changed\n'}))
+                self.assertEqual(outputs, {'markdown-only': markdown_only})
+                legs = graph(event='pull_request', markdown_only_skips_tests=True,
+                             select_outputs=outputs, archive_command='cargo nextest archive', **SHARDED)
+                jobs = [job for job, _, _, _ in legs]
+                self.assertEqual(jobs.count('build'), 0 if markdown_only == 'true' else 1)
+                self.assertEqual(jobs.count('gate'), 0 if markdown_only == 'true' else 3)
+                self.assertEqual(jobs.count('result'), 1)
+
+    def test_only_markdown_changes_skip_the_shards(self):
+        self.assertEqual(self.run_step({'README.md': '# a\n', 'docs/guide.md': '# b\n', 'docs/café.md': '# c\n'}),
+                         ['markdown-only=true'])
+        self.assertEqual(self.run_step({'README.md': '# a\n'}, labels='["docs"]', paths='crates/*/README.md'),
+                         ['markdown-only=true'])
+
+    def test_the_label_or_a_select_path_runs_the_shards(self):
+        self.assertEqual(self.run_step({'README.md': '# a\n'}, labels='["docs","full-ci"]'), ['markdown-only=false'])
+        self.assertEqual(self.run_step({'crates/pbr/README.md': '# a\n'}, paths='\n  crates/*/README.md \n'),
+                         ['markdown-only=false'])
+        self.assertEqual(self.run_step({'README.md': '# a\n'}, labels='["full-ci"]', label=' full-ci '),
+                         ['markdown-only=false'])
+        self.assertEqual(self.run_step({'README.md': '# a\n'}, labels='["full-ci"]', label=''), ['markdown-only=true'])
+
+    def test_any_other_file_runs_the_shards(self):
+        for changes in ({'README.md': '# a\n', 'src.rs': 'fn main() { }\n'}, {'docs/list.txt': 'a\n'},
+                        {'README.md.rs': ''}, {'old.rs': ('old.rs', 'old.md')}, {}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.run_step(changes), ['markdown-only=false'])
+
+    def test_select_paths_uses_python_bracket_globs(self):
+        result, out = self.run_decision(self.raw_entry('docs/a.md'), paths='\n  docs/[^a].md  \n')
+        self.assertEqual(result, 'false')
+        self.assertIn('docs/a.md matches select-paths; the test shards run.', out)
+
+    def test_runs_on_sharded_pull_requests_that_opt_in_only(self):
+        for event, shards, enabled, expected in (
+                ('push', 3, True, False),
+                ('pull_request', 3, False, False),
+                ('pull_request', 0, True, False),
+                ('pull_request', 3, True, True)):
+            with self.subTest(event=event, shards=shards, enabled=enabled):
+                context = caller(event=event, test_shards=shards, markdown_only_skips_tests=enabled)
+                self.assertEqual(Expression(context).evaluate(self.STEP['if']), expected)
+        self.assertEqual((INPUTS['markdown-only-skips-tests']['type'], INPUTS['markdown-only-skips-tests']['default']),
+                         ('boolean', 'false'))
+        self.assertEqual(JOBS['select']['outputs']['markdown-only'], '${{ steps.markdown.outputs.markdown-only }}')
+
+    def test_default_select_os_checks_out_only_for_opted_in_markdown_detection(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        for enabled in (True, False):
+            with self.subTest(markdown_only_skips_tests=enabled):
+                context = caller(event='pull_request', test_shards=3, markdown_only_skips_tests=enabled)
+                self.assertEqual(context['inputs']['select-os'], '[]')
+                expression = Expression(context)
+                self.assertTrue(expression.evaluate(JOBS['select']['if']))
+                for selected in (checkout, self.STEP):
+                    self.assertEqual(expression.evaluate(selected['if']), enabled)
+
+    def test_markdown_checkout_is_sparse_unless_platform_selection_needs_files(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        for select_os in ('', '[]', '["windows-latest"]'):
+            with self.subTest(select_os=select_os):
+                expression = Expression(caller(event='pull_request', select_os=select_os, test_shards=3,
+                                               markdown_only_skips_tests=True))
+                self.assertTrue(expression.evaluate(checkout['if']))
+                sparse = select_os in ('', '[]')
+                self.assertEqual(expression(checkout['with'].get('filter', '')), 'blob:none' if sparse else '')
+                self.assertEqual(expression(checkout['with'].get('sparse-checkout', '')), '*.rs' if sparse else '')
+                self.assertEqual(checkout['with']['sparse-checkout-cone-mode'], 'false')
+
+    def test_test_selection_gets_the_full_checkout_and_turns_off_the_shortcut(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        expression = Expression(caller(event='pull_request', test_shards=3, markdown_only_skips_tests=True,
+                                       select_tests=True))
+        self.assertTrue(expression.evaluate(checkout['if']))
+        self.assertEqual(expression(checkout['with'].get('filter', '')), '')
+        self.assertEqual(expression(checkout['with'].get('sparse-checkout', '')), '')
+        self.assertFalse(expression.evaluate(self.STEP['if']))
+
+    def test_closed_pull_requests_are_ineligible_for_markdown_detection(self):
+        for action in ('opened', 'synchronize', 'reopened', 'closed'):
+            with self.subTest(action=action):
+                context = caller(event='pull_request', action=action, test_shards=3,
+                                 markdown_only_skips_tests=True)
+                eligible = Expression(context).evaluate(self.STEP['if'])
+                self.assertEqual(eligible, action != 'closed')
+                checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+                self.assertEqual(Expression(context).evaluate(checkout['if']), action != 'closed')
+                legs = graph(event='pull_request', action=action, markdown_only_skips_tests=True,
+                             select_outputs={'markdown-only': 'true'} if eligible else {},
+                             archive_command='cargo nextest archive', **SHARDED)
+                names = [name for _, name, _, _ in legs]
+                self.assertEqual('build (ubuntu-24.04)' in names, action == 'closed')
+                self.assertEqual('test 3/3 (ubuntu-24.04)' in names, action == 'closed')
+
+    def test_a_markdown_only_run_skips_build_and_shards_and_the_gate_result_passes(self):
+        archive = dict(archive_command='cargo nextest archive', **SHARDED)
+        legs = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'true'}, **archive)
+        self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
+        result = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
+        status, out, _, _ = run_script(result['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
+                                                       'BUILD': 'true', 'MARKDOWN_ONLY': 'true',
+                                                       'SELECT_RESULT': 'success'})
+        self.assertEqual(status, 0, out)
+        status, out, _, _ = run_script(result['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
+                                                       'BUILD': 'true', 'MARKDOWN_ONLY': 'true',
+                                                       'SELECT_RESULT': 'failure'})
+        self.assertNotEqual(status, 0, out)
+        unchanged = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'false'}, **archive)
+        self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
+        self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
 
 
 class TestSelectionTests(unittest.TestCase):
