@@ -437,6 +437,13 @@ def _shadowed(code, name, standard, position):
         return not (standard.startswith('std::fs::') and parent == 'std::fs'
                     and item != 'canonicalize' and FILESYSTEM_READ_CALL.search(item))
 
+    if (name in ('read', 'read_dir', 'read_to_string', 'metadata', 'open')
+            and standard == 'std::fs::' + name
+            and any(bound == '*' for _, _, bound, _ in uses)
+            and not any(bound == name and not maybe and resolved(path, depth) == {standard}
+                        for depth, path, bound, maybe in uses)):
+        return True
+
     return any(other(target) for depth, path in candidates(name, len(call_scope), not standard.startswith('std::fs::'))
                if depth is not None
                for target in resolved(path, depth))
@@ -856,9 +863,10 @@ def _file_readers(code):
     return frozenset(path_names | reading_functions), tuple(closures)
 
 
-def format_captures(code, text):
+def format_captures(code, text, binding_code=None):
     """Names and positions of implicit captures in the literal format arguments of macros: the
     first argument, or the second of `write!` and `writeln!`, whose first is the writer."""
+    binding_code = code if binding_code is None else binding_code
     position = {}
     for call, macro, first, last in call_arguments(code):
         if not macro:
@@ -873,9 +881,9 @@ def format_captures(code, text):
                         and not any(bound == name and re.sub(r'\s+', '', path)
                                     not in ('std::' + name, 'core::' + name,
                                             '::std::' + name, '::core::' + name)
-                                    for use in re.finditer(r'\buse\b([^;]*);', code)
+                                    for use in re.finditer(r'\buse\b([^;]*);', binding_code)
                                     for path, bound in _use_bindings(use[1]))
-                        and not re.search(r'\bmacro_rules\s*!\s*' + name + r'\b', code) else 0)
+                        and not re.search(r'\bmacro_rules\s*!\s*' + name + r'\b', binding_code) else 0)
         if index != format_index:
             continue
         start = first + len(code[first:last]) - len(code[first:last].lstrip())
@@ -974,7 +982,7 @@ def tuple_data_literals(code, text):
         path_spans = [(first, last) for call, macro, first, last in arguments
                       if not macro and (PATH_CALL.search(call) or is_path_reader(code, call, start + first)
                                         or (first, last) in generic)]
-        captures = list(format_captures(body_code, text[start:end - 1]))
+        captures = list(format_captures(body_code, text[start:end - 1], code))
         for call, macro, first, last in arguments:
             if macro and call.split('::')[-1].strip() not in DATA_MACROS:
                 continue
@@ -1120,11 +1128,14 @@ def let_join_segments(code, text, start, end):
     local_closures = set(re.findall(r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(?:move\s+)?\|', code))
     local_functions = set(re.findall(r'\bfn\s+(\w+)', code)) | local_closures
     read_dir_names = _read_dir_aliases(code) | {'read_dir'}
-    standard_readers = {(bound, 'std::fs::' + path.split('::')[-1].strip(), tuple(_block_scopes(code, use.start())))
+    standard_readers = {(bound, 'std::fs::' + path.split('::')[-1].strip(), tuple(_block_scopes(code, use.start())),
+                         bool((attributes := re.search(
+                             r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', code[:use.start()]))
+                              and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0])))
                         for use in re.finditer(r'\buse\b([^;]*);', code)
                         for path, bound in _use_bindings(use[1])
                         if FILESYSTEM_READ_CALL.search(path) and not path.strip().endswith('canonicalize')}
-    standard_readers.add(('read_dir', 'std::fs::read_dir', ()))
+    standard_readers.add(('read_dir', 'std::fs::read_dir', (), False))
 
     def reader_visible(scope, position):
         call_scope = _block_scopes(code, position)
@@ -1307,6 +1318,8 @@ def let_join_segments(code, text, start, end):
                             continue
                         qualified_reader = re.sub(r'\s+', '', reader)
                         reader_name = qualified_reader.split('::')[-1]
+                        if reader_name in read_dir_names:
+                            continue
                         if not macro and qualified_reader in (
                                 'std::fs::File::open', '::std::fs::File::open', 'fs::File::open', 'File::open'):
                             bound, standard = (('std', 'std') if qualified_reader.startswith('std::')
@@ -1328,8 +1341,10 @@ def let_join_segments(code, text, start, end):
                                 and qualified_reader not in helper_bindings
                                 and any(bound == qualified_reader
                                               and reader_visible(scope, first + offset + low)
+                                              and (not conditional or not any(
+                                                  reader_visible(glob, first + offset + low) for glob in glob_imports))
                                               and not _shadowed(code, qualified_reader, standard, first + offset + low)
-                                              for bound, standard, scope in standard_readers)
+                                              for bound, standard, scope, conditional in standard_readers)
                                 and not _local_function_binds(code, qualified_reader, first + offset + low)):
                             reads.append((low, high))
                             continue
@@ -1398,8 +1413,10 @@ def let_join_segments(code, text, start, end):
                     if (opening is not None and inner_name not in helper_bindings
                             and any(bound == inner_name
                                     and reader_visible(scope, first + low)
+                                    and (not conditional or not any(
+                                        reader_visible(glob, first + low) for glob in glob_imports))
                                     and not _shadowed(code, inner_name, standard, first + low)
-                                    for bound, standard, scope in standard_readers)
+                                    for bound, standard, scope, conditional in standard_readers)
                             and not _local_function_binds(code, inner_name, first + low)):
                         continue
                     if inner_name == '::std::fs::' + inner_name.split('::')[-1] and (
