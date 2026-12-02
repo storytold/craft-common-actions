@@ -2795,7 +2795,7 @@ class MarkdownOnlyTests(unittest.TestCase):
         self.assertEqual(status, 0, out)
         self.assertEqual(outputs, ['markdown-only=false'], out)
 
-    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False):
+    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False, base=None, messages=None):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
                 subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
@@ -2803,6 +2803,10 @@ class MarkdownOnlyTests(unittest.TestCase):
                                cwd=directory, check=True, capture_output=True, text=True)
 
             git('init', '--quiet')
+            for path, text in (base or {}).items():
+                source = Path(directory, path)
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(text)
             for path, text in changes.items():
                 if isinstance(text, tuple):
                     source = Path(directory, path)
@@ -2836,7 +2840,38 @@ class MarkdownOnlyTests(unittest.TestCase):
                     {'LABEL': label, 'LABELS': labels, 'PATHS': paths, 'GITHUB_WORKSPACE': directory,
                      'RUNNER_TEMP': temp}, working_directory)
             self.assertEqual(status, 0, out)
+            if messages is not None:
+                messages.append(out)
             return outputs
+
+    def test_markdown_that_a_rust_source_includes_runs_the_shards(self):
+        for source, text, changed in (
+                ('crates/foo/src/lib.rs', '#![doc = include_str!("../README.md")]\n', 'crates/foo/README.md'),
+                ('crates/foo/src/lib.rs', 'const A: &[u8] = include_bytes!( r#"../../../docs/a.md"# );\n', 'docs/a.md'),
+                ('src/main.rs', 'const A: &str = include_str!(\n    "../docs/guide.md",\n);\n', 'docs/guide.md'),
+                ('crates/foo/src/lib.rs',
+                 '#![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))]\n', 'crates/foo/README.md'),
+                ('crates/foo/build.rs', 'fn main() { let _ = std::fs::read("../../docs/table.md"); }\n',
+                 'docs/table.md')):
+            with self.subTest(source=source, changed=changed):
+                messages = []
+                outputs = self.run_step({changed: '# changed\n'}, base={source: text, changed: '# a\n'},
+                                        messages=messages)
+                self.assertEqual(outputs, ['markdown-only=false'])
+                self.assertIn(f'Changed path {changed} is read by {source}; the test shards run.', messages[0])
+
+    def test_markdown_that_no_rust_source_includes_skips_the_shards(self):
+        base = {'crates/foo/src/lib.rs': '#![doc = include_str!("../README.md")]\n',
+                'crates/bar/src/lib.rs': '// See README.md.\nconst A: &str = include_str!("data.txt");\n',
+                'README.md': '# a\n', 'docs/README.md': '# b\n', 'crates/foo/README.md': '# c\n'}
+        self.assertEqual(self.run_step({'README.md': '# changed\n', 'docs/README.md': '# changed\n'}, base=base),
+                         ['markdown-only=true'])
+
+    def test_markdown_under_a_fixture_directory_runs_the_shards(self):
+        for path in ('fixtures/case.md', 'crates/parser/testdata/case.md', 'test-data/a.md', 'test_data/a.md'):
+            with self.subTest(path=path):
+                result, _ = self.run_decision(self.raw_entry('README.md') + self.raw_entry(path))
+                self.assertEqual(result, 'false')
 
     def test_the_step_runs_outside_the_checkout(self):
         self.assertEqual(self.STEP.get('working-directory', '').strip(), '${{ runner.temp }}')
@@ -2914,7 +2949,8 @@ class MarkdownOnlyTests(unittest.TestCase):
                 self.assertTrue(expression.evaluate(checkout['if']))
                 sparse = select_os in ('', '[]')
                 self.assertEqual(expression(checkout['with'].get('filter', '')), 'blob:none' if sparse else '')
-                self.assertEqual(expression(checkout['with'].get('sparse-checkout', '')), '.github' if sparse else '')
+                self.assertEqual(expression(checkout['with'].get('sparse-checkout', '')), '*.rs' if sparse else '')
+                self.assertEqual(checkout['with']['sparse-checkout-cone-mode'], 'false')
 
     def test_test_selection_gets_the_full_checkout_and_turns_off_the_shortcut(self):
         checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))

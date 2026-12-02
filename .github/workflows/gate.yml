@@ -313,8 +313,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
           filter: ${{ (inputs.select-os == '' || inputs.select-os == '[]') && !inputs.select-tests && 'blob:none' || '' }}
-          sparse-checkout: ${{ (inputs.select-os == '' || inputs.select-os == '[]') && !inputs.select-tests && '.github' || '' }}
-          sparse-checkout-cone-mode: true
+          # The Markdown-only check reads the Rust sources only, to find the files they include.
+          sparse-checkout: ${{ (inputs.select-os == '' || inputs.select-os == '[]') && !inputs.select-tests && '*.rs' || '' }}
+          sparse-checkout-cone-mode: false
       - id: select
         if: (inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests
         uses: storytold/craft-common-actions/actions/select-platforms@main
@@ -394,7 +395,8 @@ jobs:
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
       # With markdown-only-skips-tests, a pull request that changes only `.md` files runs no build or
       # test shards, and the `result` job reports `gate (<os>)` as passed. A rename counts both names.
-      # The select-label label and a changed path matching build setup or select-paths run the shards.
+      # The select-label label and a changed path matching build setup or select-paths run the shards,
+      # and so does a `.md` file under a code or fixture directory or one that a Rust source includes.
       - name: Markdown only
         id: markdown
         if: github.event_name == 'pull_request' && github.event.action != 'closed' && inputs.test-shards != 0 && inputs.markdown-only-skips-tests && !inputs.select-tests
@@ -413,6 +415,8 @@ jobs:
           import fnmatch
           import json
           import os
+          import posixpath
+          import re
           import subprocess
           import sys
 
@@ -425,11 +429,14 @@ jobs:
 
           BUILD_SETUP = ('.github/*', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain', 'rust-toolchain.toml',
                          '.cargo/*', '.config/*')
-          CODE_DIRS = {'src', 'tests', 'benches', 'examples'}
+          CODE_DIRS = {'src', 'tests', 'benches', 'examples', 'fixtures', 'testdata', 'test-data', 'test_data'}
+          INCLUDE = re.compile(rb'\binclude_(?:str|bytes)!')
+          INCLUDE_LITERAL = re.compile(rb'\binclude_(?:str|bytes)!\s*\(\s*r?#*"([^"\\]*)"#*\s*,?\s*\)')
           patterns = BUILD_SETUP + tuple(line.strip() for line in os.environ['PATHS'].splitlines() if line.strip())
           diff = subprocess.check_output(['git', '-C', os.environ['GITHUB_WORKSPACE'], 'diff', '--raw', '-z', '--no-renames', '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD', '--'])
           entries = diff.split(b'\0')[:-1]
           result = bool(entries)
+          changed = set()
           for header, path in zip(entries[::2], entries[1::2], strict=True):
               old_mode, new_mode, *_ = header[1:].split()
               file = os.fsdecode(path)
@@ -444,6 +451,40 @@ jobs:
                   print(f'Changed path {display} matches {source}; the test shards run.', file=sys.stderr)
                   result = False
                   break
+              changed.add(file)
+          # A `.md` file that a Rust source reads with include_str! or include_bytes!, or that a build
+          # script names, runs the shards: doc tests and builds read it. An include whose path is not a
+          # plain string literal counts as reading every changed file whose name the source contains.
+          if result:
+              workspace = os.environ['GITHUB_WORKSPACE']
+              names = {os.fsencode(posixpath.basename(file)) for file in changed}
+              for directory, subdirectories, files in os.walk(workspace):
+                  subdirectories[:] = [d for d in subdirectories if d != '.git']
+                  for name in files:
+                      if not name.endswith('.rs'):
+                          continue
+                      source = posixpath.relpath(posixpath.join(directory, name), workspace)
+                      with open(posixpath.join(directory, name), 'rb') as handle:
+                          text = handle.read()
+                      if not any(n in text for n in names):
+                          continue
+                      if name == 'build.rs':
+                          reader = next(f for f in sorted(changed) if os.fsencode(posixpath.basename(f)) in text)
+                      else:
+                          literals = INCLUDE_LITERAL.findall(text)
+                          read = {posixpath.normpath(posixpath.join(posixpath.dirname(source), os.fsdecode(l)))
+                                  for l in literals}
+                          reader = next((f for f in sorted(changed) if f in read), None)
+                          if reader is None and len(INCLUDE.findall(text)) > len(literals):
+                              reader = next(f for f in sorted(changed) if os.fsencode(posixpath.basename(f)) in text)
+                      if reader is not None:
+                          display = reader.replace('\n', ' ').replace('\r', ' ')
+                          shown = source.replace('\n', ' ').replace('\r', ' ')
+                          print(f'Changed path {display} is read by {shown}; the test shards run.', file=sys.stderr)
+                          result = False
+                          break
+                  if not result:
+                      break
           print('true' if result else 'false')
           PY
           ); then
