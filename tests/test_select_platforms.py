@@ -1947,6 +1947,153 @@ class RunFromMemberReadTests(unittest.TestCase):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [])
 
+    def test_paths_that_may_still_leave_the_narrowed_directory_keep_the_parent_read(self):
+        bodies = [
+            'let scan = |p: &str| Status { found:std::fs::read_dir(p).is_ok() }; '
+            'let up = "../".repeat(1); assert!(scan(&up));',
+            # A method after the joins that can change the destination.
+            'std::fs::read_dir(Path::new("../").join("a").with_file_name("b")).ok();',
+            'std::fs::read_dir(Path::new("../").join("a").parent().unwrap()).ok();',
+            # A join segment with a backslash separator.
+            r'std::fs::read(Path::new("../").join(r"b\data\x.txt")).ok();',
+            'let up = "../".repeat(1); println!("{}", up); std::fs::read(up).ok();',
+            # A repeat written into a string by write!.
+            'use std::fmt::Write; let up = "../".repeat(1); let mut s = String::new(); '
+            'write!(s, "{up}b/data/x.txt").unwrap(); std::fs::read(&s).ok();',
+            # A reader closure called with explicit type arguments.
+            'let scan = |p: &str| std::fs::read_dir::<&str>(p).is_ok(); '
+            'let up = "../".repeat(1); assert!(scan(&up));',
+            'let check = |ready: bool, p: &str| ready && !p.is_empty(); '
+            'let up = "../".repeat(1); consume(check(true, &up));',
+            # A non-reading closure whose result carries the path to a read.
+            'let make = |p: &str| PathBuf::from(p); let up = "../".repeat(1); '
+            'let path = make(&up); std::fs::read(path.join("b/data/x.txt")).ok();',
+            # A tuple rest pattern in a reading closure.
+            'let scan = |p: &str| { let (dir, ..) = (p, 0); std::fs::read_dir(dir).is_ok() }; '
+            'let up = "../".repeat(1); assert!(scan(&up));',
+            'for (p, n) in [("../", "x")] { assert_eq!(support::check::<&str>(p), true); }']
+        for body in bodies:
+            text = 'fn main() { ' + body + ' }\n'
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
+        text = ('mod labels { pub fn scan(p: &str) -> usize { p.len() } } '
+                'mod files { pub fn scan(p: &str) -> usize { std::fs::read_dir(p).unwrap().count() } } '
+                'fn main() { { use crate::files as labels; '
+                'for (p, n) in [("../", "x")] { assert_eq!(labels::scan(p), 1); } } }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
+        # A local reader imported under another name, in a tuple test.
+        text = ('mod files { pub use std::fs::read_dir as scan; } '
+                'fn main() { for (p, n) in [("../", "x")] { assert_eq!(files::scan(p).is_ok(), true); } }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        text = ('mod m { pub fn scan(p: &str) -> usize { std::fs::read_dir(p).unwrap().count() } } '
+                'use m::scan as count; fn main() { for (p, n) in [("../", "x")] { assert_eq!(count(p), 1); '
+                'assert_eq!(n, "x"); } }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        text = ('mod files { pub fn scan(p: &str) -> usize { std::fs::read_dir(p).unwrap().count() } } '
+                'mod labels { pub fn scan(p: &str) -> usize { p.len() } } '
+                'use labels::scan as label_len; fn main() { '
+                'for (p, n) in [("../", "x")] { assert_eq!(label_len(p), 3); } }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        text = ('fn max(p: &str) { std::fs::read_dir(p).unwrap(); } use ::std::cmp::max as greater; '
+                'fn main() { for (p, n) in [("../", "x")] { assert_eq!(greater(p, n), n); } }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        # A `std` bound to local code is not the standard library.
+        text = ('mod support { pub fn measure(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } '
+                'use crate::support as std; use std::measure as check; '
+                'fn main() { for (p, n) in [("../", "x")] { assert_eq!(check(p), true); } }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        text = ('macro_rules! write { ($($t:tt)*) => { format!($($t)*) } } '
+                'fn main() { let up = "../".repeat(1); let p = write!("{up}b/data/x.txt"); '
+                'std::fs::read(p).ok(); }')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        prefix = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+        kept = [
+            'mod other { use std::fs::read as load; } use crate::support::*; '
+            'fn stash(path: &Path, out: &mut PathBuf) { *out = load(path); } '
+            + prefix + 'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }',
+            'use crate::support as std; '
+            'fn stash(path: &Path, out: &mut PathBuf) { *out = std::fs::read(path); } '
+            + prefix + 'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }',
+            # A helper that pushes the path into the caller's vector.
+            'fn stash(p: PathBuf, out: &mut Vec<PathBuf>) { out.push(p); } '
+            + prefix + 'let mut out = Vec::new(); stash(root.join("crates"), &mut out); }',
+            # A helper that forwards the path to code in another file.
+            'fn scan(path: &Path) { crate::support::scan(path); } ' + prefix + 'scan(root.join("crates")); }',
+            'use crate::support::walk; fn scan(path: &Path) { walk(path); } '
+            + prefix + 'scan(root.join("crates")); }',
+            prefix + 'scanner.read::<PathBuf>(true, root.join("crates/a")); }',
+            prefix + 'scanner.read::<PathBuf>(root.join("crates/a")); }',
+            # A `std` that names another crate.
+            'use crate::support as std; ' + prefix + 'std::fs::metadata(root.join("crates")); }',
+            'type File = crate::support::Scanner; fn load(path: &Path) { File::open(path).unwrap(); } '
+            + prefix + 'load(&root.join("b")); }',
+            'use std::fs::read as read_path; type Reader = fn(&Path) -> PathBuf; '
+            'fn stash(path: &Path, read_path: Reader, out: &mut PathBuf) { *out = read_path(path); } '
+            + prefix + 'let mut out = PathBuf::new(); '
+            'stash(&root.join("b"), |p| p.to_path_buf(), &mut out); }',
+            'mod File { pub fn open(p: &Path) -> PathBuf { p.to_path_buf() } } '
+            'fn load(path: &Path, out: &mut PathBuf) { *out = File::open(path); } '
+            + prefix + 'let mut out = PathBuf::new(); load(&root.join("b"), &mut out); }']
+        for text in kept:
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        # The standard reads in a helper still narrow.
+        text = 'fn load(path: &Path) { std::fs::File::open(path).unwrap(); } ' + prefix + 'load(&root.join("b")); }'
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
+        text = ('fn load(path: &Path) { let file = std::fs::File::open(path).unwrap(); '
+                'let reader = std::io::BufReader::new(file); } ' + prefix + 'load(&root.join("b")); }')
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
+        text = 'fn scan(path: &Path) { std::fs::read_dir(path).unwrap(); } ' + prefix + 'scan(root.join("crates")); }'
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        text = ('use std::fs::read_dir as scan; fn list(path: &Path) { scan(path).unwrap(); } '
+                + prefix + 'list(root.join("crates")); }')
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        text = ('use std::fs::read_to_string as load; fn scan(path: &Path) { load(path).unwrap(); } '
+                + prefix + 'scan(root.join("crates")); }')
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        text = ('use std::fs::read_to_string as load; fn scan(path: &Path) { '
+                'let text = load(path).unwrap(); parse(&text); } fn parse(t: &str) {} '
+                + prefix + 'scan(root.join("crates")); }')
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        text = ('use crate::support as std; '
+                + prefix + '::std::fs::metadata(root.join("crates")); }')
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        text = ('fn scan(path: &Path) { String::from_utf8(std::fs::read(path).unwrap()).unwrap(); } '
+                + prefix + 'scan(root.join("crates")); }')
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        text = ('use std::fs::read as load; fn scan(path: &Path) { '
+                'String::from_utf8(load::<&Path>(path).unwrap()).unwrap(); } '
+                + prefix + 'scan(root.join("crates")); }')
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        for suffix in ('canonicalize()', 'parent().unwrap()'):
+            text = '#[test] fn t() { Path::new("../").join("../apps/b").' + suffix + '; }'
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a',
+                                                     cwd_relative=True)), ['.'])
+        text = ('fn main() { let measure = |s: &str| s.len(); let up = "../".repeat(1); '
+                'let len = measure(&up); assert_eq!(len, 3); }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        text = ('fn main() { let measure = |s: &str| { s.len() }; let empty = |s| { s.is_empty() }; '
+                'let up = "../".repeat(1); let len = measure(&up); let vacant = empty(&up); '
+                'assert_eq!(len, 3); assert!(!vacant); }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        for invocation in ('assert!(check(true, &up));', 'check(true, &up);'):
+            text = ('fn main() { let check = |ready: bool, p: &str| ready && !p.is_empty(); '
+                    'let up = "../".repeat(1); ' + invocation + ' }\n')
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+
     def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
         text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
         workspace, sources = self.two_members('a/tests/docs.rs', text, kind='test')
