@@ -71,7 +71,16 @@ JOIN_AFTER = re.compile(r'\s*,?\s*\)\s*\.\s*(?:join|push)\s*\(\s*')
 # A method on a joined path that can move it out of the directory it names.
 PATH_CHANGE_AFTER = re.compile(r'\s*,?\s*\)\s*\.\s*(?:parent|ancestors|pop|set_file_name|set_extension'
                                r'|with_file_name|with_extension|with_added_extension|components|iter'
-                               r'|canonicalize|read_link)\b')
+                               r'|canonicalize|read_link|to_string_lossy|to_str|to_string|display'
+                               r'|into_os_string|as_os_str|as_str)\b')
+# Path-to-string conversions, and the calls after one that leave its text unchanged.
+PATH_CONVERSIONS = {'to_string_lossy', 'to_str', 'to_string', 'display', 'into_os_string', 'as_os_str', 'as_str'}
+TEXT_KEEPING_CALLS = PATH_CONVERSIONS | {'unwrap', 'expect', 'to_owned', 'into', 'clone', 'as_ref', 'as_path',
+                                         'to_path_buf', 'into_owned', 'as_deref', 'ok', 'unwrap_or_default',
+                                         'as_bytes', 'as_encoded_bytes', 'into_bytes'}
+# Queries of a path's text whose result is not a path.
+TEXT_QUERIES = {'len', 'is_empty', 'starts_with', 'ends_with', 'contains', 'eq', 'ne', 'cmp', 'is_ascii',
+                'is_some', 'is_none', 'is_ok', 'is_err', 'eq_ignore_ascii_case'}
 # A string literal in source with literal contents blanked: raw (group 1 holds its hashes) or not,
 # each plain, byte (`b`) or C (`c`).
 STRING_LITERAL = re.compile(r'(?<![\w#])(?:[bc]?r(\#*)"[^"]*"\1|[bc]?"[^"]*")')
@@ -590,6 +599,19 @@ def _shadowed(code, name, standard, position):
                         and depth >= max((level for level, glob_path, other_bound, _ in uses
                                           if other_bound == '*'
                                           and resolved(glob_path, level) != {'std::fs::*'}), default=-1)
+                        # A local value item of the name in a deeper block hides the import.
+                        # A braced struct adds no value of its name.
+                        and not any(len(scope(item.start())) > depth for item in re.finditer(
+                            r'(?<![<,]\s)(?<![<,])\b(?:const|static|fn)\s+(?:r#)?' + re.escape(name)
+                            + r'\b(?!\s*:\s*\w+\s*[,>])|\bstruct\s+(?:r#)?'
+                            + re.escape(name) + r'\s*(?:<[^>{]*>\s*)?[(;]', code)
+                            # `cfg(any())` is never true, so its item is never compiled.
+                            if visible(item.start()) and not re.search(
+                                r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\][^;{}]*\Z', code[:item.start()])
+                            # An associated item of an impl or trait is reached only through a path.
+                            and not (scope(item.start()) and re.search(
+                                r'(?:\A|[\s>])(?:impl|trait)\b(?![^<]*\bfn\b)',
+                                re.split(r'[{};]', code[:scope(item.start())[-1]])[-1])))
                         and (targets := resolved(path, depth))
                         # A read_dir reached under another name is not confirmed: its iterator checks
                         # follow only the names they record.
@@ -1085,11 +1107,14 @@ def format_captures(code, text, binding_code=None, offset=None):
                         and compact in (name, 'std::' + name, 'core::' + name,
                                         '::std::' + name, '::core::' + name)
                         and all(overrides)
-                        and not any(bound == name and path
+                        # A bare `write!` resolves through the imports and macro_rules! in scope; a
+                        # qualified one names the crate's macro.
+                        and (compact != name or (
+                            not any(bound == name and path
                                     not in ('std::' + name, 'core::' + name,
                                             '::std::' + name, '::core::' + name)
                                     for _, path, bound in uses)
-                        and not re.search(r'\bmacro_rules\s*!\s*' + name + r'\b', binding_code) else 0)
+                            and not re.search(r'\bmacro_rules\s*!\s*' + name + r'\b', binding_code))) else 0)
         if index != format_index and not (overrides and format_index == 1 and index == 0):
             continue
         start = first + len(code[first:last]) - len(code[first:last].lstrip())
@@ -1134,6 +1159,29 @@ def repeat_is_data(code, text, name, after):
         shown = any(macro and low <= opening.start() < high
                     and macro_name.split('::')[-1].strip() in DATA_MACROS | {'assert', 'debug_assert'}
                     for macro_name, macro, low, high, _ in arguments)
+        # A discarded or shown result hides nothing only when the body hands no parameter to a call.
+        if (discarded or shown) and not measured and binding:
+            head = re.search(r'\|([^|]*)\|\s*\Z', code[binding[0]:binding[2]])
+            names = re.findall(r'(?:\A|,)\s*(?:mut\s+)?&?\s*(\w+)', head[1]) if head else []
+            body = code[binding[2]:binding[1]]
+            # Path reads in the body are left to is_path_reader, which follows rebindings.
+            if not names or any(
+                    not macro and not PATH_CALL.search(callee)
+                    # A tuple struct or variant constructor only holds the value, and drop reads nothing.
+                    and not callee.split('::')[-1].strip()[:1].isupper()
+                    and callee.split('::')[-1].strip() not in TEXT_QUERIES
+                    and re.sub(r'\s+', '', callee) not in ('drop', 'mem::drop', 'std::mem::drop', '::std::mem::drop',
+                                                           'core::mem::drop', '::core::mem::drop',
+                                                           'str::len', 'str::is_empty', 'String::len',
+                                                           'String::is_empty')
+                    # A value bound to a `_` pattern is dropped.
+                    and not re.search(r'\blet\s[^;=]*\b_\b[^;=]*=[^;]*\Z', body[:low])
+                    and (argument := re.fullmatch(r'\s*&?\s*(?:mut\s+)?(\w+)\s*', body[low:high]))
+                    and argument[1] in names
+                    # A `let` of the name before the call rebinds it.
+                    and not re.search(r'\blet\s[^=;]*\b' + re.escape(argument[1]) + r'\b', body[:low])
+                    for callee, macro, low, high, _ in call_arguments(body, with_call=True)):
+                return False
         return (bool(binding) and not is_path_reader(code, call, first)
                 and (measured or discarded or shown)
                 and not any(not macro and low <= opening.start() < high
@@ -1255,6 +1303,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
             continue
         if match.start() in attributes:
             continue
+        token_absolute = literal.startswith('/')
         repeated = NOT_A_READ_AFTER.match(code, match.end()) is not None
         if repeated:
             # A repeat is data only as the value of a `let` whose name has only known data uses.
@@ -1292,7 +1341,71 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                 end = argument.end()
             # A method after the joins that can change the destination leaves it unknown as well.
             if PATH_CHANGE_AFTER.match(code, end):
-                unresolved = True
+                chain = _method_chain(code, end)
+                methods = [method for method, _, _ in chain]
+                conversion = next((index for index, method in enumerate(methods) if method in PATH_CONVERSIONS), None)
+                # A query of the converted text yields no path; any other call on it may edit it.
+                edited = False
+                for method in methods[conversion:] if conversion is not None else ():
+                    if method in TEXT_QUERIES:
+                        break
+                    if method not in TEXT_KEEPING_CALLS:
+                        edited = True
+                        break
+                if edited:
+                    yield '.'
+                    continue
+                # A conversion that keeps the text keeps the destination.
+                unresolved = unresolved or not (methods and methods[0] in PATH_CONVERSIONS)
+                # parent() and pop() drop the last component, `..` included, and literal joins add
+                # components, in order; once the literal's components run out, a path on the member's
+                # absolute directory climbs above it.
+                components = [part for part in literal.split('/') if part not in ('', '.')]
+                above, limit = 0, len(base.split('/')) + 1
+                # A path built from the literal alone is relative: its walk ends at the empty path.
+                relative = not (token_absolute or re.search(r'\.\s*(?:join|push)\s*\(\s*\Z', code[:match.start()]))
+                index, stop = 0, len(chain) if conversion is None else conversion
+                while index < stop and above < limit:
+                    method, low, high = chain[index]
+                    index += 1
+                    climbs = 0
+                    if method in ('parent', 'pop'):
+                        climbs = 1
+                    elif method == 'ancestors':
+                        # ancestors().nth(k) with a literal k is k parent() calls; any other use can
+                        # reach every directory above the path.
+                        count = code[chain[index][1]:chain[index][2]] if index < stop else ''
+                        if index < stop and chain[index][0] == 'next' and not count.strip():
+                            index += 1
+                        elif index < stop and chain[index][0] == 'nth' and re.fullmatch(r'\s*\d+\s*', count):
+                            climbs = min(int(count.strip()[:7]), 10 ** 6)
+                            index += 1
+                        elif relative:
+                            climbs = len(components)
+                        else:
+                            above = limit
+                            break
+                    elif method in ('join', 'push'):
+                        argument = code[low:high].strip().rstrip(',').rstrip()
+                        literal_argument = STRING_LITERAL.fullmatch(argument)
+                        start = low + code[low:high].index(argument) if argument else low
+                        segment = (path_literal(text[start:start + len(argument)].lstrip('bc'))
+                                   if literal_argument else None)
+                        if segment is not None and '\\' not in segment:
+                            components += [part for part in segment.split('/') if part not in ('', '.')]
+                    removed = min(climbs, len(components))
+                    del components[len(components) - removed:]
+                    if not relative:
+                        above = min(above + climbs - removed, limit)
+                if above >= limit:
+                    yield '.'
+                    continue
+                literal = '/'.join(['..'] * above + components)
+                climbed = posixpath.normpath(posixpath.join(base, literal))
+                # Only a climb past the member's directory reaches above the repository.
+                if above and (climbed == '..' or climbed.startswith(('../', '/'))):
+                    yield '.'
+                    continue
             # A join of anything but a literal leaves the destination unknown: the base stays a read.
             if unresolved:
                 destinations = [resolved for segment in (parent, literal)
@@ -1311,6 +1424,21 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
         resolved = posixpath.normpath(posixpath.join(base, literal))
         if resolved != '..' and not resolved.startswith('../'):
             yield resolved
+
+
+def _method_chain(code, end):
+    """The name and the argument span of each method called in a chain on the call whose last
+    argument ends at `end`."""
+    match = re.match(r'\s*,?\s*\)', code[end:])
+    position = end + match.end() if match else end
+    methods = []
+    while (call := re.match(r'(?:\s*\?)*\s*\.\s*(\w+)\s*(?:::\s*<[^;{}()]*?>\s*)?\(', code[position:])):
+        closing = _closing(code, position + call.end(), '(', ')')
+        if closing is None:
+            break
+        methods.append((call[1], position + call.end(), closing - 1))
+        position = closing
+    return methods
 
 
 def let_join_segments(code, text, start, end):
@@ -1374,12 +1502,28 @@ def let_join_segments(code, text, start, end):
                     for imported, scope, conditional in file_imports)):
                 return False
             # A type parameter of an enclosing fn, impl or trait shadows the imported alias.
-            for brace in reversed(_block_scopes(code, position)):
+            braces = list(reversed(_block_scopes(code, position)))
+            # An import of the alias in a block takes precedence over the parameters of items around it.
+            nearest_import = max((len(scope) for imported, scope, conditional in file_imports
+                                  if imported == bound and not conditional and reader_visible(scope, position)),
+                                 default=0)
+
+            def leaves_scope(index):
+                # A fn's body ends the search unless the fn is an associated item of an impl or trait.
+                if index + 1 >= len(braces):
+                    return True
+                outer = re.split(r'[{};]', code[:braces[index + 1]])[-1]
+                return re.search(r'\bfn\b', outer) or not re.search(r'\A\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b',
+                                                                    re.sub(r'#\s*\[[^\]]*\]', '', outer))
+
+            for index, brace in enumerate(braces):
+                if len(braces) - index <= nearest_import:
+                    break
                 # A `->` in a bound such as `F: Fn() -> u8` closes no angle bracket.
                 header = re.split(r'[{};]', code[:brace])[-1].replace('->', '  ')
                 opening =re.search(r'\b(?:(?:fn|trait|struct|enum)\s+(?:r#)?\w+\s*|impl\s*)<', header)
                 if opening is None:
-                    if re.search(r'\bfn\s+(?:r#)?\w+\b', header):
+                    if re.search(r'\bfn\s+(?:r#)?\w+\b', header) and leaves_scope(index):
                         break
                     continue
                 # Only the parameter list that follows the item name declares type parameters.
@@ -1398,7 +1542,7 @@ def let_join_segments(code, text, start, end):
                 if any(re.match(r'\s*' + re.escape(bound) + r'\s*(?:[:=]|$)', parameter)
                        for parameter in parameters):
                     return False
-                if re.search(r'\bfn\s+(?:r#)?\w+\b', header):
+                if re.search(r'\bfn\s+(?:r#)?\w+\b', header) and leaves_scope(index):
                     break
         else:
             return False

@@ -2349,6 +2349,122 @@ class RunFromMemberReadTests(unittest.TestCase):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [])
 
+    def test_climbs_conversions_closures_and_shadowing_keep_the_wider_read(self):
+        # On the member's absolute directory, ancestors() and parent() calls past the literal's
+        # components climb above the common path; a relative path's walk ends at the empty path.
+        absolute = 'Path::new(env!("CARGO_MANIFEST_DIR")).join("../")'
+        for receiver, suffix, expected in (
+                (absolute, 'ancestors()', ['.']),
+                (absolute, '.unwrap().'.join(['parent()'] * 5), ['.']),
+                (absolute, 'parent().unwrap().parent().unwrap().parent()', ['crates']),
+                (absolute, 'parent()', ['crates']),
+                (absolute, 'ancestors().nth(1).unwrap()', ['crates']),
+                (absolute, 'ancestors().nth(99999999999999999999).unwrap()', ['.']),
+                (absolute, 'parent().unwrap().join("d/e").parent().unwrap().parent()', ['crates']),
+                (absolute, 'parent().unwrap().join("d",).ancestors().nth(3).unwrap()', ['crates']),
+                (absolute, 'ancestors().next().unwrap()', ['crates']),
+                ('Path::new("../")', 'ancestors()', ['crates']),
+                ('Path::new("../")', '.unwrap().'.join(['parent()'] * 5), ['crates'])):
+            with self.subTest(receiver=receiver, climb=suffix):
+                text = '#[test] fn t() { ' + receiver + '.join("b/c").' + suffix + '; }'
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a',
+                                                     cwd_relative=True)), expected)
+        with self.subTest(climb='parent() without a join'):
+            text = '#[test] fn t() { Path::new("../").parent(); }'
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a', cwd_relative=True)),
+                             ['crates'])
+        # A joined path converted to a string and edited may name any path.
+        for suffix, expected in (('to_str().unwrap().replace("b", "../x")', ['.', 'crates/x']),
+                                 ('to_string_lossy().replace("b", "../x")', ['.', 'crates/x']),
+                                 ('display()', ['crates/b']),
+                                 ('to_str().unwrap()', ['crates/b']),
+                                 ('to_str().unwrap().len()', ['crates/b']),
+                                 ('to_str().is_some()', ['crates/b']),
+                                 ('to_str().unwrap().eq_ignore_ascii_case("X")', ['crates/b'])):
+            with self.subTest(conversion=suffix):
+                text = '#[test] fn t() { std::fs::read(Path::new("../").join("b").' + suffix + ').ok(); }'
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a',
+                                                     cwd_relative=True)), expected)
+        # A discarded or shown closure that passes its parameter to a function may read it.
+        for invocation in ('check(&up);', 'assert!(check(&up));'):
+            text = ('fn main() { let check = |p: &str| consume(p); '
+                    'let up = "../".repeat(1); ' + invocation + ' }\n')
+            with self.subTest(closure=invocation):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
+        # A type parameter of an enclosing impl or trait shadows a File alias.
+        for opening in ('impl<Input> S<Input> {', 'trait Opener<Input> {'):
+            for generics in ('', '<T>'):
+                with self.subTest(enclosing=opening, generics=generics):
+                    text = ('use std::fs::File as Input; struct S<T>(T); ' + opening + ' #[test] fn t'
+                            + generics + '() { '
+                            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                            'let stash = |path: &Path, out: &mut PathBuf| { *out = Input::open(path); }; '
+                            'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); } }')
+                    self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        # An import inside the method wins over the impl's parameter, and a free fn nested in a fn
+        # whose argument type says `impl` does not see the outer fn's parameters.
+        for opening, closing, local in (('impl<Input> S<Input> {', '}', 'use std::fs::File as Input; '),
+                                        ('fn outer<Input>(_: impl Copy) {', '}', '')):
+            with self.subTest(nearer=opening):
+                text = ('use std::fs::File as Input; struct S<T>(T); ' + opening + ' #[test] fn t() { ' + local
+                        + 'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                        'let stash = |path: &Path, out: &mut PathBuf| { *out = Input::open(path); }; '
+                        'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); } ' + closing)
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
+        # A local item of the reader's name in the call's block hides an outer explicit import.
+        prefix = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+        for item in ('const read: fn(PathBuf) -> PathBuf = std::convert::identity;',
+                     'static read: fn(PathBuf) -> PathBuf = std::convert::identity;', 'struct read(PathBuf);'):
+            with self.subTest(explicit_local_item=item):
+                text = ('use crate::support::*; use std::fs::read; ' + prefix + item
+                        + ' read(root.join("crates/b/data.txt")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        with self.subTest(explicit_local_item='braced struct'):
+            text = ('use crate::support::*; use std::fs::read; ' + prefix + 'struct read { x: u8 } '
+                    'read(root.join("crates/b/data.txt")); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        with self.subTest(explicit_local_item='associated const'):
+            text = ('use crate::support::*; use std::fs::read; struct S; impl S { const read: u8 = 0; '
+                    + prefix + 'read(root.join("crates/b/data.txt")); } }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        with self.subTest(closure='as_bytes'):
+            text = '#[test] fn t() { Path::new("../").join("b").to_str().unwrap().as_bytes().is_empty(); }'
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a', cwd_relative=True)),
+                             ['crates/b'])
+        with self.subTest(explicit_local_item='const generic'):
+            text = ('use crate::support::*; use std::fs::read; ' + prefix + 'fn helper<const read: usize>() {} '
+                    'read(root.join("crates/b/data.txt")); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        with self.subTest(outside='unchanged conversion'):
+            text = '#[test] fn t() { Path::new("../../../../").join("shared/fixture").to_str().unwrap(); }'
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a', cwd_relative=True)), [])
+        with self.subTest(explicit_local_item='cfg(any())'):
+            text = ('use crate::support::*; use std::fs::read; ' + prefix + '#[cfg(any())] const read: u8 = 0; '
+                    'read(root.join("crates/b/data.txt")); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        with self.subTest(nearer='conditional import'):
+            text = ('use std::fs::File as Input; #[test] fn t<Input: Opener>() { #[cfg(unix)] use std::fs::File as Input; '
+                    'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                    'let stash = |path: &Path, out: &mut PathBuf| { *out = Input::open(path); }; '
+                    'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        for body in ('std::mem::drop(p)', 'str::is_empty(p)', '{ let p = "label"; consume(p); }',
+                     '"prefix".starts_with(p)'):
+            with self.subTest(closure=body):
+                text = ('fn main() { let check = |p: &str| ' + body + '; '
+                        'let up = "../".repeat(1); check(&up); }\n')
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+        # A bare-name rebinding of write does not change what std::write! names.
+        for rebinding in ('use crate::support::emit as write;', 'macro_rules! write { ($($t:tt)*) => {} }'):
+            text = (rebinding + ' fn main() { use std::fmt::Write; let up = "../".repeat(1); '
+                    'let mut s = String::new(); std::write!(s, "{up}b/data/x.txt").unwrap(); '
+                    'std::fs::read(&s).ok(); }\n')
+            with self.subTest(rebinding=rebinding):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
+
     def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
         text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
         workspace, sources = self.two_members('a/tests/docs.rs', text, kind='test')
