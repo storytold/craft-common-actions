@@ -431,6 +431,46 @@ def _shadowed(code, name, standard, position):
                for target in resolved(path, depth))
 
 
+def _block_scopes(code, at):
+    """The offsets of the `{` of every block open at `at`, outermost first."""
+    blocks = []
+    for brace in re.finditer(r'[{}]', code[:at]):
+        if brace[0] == '{':
+            blocks.append(brace.start())
+        elif blocks:
+            blocks.pop()
+    return blocks
+
+
+@functools.lru_cache(maxsize=256)
+def _local_function_binds(code, name, position):
+    """Whether a `fn name` that `code` declares is the item an unqualified call of `name` at
+    `position` names: the function is in scope there, in a block nested deeper than every `use`
+    in scope that binds `name`. A function in another module, or beside such an import, is not."""
+    call_scope = _block_scopes(code, position)
+
+    def depth_in_scope(at):
+        scope = _block_scopes(code, at)
+        if call_scope[:len(scope)] != scope or any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+                                                   for brace in call_scope[len(scope):]):
+            return None
+        return len(scope)
+
+    functions = [depth for function in re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code)
+                 if (depth := depth_in_scope(function.start())) is not None]
+    imports = [depth for use in re.finditer(r'\buse\b([^;]*);', code)
+               if (depth := depth_in_scope(use.start())) is not None
+               and any(bound == name for _, bound in _use_bindings(use[1]))]
+    return bool(functions) and max(functions) > max(imports, default=-1)
+
+
+def _read_dir_aliases(code):
+    """The names that `use` declarations in `code` give to a `read_dir`."""
+    return {bound for use in re.finditer(r'\buse\b([^;]*);', code)
+            for path, bound in _use_bindings(use[1])
+            if re.sub(r'\s+', '', path).split('::')[-1] == 'read_dir'}
+
+
 def is_path_reader(code, call, position=None):
     """Whether `call` names a reader of paths at `position`. A qualified call never resolves to a
     `let` closure."""
@@ -487,11 +527,11 @@ def _closure_flags(code):
         bindings = [(binding.start(), binding.end(), [binding[1]], binding[2], True) for binding in re.finditer(
             r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?(?:=([^;]*))?', inner)]
         bindings += [(binding.start(), binding.end(), tuple_targets(binding[1]), binding[2], True)
-                     for binding in re.finditer(r'\blet\s+\(([\w\s,]*)\)\s*(?::[^=;]+)?(?:=([^;]*))?', inner)]
+                     for binding in re.finditer(r'\blet\s+\(([\w\s,.]*)\)\s*(?::[^=;]+)?(?:=([^;]*))?', inner)]
         bindings += [(assignment.start(), assignment.end(), [assignment[1]], assignment[2], False)
                      for assignment in re.finditer(r'(?:\A|(?<=[;{}]))\s*(\w+)\s*=(?![=>])([^;]*)', inner)]
         bindings += [(assignment.start(), assignment.end(), tuple_targets(assignment[1]), assignment[2], False)
-                     for assignment in re.finditer(r'(?:\A|(?<=[;{}]))\s*\(([\w\s,]*)\)\s*=(?![=>])([^;]*)', inner)]
+                     for assignment in re.finditer(r'(?:\A|(?<=[;{}]))\s*\(([\w\s,.]*)\)\s*=(?![=>])([^;]*)', inner)]
         # Each value runs to the end of its statement, past the semicolons of blocks inside it.
         for binding_index, (start, end, targets, value, declaration) in enumerate(bindings):
             depth, finish = 0, len(inner)
@@ -543,15 +583,18 @@ def _closure_flags(code):
                 elements = split_top(tuple_value[1]) if len(targets) > 1 and tuple_value else None
                 if elements is None or len(elements) != len(targets):
                     elements = [value or ''] * len(targets)
-                states = [bool(element) and names_held(element) for element in elements]
+                # A rest pattern (`..`) binds no name; with as many elements as targets it stands
+                # for exactly one, so the other targets keep their positions.
+                bound = [(target, bool(element) and names_held(element))
+                         for target, element in zip(targets, elements) if target != '..']
                 if declaration:
                     scope_end = block_end(start)
-                    for target, state in zip(targets, states):
+                    for target, state in bound:
                         stacks.setdefault(target, []).append((scope_end, state))
                     continue
                 depth = sum({'{': 1, '}': -1}.get(character, 0) for character in inner[:start])
                 top_level = depth == (1 if inner.lstrip().startswith('{') else 0)
-                for target, state in zip(targets, states):
+                for target, state in bound:
                     stack = stacks.setdefault(target, [])
                     if not stack:
                         stack.append((len(inner) + 1, state))
@@ -636,6 +679,48 @@ def format_captures(code, text):
                 yield capture['name'], literal.start() + capture.start('name')
 
 
+def repeat_is_data(code, text, name, after):
+    """Whether every use of `name` after `after` is known data: its `len()` or `is_empty()`, the
+    whole argument of an assert or print macro, a capture in such a macro's format string, or the
+    whole argument of a `let` closure in scope that reads no path, called outside every function
+    call's arguments."""
+    arguments = list(call_arguments(code))
+    _, bindings = _file_readers(code)
+
+    def non_reading_closure(call, first):
+        if '::' in call:
+            return False
+        visible = {}
+        for binding, _, end, scope_end, body in bindings:
+            if end <= first < scope_end:
+                visible[binding] = body is not None
+        return (visible.get(call, False) and not is_path_reader(code, call, first)
+                and not any(not macro and low < first <= high for _, macro, low, high in arguments))
+
+    for use in re.finditer(r'(?<![.\w])' + re.escape(name) + r'\b', code[after:]):
+        position = after + use.start()
+        if re.match(r'\s*\.\s*(?:len|is_empty)\s*\(\s*\)', code[position + len(name):]):
+            continue
+        if any(re.fullmatch(r'\s*&?\s*' + re.escape(name) + r'\s*', code[first:last])
+               and ((macro and call.split('::')[-1].strip() in DATA_MACROS)
+                    or (not macro and non_reading_closure(call.strip(), first)))
+               for call, macro, first, last in arguments):
+            continue
+        return False
+    for captured, position in format_captures(code, text):
+        if captured != name or position < after:
+            continue
+        # The innermost call or macro around the capture must be an assert or print macro.
+        around = [(last - first, call, macro) for call, macro, first, last in arguments
+                  if first <= position < last]
+        if not around:
+            return False
+        _, call, macro = min(around)
+        if not (macro and call.split('::')[-1].strip() in DATA_MACROS):
+            return False
+    return True
+
+
 def tuple_data_literals(code, text):
     """Literal positions whose tuple-loop names have only recognized data uses."""
     for data in TUPLE_DATA_LIST.finditer(code):
@@ -710,7 +795,6 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
     data_literals.update(tuple_data_literals(code, text))
-    path_arguments = None
     joined_literals = set()
     for match in STRING_LITERAL.finditer(code):
         if match.start() in joined_literals:
@@ -724,30 +808,10 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
         if match.start() in attributes:
             continue
         repeated = NOT_A_READ_AFTER.match(code, match.end()) is not None
-        if repeated and path_arguments is None:
-            # The argument starts of path calls, found only when a repeat needs them.
-            path_arguments, path_names = set(), set()
-            for call, macro, first, last in call_arguments(code):
-                if not macro and (PATH_CALL.search(call) or is_path_reader(code, call, first)):
-                    argument = re.match(r'\s*&?\s*(?:mut\s+)?', code[first:last])
-                    path_arguments.add(first + argument.end())
-                    # Names in the argument, not method or field names after a dot.
-                    path_names.update(re.findall(r'(?<![.\w])\w+', code[first:last]))
-                    path_names.update(name for name, _ in
-                                      format_captures(code[first:last], text[first:last]))
-            aliases = list(re.finditer(
-                r'\blet\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;]+)?=\s*&?\s*'
-                r'(?P<source>\w+)\s*(?:\.\s*(?:clone|as_str)\s*\(\s*\))?\s*;', code))
-            while True:
-                sources = {alias['source'] for alias in aliases if alias['name'] in path_names}
-                if sources <= path_names:
-                    break
-                path_names.update(sources)
         if repeated:
-            # A repeat is data only as the value of a `let` whose name no path call takes.
+            # A repeat is data only as the value of a `let` whose name has only known data uses.
             binding = REPEAT_BINDING.search(code, max(0, match.start() - 100), match.start())
-            repeated = (match.start() not in path_arguments and binding is not None
-                        and binding['name'] not in path_names)
+            repeated = binding is not None and repeat_is_data(code, text, binding['name'], match.end())
         if match.start() in includes:
             if literal.startswith('/'):
                 continue
@@ -764,21 +828,24 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
         else:
             continue
         if match.start() not in includes and not NAMED_SEGMENT.search(literal):
-            end = match.end()
+            end, parent, unresolved = match.end(), literal, False
             while (join := JOIN_AFTER.match(code, end)) is not None:
                 argument = STRING_LITERAL.match(code, join.end())
-                if argument is None or not re.match(r'\s*,?\s*\)', code[argument.end():]):
-                    literal = None
-                    break
-                segment = path_literal(text[argument.start():argument.end()].lstrip('bc'))
+                segment = None
+                if argument is not None and re.match(r'\s*,?\s*\)', code[argument.end():]):
+                    segment = path_literal(text[argument.start():argument.end()].lstrip('bc'))
                 if segment is None:
-                    literal = None
+                    unresolved = True
                     break
-                # Resolve literal joins; a variable leaves the base's destination unknown.
+                # Resolve literal joins.
                 literal = posixpath.join(literal, segment)
                 joined_literals.add(argument.start())
                 end = argument.end()
-            if literal is None:
+            # A join of anything but a literal leaves the destination unknown: the base stays a read.
+            if unresolved:
+                resolved = posixpath.normpath(posixpath.join(base, parent))
+                if resolved != '..' and not resolved.startswith('../'):
+                    yield resolved
                 continue
             joined = let_join_segments(code, text, match.start(), end)
             if joined is not None:
@@ -808,8 +875,9 @@ def let_join_segments(code, text, start, end):
     shown = [(first, last) for call, macro, first, last in arguments
              if macro and call.split('::')[-1].strip() in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
     called = [(first, last) for call, macro, first, last in arguments if not macro]
-    local_functions = set(re.findall(r'\bfn\s+(\w+)', code)) | set(
-        re.findall(r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(?:move\s+)?\|', code))
+    local_closures = set(re.findall(r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(?:move\s+)?\|', code))
+    local_functions = set(re.findall(r'\bfn\s+(\w+)', code)) | local_closures
+    read_dir_names = _read_dir_aliases(code) | {'read_dir'}
     capture_shown = [(first, last) for call, macro, first, last in arguments
                      if macro and call.split('::')[-1].strip()
                      in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
@@ -861,16 +929,19 @@ def let_join_segments(code, text, start, end):
         # `fs::` names the standard library only when the file declares no other `fs`.
         if qualified == 'fs::' + helper and _shadowed(code, 'fs', 'std::fs', position):
             return None
+        # A local function or closure of that name that is in scope at the call, and not beside an
+        # import of the name, is followed through its body below.
+        local = call.strip() == helper and (helper in local_closures
+                                            or _local_function_binds(code, helper, position))
         # An unqualified reader is the standard one only when no other is imported under its name.
-        # A local function of that name is followed through its body below.
-        if (qualified == helper and FILESYSTEM_READ_CALL.search(call) and helper not in local_functions
+        if (qualified == helper and FILESYSTEM_READ_CALL.search(call) and not local
                 and _shadowed(code, helper, 'std::fs::' + helper, position)):
             return None
         # A call that returns a path (canonicalize, read_link) leaves a result that is not followed.
         if helper in ('canonicalize', 'read_link'):
             return None
         # A local function is followed through its body even when its name is that of a read.
-        if not FILESYSTEM_READ_CALL.search(call) or (call.strip() == helper and helper in local_functions):
+        if not FILESYSTEM_READ_CALL.search(call) or local:
             if (call.strip() != helper
                     or re.search(r'\.\s*' + re.escape(helper) + r'\s*\(\s*\Z',
                                  code[:receiver_start])):
@@ -1025,10 +1096,11 @@ def let_join_segments(code, text, start, end):
                         return None
                     for directory_call in CALL_ARGUMENTS.finditer(body):
                         target = re.sub(r'\s+', '', directory_call['call'])
-                        if target.split('::')[-1] != 'read_dir':
+                        # A `read_dir` under any name that a `use` gives it.
+                        if target.split('::')[-1] not in read_dir_names:
                             continue
                         directory_end = _closing(body, directory_call.end(), '(', ')')
-                        if (target not in ('read_dir', 'fs::read_dir', 'std::fs::read_dir')
+                        if (target not in read_dir_names | {'fs::read_dir', 'std::fs::read_dir'}
                                 or directory_call['open'] != '(' or directory_call['macro']
                                 or directory_end is None
                                 or not re.search(r'(?:\A|[;{}])\s*\Z', body[:directory_call.start()])
@@ -1057,7 +1129,7 @@ def let_join_segments(code, text, start, end):
                             or segment.startswith(('/', '\\')) or re.match(r'^[A-Za-z]:', segment)
                             or not re.match(r'\s*,?\s*\)', code[item.end():])):
                         return None
-        elif helper == 'read_dir':
+        elif helper in read_dir_names:
             opening = re.search(r'(?:\w+\s*::\s*)*\w+\s*\(\s*\Z', code[:receiver_start])
             call_start = opening.start() if opening else None
             directory_end = _closing(code, receiver_start, '(', ')')

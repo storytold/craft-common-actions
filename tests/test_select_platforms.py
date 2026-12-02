@@ -1489,8 +1489,6 @@ class RunFromMemberReadTests(unittest.TestCase):
                  ('a/tests/names.rs', 'test',
                   'fn check(p: &str) -> String { let mut result = String::new(); for c in p.chars() { result.push(c); } result } '
                   '#[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }'),
-                 ('a/tests/fonts.rs', 'test',
-                  '#[test] fn t() { let up = "../".repeat(depth()); let relative = format!("{up}x"); open(&relative); }'),
                  ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(2); }\n'),
                  ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(n); }\n'),
                  ('a/build.rs', 'custom-build',
@@ -1518,10 +1516,7 @@ class RunFromMemberReadTests(unittest.TestCase):
                  ('a/tests/names.rs', 'test',
                   'mod labels { pub fn scan(p: &str) -> usize { p.len() } } '
                   '#[test] fn t() { let scan = |p| std::fs::read_dir(p); '
-                  'for (p, label) in [("../", "root")] { assert_eq!(labels::scan(p), 3); } }'),
-                 ('a/build.rs', 'custom-build', 'fn main() { crate_dir.join("../..").join(dir); }\n'),
-                 ('a/build.rs', 'custom-build',
-                  'fn main() { let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join(dir()); }\n'))
+                  'for (p, label) in [("../", "root")] { assert_eq!(labels::scan(p), 3); } }'))
         for path, kind, text in cases:
             with self.subTest(path=path):
                 workspace, sources = self.two_members(path, text, kind=kind)
@@ -1578,7 +1573,21 @@ class RunFromMemberReadTests(unittest.TestCase):
                      # A function whose body reads the path, called inside a data macro.
                      'fn inspect(p: &str, label: &str) -> bool { std::fs::read_dir(p).is_ok() && !label.is_empty() } '
                      'fn main() { for (p, label) in [("../", "root")] { assert_eq!(inspect(p, label), true); } }\n',
-                     'fn main() { std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../")).ok(); }\n'):
+                     'fn main() { std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../")).ok(); }\n',
+                     # A join with anything but a literal leaves the base a read.
+                     'fn main() { let p = Path::new("../").join(&n); std::fs::read_dir(p).unwrap(); }\n',
+                     'fn main() { let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join(&n); '
+                     'std::fs::read_dir(p).unwrap(); }\n',
+                     'fn main() { walk(Path::new("../").join("b").join(name())); }\n',
+                     'fn main() { walk(PathBuf::from("../").join(member)); }\n',
+                     'fn main() { crate_dir.join("../").join(dir); }\n',
+                     'fn main() { let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join(dir()); }\n',
+                     # A repeat that reaches a read through format! or `+`.
+                     'fn main() { let up = "../".repeat(1); let path = format!("{up}b/data"); '
+                     'std::fs::read_dir(&path).unwrap(); }\n',
+                     'fn main() { let up = "../".repeat(1); std::fs::read(up + "b/data/x.txt").unwrap(); }\n',
+                     'fn main() { let up = "../".repeat(depth()); let relative = format!("{up}x"); open(&relative); }\n',
+                     'fn main() { let up = "../".repeat(1); assert_eq!(std::fs::read_dir(format!("{up}")).is_ok(), true); }\n'):
             with self.subTest(text=text):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
@@ -1769,6 +1778,16 @@ class RunFromMemberReadTests(unittest.TestCase):
             'read_dir(root.join("crates")); }',
             'use second as files; use files as second; use files::read_dir; '
             + prefix + 'read_dir(root.join("crates")); }',
+            # A local function out of scope at the call, or beside the import, does not bind the name.
+            'use crate::walkers::read_dir; mod sibling { pub fn read_dir(p: PathBuf) { std::fs::metadata(p).unwrap(); } } '
+            + prefix + 'read_dir(root.join("crates")); }',
+            'use crate::walkers::read; fn other() { fn read(p: PathBuf) { std::fs::metadata(p).unwrap(); } } '
+            + prefix + 'read(root.join("crates")); }',
+            # A read_dir under another name whose entries are walked, in the test or in a helper.
+            'use std::fs::read_dir as read; ' + prefix
+            + 'for entry in read(root.join("crates")).unwrap() { consume(entry); } }',
+            'use std::fs::read_dir as read; fn scan(path: &Path) { for entry in read(path).unwrap() { consume(entry); } } '
+            + prefix + 'scan(root.join("crates")); }',
             # A collection the helper declares, then hands back.
             'fn stash(path: PathBuf, out: &mut Option<HashSet<PathBuf>>) { let mut seen = HashSet::new(); '
             'seen.insert(path); *out = Some(seen); } '
@@ -1826,8 +1845,12 @@ class RunFromMemberReadTests(unittest.TestCase):
                    ['crates']),
                   ('use crate::rootwalk as std; mod child { use std::fs::read_dir; '
                    + prefix + 'read_dir(root.join("crates")); } }', ['crates']),
-                  ('use crate::walkers::read; fn read(p: PathBuf) { std::fs::metadata(p).unwrap(); } '
-                   + prefix + 'read(root.join("crates")); }', ['crates']),
+                  ('use crate::walkers::read; ' + prefix
+                   + 'fn read(p: PathBuf) { std::fs::metadata(p).unwrap(); } read(root.join("crates")); }',
+                   ['crates']),
+                  # A discarded read_dir under another name still narrows.
+                  ('use std::fs::read_dir as read; ' + prefix + 'read(root.join("crates")).unwrap(); }',
+                   ['crates']),
                   ('use crate::custom as std; use ::std::fs::read_dir; '
                    + prefix + 'read_dir(root.join("crates")); }', ['crates']),
                   ('use crate::helpers::fs::read_text; use std::fs; '
@@ -1849,6 +1872,9 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'let p = { std::fs::read_dir(p); "." }; true',
                      'let dir; (dir, _) = (p, 0); std::fs::read_dir(dir).is_ok()',
                      'let (dir, _) = (p, 0); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, ..) = (p, 0); std::fs::read_dir(dir).is_ok()',
+                     'let dir; (dir, ..) = (p, 0); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, ..) = (p, 0, 1); std::fs::read_dir(dir).is_ok()',
                      'let dir; { let alias = p; dir = alias; } std::fs::read_dir(dir).is_ok()',
                      'let dir = { let tmp = p; tmp }; std::fs::read_dir(dir).is_ok()',
                      'let mut dir = "."; dir = { let _ = 0; p }; std::fs::read_dir(dir).is_ok()',
@@ -1866,6 +1892,7 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'let dir; (dir, _) = (".", p); std::fs::read_dir(dir).is_ok()',
                      'let mut dir; (dir, _) = (p, 0); (dir, _) = (".", 0); std::fs::read_dir(dir).is_ok()',
                      'let (dir, _) = (".", p,); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, ..) = (".", p); std::fs::read_dir(dir).is_ok()',
                      'let (dir, mut other) = (".", p); std::fs::read_dir(dir).is_ok()',
                      'let (dir, _) = (".", pair::<&str, Vec<u8>>(p, true)); std::fs::read_dir(dir).is_ok()'):
             text = ('fn main() { let scan = |p: &str| { ' + body + ' }; '
