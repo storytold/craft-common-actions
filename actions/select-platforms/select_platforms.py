@@ -864,6 +864,8 @@ def format_captures(code, text):
         position[(call, last + 1)] = index + 1
         name = call.split('::')[-1].strip()
         format_index = (1 if name in ('write', 'writeln')
+                        and re.sub(r'\s+', '', call) in (name, 'std::' + name, 'core::' + name,
+                                                        '::std::' + name, '::core::' + name)
                         and not re.search(r'\bmacro_rules\s*!\s*' + name + r'\b', code) else 0)
         if index != format_index:
             continue
@@ -955,8 +957,7 @@ def tuple_data_literals(code, text):
         safe_uses = set()
         calls = list(call_arguments(body_code, with_call=True))
         arguments = [argument[:4] for argument in calls]
-        # A call with explicit type arguments is one the scanner did not see as a call before
-        # it learned them; its arguments stay possible reads.
+        # Arguments of a call with explicit type arguments stay possible path reads.
         generic = {(first, last) for _, _, first, last, call in calls if '<' in call[0]}
         data_spans = [(first, last) for call, macro, first, last in arguments
                       if macro and call.split('::')[-1].strip() in DATA_MACROS]
@@ -1123,6 +1124,10 @@ def let_join_segments(code, text, start, end):
                             for brace in call_scope[len(scope):]))
 
     file_item = re.search(r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?File\b', code)
+    file_imports = [tuple(_block_scopes(code, use.start()))
+                    for use in re.finditer(r'\buse\b([^;]*);', code)
+                    for path, bound in _use_bindings(use[1])
+                    if bound == 'File' and re.sub(r'\s+', '', path) in ('std::fs::File', '::std::fs::File')]
     capture_shown = [(first, last) for call, macro, first, last in arguments
                      if macro and call.split('::')[-1].strip()
                      in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
@@ -1279,7 +1284,9 @@ def let_join_segments(code, text, start, end):
                                                else ('fs', 'std::fs') if qualified_reader.startswith('fs::')
                                                else ('File', 'std::fs::File'))
                             if (qualified_reader.startswith('::')
-                                    or (not (qualified_reader == 'File::open' and file_item)
+                                    or ((qualified_reader != 'File::open'
+                                         or (not file_item and any(reader_visible(scope, first + offset + low)
+                                                                   for scope in file_imports)))
                                         and not _shadowed(code, bound, standard, first + offset + low))):
                                 reads.append((low, high))
                             continue
@@ -1367,7 +1374,8 @@ def let_join_segments(code, text, start, end):
                         bound, standard = (('std', 'std') if inner_name.startswith('std::')
                                            else ('fs', 'std::fs') if inner_name.startswith('fs::')
                                            else ('File', 'std::fs::File'))
-                        if (not (inner_name == 'File::open' and file_item)
+                        if ((inner_name != 'File::open'
+                             or (not file_item and any(reader_visible(scope, first + low) for scope in file_imports)))
                                 and not _shadowed(code, bound, standard, first + low)):
                             continue
                     if (FILESYSTEM_READ_CALL.search(inner) and inner_name.split('::')[-1] != 'canonicalize'
