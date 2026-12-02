@@ -2141,6 +2141,42 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertFalse(select_platforms._let_shadowed(code, 'load', code.index('load(q)')))
         code = 'fn t() { stringify!(let load = 0;); load(q); }'
         self.assertFalse(select_platforms._let_shadowed(code, 'load', code.index('load(q)')))
+        for body, shadowed in (
+                ('if let Some(load) = next() {} load(q);', False),
+                ('while let Some(load) = next() {} load(q);', False),
+                ('for load in items {} load(q);', False),
+                ('if let Some(load) = load(q) {}', False),
+                ('while let Some(load) = load(q) {}', False),
+                ('for load in load(q) {}', False),
+                ('if let Some(load) = { load(q) } {}', False),
+                ('for load in { load(q) } {}', False),
+                ('if let Some(load) = next() {} else { load(q); }', False),
+                ('if let Some(load) = next() { load(q); }', True),
+                ('while let Some(load) = next() { load(q); }', True),
+                ('for load in items { load(q); }', True),
+                ('let f = |load| {}; load(q);', False),
+                ('let f = |load| other(); load(q);', False),
+                ('let f = |load| load(q);', True),
+                ('match item { Some(load) => {}, _ => load(q) }', False),
+                ('match item { Some(load) => load(q), _ => {} }', True)):
+            with self.subTest(pattern_scope=body):
+                code = 'use std::fs::read as load; fn t() { ' + body + ' }'
+                self.assertEqual(select_platforms._let_shadowed(code, 'load', code.index('load(q)')),
+                                 shadowed)
+        for tokens in ('|load|', 'if let Some(load) = next() {}',
+                       'while let Some(load) = next() {}', 'for load in items {}',
+                       'match item { Some(load) => {} }', 'let load = 0;'):
+            for opening, closing in ('()', '[]', '{}'):
+                with self.subTest(macro_pattern=tokens, delimiter=opening):
+                    code = ('use std::fs::read as load; fn t() { stringify!'
+                            + opening + tokens + closing + '; load(q); }')
+                    self.assertFalse(select_platforms._let_shadowed(code, 'load', code.index('load(q)')))
+        for body in ('if let Some(read) = Some(callback) {}', 'stringify!(|read|);'):
+            with self.subTest(imported_read_after_pattern=body):
+                text = ('use crate::support::*; use std::fs::read; ' + prefix + body
+                        + ' read(root.join("crates/b/data.txt")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')),
+                                 ['crates/b/data.txt'])
         text = ('use std as rust_std; use rust_std::fs; use crate::support::*; '
                 + prefix + 'fs::read_dir(root.join("crates")); }')
         self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])

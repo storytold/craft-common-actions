@@ -384,17 +384,56 @@ def _let_shadowed(code, name, position):
     import_depth = max(imports, default=-1)
     word = r'\b(?:r#)?' + re.escape(name) + r'\b'
     pattern_word = r'(?<![\w:])(?:r#)?' + re.escape(name) + r'\b(?!\s*(?::[^:]|::|[({]))'
+    macro_spans = [(first, last) for _, macro, first, last in call_arguments(code) if macro]
 
     for binding in re.finditer(r'\bfor\s+([^;{}]*?)\s+in\b'
                                r'|\b(?:if|while)\s+let\s+([^;{}]*?)=(?!=)'
                                r'|\|([^|;{}]*)\|'
                                r'|[{,]\s*([^;{}]*?)=>', code[:position]):
+        pattern_group = next(index for index, group in enumerate(binding.groups(), 1) if group is not None)
+        if any(first <= binding.start(pattern_group) < last for first, last in macro_spans):
+            continue
         pattern = next(group for group in binding.groups() if group is not None)
         # Closure parameters can have type annotations.
         pattern = re.sub(r'(?<!:):(?!:)[^,]*', '', pattern) if binding[3] is not None else pattern
-        declaration_scope = _block_scopes(code, binding.start())
-        if (visible(declaration_scope) and len(declaration_scope) >= import_depth
-                and re.search(pattern_word, pattern)):
+        if not re.search(pattern_word, pattern):
+            continue
+        start = binding.end()
+        if binding[1] is not None or binding[2] is not None:
+            segment_start = start
+            while start < len(code):
+                character = code[start]
+                if character == '{' and code[segment_start:start].strip():
+                    break
+                if character in '([{':
+                    start = _closing(code, start + 1, character, {'(': ')', '[': ']', '{': '}'}[character])
+                    if start is None:
+                        break
+                elif character in ';}':
+                    break
+                else:
+                    start += 1
+            if start is None or code[start:start + 1] != '{':
+                continue
+        else:
+            while start < len(code) and code[start].isspace():
+                start += 1
+        if code[start:start + 1] == '{':
+            end = _closing(code, start + 1, '{', '}')
+            start += 1
+        else:
+            end = start
+            while end < len(code) and code[end] not in ',;)]}':
+                if code[end] in '([{':
+                    end = _closing(code, end + 1, code[end], {'(': ')', '[': ']', '{': '}'}[code[end]])
+                    if end is None:
+                        break
+                else:
+                    end += 1
+        if end is None or not start <= position < end:
+            continue
+        declaration_scope = _block_scopes(code, start)
+        if visible(declaration_scope) and len(declaration_scope) >= import_depth:
             return True
     for function in re.finditer(r'\bfn\s+(?:r#)?\w+\s*(?:<[^;{}]*?>\s*)?\(', code[:position]):
         end = _closing(code, function.end(), '(', ')')
@@ -410,6 +449,8 @@ def _let_shadowed(code, name, position):
             return True
 
     for binding in re.finditer(r'\blet\s+', code[:position]):
+        if any(first <= binding.start() < last for first, last in macro_spans):
+            continue
         depth, pattern_end = 0, binding.end()
         for index in range(binding.end(), position):
             character = code[index]
