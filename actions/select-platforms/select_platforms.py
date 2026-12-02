@@ -364,9 +364,85 @@ def _use_bindings(imported):
 
 
 @functools.lru_cache(maxsize=256)
+def _let_shadowed(code, name, position):
+    """Whether a local binding or function parameter shadows the imported `name` at `position`.
+    Inner explicit imports take precedence over outer bindings. Conditional `let` bindings and
+    bindings outside the enclosing function are not counted."""
+    call_scope = _block_scopes(code, position)
+
+    def visible(declaration_scope):
+        return (call_scope[:len(declaration_scope)] == declaration_scope
+                and not any(re.search(r'\b(?:fn|mod)\s+(?:r#)?\w+[^{}]*\Z', code[:brace])
+                            for brace in call_scope[len(declaration_scope):]))
+
+    imports = [len(scope) for use in re.finditer(r'\buse\b([^;]*);', code)
+               if (scope := _block_scopes(code, use.start())) == call_scope[:len(scope)]
+               and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+                           for brace in call_scope[len(scope):])
+               and not re.search(r'#\s*\[[^\]]*\]\s*\Z', code[:use.start()])
+               and any(bound == name for _, bound in _use_bindings(use[1]))]
+    import_depth = max(imports, default=-1)
+    word = r'\b(?:r#)?' + re.escape(name) + r'\b'
+    for function in re.finditer(r'\bfn\s+(?:r#)?\w+\s*(?:<[^;{}]*?>\s*)?\(', code[:position]):
+        end = _closing(code, function.end(), '(', ')')
+        if end is None:
+            continue
+        body = re.match(r'[^;{}]*\{', code[end:])
+        if body is None:
+            continue
+        declaration_scope = _block_scopes(code, end + body.end())
+        if (visible(declaration_scope) and len(declaration_scope) >= import_depth
+                and re.search(r'(?:\A|,)\s*(?:mut\s+)?' + word + r'\s*:(?!:)',
+                              code[function.end():end - 1])):
+            return True
+
+    for binding in re.finditer(r'\blet\s+', code[:position]):
+        depth, pattern_end = 0, binding.end()
+        for index in range(binding.end(), position):
+            character = code[index]
+            if depth == 0 and character in ':=;':
+                pattern_end = index
+                break
+            depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
+        pattern = code[binding.end():pattern_end]
+        if not re.search(r'(?<![\w:])(?:r#)?' + re.escape(name) + r'\b(?!\s*[:({])', pattern):
+            continue
+        before = code[:binding.start()]
+        if re.search(r'(?:\b(?:if|while)|&&|#\s*\[[^\]]*\])\s*\Z', before):
+            continue
+        declaration_scope = _block_scopes(code, binding.start())
+        if not visible(declaration_scope) or len(declaration_scope) < import_depth:
+            continue
+        # Tokens inside a macro's or a call's parentheses, as in `stringify!(let x = 0;)`, bind nothing.
+        statement = code[declaration_scope[-1] + 1 if declaration_scope else 0:binding.start()]
+        if statement.count('(') - statement.count(')') > 0 or statement.count('[') - statement.count(']') > 0:
+            continue
+        # The binding takes effect after its statement, not inside its own initializer.
+        depth, end = 0, None
+        for index in range(binding.end(), position):
+            character = code[index]
+            if character in '([{':
+                depth += 1
+            elif character in ')]}':
+                depth -= 1
+                if depth < 0:
+                    break
+            elif character == ';' and depth == 0:
+                end = index
+                break
+        if end is None:
+            continue
+        return True
+    return False
+
+
 def _shadowed(code, name, standard, position):
     """Whether `code` declares `name` as something other than the standard item `standard`: a
-    `mod` of that name, or a `use` that binds the name to another path."""
+    `mod` of that name, a `use` that binds the name to another path, or, for a reader function
+    called by its bare name, a local `let` of that name."""
+    if standard.startswith('std::fs::') and _let_shadowed(code, name, position):
+        return True
+
     def scope(at):
         blocks = []
         for brace in re.finditer(r'[{}]', code[:at]):
@@ -440,7 +516,16 @@ def _shadowed(code, name, standard, position):
     if (name in ('read', 'read_dir', 'read_to_string', 'metadata', 'open')
             and standard == 'std::fs::' + name
             and any(bound == '*' for _, _, bound, _ in uses)
-            and not any(bound == name and not maybe and resolved(path, depth) == {standard}
+            and not any(bound == name and not maybe
+                        # An explicit import wins over a glob only in the glob's block or a deeper one.
+                        and depth >= max((level for level, glob_path, other_bound, _ in uses
+                                          if other_bound == '*'
+                                          and resolved(glob_path, level) != {'std::fs::*'}), default=-1)
+                        and (targets := resolved(path, depth))
+                        # A read_dir reached under another name is not confirmed: its iterator checks
+                        # follow only the names they record.
+                        and all(target == standard or (target != 'std::fs::read_dir' and not other(target))
+                                for target in targets)
                         for depth, path, bound, maybe in uses)):
         return True
 
@@ -1345,6 +1430,7 @@ def let_join_segments(code, text, start, end):
                                                   reader_visible(glob, first + offset + low) for glob in glob_imports))
                                               and not _shadowed(code, qualified_reader, standard, first + offset + low)
                                               for bound, standard, scope, conditional in standard_readers)
+                                and not _let_shadowed(code, qualified_reader, first + offset + low)
                                 and not _local_function_binds(code, qualified_reader, first + offset + low)):
                             reads.append((low, high))
                             continue
@@ -1363,6 +1449,8 @@ def let_join_segments(code, text, start, end):
                             standard = 'std::fs' if bound == 'fs' else 'std::fs::' + reader_name
                             if (reader_name in local_functions or opening is None
                                     or (bound == reader_name and bound in helper_bindings)
+                                    or (bound == reader_name
+                                        and _let_shadowed(code, reader_name, first + offset + low))
                                     or value[:opening.start()].rstrip().endswith('.')
                                     or _shadowed(code, bound, standard, first + offset + low)):
                                 continue

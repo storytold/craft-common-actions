@@ -2074,7 +2074,24 @@ class RunFromMemberReadTests(unittest.TestCase):
             'stash(&root.join("b"), |p| p.to_path_buf(), &mut out); }',
             'mod File { pub fn open(p: &Path) -> PathBuf { p.to_path_buf() } } '
             'fn load(path: &Path, out: &mut PathBuf) { *out = File::open(path); } '
-            + prefix + 'let mut out = PathBuf::new(); load(&root.join("b"), &mut out); }']
+            + prefix + 'let mut out = PathBuf::new(); load(&root.join("b"), &mut out); }',
+            # A `let` in an enclosing block shadows an imported reader alias.
+            'use std::fs::read as load; ' + prefix + 'let load = Path::to_path_buf; '
+            'let stash = |path: &Path, out: &mut PathBuf| { *out = load(path); }; '
+            'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }',
+            # A glob in the calling block can supply the name; a read_dir alias chain is not confirmed.
+            'use std::fs::read_to_string as read; ' + prefix
+            + '{ use crate::support::*; read(root.join("crates")); } }',
+            'use crate::support::*; use std::fs::read_dir as entries; use entries as read; '
+            + prefix + 'read(root.join("crates")); }',
+            'use crate::support::*; use std::fs::read_to_string as read; '
+            + prefix + 'let read = std::convert::identity; read(root.join("crates")); }',
+            'use crate::support::*; use std::fs::read_to_string as read; '
+            + prefix + 'let (read,) = (callback,); read(root.join("crates")); }',
+            'use crate::support::*; use std::fs::read_to_string as read; '
+            '#[test] fn t(read: impl Fn(PathBuf)) { '
+            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+            'read(root.join("crates")); }']
         for text in kept:
             with self.subTest(text=text):
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
@@ -2082,6 +2099,35 @@ class RunFromMemberReadTests(unittest.TestCase):
         text = ('use crate::support::*; use std::fs::read_dir; '
                 + prefix + 'read_dir(root.join("crates")); }')
         self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        for text in ('use crate::support::*; use std::fs::read_to_string as read; '
+                     + prefix + 'read(root.join("crates")); }',
+                     'use std::fs::read; '
+                     + prefix + '{ use std::fs::*; read(root.join("crates")); } }',
+                     'use std::fs::read; use std::fs as f; '
+                     + prefix + '{ use f::*; read(root.join("crates")); } }',
+                     prefix + 'let read = (); { use std::fs::read; read(root.join("crates")); } }',
+                     # A glob in a block that has ended, a local of a module's name, an initializer
+                     # that calls the import, a cfg-gated or `if let` binding, and a nested fn.
+                     'use crate::support::*; use std::fs::read_to_string as read; '
+                     + prefix + '{ use crate::other::*; } read(root.join("crates")); }',
+                     'use std::fs; ' + prefix + 'let fs = 1; fs::read_dir(root.join("crates")); }',
+                     'use std::fs::read as load; ' + prefix + '#[cfg(windows)] let load = std::fs::read; '
+                     'let stash = |path: &Path, out: &mut Vec<u8>| { *out = load(path).unwrap(); }; '
+                     'let mut out = Vec::new(); stash(&root.join("crates"), &mut out); }',
+                     'use std::fs::read as load; ' + prefix + 'let load = Path::to_path_buf; '
+                     'fn stash(path: &Path, out: &mut Vec<u8>, _: [u8; 1]) { *out = load(path).unwrap(); } '
+                     'let mut out = Vec::new(); stash(&root.join("crates"), &mut out, [0]); }'):
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        # A `let` binds its name only after its own statement.
+        import select_platforms
+        code = 'fn t() { let load = load(p).unwrap(); load(q); }'
+        self.assertFalse(select_platforms._let_shadowed(code, 'load', code.index('load(p)')))
+        self.assertTrue(select_platforms._let_shadowed(code, 'load', code.index('load(q)')))
+        code = 'fn t() { let load = (); { use std::fs::read as load; load(q); } }'
+        self.assertFalse(select_platforms._let_shadowed(code, 'load', code.index('load(q)')))
+        code = 'fn t() { stringify!(let load = 0;); load(q); }'
+        self.assertFalse(select_platforms._let_shadowed(code, 'load', code.index('load(q)')))
         text = ('use std as rust_std; use rust_std::fs; use crate::support::*; '
                 + prefix + 'fs::read_dir(root.join("crates")); }')
         self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
