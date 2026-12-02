@@ -1783,6 +1783,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             + prefix + 'read_dir(root.join("crates")); }',
             'use crate::walkers::read; fn other() { fn read(p: PathBuf) { std::fs::metadata(p).unwrap(); } } '
             + prefix + 'read(root.join("crates")); }',
+            'use crate::walkers::read_dir; mod sibling { fn other() { '
+            'let read_dir = |p: PathBuf| { std::fs::metadata(p).unwrap(); }; } } '
+            + prefix + 'read_dir(root.join("crates")); }',
             # A read_dir under another name whose entries are walked, in the test or in a helper.
             'use std::fs::read_dir as read; ' + prefix
             + 'for entry in read(root.join("crates")).unwrap() { consume(entry); } }',
@@ -1875,6 +1878,34 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'let (dir, ..) = (p, 0); std::fs::read_dir(dir).is_ok()',
                      'let dir; (dir, ..) = (p, 0); std::fs::read_dir(dir).is_ok()',
                      'let (dir, ..) = (p, 0, 1); std::fs::read_dir(dir).is_ok()',
+                     'let ((dir, _), _) = ((p, 0), 0); std::fs::read_dir(dir).is_ok()',
+                     'let r = p; let [r#type] = ["."]; std::fs::read_dir(r).is_ok()',
+                     'let (limits :: p, [ignored]) = (q(), [0]); std::fs::read_dir(p).is_ok()',
+                     'stringify!(let [p] = ["."];); std::fs::read_dir(p).is_ok()',
+                     'let [p, ..] = [["."], [p]][1]; std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'assert!({ let [p] = [input]; std::fs::read_dir(p).is_ok() }); true',
+                     'let input = p; let [p] = ["."]; '
+                     'let [_unused] = { let [p] = [input]; std::fs::read_dir(p).ok(); [0] }; true',
+                     'let input = p; let [p] = ["."]; '
+                     'let [p]: [&str; 1] = [input]; std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'let r#type(p) = r#type(input); std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'if let Some(p) = Some(input) { std::fs::read_dir(p).ok(); } true',
+                     'let input = p; let [p] = ["."]; '
+                     'while let Some(p) = Some(input) { std::fs::read_dir(p).ok(); break; } true',
+                     'let input = p; let [p] = ["."]; '
+                     'if ready() && let Some(p) = Some(input) { std::fs::read_dir(p).ok(); } true',
+                     'let input = p; let [p] = ["."]; '
+                     'if let Some(p) = { Some(input) } { std::fs::read_dir(p).ok(); } true',
+                     'let ' + '(' * 600 + 'dir' + ', _)' * 600 + ' = '
+                     + '(' * 600 + '"."' + ', p)' * 600 + '; std::fs::read_dir(dir).is_ok()',
+                     'let [dir] = [p]; std::fs::read_dir(dir).is_ok()',
+                     'let Wrapper { p: ignored } = wrap(0); std::fs::read_dir(p).is_ok()',
+                     'if let Some(p) = other() {} let n = 0; std::fs::read_dir(p).is_ok()',
+                     'if ready() && let Some(p) = other() {} let n = 0; std::fs::read_dir(p).is_ok()',
+                     'let (limits::p, [ignored]) = (q(), [0]); std::fs::read_dir(p).is_ok()',
                      'let dir; { let alias = p; dir = alias; } std::fs::read_dir(dir).is_ok()',
                      'let dir = { let tmp = p; tmp }; std::fs::read_dir(dir).is_ok()',
                      'let mut dir = "."; dir = { let _ = 0; p }; std::fs::read_dir(dir).is_ok()',
@@ -1893,6 +1924,21 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'let mut dir; (dir, _) = (p, 0); (dir, _) = (".", 0); std::fs::read_dir(dir).is_ok()',
                      'let (dir, _) = (".", p,); std::fs::read_dir(dir).is_ok()',
                      'let (dir, ..) = (".", p); std::fs::read_dir(dir).is_ok()',
+                     'let ((dir, _), _) = ((".", 0), p); std::fs::read_dir(dir).is_ok()',
+                     'let Pair { dir, .. } = Pair { dir: ".", other: p }; std::fs::read_dir(dir).is_ok()',
+                     'let Pair(dir, _) = Pair(".", p); std::fs::read_dir(dir).is_ok()',
+                     'let [.., dir] = [p, "."]; std::fs::read_dir(dir).is_ok()',
+                     'if let Some(p) = Some(".") { std::fs::read_dir(p).ok(); } true',
+                     'while let Some(p) = Some(".") { std::fs::read_dir(p).ok(); break; } true',
+                     'if ready() && let Some(p) = Some(".") { std::fs::read_dir(p).ok(); } true',
+                     'let input = p; if let Some(p) = Some(".") && input.is_dir() '
+                     '{ std::fs::read_dir(p).ok(); } true',
+                     'let input = p; let [p] = ["."]; '
+                     'if let Some(p) = Some(input) {} std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'while let Some(p) = Some(input) { break; } std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'if ready() && let Some(p) = Some(input) {} std::fs::read_dir(p).is_ok()',
                      'let (dir, mut other) = (".", p); std::fs::read_dir(dir).is_ok()',
                      'let (dir, _) = (".", pair::<&str, Vec<u8>>(p, true)); std::fs::read_dir(dir).is_ok()'):
             text = ('fn main() { let scan = |p: &str| { ' + body + ' }; '

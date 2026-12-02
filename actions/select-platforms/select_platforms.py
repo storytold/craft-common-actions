@@ -524,6 +524,59 @@ def _closure_flags(code):
         def tuple_targets(text):
             return [re.sub(r'\A(?:(?:mut|ref)\s+)*', '', part.strip()) for part in split_top(text)]
 
+        def pattern_pairs(pattern, value, depth=0):
+            """The (name, value text) pairs a destructuring pattern binds. A tuple or slice
+            pattern binds each element by position. Matching constructors bind fields by name or
+            position. Other patterns and nesting at depth 32 bind each name to the whole value.
+            A struct field label before `:` binds nothing."""
+            pattern, value = pattern.strip(), (value or '').strip()
+            identifier = r'(?:r#)?[^\W\d]\w*'
+            path = r'(?:::)?' + identifier + r'(?:\s*::\s*' + identifier + r')*'
+            constructor = re.fullmatch(r'(' + path + r')\s*([({])(.*)[)}]', pattern, re.S)
+            initializer = re.fullmatch(r'(' + path + r')\s*([({])(.*)[)}]', value, re.S)
+            if (depth < 32 and constructor and initializer
+                    and re.sub(r'\s+|r#', '', constructor[1]) == re.sub(r'\s+|r#', '', initializer[1])
+                    and constructor[2] == initializer[2]
+                    and all(_closing(text, match.start(3), match[2], {'(': ')', '{': '}'}[match[2]]) == len(text)
+                            for match, text in ((constructor, pattern), (initializer, value)))):
+                if constructor[2] == '(':
+                    pattern, value = '(' + constructor[3] + ')', '(' + initializer[3] + ')'
+                else:
+                    def field(part):
+                        label = re.match(r'\s*(' + identifier + r')\s*:(?!:)', part)
+                        if label:
+                            return label[1].removeprefix('r#'), part[label.end():]
+                        target = re.sub(r'\A(?:(?:mut|ref)\s+)*', '', part.strip())
+                        return target.removeprefix('r#'), part
+
+                    fields = dict(field(part) for part in split_top(initializer[3]))
+                    parts = [field(part) for part in split_top(constructor[3]) if part.strip() != '..']
+                    if all(name in fields for name, _ in parts):
+                        return [pair for name, part in parts
+                                for pair in pattern_pairs(part, fields[name], depth + 1)]
+            for opening, closing in ('()', '[]'):
+                if depth < 32 and pattern[:1] == opening and pattern[-1:] == closing:
+                    parts = split_top(pattern[1:-1])
+                    if (value[:1] == opening and value[-1:] == closing
+                            and _closing(value, 1, opening, closing) == len(value)):
+                        elements = split_top(value[1:-1])
+                        rests = [index for index, part in enumerate(parts) if part.strip() == '..']
+                        if not rests and len(elements) == len(parts):
+                            return [pair for part, element in zip(parts, elements)
+                                    for pair in pattern_pairs(part, element, depth + 1)]
+                        # One rest pattern: the parts before it match the first elements and the
+                        # parts after it the last ones.
+                        if len(rests) == 1 and len(elements) >= len(parts) - 1:
+                            head, tail = parts[:rests[0]], parts[rests[0] + 1:]
+                            matched = list(zip(head, elements)) + list(zip(tail, elements[len(elements) - len(tail):]))
+                            return [pair for part, element in matched
+                                    for pair in pattern_pairs(part, element, depth + 1)]
+                    break
+            names = [token[0].removeprefix('r#') for token in re.finditer(path, pattern)
+                     if '::' not in token[0] and token[0] not in ('mut', 'ref', '_')
+                     and not re.match(r'\s*[:({]', pattern[token.end():])]
+            return [(name, value) for name in dict.fromkeys(names)]
+
         bindings = [(binding.start(), binding.end(), [binding[1]], binding[2], True) for binding in re.finditer(
             r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?(?:=([^;]*))?', inner)]
         bindings += [(binding.start(), binding.end(), tuple_targets(binding[1]), binding[2], True)
@@ -532,8 +585,80 @@ def _closure_flags(code):
                      for assignment in re.finditer(r'(?:\A|(?<=[;{}]))\s*(\w+)\s*=(?![=>])([^;]*)', inner)]
         bindings += [(assignment.start(), assignment.end(), tuple_targets(assignment[1]), assignment[2], False)
                      for assignment in re.finditer(r'(?:\A|(?<=[;{}]))\s*\(([\w\s,.]*)\)\s*=(?![=>])([^;]*)', inner)]
+        # Any other destructuring `let` (nested tuples, slices, structs) is resolved by
+        # `pattern_pairs` when its value is known. An `if let`, `while let` or `&& let` binds only
+        # inside its branch.
+        macro_spans = [(first, last) for call, macro, first, last in call_arguments(inner)
+                       if macro and call.split('::')[-1].strip()
+                       not in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
+        conditional_scopes = {}
+        identifier = r'(?:r#)?[^\W\d]\w*'
+        path = r'(?:::)?' + identifier + r'(?:\s*::\s*' + identifier + r')*'
+        for binding in re.finditer(r'\blet\s+(?:mut\s+)?((?:' + path + r'\s*)?[(\[{])', inner):
+            if any(first <= binding.start() < last for first, last in macro_spans):
+                continue
+            opening = inner[binding.end() - 1]
+            pattern_end = _closing(inner, binding.end(), opening, {'(': ')', '[': ']', '{': '}'}[opening])
+            if pattern_end is None:
+                continue
+            pattern = inner[binding.start(1):pattern_end]
+            conditional = re.search(r'(?:\b(?:if|while)|&&)\s*\Z', inner[:binding.start()])
+            if not conditional and re.fullmatch(r'\(([\w\s,.]*)\)', pattern):
+                continue
+            offset = pattern_end
+            while offset < len(inner) and inner[offset].isspace():
+                offset += 1
+            if inner[offset:offset + 1] == ':':
+                offset += 1
+                while offset < len(inner) and inner[offset] not in '=;':
+                    if inner[offset] in '([{':
+                        offset = _closing(inner, offset + 1, inner[offset],
+                                          {'(': ')', '[': ']', '{': '}'}[inner[offset]])
+                        if offset is None:
+                            break
+                    else:
+                        offset += 1
+            if offset is None or inner[offset:offset + 1] != '=':
+                continue
+            value_start = offset + 1
+            if conditional:
+                offset = value_start
+                value_end = None
+                segment_start = value_start
+                while offset < len(inner):
+                    character = inner[offset]
+                    if character == '{' and inner[segment_start:offset].strip():
+                        break
+                    if character in '([{':
+                        offset = _closing(inner, offset + 1, character, {'(': ')', '[': ']', '{': '}'}[character])
+                        if offset is None:
+                            break
+                    elif inner[offset:offset + 2] == '&&':
+                        if value_end is None:
+                            value_end = offset
+                        offset += 2
+                        segment_start = offset
+                    else:
+                        offset += 1
+                if offset is None or offset == len(inner):
+                    continue
+                scope_end = _closing(inner, offset + 1, '{', '}')
+                if scope_end is None:
+                    continue
+                conditional_scopes[binding.start()] = (offset + 1, scope_end)
+                value = inner[value_start:value_end if value_end is not None else offset]
+                end = offset
+            else:
+                end = inner.find(';', value_start)
+                end = len(inner) if end < 0 else end
+                value = inner[value_start:end]
+            bindings = [item for item in bindings if item[0] != binding.start()]
+            bindings.append((binding.start(), end, ['\0' + pattern], value, True))
         # Each value runs to the end of its statement, past the semicolons of blocks inside it.
         for binding_index, (start, end, targets, value, declaration) in enumerate(bindings):
+            if start in conditional_scopes:
+                bindings[binding_index] = (start, conditional_scopes[start][0], targets, value, declaration)
+                continue
             depth, finish = 0, len(inner)
             for offset in range(start, len(inner)):
                 character = inner[offset]
@@ -587,8 +712,11 @@ def _closure_flags(code):
                 # for exactly one, so the other targets keep their positions.
                 bound = [(target, bool(element) and names_held(element))
                          for target, element in zip(targets, elements) if target != '..']
+                if targets[0].startswith('\0'):
+                    bound = [(target, bool(element.strip()) and names_held(element))
+                             for target, element in pattern_pairs(targets[0][1:], value)]
                 if declaration:
-                    scope_end = block_end(start)
+                    scope_end = conditional_scopes[start][1] if start in conditional_scopes else block_end(start)
                     for target, state in bound:
                         stacks.setdefault(target, []).append((scope_end, state))
                     continue
