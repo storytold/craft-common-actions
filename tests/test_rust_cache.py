@@ -26,6 +26,8 @@ CACHES = [s for s in STEPS if 'rust-cache' in s.get('uses', '')]
 # The fixed-key entry (plain and aligned), and cache-workspace-crates' rolling entry: the newest
 # entry's restore (plain and aligned) and the run's own save (plain and on the runner's cargo home).
 PLAIN, ALIGNED, NEWEST, NEWEST_ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER = CACHES
+# The saving steps' save-if, which the runner evaluates again when the post step runs.
+APPROVED = "(inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true')"
 
 
 def step(name):
@@ -273,14 +275,14 @@ class DefinitionTests(unittest.TestCase):
         # must pass one canonical word rather than whatever the caller sent.
         self.assertEqual(INPUTS['save-if']['default'], 'false')
         for s in (PLAIN, ALIGNED):
-            self.assertEqual(s['with']['save-if'], '${{ steps.save.outputs.save }}')
+            self.assertEqual(s['with']['save-if'], '${{ ' + APPROVED + " && steps.save.outputs.save || 'false' }}")
         for s in (NEWEST, NEWEST_ALIGNED):
             self.assertEqual(s['with']['save-if'], 'false')
         for s in (RUN_ENTRY, RUN_ENTRY_RUNNER):
-            self.assertEqual(s['with']['save-if'], 'true')
+            self.assertEqual(s['with']['save-if'], '${{ ' + APPROVED + " && 'true' || 'false' }}")
             self.assertIn("steps.save.outputs.save == 'true'", s['if'])
         policy = step('Cache save policy')
-        self.assertEqual(policy['env'], {'SAVE': '${{ inputs.save-if }}'})
+        self.assertEqual(policy['env'], {'SAVE': '${{ inputs.save-if }}', 'SAVE_MODE': '${{ inputs.save-mode }}'})
         self.assertEqual(policy['shell'], 'bash')
         self.assertNotIn('${{', policy['run'])
 
@@ -314,6 +316,12 @@ class DefinitionTests(unittest.TestCase):
                 self.assertEqual(plain['with'], aligned['with'])
                 self.assertEqual(plain.get('env'), None)
                 self.assertEqual(aligned['env'], {'CARGO_HOME': '${{ steps.cargo-home.outputs.cargo-home }}'})
+
+    def test_save_mode_is_post_or_approved(self):
+        # tests/test_gate.py evaluates the save-if expressions for both modes.
+        self.assertEqual(INPUTS['save-mode']['default'], 'post')
+        policy = step('Cache save policy')['run']
+        self.assertIn('post|approved) ;;', policy)
 
     def test_workspace_crates_switch_from_the_fixed_entry_to_the_rolling_one(self):
         self.assertEqual(INPUTS['cache-workspace-crates']['default'], 'false')
@@ -511,11 +519,12 @@ class SavePolicyTests(unittest.TestCase):
     left as `true` when empty, so anything it does not recognize must arrive as `false`."""
     STEP = step('Cache save policy')
 
-    def run_step(self, directory, save):
+    def run_step(self, directory, save, mode='post'):
         output = Path(directory, 'output')
         if output.exists():
             output.unlink()
-        extra = {'GITHUB_OUTPUT': str(output)}
+        extra = {'GITHUB_OUTPUT': str(output), 'SAVE_MODE': mode,
+                 'GITHUB_ENV': str(Path(directory, 'env')), 'CRAFT_CACHE_SAVE_APPROVED': 'true'}
         env = environment(directory, extra)
         if save is not None:
             env['SAVE'] = save
@@ -539,6 +548,20 @@ class SavePolicyTests(unittest.TestCase):
 
     def test_an_unset_input_never_saves(self):
         self.assertEqual(self.resolve(None), (0, 'save=false\n', ''))
+
+    def test_approved_mode_clears_inherited_save_approval(self):
+        for mode in ('approved', 'post'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                self.assertEqual(self.run_step(directory, 'true', mode), (0, 'save=true\n', ''))
+                env = Path(directory, 'env')
+                self.assertEqual(env.read_text() if env.exists() else '',
+                                 'CRAFT_CACHE_SAVE_APPROVED=\n' if mode == 'approved' else '')
+
+    def test_an_empty_save_mode_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status, written, output = self.run_step(directory, 'true', '')
+            self.assertEqual((status, written), (1, ''))
+            self.assertIn('::error::save-mode must be post or approved', output)
 
     def test_true_and_false_remain_decisions(self):
         for save in ('true', 'TRUE', 'True', ' true ', '\ttrue\r\n'):

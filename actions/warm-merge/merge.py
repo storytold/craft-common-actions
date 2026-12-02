@@ -1,8 +1,9 @@
 """Unpacks the split warm legs' files into the target directory (actions/warm-merge).
 
 Reads DIRECTORY (the downloaded artifacts), PREFIX (their names before the shard number),
-SHARDS (the expected count), CARGO_TARGET_DIR (default `target`) and CRAFT_CACHE_UNITS
-(the record actions/cache-trim reads).
+SHARDS (the expected count), CARGO_TARGET_DIR (default `target`), CRAFT_CACHE_UNITS
+(the record actions/cache-trim reads) and REPORT_SKIP (`true`: a replaced base exits 0 and
+writes `skip=true` to GITHUB_OUTPUT instead of failing; a merge writes `skip=false`).
 """
 import hashlib
 import itertools
@@ -42,16 +43,38 @@ def text(path):
     return path.read_text(encoding='utf-8').strip() if path.is_file() else ''
 
 
+class BaseReplaced(ValueError):
+    """The merge leg restored another entry in the warm legs' cache lineage."""
+
+
 def check_base(legs, restored):
-    """Requires matching commits and entries, except for empty workspace cache metadata."""
+    """Requires matching identities or empty legs; reports replacements in the same cache lineage."""
     if restored == legs:
         return
     if legs == ('', ''):
         # Dependency cache-hit=false can include a fallback restore, so only empty metadata
         # identifies legs that restored nothing and built every unit they use.
         return
-    raise ValueError('another run saved an entry in between; this run saves nothing '
-                     '(the next main run saves)')
+    workspace = r'[0-9]+(?:-[0-9]+)?'
+    dependencies = r'deps-(?:true|false)-([^\r\n]+)'
+    old, new = (re.fullmatch(dependencies, entry) for _, entry in (legs, restored))
+    if (all(re.fullmatch(workspace, entry) for _, entry in (legs, restored))
+            or (old and new and re.sub(r'-restored-[0-9a-f]{64}$', '', old[1])
+                == re.sub(r'-restored-[0-9a-f]{64}$', '', new[1]))):
+        raise BaseReplaced('another run saved an entry in between; this run saves nothing '
+                           '(the next main run saves)')
+    raise ValueError('the merge leg restored a different cache identity than the warm legs; '
+                     'this run saves nothing')
+
+
+def report_skip(skip):
+    """Writes `skip=true` or `skip=false` for the workflow's save step, which runs only on an
+    explicit false: without GITHUB_OUTPUT the step reads no output and saves nothing."""
+    output = os.environ.get('GITHUB_OUTPUT')
+    if not output:
+        return
+    with open(output, 'a', encoding='utf-8') as file:
+        file.write(f'skip={"true" if skip else "false"}\n')
 
 
 def junction(path):
@@ -482,7 +505,15 @@ def main():
             raise ValueError(f'{leg.name}: {error}') from error
     if len(bases) != 1:
         raise ValueError('the warm legs restored different commits or cache entries')
-    check_base(bases.pop(), (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY'].strip()))
+    try:
+        check_base(bases.pop(), (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY'].strip()))
+    except BaseReplaced as replaced:
+        if os.environ.get('REPORT_SKIP', '').strip().lower() != 'true':
+            # A caller that saves in rust-cache's post step must fail here to save nothing.
+            raise
+        report_skip(True)
+        print(f'::notice::{replaced}')
+        return 0
     target.mkdir(parents=True, exist_ok=True)
     skips, dropped = plan([units(leg / 'warm.tar') for leg in found])
     removed = prune(found, target, skips)
@@ -502,6 +533,7 @@ def main():
                 out.write(lines if lines.endswith('\n') or not lines else lines + '\n')
     print(f"unpacked {len(found)} warm legs' files ({len(kept)} files, {removed} removed, "
           f"{len(dropped)} units left out because no leg built them against the kept dependencies)")
+    report_skip(False)
     return 0
 
 

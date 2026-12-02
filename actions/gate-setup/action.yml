@@ -69,6 +69,12 @@ inputs:
     description: "Whether this leg saves the dependency cache (true/false)"
     required: false
     default: "false"
+  cache-save-mode:
+    description: >-
+      actions/rust-cache's save-mode: `post` saves at the end of a successful job, `approved` saves
+      only when a later step wrote `CRAFT_CACHE_SAVE_APPROVED=true` to GITHUB_ENV
+    required: false
+    default: "post"
   cache-workspace-crates:
     description: "gate.yml's cache-workspace-crates, for this leg (true/false)"
     required: false
@@ -215,6 +221,7 @@ runs:
         cache-version: ${{ inputs.cache-version }}
         job: ${{ inputs.cache-job }}
         save-if: ${{ inputs.cache-save }}
+        save-mode: ${{ inputs.cache-save-mode }}
         cache-on-failure: "false"
         cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
         restore: ${{ inputs.cold-build != 'true' }}
