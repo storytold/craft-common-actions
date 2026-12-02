@@ -597,6 +597,12 @@ never canceled. With `warm-split`, the `cache warm (<os>)` merge legs follow the
 input on, a first-attempt push merge leg cancels the merge leg of an older push on the same runner.
 The `cache warm <k>/<N> (<os>)` legs have no shared group and cancel nothing.
 
+With `warm-split`, a merge leg whose base another run replaced fails and saves nothing, and with
+overlapping main runs that is routine: the next main run saves. `warm-merge-continue-on-error: true`
+sets `continue-on-error` on the merge leg, so such a failure does not turn the caller's workflow run
+red. The leg stays listed with its error annotation, any other merge failure is let through the same
+way, and the test legs and `gate (<os>)` are unaffected. It is `false` by default.
+
 With `test-shards`, `warm-command` and `warm-split: true`, the warm build runs as one
 `cache warm <k>/<N> (<os>)` leg per shard, in parallel. Each leg runs `warm-command` with
 `GATE_SHARD` and `GATE_SHARDS` set, so the command builds only what shard k builds. A warm leg

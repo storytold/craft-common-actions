@@ -41,6 +41,11 @@ on:
         type: boolean
         required: false
         default: false
+      warm-merge-continue-on-error:
+        description: "With warm-split: let the caller's workflow run pass when the `cache warm (<os>)` merge leg fails. Default false keeps the run red. The merge leg fails, and saves nothing, when another main run saved an entry after this run's warm legs restored theirs; with overlapping main runs that is routine, and the next main run saves. The failed leg stays listed with its error annotation, and a leg that fails for any other reason (an incomplete artifact, a failed unpack) is let through the same way, so it shows only on that leg. The test legs and `gate (<os>)` are unaffected"
+        type: boolean
+        required: false
+        default: false
       warm-split:
         description: "With test-shards and warm-command: run the warm build as one `cache warm <k>/<N> (<os>)` leg per shard, in parallel, with `GATE_SHARD` (k) and `GATE_SHARDS` (N) set, so warm-command builds only what shard k builds. Each leg restores the `gate` entry and uploads the files its build wrote with its record of the units it used and the restored commit and entry run ID. All legs must agree on both identifiers. `cache warm (<os>)` then restores the same commit, unless the warm legs restored nothing, unpacks every leg's files over it without building, and saves one entry trimmed to the recorded units, the same size as an unsplit warm leg's. With overlapping main runs, a merge leg whose base was replaced saves nothing. warm-command must record its units in CRAFT_CACHE_UNITS, as the unsplit warm leg's does. Every registry, source replacement and git source the workspace resolves must also be configured for the merge job through checked-in Cargo configuration, the env inputs or setup-command. `cache warm (<os>)` does not run warm-command. Cargo.lock must be committed. Neither setup-command nor the warm build may change it. false (default) keeps the single warm leg"
         type: boolean
@@ -1354,6 +1359,8 @@ jobs:
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    # With warm-merge-continue-on-error, a failed merge leg (it saves nothing) does not fail the run.
+    continue-on-error: ${{ inputs.warm-merge-continue-on-error }}
     # With cancel-superseded-warm, first-attempt push merge legs share a group per workflow ref,
     # cache-name, cache-version and runner, and each arrival cancels the previous merge leg. The
     # `cache warm <k>/<N>` legs have no group, so one push's legs never cancel another's. Otherwise

@@ -2628,6 +2628,25 @@ class SplitWarmConcurrencyTests(unittest.TestCase):
         self.assertNotEqual(self.evaluate('group', attempt=2), self.evaluate('group', attempt=3))
 
 
+class WarmMergeContinueOnErrorTests(unittest.TestCase):
+    def evaluate(self, **inputs):
+        context = WarmConcurrencyTests().context(warm_split=True, test_shards=3, **inputs)
+        return Expression(context)(JOBS['warm-merge']['continue-on-error'])
+
+    def test_the_input_defaults_to_off_and_is_a_boolean(self):
+        self.assertEqual(INPUTS['warm-merge-continue-on-error']['default'], 'false')
+        self.assertEqual(INPUTS['warm-merge-continue-on-error']['type'], 'boolean')
+
+    def test_a_failed_merge_leg_fails_the_run_unless_the_caller_opts_in(self):
+        for inputs in ({}, dict(warm_merge_continue_on_error=False)):
+            with self.subTest(inputs=inputs):
+                self.assertIs(self.evaluate(**inputs), False)
+        self.assertIs(self.evaluate(warm_merge_continue_on_error=True), True)
+
+    def test_no_other_job_continues_on_error(self):
+        self.assertEqual([name for name, job in JOBS.items() if 'continue-on-error' in job], ['warm-merge'])
+
+
 class ShardInputTests(unittest.TestCase):
     STEP = next(s for s in JOBS['select']['steps'] if s.get('id') == 'shards')
 
