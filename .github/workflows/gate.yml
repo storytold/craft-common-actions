@@ -36,6 +36,11 @@ on:
         type: string
         required: false
         default: ""
+      cancel-superseded-warm:
+        description: "Cancel another warm leg in the same group on pushes with run_attempt 1. Default false runs the warm leg with no concurrency group, so it cancels nothing. A canceled warm leg makes the caller's workflow run conclude cancelled even when every test leg passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts later can cancel a newer one's. With warm-split, each `cache warm (<os>)` merge leg cancels the merge leg of an older push in the same way, and the `cache warm <k>/<N> (<os>)` legs cancel nothing"
+        type: boolean
+        required: false
+        default: false
       warm-split:
         description: "With test-shards and warm-command: run the warm build as one `cache warm <k>/<N> (<os>)` leg per shard, in parallel, with `GATE_SHARD` (k) and `GATE_SHARDS` (N) set, so warm-command builds only what shard k builds. Each leg restores the `gate` entry and uploads the files its build wrote with its record of the units it used and the restored commit and entry run ID. All legs must agree on both identifiers. `cache warm (<os>)` then restores the same commit, unless the warm legs restored nothing, unpacks every leg's files over it without building, and saves one entry trimmed to the recorded units, the same size as an unsplit warm leg's. With overlapping main runs, a merge leg whose base was replaced saves nothing. warm-command must record its units in CRAFT_CACHE_UNITS, as the unsplit warm leg's does. Every registry, source replacement and git source the workspace resolves must also be configured for the merge job through checked-in Cargo configuration, the env inputs or setup-command. `cache warm (<os>)` does not run warm-command. Cargo.lock must be committed. Neither setup-command nor the warm build may change it. false (default) keeps the single warm leg"
         type: boolean
@@ -131,6 +136,16 @@ on:
         type: string
         required: false
         default: "full-ci"
+      select-tests:
+        description: "On a pull request, select the tests of the crates a change reaches (actions/select-platforms with select-tests: the crates that own or declare a read of a changed file, and every crate that depends on them; the step fails on an undeclared cross-crate read). The build and gate legs get GATE_TESTS (all, some or none), GATE_TEST_FILTER (a nextest filterset) and GATE_TEST_SKIP (the members whose tests do not run) for their commands to use; the lint leg does not. Pushes, other events and the select-label run every test. false (default): every test runs and the variables are not set"
+        type: boolean
+        required: false
+        default: false
+      shard-members:
+        description: "With select-tests and test-shards: one line per shard, in shard order, naming the workspace members whose tests that shard runs (separated by spaces), `(rest)` for every member no other line names, or `(always)` for a shard that runs on every event (checks other than tests); shards that split the same members repeat the whole line. Each shard's command must run only the tests of the members on its line (the leg gets the line as `GATE_SHARD_MEMBERS`), and shards that repeat one line must split it with their own partition over that group (`hash:1/2` and `hash:2/2` for two shards), not `NEXTEST_PARTITION`, which counts every shard; a shard whose line no other shard repeats runs all of its members' tests, without `NEXTEST_PARTITION` or with `hash:1/1`. A pull request runs only the shards that test a selected member, and the `(always)` ones; the `select legs` log lists the others with the reason, and `gate (<os>)` passes on the shards that ran. Empty (default): every shard runs"
+        type: string
+        required: false
+        default: ""
       craft-fonts-ref:
         # The suite's craft-fonts pin, as in release.yml and freebsd.yml.
         description: "The commit of storytold/craft-fonts the tests build with. Defaults to the suite's pin; empty builds without craft-fonts"
@@ -255,17 +270,19 @@ env:
   GIT_CONFIG_VALUE_0: main
 
 jobs:
-  # Runs only with select-os or test-shards; otherwise it is skipped and the gate runs every leg
-  # in `os`.
+  # Runs only with select-os, select-tests or test-shards; otherwise it is skipped and the gate runs
+  # every leg in `os`.
   select:
     name: select legs
-    if: (inputs.select-os != '' && inputs.select-os != '[]') || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split
+    if: (inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       os: ${{ steps.select.outputs.os }}
       shards: ${{ steps.shards.outputs.shards }}
-      exclude: ${{ steps.shards.outputs.exclude }}
+      tests: ${{ steps.select.outputs.tests }}
+      test-filter: ${{ steps.select.outputs.filter }}
+      test-skip: ${{ steps.select.outputs.skip }}
       warm-namespace: ${{ steps.warm-namespace.outputs.namespace }}
     steps:
       - name: Harden runner
@@ -285,30 +302,36 @@ jobs:
           PY
       # The merge commit and its first parent. Other events run every leg without a checkout.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request' && inputs.select-os != '' && inputs.select-os != '[]'
+        if: github.event_name == 'pull_request' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests)
         with:
           persist-credentials: false
           fetch-depth: 2
       - id: select
-        if: inputs.select-os != '' && inputs.select-os != '[]'
+        if: (inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests
         uses: storytold/craft-common-actions/actions/select-platforms@main
         with:
           os: ${{ inputs.os }}
-          select-os: ${{ inputs.select-os }}
+          # An empty select-os, like [], selects no platform legs.
+          select-os: ${{ inputs.select-os != '' && inputs.select-os || '[]' }}
           paths: ${{ inputs.select-paths }}
           crates: ${{ inputs.select-crates }}
           label: ${{ inputs.select-label }}
+          select-tests: ${{ inputs.select-tests }}
+          shard-members: ${{ inputs.shard-members }}
       # The gate job's `shard` dimension, and the warm leg it must not repeat: that keeps one leg
-      # per runner, as shard 1.
+      # per runner, as shard 1. With shard-members, the shards the selection needs.
       - name: Shards
         id: shards
-        if: inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split
+        if: inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.shard-members != '' || inputs.warm-split
         shell: bash
         env:
           SHARDS: ${{ inputs.test-shards }}
           SHARD: ${{ inputs.shard-command }}
           ARCHIVE: ${{ inputs.archive-command }}
           SHARD_ARCHIVES: ${{ inputs.shard-archives }}
+          SHARD_MEMBERS: ${{ inputs.shard-members }}
+          SELECT_TESTS: ${{ inputs.select-tests }}
+          SELECTED: ${{ steps.select.outputs.shards }}
           WARM_SPLIT: ${{ inputs.warm-split }}
           WARM: ${{ inputs.warm-command }}
         run: |
@@ -321,8 +344,16 @@ jobs:
             echo "::error::shard-archives needs archive-command: it writes the archives"
             exit 1
           fi
+          if [ -n "$SHARD_MEMBERS" ] && [ "$SELECT_TESTS" != true ]; then
+            echo "::error::shard-members needs select-tests: true"
+            exit 1
+          fi
           if [ "$SHARDS" = 0 ]; then
-            echo "::error::archive-command needs test-shards: the shard legs are what run its archive"
+            if [ -n "$SHARD_MEMBERS" ]; then
+              echo "::error::shard-members needs test-shards: it names the crates of each shard leg"
+            else
+              echo "::error::archive-command needs test-shards: the shard legs are what run its archive"
+            fi
             exit 1
           fi
           if [[ ! "$SHARDS" =~ ^[1-9][0-9]*$ ]]; then
@@ -338,20 +369,29 @@ jobs:
             echo "::error::shard-archives uploads at most 8 archives, got test-shards: $SHARDS"
             exit 1
           fi
-          exclude=
-          for shard in $(seq 2 "$SHARDS"); do
-            exclude+="${exclude:+,}{\"part\":\"warm\",\"shard\":$shard}"
-          done
-          echo "shards=[$(seq -s, 1 "$SHARDS")]" >> "$GITHUB_OUTPUT"
-          echo "exclude=[$exclude]" >> "$GITHUB_OUTPUT"
+          shards="[$(seq -s, 1 "$SHARDS")]"
+          if [ -n "$SHARD_MEMBERS" ]; then
+            lines=$(printf '%s\n' "$SHARD_MEMBERS" | grep -c '[^[:space:]]' || true)
+            if [ "$lines" != "$SHARDS" ]; then
+              echo "::error::shard-members has $lines lines, one per shard, and test-shards is $SHARDS"
+              exit 1
+            fi
+            if [ -z "$SELECTED" ]; then
+              echo "::error::select-platforms gave no shards for shard-members"
+              exit 1
+            fi
+            shards=$SELECTED
+          fi
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
 
   # With archive-command: the tests are built once per runner into a nextest archive, which the
   # shard legs download instead of building. Where the dependency cache saves, this job saves the
   # gate's entry (and, with cache-workspace-crates, records the commit the entry was built from).
   build:
     needs: select
-    # A skipped select (no select-os) still runs the build; a failed one does not.
-    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.test-shards != 0 && inputs.archive-command != '' }}
+    # A skipped select (no select-os) still runs the build; a failed one does not, and neither does
+    # a selection that runs no shard.
+    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.test-shards != 0 && inputs.archive-command != '' && needs.select.outputs.shards != '[]' }}
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -435,6 +475,21 @@ jobs:
           cache-key: ${{ inputs.cache-key }}
           cache-key-files: ${{ inputs.cache-key-files }}
           setup-command: ${{ inputs.setup-command }}
+
+      - &test-selection
+        name: Test selection
+        if: inputs.select-tests
+        shell: bash
+        env:
+          TESTS: ${{ needs.select.outputs.tests }}
+          FILTER: ${{ needs.select.outputs.test-filter }}
+          SKIP: ${{ needs.select.outputs.test-skip }}
+        run: |
+          {
+            echo "GATE_TESTS=$TESTS"
+            echo "GATE_TEST_FILTER=$FILTER"
+            echo "GATE_TEST_SKIP=$SKIP"
+          } >> "$GITHUB_ENV"
 
       - name: Archive path
         if: ${{ !inputs.shard-archives }}
@@ -699,8 +754,10 @@ jobs:
   gate:
     needs: [select, build]
     # A skipped select (no select-os, no test-shards) or build (no archive-command) still runs the
-    # gate; a failed one does not.
-    if: ${{ !cancelled() && needs.select.result != 'failure' && needs.build.result != 'failure' && needs.build.result != 'cancelled' }}
+    # gate; a failed one does not, and neither does a selection that runs no shard. Without
+    # test-shards no `result` job reports `gate (<os>)`, so a failed select still starts the legs,
+    # and their first step fails them.
+    if: ${{ !cancelled() && (needs.select.result != 'failure' || inputs.test-shards == 0) && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs.select.outputs.shards != '[]' }}
     # The test part keeps the `gate (<os>)` check name callers already know. With test-shards the
     # shard legs take its place, and the `result` job reports `gate (<os>)`.
     name: ${{ matrix.part == 'warm' && 'cache warm' || matrix.part == 'shard' && format('test {0}/{1}', matrix.shard, inputs.test-shards) || 'gate' }} (${{ matrix.os }})
@@ -711,17 +768,22 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
-        # One job definition for every part, so the shared setup is written once.
-        part: ${{ fromJSON(format('["{0}"{1}]', inputs.test-shards != 0 && 'shard' || 'test', inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && ',"warm"' || '')) }}
-        # With test-shards, 1..N for the shard part; the warm leg runs once, as shard 1. Otherwise 0.
+        # The `warm-single` and `warm-superseding` jobs run these steps too, as the warm part.
+        part: ${{ fromJSON(format('["{0}"]', inputs.test-shards != 0 && 'shard' || 'test')) }}
+        # With test-shards, 1..N for the shard part. Otherwise 0.
         shard: ${{ fromJSON(needs.select.outputs.shards || '[0]') }}
-        exclude: ${{ fromJSON(needs.select.outputs.exclude || '[]') }}
-    env:
+    env: &gate-env
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_NET_RETRY: 10
       RUST_BACKTRACE: 1
-    steps:
+    steps: &gate-steps
+      - name: Selection passed
+        if: needs.select.result == 'failure'
+        shell: bash
+        run: |
+          echo "::error::select legs failed, so the gate cannot tell which tests to run"
+          exit 1
       - *harden-runner
       - *checkout
 
@@ -770,6 +832,8 @@ jobs:
           FILE: ${{ runner.temp }}/gate-archive/${{ inputs.archive-file }}
         run: echo "NEXTEST_ARCHIVE_FILE=$FILE" >> "$GITHUB_ENV"
 
+      - *test-selection
+
       # Which share of the tests a shard leg runs.
       - name: Shard environment
         if: matrix.part == 'shard'
@@ -777,10 +841,14 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ inputs.test-shards }}
+          SHARD_MEMBERS: ${{ inputs.shard-members }}
         run: |
+          # With shard-members, this shard's line, so the shard command can run only those crates.
+          members=$(printf '%s\n' "$SHARD_MEMBERS" | grep '[^[:space:]]' | sed -n "${SHARD}p" | xargs || true)
           {
             echo "GATE_SHARD=$SHARD"
             echo "GATE_SHARDS=$SHARDS"
+            echo "GATE_SHARD_MEMBERS=$members"
             echo "NEXTEST_PARTITION=hash:$SHARD/$SHARDS"
           } >> "$GITHUB_ENV"
 
@@ -845,6 +913,45 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 1
+
+  # The `cache warm (<os>)` leg without warm-split: the gate job's steps as the warm part, where the
+  # dependency cache saves and there is no archive-command. The `warm-single` job has no concurrency
+  # group, so it cancels nothing. With cancel-superseded-warm, push runs use `warm-superseding`
+  # instead. Its first-attempt jobs share a group per workflow ref, cache-name, cache-version and
+  # runner, and each arrival cancels the previous job; on a re-run it gets a per-attempt group and
+  # cancels nothing. The gate's test legs have no concurrency group.
+  warm-single:
+    needs: [select, build]
+    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
+    name: cache warm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+        part: [warm]
+        shard: [1]
+    env: *gate-env
+    steps: *gate-steps
+
+  warm-superseding:
+    needs: [select, build]
+    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
+    name: cache warm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    concurrency:
+      group: ${{ github.run_attempt == 1 && format('gate-warm-{0}-{1}-{2}-{3}', github.workflow_ref, toJSON(inputs.cache-name), toJSON(inputs.cache-version), matrix.os) || format('gate-warm-{0}-{1}-{2}-{3}-{4}', github.run_id, github.run_attempt, toJSON(inputs.cache-name), toJSON(inputs.cache-version), matrix.os) }}
+      cancel-in-progress: ${{ github.run_attempt == 1 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+        part: [warm]
+        shard: [1]
+    env: *gate-env
+    steps: *gate-steps
 
   # With warm-split: the warm build in parallel, one leg per shard. Each leg restores the gate's
   # entry, saves none, runs warm-command for its own shard and uploads the files of the target
@@ -1135,6 +1242,13 @@ jobs:
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    # With cancel-superseded-warm, first-attempt push merge legs share a group per workflow ref,
+    # cache-name, cache-version and runner, and each arrival cancels the previous merge leg. The
+    # `cache warm <k>/<N>` legs have no group, so one push's legs never cancel another's. Otherwise
+    # the group holds this call's namespace and attempt, and cancels nothing.
+    concurrency:
+      group: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 && format('gate-warm-merge-{0}-{1}-{2}-{3}', github.workflow_ref, toJSON(inputs.cache-name), toJSON(inputs.cache-version), matrix.os) || format('gate-warm-merge-{0}-{1}-{2}', needs.select.outputs.warm-namespace, github.run_attempt, matrix.os) }}
+      cancel-in-progress: ${{ inputs.cancel-superseded-warm && github.event_name == 'push' && github.run_attempt == 1 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1259,16 +1373,25 @@ jobs:
           RESULT: ${{ runner.temp }}/gate-result
           OS: ${{ matrix.os }}
           SHARDS: ${{ inputs.test-shards }}
+          RAN: ${{ needs.select.outputs.shards }}
           BUILD: ${{ inputs.archive-command != '' }}
         run: |
           set -uo pipefail
           status=0
-          if [ "${BUILD:-false}" = true ] && [ "$(cat "$RESULT/gate-build-$OS" 2>/dev/null)" != success ]; then
+          # The shards the select job ran (every one without shard-members).
+          if [ -n "${RAN:-}" ]; then
+            ran=" $(tr -d '[] ' <<< "$RAN" | tr ',' ' ') "
+          else
+            ran=" $(seq -s ' ' 1 "$SHARDS") "
+          fi
+          if [[ "$ran" = *[0-9]* ]] && [ "${BUILD:-false}" = true ] && [ "$(cat "$RESULT/gate-build-$OS" 2>/dev/null)" != success ]; then
             echo "::error::build ($OS) did not pass"
             status=1
           fi
           for shard in $(seq 1 "$SHARDS"); do
-            if [ "$(cat "$RESULT/gate-shard-$OS-$shard" 2>/dev/null)" != success ]; then
+            if [[ "$ran" != *" $shard "* ]]; then
+              echo "test $shard/$SHARDS ($OS) did not run: the change selects none of its tests"
+            elif [ "$(cat "$RESULT/gate-shard-$OS-$shard" 2>/dev/null)" != success ]; then
               echo "::error::test $shard/$SHARDS ($OS) did not pass"
               status=1
             fi

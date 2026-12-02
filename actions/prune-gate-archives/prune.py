@@ -139,7 +139,12 @@ def main():
     run_id = env.get("PRUNE_RUN_ID", "").strip()
     raw_prefixes = env.get("PRUNE_PREFIXES")
     prefixes = parse_prefixes(raw_prefixes) if raw_prefixes is not None else DEFAULT_PREFIXES
-    dry_run = env.get("PRUNE_DRY_RUN", "false").strip().lower() == "true"
+    dry_run_value = env.get("PRUNE_DRY_RUN")
+    if dry_run_value not in ("true", "false"):
+        print("::error::prune-gate-archives: dry-run must be 'true' or 'false'; skipping artifact cleanup")
+        write_outputs(0, 0)
+        return 1
+    dry_run = dry_run_value == "true"
 
     if not token or not repo or not run_id:
         print("::notice::prune-gate-archives: missing token, repository, or run-id; skipping")

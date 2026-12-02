@@ -2,8 +2,7 @@ name: "Prune gate archives"
 description: >-
   Deletes non-expired gate artifacts (matching `prefixes`) for a workflow run via the GitHub
   REST API, freeing artifact storage as soon as downstream jobs no longer need them. Handles HTTP
-  401/403 (such as fork PRs without `actions: write`) with a `::notice::` and exit 0 so caller
-  workflows never fail.
+  401/403 (such as fork PRs without `actions: write`) with a `::notice::` and exit 0.
 
 inputs:
   run-id:
@@ -23,7 +22,7 @@ inputs:
     required: false
     default: ${{ github.token }}
   dry-run:
-    description: "List matching artifacts without deleting them (true/false)"
+    description: "List without deleting (true), or delete (false). Other values stop before artifact access."
     required: false
     default: "false"
 

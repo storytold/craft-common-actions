@@ -20,6 +20,11 @@ are preserved. Compilation jobs receive no signing secrets; packaging still veri
 architectures, signs, notarizes and verifies the resulting universal artifacts. A failed
 architecture build prevents draft creation and publication. Other callers keep the existing
 single-job build by default.
+
+The Rust build jobs restore their Cargo cache entry when one exists and save none by default.
+Pass `save-cargo-cache: true` to save them. One release writes 1.2 to 1.7 GB per job, more than
+the repository's 10 GB cache budget, so GitHub evicts the entries before the next release and
+also evicts the pull request gate's entries. The FreeBSD jobs keep their own cache.
 - **Windows** (x64, ARM64 MSI installer with WiX v5, CLI, Azure Trusted Signing)
 - **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm)
 - **Flatpak** (x86_64, aarch64 bundle generation)
@@ -578,6 +583,20 @@ the entry holds what that build compiled; the leg has the same setup, environmen
 `setup-command` as the gate. With `archive-command` the build job saves the entry and no warm leg
 runs.
 
+Without `warm-split`, the warm leg is a job of its own (`warm-single`), with no concurrency group, so by default it cancels
+nothing. With `cancel-superseded-warm: true`, push runs use the `warm-superseding` job instead,
+under the same `cache warm (<os>)` name. Its jobs with `run_attempt` 1 share a group for the same
+workflow ref, runner, `cache-name` and `cache-version`, and each arrival cancels the previous warm leg.
+GitHub compares group names without case, so opted-in calls whose `cache-name` or `cache-version`
+differ only in letter case share a group.
+A canceled warm leg makes the caller's workflow run conclude `cancelled` even when every test leg
+passes. GitHub orders the group by when each job reaches it, so an older push's warm leg that starts
+later can cancel a newer one's. On a re-run, `warm-superseding` gets a per-attempt group and does
+not cancel a warm leg. Scheduled and manual runs use the `warm-single` job, and the gate's test legs are
+never canceled. With `warm-split`, the `cache warm (<os>)` merge legs follow the same rules: with the
+input on, a first-attempt push merge leg cancels the merge leg of an older push on the same runner.
+The `cache warm <k>/<N> (<os>)` legs have no shared group and cancel nothing.
+
 With `test-shards`, `warm-command` and `warm-split: true`, the warm build runs as one
 `cache warm <k>/<N> (<os>)` leg per shard, in parallel. Each leg runs `warm-command` with
 `GATE_SHARD` and `GATE_SHARDS` set, so the command builds only what shard k builds. A warm leg
@@ -602,7 +621,9 @@ the same features in every shard, since Cargo writes a member's profile-level fi
 When every warm leg has passed, `cache warm (<os>)` requires one artifact for every shard, and
 requires all legs to have restored the same entry and used the same external checkout commits
 as the merge leg. It restores the newest entry, unpacks each leg's files over it
-(actions/warm-merge; a file two legs wrote keeps the older copy, and a hard
+(actions/warm-merge; a `build/<package>/<hash>/` unit directory comes whole from one leg, the one
+with the oldest copy that was built against the dependency copies kept, and a unit no leg built
+against them is left out for Cargo to build again; any other file two legs wrote keeps the older copy, and a hard
 link stays a link when its target came from the same archive; in a `build/` unit directory that a
 leg packed, a restored file that no leg packed is removed), and saves one entry trimmed to the
 legs' recorded units, without building. Unit paths in the records are moved to this leg's target
@@ -745,6 +766,46 @@ compiled libraries and unit-test executables, so a change rebuilds only the crat
   `completed`, branch main) with one job that holds `actions: write` and runs
   `actions/cache-prune` once removes the replaced entry after every attempt.
 
+- A cold build (`cold-build: true`) restores no rolling entry, so the old entry stays in the cache
+  while the new one is saved, and the two can push the repository past its 10 GB cache limit.
+  `clear-rolling-on-save` deletes the old entries of `rolling-family` once the saving job's
+  `save-step` (`Post Setup` in gate.yml's legs) starts. Only entries created before the run
+  started are deleted, so an entry another run saved meanwhile stays. The step then exits 1 unless
+  the save step succeeds and the cache list shows the new entry. A save that is canceled or fails
+  after the deletion leaves the branch without a rolling entry, and the next run builds cold. When
+  a step before the save failed (rust-cache then saves nothing), or the job failed or was canceled
+  before its save step, nothing is deleted and the step fails. A job that succeeds without a save
+  step also deletes nothing and fails the step. The expression must match one job only, so name the leg's OS when the
+  gate runs on several. `rolling-family` is required. The step deletes nothing and fails when the
+  run's `github.ref` is not `ref` (the default branch when `ref` is empty) or when `cache-save` is
+  not `true`, so pass the saving job's own `cache-save` value. List the saving job's
+  `continue-on-error` steps in `tolerated-steps`; a failure of any other step before the save
+  deletes nothing. When the save step had already finished when the step first saw it, the step
+  deletes only after the cache list shows the new entry. When the save step was still running, the
+  step deletes first, and a save that then lists no new entry leaves the branch with only the
+  rolling entries that other runs saved after this run started. In either case only this step fails, so use "Re-run all jobs" to save the entry again. Run this step without `continue-on-error`,
+  so that "Re-run failed jobs" runs it again beside the re-run saving job. `watch-minutes` counts
+  from the saving job's start, so give the caller job a `timeout-minutes` that also covers the
+  wait before that job starts:
+
+```yaml
+  cold-cache-clear:
+    name: cold cache clear
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    permissions:
+      actions: write
+    steps:
+      - uses: storytold/craft-common-actions/actions/cache-prune@main
+        with:
+          clear-rolling-on-save: '^gate / cache warm \(ubuntu-'
+          rolling-family: v2-rust-gate-crates-Linux-x64
+          cache-save: true
+          tolerated-steps: Trim the cache entry to this build
+          watch-minutes: 160
+```
+
 - After the restore, `actions/restore-mtimes` gives every tracked file an old mtime and touches
   the files that differ from the commit the entry was built from (`.ci-cache-meta/commit`, saved
   with the entry), so Cargo's fingerprints see exactly those as changed. The craft-fonts and
@@ -780,6 +841,43 @@ problem they would have caught shows up in the next push to main, which runs eve
     with:
       os: '["ubuntu-latest","windows-latest","macos-latest"]'
       select-os: '["windows-latest","macos-latest"]'
+```
+
+With `select-tests: true`, the `select legs` job also selects the tests a pull request needs, by
+the rules of `actions/select-platforms` (below): the crates that own a changed file or declare a
+read of it, and every crate that depends on them. The build and gate legs get `GATE_TESTS` (`all`,
+`some` or `none`), `GATE_TEST_FILTER` (a nextest filterset) and `GATE_TEST_SKIP` (the crates whose
+tests do not run); the lint leg does not. Pushes, schedules, manual runs and the `select-label` label run every test.
+
+With `test-shards`, `shard-members` names each shard's crates, one line per shard in shard order:
+crate names separated by spaces, `(rest)` for every crate no other line names, or `(always)` for a
+shard that runs on every event, such as one that runs the checks that are not tests. Shards that
+split one crate's tests repeat its line. Shards must be split by crate: each shard's command runs
+only the tests of the crates on its line, which the leg gets as `GATE_SHARD_MEMBERS` (`(rest)` and
+`(always)` lines pass through unchanged). A shard that also runs other crates' tests, or splits the
+whole workspace with `NEXTEST_PARTITION`, is skipped when those crates change. `NEXTEST_PARTITION`
+counts every shard (`hash:<k>/<N>`), so shards that repeat one line must not pass it unchanged: with
+the lines `app-ui`, `app-ui` and `app-engine`, the `app-ui` tests that hash to bucket 3 would never
+run. Those shards pass their own partition over the group instead, `hash:1/2` and `hash:2/2` here. A crate on one line
+only runs all its tests on that shard, so its command omits `NEXTEST_PARTITION` or passes
+`hash:1/1`: passed unchanged, `hash:3/5` would run about a fifth of `app-engine`'s tests. A pull request then runs only the shards that test a
+selected crate, and the `(always)` shards. The `select legs` log lists the other shards and why,
+and `gate (<os>)` passes on the shards that ran. The step fails when a line names a crate that is
+not a workspace member (checked on pull requests only, since other events do not read the
+workspace), when a crate is on two different lines, when a crate is in no shard and no
+line is `(rest)`, and when the line count differs from `test-shards`.
+
+```yaml
+    with:
+      select-tests: true
+      test-shards: 5
+      shard-command: cargo xtask ci shard
+      shard-members: |
+        app-ui
+        app-ui
+        app-engine
+        (rest)
+        (always)
 ```
 
 Set `artifact-name` and `artifact-path` to upload outputs after the command and lockfile checks pass.
@@ -1079,19 +1177,20 @@ Individual actions are also available for composing custom pipelines:
   ```
 - `actions/cache-trim`: For a leg that saves the dependency cache (gate.yml runs it). Trims the target directory's build units (`<profile>/build/<package>/<hash>/`, Cargo's unit layout) using the build's record in `CRAFT_CACHE_UNITS`, before rust-cache's post step saves. `actions/rust-cache` sets `CRAFT_CACHE_UNITS` in a leg that saves; the build appends Cargo's JSON messages to it: run cargo with `--message-format json-render-diagnostics` (nextest: `--cargo-message-format json-render-diagnostics`), which keeps the diagnostics readable on stderr, and append the stdout lines that start with `{"reason":`. Record every cargo command of the leg, the one that builds a cargo-alias tool included. When an unrecorded unit was built in this job (a file newer than the start time actions/rust-cache writes beside the record), the trim keeps it and warns with the unit name. It still removes unrecorded units from earlier jobs, so an incomplete record does not save all restored units. An unrecorded command that used one of those restored units will rebuild it on the next run. Without a record it changes nothing. A trim that fails warns and exits 1; gate.yml runs it with `continue-on-error`, since the failure leaves a usable cache.
 - `actions/rust-channel`: Names the toolchain, targets and components a job installs: those of the checkout's `rust-toolchain.toml` (`channel`, `targets`, `components`) when it has one, merged with the caller's `targets` and `components`, else the caller's `toolchain` (default `stable`). Pass its outputs to the toolchain action (`toolchain`, `targets`, `components`) right after the checkout. rustup runs cargo with the file's channel, so a job that installs `stable` beside a file that names another release would make rustup fetch that release without the job's targets. Apps without the file get what they asked for. release.yml and windows-arm64.yml use it.
-- `actions/cache-prune`: For a caller job with `permissions: actions: write`. Deletes a branch's cache entries that no run will restore again: all but the newest rolling `cache-workspace-crates` entry per job, OS and architecture; and of the other rust-cache entries, and of `<name>-<sha256>` entries for the names in `content-keys`, each older entry once nothing has used it since the newest of its family was created. A job's rolling entry also replaces its plain rust-cache entries for the same OS and architecture (the ones written before the job turned `cache-workspace-crates` on), each once nothing has used it since the newest rolling entry was created; a plain entry never replaces a rolling one. Other entries (apt packages, tool caches) stay. Families leave out the environment and lockfile hashes, so a toolchain or lockfile update replaces the old entry; two jobs sharing one key name with different toolchains or environments would count as one family. `watch: true` runs beside the run's jobs and prunes each time one of `saving-jobs` (regular expressions on the jobs API's names, matching the skipped job's name too) finishes, ending when none is queued or running, once the cache list shows an entry created after the last one started (at most three more 30-second polls), or after `watch-minutes`, with one more pass; `dry-run: true` only lists. A failed pass warns and the next one tries again; a failure that stops the script warns and exits 1, so run it with `continue-on-error: true`.
-- `actions/prune-gate-archives`: For a caller job with `permissions: actions: write` (or a `workflow_run` cleanup job). Deletes non-expired workflow run artifacts matching `prefixes` (default `gate-archive-,gate-shard-,gate-build-`) for `run-id` (default `${{ github.event.workflow_run.id || github.run_id }}`) via the GitHub REST API, and writes `deleted-count` and `freed-bytes` outputs. `dry-run: true` lists matching artifacts without deleting them. HTTP 401/403 (such as fork PRs without `actions: write`) logs a `::notice::` and exits 0 so caller workflows never fail.
+- `actions/cache-prune`: For a caller job with `permissions: actions: write`. Deletes a branch's cache entries that no run will restore again: all but the newest rolling `cache-workspace-crates` entry per job, OS and architecture; and of the other rust-cache entries, and of `<name>-<sha256>` entries for the names in `content-keys`, each older entry once nothing has used it since the newest of its family was created. A job's rolling entry also replaces its plain rust-cache entries for the same OS and architecture (the ones written before the job turned `cache-workspace-crates` on), each once nothing has used it since the newest rolling entry was created; a plain entry never replaces a rolling one. Other entries (apt packages, tool caches) stay. Families leave out the environment and lockfile hashes, so a toolchain or lockfile update replaces the old entry; two jobs sharing one key name with different toolchains or environments would count as one family. `watch: true` runs beside the run's jobs and prunes each time one of `saving-jobs` (regular expressions on the jobs API's names, matching the skipped job's name too) finishes, ending when none is queued or running, once the cache list shows an entry created after the last one started (at most three more 30-second polls), or after `watch-minutes`, with one more pass; `dry-run: true` only lists. A failed pass warns and the next one tries again; a failure that stops the script warns and exits 1, so run it with `continue-on-error: true`. `clear-rolling-on-save` (a regular expression naming the one job that saves the rolling entry) is for a cold build instead: when that job's `save-step` (default `Post Setup`) starts, it deletes the `rolling-family` entries (required) created before the run started, then exits 1 unless the step succeeds and the new entry is listed, waiting at most `watch-minutes` from that job's start. It deletes nothing and fails on a run whose `github.ref` is not `ref` or when `cache-save` is not `true`; `tolerated-steps` lists the saving job's steps whose failure does not stop the deletion; see the cold-build note under the dependency cache above.
+- `actions/prune-gate-archives`: For a caller job with `permissions: actions: write`. Lists or permanently deletes non-expired run artifacts matching `prefixes` (default `gate-archive-,gate-shard-,gate-build-`), reporting `deleted-count` and `freed-bytes`. `dry-run: true` lists; `dry-run: false` (the default) deletes. Any other value fails before artifact access. For HTTP 401/403 the action reports a notice and stops without failing the caller.
+  Run cleanup only after **all** downstream jobs and workflows that download these artifacts have finished, including separate workflows. After deletion, a partial rerun that needs those archives cannot reuse them; rerun the producer jobs together with their consumers, or rerun the full gate to recreate the archives. Use `dry-run: true` to confirm the target run and prefixes before enabling deletion.
 - `actions/restore-mtimes`: For a `cache-workspace-crates` entry. `mode: record`, in the job that saves the entry, writes the commit it was built from and the commits of the craft-i18n and craft-fonts checkouts to `.ci-cache-meta`, which the entry keeps. `mode: restore`, after the restore, gives every tracked file an old mtime and touches the files that differ between that commit and HEAD, so Cargo rebuilds only the units that read a changed file; the external checkouts get old mtimes only while they are at the recorded commits. Without a marker, or when the commit cannot be fetched, it changes nothing and Cargo rebuilds every workspace crate.
 - `actions/gate-setup`: The setup a `gate.yml` job runs after its checkout: craft-fonts and craft-i18n, the caller's environment, Linux packages, the Rust toolchain and cargo tools, the dependency cache through `actions/rust-cache` (with `actions/restore-mtimes` for `cache-workspace-crates`), sccache, and the caller's setup command and its cache. It takes `gate.yml`'s inputs plus which parts a job needs; other workflows have no use for it.
 - `actions/gate-run`: Runs one of `gate.yml`'s commands with bash; with `timeout-minutes`, GNU `timeout` stops the command after that many minutes, and the log lists the processes still running a minute before.
-- `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
+- `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. With `shard-members` (one line per test shard, as `gate.yml` takes it) it also writes `shards`, a JSON array of the shards that run. Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
 
   ```toml
   [package.metadata.craft]
   reads = ["crates/cms/profiles"]
   ```
 
-  The same step fails when a crate's sources name a path into another crate's directory (an `include!`/`include_str!`/`include_bytes!` or `#[path]` path, or a `../` literal in a file that uses `CARGO_MANIFEST_DIR`) that `reads` does not cover, or when a declared path matches no tracked file. A crate's sources include the files its `#[path]` modules and literal `include!` calls name, in any crate, and the files those name in turn. A crate whose tests read the files of every crate (a source audit that walks the tree from the root) sets `reads-every-member = true` in the same table; its own tests then run for a change in any crate (the crates that depend on it are not selected for that change), and the step does not check its reads. The step cannot see such a walk, so the crate declares it by hand.
+  The same step fails when a crate's sources name a path into another crate's directory (an `include!`/`include_str!`/`include_bytes!` or `#[path]` path, a `../` literal in a file that uses `CARGO_MANIFEST_DIR`, or a `../` literal that names a tracked file in a build script or test code, which Cargo runs from the crate's directory; test code is a file under `tests/` or `benches/`, a file with a `#[test]`, `#[cfg(test)]` or path-qualified test attribute such as `#[tokio::test]`, and the files that test roots and `#[cfg(test)] mod` declarations name; a read of the repository root is declared as `"."`) that `reads` does not cover, or a path to documentation outside every crate (`*.md`, `docs/`, `LICENSE*` and the `docs` globs) that `reads` does not cover, or when a declared path matches no tracked file. A change to a file in a root package runs every test, except documentation, which runs the root package's tests and the crates that declare reading it. A crate's sources include the files its `#[path]` modules and literal `include!` calls name, in any crate, and the files those name in turn. A crate whose tests read the files of every crate (a source audit that walks the tree from the root) sets `reads-every-member = true` in the same table; its own tests then run for a change in any crate (the crates that depend on it are not selected for that change), and the step does not check its reads of other member crates' files. Its reads of documentation outside every crate, and of the root package's documentation when the crate is not the root package, still need `reads` entries. The step cannot see such a walk, so the crate declares it by hand.
 - `actions/house-rules`: The check `house-rules.yml` runs. `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
 - `actions/sonar-lcov`: The step `sonarcloud.yml` runs on `lcov.info` after either Rust coverage path. Records whose `SF:` paths name the same file once `..` is resolved (a source that two crates compile through `#[path]`) are merged into one, with line, function and branch counts summed and `LF`/`LH`, `FNF`/`FNH` and `BRF`/`BRH` recounted. Counts above 2147483647 are lowered to 2147483647. Other records are written back byte for byte. SonarCloud's Rust sensor keeps only one record per file and reports `Duplicate file`, and it reports `Number format error` for a count that does not fit a 32-bit integer and drops that line's coverage. A report it cannot parse fails the step and is left unchanged.
 

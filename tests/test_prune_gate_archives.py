@@ -127,6 +127,46 @@ class ApiPaginationTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    def test_invalid_dry_run_exits_before_artifact_operations(self):
+        for value in (None, "", "treu", "0", "yes", "FALSE", " false "):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                out_file = Path(tmp) / "github_output"
+                env = {
+                    "GH_TOKEN": "dummy-token",
+                    "PRUNE_REPO": "example/repo",
+                    "PRUNE_RUN_ID": "42",
+                    "GITHUB_OUTPUT": str(out_file),
+                }
+                if value is not None:
+                    env["PRUNE_DRY_RUN"] = value
+                with unittest.mock.patch.dict(prune.os.environ, env, clear=True), \
+                     unittest.mock.patch.object(prune, "Api") as api, \
+                     contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    rc = prune.main()
+
+                self.assertEqual(rc, 1)
+                api.assert_not_called()
+                self.assertIn("dry-run must be 'true' or 'false'", stdout.getvalue())
+                self.assertEqual(out_file.read_text(encoding="utf-8"), "deleted-count=0\nfreed-bytes=0\n")
+
+    def test_main_dry_run_lists_without_deleting(self):
+        env = {
+            "GH_TOKEN": "dummy-token",
+            "PRUNE_REPO": "example/repo",
+            "PRUNE_RUN_ID": "42",
+            "PRUNE_DRY_RUN": "true",
+        }
+        with unittest.mock.patch.dict(prune.os.environ, env, clear=True), \
+             unittest.mock.patch.object(prune, "Api") as api, \
+             contextlib.redirect_stdout(io.StringIO()) as stdout:
+            api.return_value.list_artifacts.return_value = [artifact(1, "gate-archive-linux")]
+            rc = prune.main()
+
+        self.assertEqual(rc, 0)
+        api.return_value.list_artifacts.assert_called_once_with("42")
+        api.return_value.delete_artifact.assert_not_called()
+        self.assertIn("would delete gate-archive-linux", stdout.getvalue())
+
     def test_403_and_401_exit_zero_with_notice(self):
         for code in (403, 401):
             with self.subTest(code=code):

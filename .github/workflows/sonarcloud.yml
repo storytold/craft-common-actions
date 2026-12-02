@@ -3,6 +3,10 @@ name: SonarCloud
 on:
   workflow_call:
     inputs:
+      runner:
+        description: "Hosted Ubuntu label for the whole coverage workflow: ubuntu-latest (default) or ubuntu-24.04."
+        type: string
+        default: ubuntu-latest
       project-key:
         description: "SonarCloud project key (defaults to storytold_<repo>)"
         type: string
@@ -126,7 +130,7 @@ jobs:
   plan:
     name: Plan coverage shards
     if: inputs.shards > 1
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner] }}
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -206,7 +210,7 @@ jobs:
     name: Build instrumented test archive
     needs: plan
     if: needs.plan.outputs.matrix != '{"shard":[]}'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner] }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
@@ -308,12 +312,14 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component llvm-tools-preview
           rustup default stable
-      - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov,cargo-nextest@0.9.150
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: inputs.build-cache
         with:
+          # Match the existing Swatinem default unless the caller pins Ubuntu 24.04.
+          prefix-key: ${{ inputs.runner == 'ubuntu-24.04' && 'v0-rust-ubuntu24' || 'v0-rust' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Provision pinned PDF test fonts
         if: inputs.pdf-test-fonts
@@ -367,7 +373,7 @@ jobs:
     name: Tests ${{ matrix.shard }}/${{ inputs.shards }}
     needs: [plan, build]
     if: needs.plan.outputs.matrix != '{"shard":[]}'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner] }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     strategy:
       fail-fast: false
@@ -452,7 +458,7 @@ jobs:
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
-      - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.150
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -585,7 +591,7 @@ jobs:
     needs: [plan, build, coverage]
     # Scan unless a prerequisite failed outright; a red test shard still lets the scan measure what ran.
     if: ${{ !cancelled() && contains(fromJSON('["success","skipped"]'), needs.plan.result) && contains(fromJSON('["success","skipped"]'), needs.build.result) && contains(fromJSON('["success","skipped"]'), needs.coverage.result) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner] }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
@@ -746,6 +752,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         with:
+          # Match the existing Swatinem default unless the caller pins Ubuntu 24.04.
+          prefix-key: ${{ inputs.runner == 'ubuntu-24.04' && 'v0-rust-ubuntu24' || 'v0-rust' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Provision pinned PDF test fonts
         if: inputs.pdf-test-fonts && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
