@@ -2024,6 +2024,11 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
         prefix = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
         kept = [
+            '#[cfg(windows)] use std::fs::File; use crate::support::*; '
+            'fn load(path: &Path, out: &mut PathBuf) { *out = File::open(path); } '
+            + prefix + 'let mut out = PathBuf::new(); load(&root.join("b"), &mut out); }',
+            'fn load(p: &Path) { std::fs::read(p.to_string_lossy().replace("old.json", "new.json")).ok(); } '
+            + prefix + 'load(&root.join("b/old.json")); }',
             'use std::fs::read as load_bytes; '
             'fn stash(p: &Path, out: &mut PathBuf) { '
             '*out = load_bytes(p.to_string_lossy().replace("old.json", "new.json")); } '
@@ -2063,6 +2068,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
         # The standard reads in a helper still narrow.
+        text = ('use std as rust_std; use rust_std::fs; use crate::support::*; '
+                + prefix + 'fs::read_dir(root.join("crates")); }')
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
         text = ('use std::fs::File; fn load(path: &Path) { File::open(path).unwrap(); } '
                 + prefix + 'load(&root.join("b")); }')
         self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])

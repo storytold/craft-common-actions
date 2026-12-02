@@ -397,8 +397,7 @@ def _shadowed(code, name, standard, position):
                for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code) if visible(module.start())]
     if (name == 'fs' and standard == 'std::fs'
             and any(bound == '*' for _, _, bound, _ in uses)
-            and not any(bound == 'fs' and path in ('std::fs', '::std::fs')
-                        for _, path, bound, _ in uses)):
+            and not any(bound == 'fs' for _, _, bound, _ in uses)):
         return True
 
     def candidates(bound, depth, with_modules=True):
@@ -1134,10 +1133,16 @@ def let_join_segments(code, text, start, end):
                             for brace in call_scope[len(scope):]))
 
     file_item = re.search(r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?File\b', code)
-    file_imports = [tuple(_block_scopes(code, use.start()))
+    file_imports = [(tuple(_block_scopes(code, use.start())),
+                     bool((attributes := re.search(
+                         r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', code[:use.start()]))
+                          and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0])))
                     for use in re.finditer(r'\buse\b([^;]*);', code)
                     for path, bound in _use_bindings(use[1])
                     if bound == 'File' and re.sub(r'\s+', '', path) in ('std::fs::File', '::std::fs::File')]
+    glob_imports = [tuple(_block_scopes(code, use.start()))
+                    for use in re.finditer(r'\buse\b([^;]*);', code)
+                    for _, bound in _use_bindings(use[1]) if bound == '*']
     capture_shown = [(first, last) for call, macro, first, last in arguments
                      if macro and call.split('::')[-1].strip()
                      in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
@@ -1310,7 +1315,10 @@ def let_join_segments(code, text, start, end):
                             if (qualified_reader.startswith('::')
                                     or ((qualified_reader != 'File::open'
                                          or (not file_item and any(reader_visible(scope, first + offset + low)
-                                                                   for scope in file_imports)))
+                                                                   and (not conditional or not any(
+                                                                       reader_visible(glob, first + offset + low)
+                                                                       for glob in glob_imports))
+                                                                   for scope, conditional in file_imports)))
                                         and not _shadowed(code, bound, standard, first + offset + low))):
                                 reads.append((low, high))
                             continue
@@ -1381,6 +1389,11 @@ def let_join_segments(code, text, start, end):
                         continue
                     if inner_name in ('Some', 'Ok', 'Err', 'drop', 'Box::new', 'Path::new', 'PathBuf::from'):
                         continue
+                    if not re.fullmatch(
+                            r'\s*&?\s*(?:' + '|'.join(re.escape(name) for name in tainted)
+                            + r')(?:\s*\.\s*(?:as_path|as_ref|to_path_buf)\s*\(\s*\))*\s*',
+                            body[low:high]):
+                        return None
                     opening = re.search(r'(?:\w+\s*::\s*)*\w+(?:\s*::\s*<[^;{}()]*?>)?\s*\(\s*\Z', body[:low])
                     if (opening is not None and inner_name not in helper_bindings
                             and any(bound == inner_name
@@ -1399,7 +1412,10 @@ def let_join_segments(code, text, start, end):
                                            else ('fs', 'std::fs') if inner_name.startswith('fs::')
                                            else ('File', 'std::fs::File'))
                         if ((inner_name != 'File::open'
-                             or (not file_item and any(reader_visible(scope, first + low) for scope in file_imports)))
+                             or (not file_item and any(reader_visible(scope, first + low)
+                                                      and (not conditional or not any(
+                                                          reader_visible(glob, first + low) for glob in glob_imports))
+                                                      for scope, conditional in file_imports)))
                                 and not _shadowed(code, bound, standard, first + low)):
                             continue
                     if (FILESYSTEM_READ_CALL.search(inner) and inner_name.split('::')[-1] != 'canonicalize'
