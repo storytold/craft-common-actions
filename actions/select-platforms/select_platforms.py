@@ -577,7 +577,14 @@ def _shadowed(code, name, standard, position):
                     and item != 'canonicalize' and FILESYSTEM_READ_CALL.search(item))
 
     if ((standard.startswith('std::fs') or standard == 'std')
-            and any(bound == '*' for _, _, bound, _ in uses)
+            # A glob of std::fs supplies the standard item under its own name.
+            and any(bound == '*' and not (standard == 'std::fs::' + name
+                                          and resolved(glob_path, level) == {'std::fs::*'}
+                                          and not re.search(r'\b(?:const|static|fn|struct)\s+(?:r#)?'
+                                                            + re.escape(name) + r'\b', code)
+                                          and not re.search(r'\w+!\s*[(\[{][^)\]}]*\b'
+                                                            + re.escape(name) + r'\b', code))
+                    for level, glob_path, bound, _ in uses)
             and not any(bound == name and not maybe
                         # An explicit import wins over a glob only in the glob's block or a deeper one.
                         and depth >= max((level for level, glob_path, other_bound, _ in uses
@@ -1016,11 +1023,39 @@ def _file_readers(code):
     return frozenset(path_names | reading_functions), tuple(closures)
 
 
-def format_captures(code, text, binding_code=None):
+@functools.lru_cache(maxsize=256)
+def _format_bindings(code):
+    uses = tuple((use.start(), re.sub(r'\s+', '', path), bound)
+                 for use in re.finditer(r'\buse\b([^;]*);', code)
+                 for path, bound in _use_bindings(use[1]))
+    items = tuple((item.start(), None, item[1] or item[2]) for item in re.finditer(
+        r'\b(?:mod\s+(?:r#)?(std|core)|extern\s+crate\s+\w+\s+as\s+(std|core))\b', code))
+    return uses, items
+
+
+def format_captures(code, text, binding_code=None, offset=None):
     """Names and positions of implicit captures in the literal format arguments of macros: the
-    first argument, or the second of `write!` and `writeln!`, whose first is the writer."""
-    binding_code = code if binding_code is None else binding_code
-    position = {}
+    first argument, or the second of `write!` and `writeln!`, whose first is the writer. `code`
+    may be a slice of `binding_code` that starts at `offset`."""
+    if binding_code is None:
+        binding_code, offset = code, 0
+
+    def visible(at, call_at):
+        # A declaration is visible from its own block and the blocks inside it, up to an inline
+        # `mod`. Without the slice's offset, every declaration counts as visible.
+        if offset is None:
+            return True
+        declaration_scope = _block_scopes(binding_code, at)
+        call_scope = _block_scopes(binding_code, offset + call_at)
+        return (call_scope[:len(declaration_scope)] == declaration_scope
+                and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', binding_code[:brace])
+                            for brace in call_scope[len(declaration_scope):]))
+
+    def conditional(at):
+        attributes = re.search(r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', binding_code[:at])
+        return bool(attributes and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0]))
+
+    position, crate_overrides = {}, {}
     for call, macro, first, last in call_arguments(code):
         if not macro:
             continue
@@ -1028,16 +1063,34 @@ def format_captures(code, text, binding_code=None):
         index = 0 if code[first - 1] in '([{' else position.get((call, first), 1)
         position[(call, last + 1)] = index + 1
         name = call.split('::')[-1].strip()
+        compact = re.sub(r'\s+', '', call)
+        crate = compact.split('::')[0] if compact.count('::') == 1 else None
+        # `std::write!` is the standard macro only while `std` names the standard crate; under a
+        # cfg-gated rebinding, either argument may be the format string.
+        overrides = []
+        if name in ('write', 'writeln'):
+            uses, items = _format_bindings(binding_code)
+            if crate in ('std', 'core'):
+                scope = tuple(_block_scopes(binding_code, offset + first)) if offset is not None else ()
+                key = crate, scope
+                if key not in crate_overrides:
+                    bindings = [(len(_block_scopes(binding_code, at)), path, conditional(at))
+                                for at, path, bound in uses + items
+                                if bound == crate and visible(at, first)]
+                    depth = max((level for level, _, _ in bindings), default=-1)
+                    crate_overrides[key] = [maybe for level, path, maybe in bindings
+                                            if level == depth and path not in (crate, '::' + crate)]
+                overrides = crate_overrides[key]
         format_index = (1 if name in ('write', 'writeln')
-                        and re.sub(r'\s+', '', call) in (name, 'std::' + name, 'core::' + name,
-                                                        '::std::' + name, '::core::' + name)
-                        and not any(bound == name and re.sub(r'\s+', '', path)
+                        and compact in (name, 'std::' + name, 'core::' + name,
+                                        '::std::' + name, '::core::' + name)
+                        and all(overrides)
+                        and not any(bound == name and path
                                     not in ('std::' + name, 'core::' + name,
                                             '::std::' + name, '::core::' + name)
-                                    for use in re.finditer(r'\buse\b([^;]*);', binding_code)
-                                    for path, bound in _use_bindings(use[1]))
+                                    for _, path, bound in uses)
                         and not re.search(r'\bmacro_rules\s*!\s*' + name + r'\b', binding_code) else 0)
-        if index != format_index:
+        if index != format_index and not (overrides and format_index == 1 and index == 0):
             continue
         start = first + len(code[first:last]) - len(code[first:last].lstrip())
         literal = STRING_LITERAL.match(code, start, last)
@@ -1135,7 +1188,7 @@ def tuple_data_literals(code, text):
         path_spans = [(first, last) for call, macro, first, last in arguments
                       if not macro and (PATH_CALL.search(call) or is_path_reader(code, call, start + first)
                                         or (first, last) in generic)]
-        captures = list(format_captures(body_code, text[start:end - 1], code))
+        captures = list(format_captures(body_code, text[start:end - 1], code, start))
         for call, macro, first, last in arguments:
             if macro and call.split('::')[-1].strip() not in DATA_MACROS:
                 continue
@@ -1320,6 +1373,33 @@ def let_join_segments(code, text, start, end):
                     and (not conditional or not any(reader_visible(glob, position) for glob in glob_imports))
                     for imported, scope, conditional in file_imports)):
                 return False
+            # A type parameter of an enclosing fn, impl or trait shadows the imported alias.
+            for brace in reversed(_block_scopes(code, position)):
+                # A `->` in a bound such as `F: Fn() -> u8` closes no angle bracket.
+                header = re.split(r'[{};]', code[:brace])[-1].replace('->', '  ')
+                opening =re.search(r'\b(?:(?:fn|trait|struct|enum)\s+(?:r#)?\w+\s*|impl\s*)<', header)
+                if opening is None:
+                    if re.search(r'\bfn\s+(?:r#)?\w+\b', header):
+                        break
+                    continue
+                # Only the parameter list that follows the item name declares type parameters.
+                depth, end = 1, opening.end()
+                while end < len(header) and depth:
+                    depth += {'<': 1, '>': -1}.get(header[end], 0)
+                    end += 1
+                # Split at the commas of the outer level only.
+                parameters, depth = [''], 0
+                for character in header[opening.end():end - 1]:
+                    depth += {'<': 1, '(': 1, '[': 1, '>': -1, ')': -1, ']': -1}.get(character, 0)
+                    if character == ',' and depth == 0:
+                        parameters.append('')
+                    else:
+                        parameters[-1] += character
+                if any(re.match(r'\s*' + re.escape(bound) + r'\s*(?:[:=]|$)', parameter)
+                       for parameter in parameters):
+                    return False
+                if re.search(r'\bfn\s+(?:r#)?\w+\b', header):
+                    break
         else:
             return False
         return not _shadowed(code, bound, standard, position)

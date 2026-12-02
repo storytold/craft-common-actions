@@ -1977,6 +1977,45 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(text=text):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
+        import select_platforms
+        text = 'use crate::support as std; ' + 'tracing::debug!("{value}", other); ' * 1000
+        code = select_platforms.blank_literals(text)
+        with patch('select_platforms._use_bindings', wraps=select_platforms._use_bindings) as bindings:
+            self.assertEqual([name for name, _ in select_platforms.format_captures(code, text)],
+                             ['value'] * 1000)
+            bindings.assert_not_called()
+        text = 'use ::std; std::write!(out, "{first}"); std::writeln!(out, "{second}");'
+        code = select_platforms.blank_literals(text)
+        select_platforms._format_bindings.cache_clear()
+        with patch('select_platforms._use_bindings', wraps=select_platforms._use_bindings) as bindings:
+            for _ in range(2):
+                self.assertEqual([name for name, _ in select_platforms.format_captures(code, text)],
+                                 ['first', 'second'])
+            self.assertEqual(bindings.call_count, 1)
+        # A local `std` in another module leaves the standard `std::write!` here.
+        # A cfg-gated local `std` may leave either argument the format string.
+        for text in ('mod other { use crate::support as std; } fn main() { use std::fmt::Write; '
+                     'let up = "../".repeat(1); let mut s = String::new(); '
+                     'std::write!(s, "{up}b/data/x.txt").unwrap(); std::fs::read(&s).ok(); }\n',
+                     '#[cfg(windows)] use crate::support as std; fn main() { use std::fmt::Write; '
+                     'let up = "../".repeat(1); let mut s = String::new(); '
+                     'std::write!(s, "{up}b/data/x.txt").unwrap(); std::fs::read(&s).ok(); }\n',
+                     'mod other { use crate::support as std; } fn main() { use std::fmt::Write; '
+                     'for (p, n) in [("../", "x")] { let mut s = String::new(); '
+                     'std::write!(s, "{p}b/data/x.txt").unwrap(); std::fs::read(&s).ok(); '
+                     'assert_eq!(n, "x"); } }\n'):
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
+        for crate in ('std', 'core'):
+            for macro in ('write', 'writeln'):
+                with self.subTest(restored_crate=crate, macro=macro):
+                    text = ('use crate::support as ' + crate + '; fn main() { use ::' + crate + '; '
+                            'use ::std::fmt::Write; let up = "../".repeat(1); let mut s = String::new(); '
+                            + crate + '::' + macro + '!(s, "{up}b/data/x.txt").unwrap(); '
+                            '::std::fs::read(&s).ok(); }')
+                    workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                    self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
         text = ('mod labels { pub fn scan(p: &str) -> usize { p.len() } } '
                 'mod files { pub fn scan(p: &str) -> usize { std::fs::read_dir(p).unwrap().count() } } '
                 'fn main() { { use crate::files as labels; '
@@ -2024,6 +2063,11 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
         text = ('use std::format as write; fn main() { for (p, n) in [("../", "x")] { '
                 'std::fs::read(write!("{p}b/data/x.txt")).ok(); assert_eq!(n, "x"); } }')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        # A `std` bound to local code may supply a `write!` that formats its first argument.
+        text = ('use crate::support as std; fn main() { let up = "../".repeat(1); '
+                'let p = std::write!("{up}b/data/x.txt"); ::std::fs::read(p).ok(); }')
         workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
         self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
         prefix = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
@@ -2207,6 +2251,45 @@ class RunFromMemberReadTests(unittest.TestCase):
             text = ('use std::fs::File; fn load(path: &Path) { let File = callback; '
                     'File::open(path).unwrap(); } ' + prefix + 'load(&root.join("b")); }')
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
+        # A glob of std::fs supplies the standard reader names.
+        text = 'use std::fs::*; ' + prefix + 'read(root.join("crates")); }'
+        self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        # A local item of the reader's name takes precedence over the glob.
+        for item in ('const read: fn(PathBuf) -> PathBuf = std::convert::identity;',
+                     'static read: fn(PathBuf) -> PathBuf = std::convert::identity;',
+                     'struct read(PathBuf);'):
+            with self.subTest(glob_local_item=item):
+                text = 'use std::fs::*; ' + item + ' ' + prefix + 'read(root.join("crates")); }'
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        for opening, closing in ('()', '[]', '{}'):
+            with self.subTest(glob_macro_definition=opening):
+                text = ('use std::fs::*; make_reader!' + opening + 'read' + closing + '; '
+                        + prefix + 'read(root.join("crates")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        # A File alias in a type that is not a parameter list still opens the file.
+        for generics in ('<T>() -> Option<Input>', '<T: Trait<u8, Input, u16>>()',
+                         '<F: Fn() -> u8, T>()'):
+            with self.subTest(not_a_parameter=generics):
+                text = ('use std::fs::File as Input; #[test] fn t' + generics + ' { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                        'let stash = |path: &Path, out: &mut PathBuf| { *out = Input::open(path); }; '
+                        'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
+        # A generic type parameter shadows a File alias.
+        for generics in ('<Input: Opener>', '<T, Input>', '<\'a, Input: Opener + \'a>'):
+            with self.subTest(generic_shadow=generics):
+                text = ('use std::fs::File as Input; #[test] fn t' + generics + '() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                        'let stash = |path: &Path, out: &mut PathBuf| { *out = Input::open(path); }; '
+                        'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        for generics in ('', '<T>'):
+            with self.subTest(nested_function=generics):
+                text = ('use std::fs::File as Input; fn outer<Input>() { #[test] fn t' + generics + '() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                        'let stash = |path: &Path, out: &mut PathBuf| { *out = Input::open(path); }; '
+                        'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); } }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
         for imported in ('use std::fs::File as Input;',
                          'use std::fs::File as Original; use Original as Input;'):
             with self.subTest(file_alias=imported):
