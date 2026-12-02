@@ -2088,6 +2088,19 @@ class RunFromMemberReadTests(unittest.TestCase):
             + prefix + 'let read = std::convert::identity; read(root.join("crates")); }',
             'use crate::support::*; use std::fs::read_to_string as read; '
             + prefix + 'let (read,) = (callback,); read(root.join("crates")); }',
+            *('use crate::support::*; use std::fs::read_to_string as read; '
+              + prefix + body + ' }' for body in (
+                  'for read in [callback] { read(root.join("crates")); }',
+                  'match Some(callback) { Some(read) => { read(root.join("crates")); }, _ => {} }',
+                  'if let Some(read) = Some(callback) { read(root.join("crates")); }',
+                  'while let Some(read) = next() { read(root.join("crates")); }',
+                  'let invoke = |read: Callback| { read(root.join("crates")); };',
+                  'let invoke = |read: Callback| read(root.join("crates"));',
+                  '#[cfg(unix)] let read = callback; read(root.join("crates"));',
+                  'let std::option::Option::Some(read) = Some(callback) else { return; }; '
+                  'read(root.join("crates"));')),
+            'use crate::support::*; #[cfg(windows)] use std::fs as io; '
+            'use io::read_to_string as read; ' + prefix + 'read(root.join("crates")); }',
             'use crate::support::*; use std::fs::read_to_string as read; '
             '#[test] fn t(read: impl Fn(PathBuf)) { '
             'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
@@ -2134,6 +2147,10 @@ class RunFromMemberReadTests(unittest.TestCase):
         text = ('use std::fs::File; fn load(path: &Path) { File::open(path).unwrap(); } '
                 + prefix + 'load(&root.join("b")); }')
         self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
+        with self.subTest(file_value_binding=True):
+            text = ('use std::fs::File; fn load(path: &Path) { let File = callback; '
+                    'File::open(path).unwrap(); } ' + prefix + 'load(&root.join("b")); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
         text = 'fn load(path: &Path) { std::fs::File::open(path).unwrap(); } ' + prefix + 'load(&root.join("b")); }'
         self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
         text = ('fn load(path: &Path) { let file = std::fs::File::open(path).unwrap(); '

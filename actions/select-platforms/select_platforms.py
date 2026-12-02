@@ -366,8 +366,8 @@ def _use_bindings(imported):
 @functools.lru_cache(maxsize=256)
 def _let_shadowed(code, name, position):
     """Whether a local binding or function parameter shadows the imported `name` at `position`.
-    Inner explicit imports take precedence over outer bindings. Conditional `let` bindings and
-    bindings outside the enclosing function are not counted."""
+    Inner explicit imports take precedence over outer bindings. Bindings outside the enclosing
+    function are not counted."""
     call_scope = _block_scopes(code, position)
 
     def visible(declaration_scope):
@@ -383,6 +383,19 @@ def _let_shadowed(code, name, position):
                and any(bound == name for _, bound in _use_bindings(use[1]))]
     import_depth = max(imports, default=-1)
     word = r'\b(?:r#)?' + re.escape(name) + r'\b'
+    pattern_word = r'(?<![\w:])(?:r#)?' + re.escape(name) + r'\b(?!\s*(?::[^:]|::|[({]))'
+
+    for binding in re.finditer(r'\bfor\s+([^;{}]*?)\s+in\b'
+                               r'|\b(?:if|while)\s+let\s+([^;{}]*?)=(?!=)'
+                               r'|\|([^|;{}]*)\|'
+                               r'|[{,]\s*([^;{}]*?)=>', code[:position]):
+        pattern = next(group for group in binding.groups() if group is not None)
+        # Closure parameters can have type annotations.
+        pattern = re.sub(r'(?<!:):(?!:)[^,]*', '', pattern) if binding[3] is not None else pattern
+        declaration_scope = _block_scopes(code, binding.start())
+        if (visible(declaration_scope) and len(declaration_scope) >= import_depth
+                and re.search(pattern_word, pattern)):
+            return True
     for function in re.finditer(r'\bfn\s+(?:r#)?\w+\s*(?:<[^;{}]*?>\s*)?\(', code[:position]):
         end = _closing(code, function.end(), '(', ')')
         if end is None:
@@ -400,15 +413,17 @@ def _let_shadowed(code, name, position):
         depth, pattern_end = 0, binding.end()
         for index in range(binding.end(), position):
             character = code[index]
-            if depth == 0 and character in ':=;':
+            if depth == 0 and (character in '=;'
+                               or (character == ':' and code[index - 1] != ':'
+                                   and code[index + 1:index + 2] != ':')):
                 pattern_end = index
                 break
             depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
         pattern = code[binding.end():pattern_end]
-        if not re.search(r'(?<![\w:])(?:r#)?' + re.escape(name) + r'\b(?!\s*[:({])', pattern):
+        if not re.search(pattern_word, pattern):
             continue
         before = code[:binding.start()]
-        if re.search(r'(?:\b(?:if|while)|&&|#\s*\[[^\]]*\])\s*\Z', before):
+        if re.search(r'(?:\b(?:if|while)|&&)\s*\Z', before):
             continue
         declaration_scope = _block_scopes(code, binding.start())
         if not visible(declaration_scope) or len(declaration_scope) < import_depth:
@@ -432,6 +447,11 @@ def _let_shadowed(code, name, position):
                 break
         if end is None:
             continue
+        if (re.search(r'#\s*\[[^\]]*\]\s*\Z', before)
+                and re.fullmatch(r'\s*=\s*(?:::)?std\s*::\s*fs\s*::\s*'
+                                 r'(?:read|read_to_string|metadata)\s*', code[pattern_end:end])
+                and not _shadowed(code, 'std', 'std', binding.start())):
+            continue
         return True
     return False
 
@@ -440,7 +460,8 @@ def _shadowed(code, name, standard, position):
     """Whether `code` declares `name` as something other than the standard item `standard`: a
     `mod` of that name, a `use` that binds the name to another path, or, for a reader function
     called by its bare name, a local `let` of that name."""
-    if standard.startswith('std::fs::') and _let_shadowed(code, name, position):
+    if (standard.startswith('std::fs::') and FILESYSTEM_READ_CALL.fullmatch(standard[len('std::fs::'):])
+            and _let_shadowed(code, name, position)):
         return True
 
     def scope(at):
@@ -487,7 +508,7 @@ def _shadowed(code, name, standard, position):
                 yield level, path
             if not all(maybe for _, maybe in bindings):
                 return
-        if not declarations:
+        if not declarations or any(bound == '*' and level <= depth for level, _, bound, _ in uses):
             yield None, bound
 
     def resolved(path, depth, seen=frozenset()):
