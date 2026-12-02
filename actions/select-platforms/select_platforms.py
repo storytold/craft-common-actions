@@ -401,7 +401,9 @@ def _let_shadowed(code, name, position):
     import_depth = max(imports, default=-1)
     word = r'\b(?:r#)?' + re.escape(name) + r'\b'
     pattern_word = r'(?<![\w:])(?:r#)?' + re.escape(name) + r'\b(?!\s*(?::[^:]|::|[({]))'
-    macro_spans = [(first, last) for _, macro, first, last in call_arguments(code) if macro]
+    macro_spans = [(first, last) for call, macro, first, last in call_arguments(code)
+                   if macro and call.strip() not in
+                   ('assert', 'assert_eq', 'assert_ne', 'debug_assert', 'debug_assert_eq', 'debug_assert_ne')]
 
     for binding in re.finditer(r'\bfor\s+([^;{}]*?)\s+in\b'
                                r'|\b(?:if|while)\s+let\s+([^;{}]*?)=(?!=)'
@@ -505,8 +507,7 @@ def _let_shadowed(code, name, position):
                 break
         if end is None:
             continue
-        if (re.search(r'#\s*\[[^\]]*\]\s*\Z', before)
-                and re.fullmatch(r'\s*=\s*(?:::)?std\s*::\s*fs\s*::\s*'
+        if (re.fullmatch(r'\s*=\s*(?:::)?std\s*::\s*fs\s*::\s*'
                                  r'(?:read|read_to_string|metadata)\s*', code[pattern_end:end])
                 and not _shadowed(code, 'std', 'std', binding.start())):
             continue
@@ -550,11 +551,6 @@ def _shadowed(code, name, standard, position):
             for path, bound in _use_bindings(use[1])]
     modules = [(len(scope(module.start())), None, module[1], conditional(module.start()))
                for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code) if visible(module.start())]
-    if (name == 'fs' and standard == 'std::fs'
-            and any(bound == '*' for _, _, bound, _ in uses)
-            and not any(bound == 'fs' for _, _, bound, _ in uses)):
-        return True
-
     def candidates(bound, depth, with_modules=True):
         # A module is a candidate only for a path prefix; it is in another namespace than a function.
         # `use std;` or `use std::{self}` binds the crate itself.
@@ -595,16 +591,18 @@ def _shadowed(code, name, standard, position):
 
     if ((standard.startswith('std::fs') or standard == 'std')
             # A glob of std::fs supplies the standard item under its own name.
-            # A glob of a standard module binds no other `std` and only the standard `fs`.
+            # A glob of a standard module binds no other `std`; `std::*` imports `fs`.
             and any(bound == '*' and not (standard in ('std', 'std::fs')
                                           and all(target is not None and target.startswith(('std::', 'core::'))
                                                   for target in resolved(glob_path, level))
+                                          and (standard == 'std' or resolved(glob_path, level) == {'std::*'})
                                           and not re.search(r'\bextern\s+crate\s+\w+\s+as\s+(?:r#)?(?:std|fs|core)\b', code))
                     and not (standard == 'std::fs::' + name
                                           and resolved(glob_path, level) == {'std::fs::*'}
                                           and not re.search(r'\b(?:const|static|fn|struct)\s+(?:r#)?'
                                                             + re.escape(name) + r'\b', code)
-                                          and not re.search(r'\w+!\s*[(\[{][^)\]}]*\b'
+                                          and not re.search(r'\b(?!(?:assert|assert_eq|assert_ne|debug_assert|debug_assert_eq|debug_assert_ne)\s*!)'
+                                                            r'\w+!\s*[(\[{][^)\]}]*\b'
                                                             + re.escape(name) + r'\b', code))
                     for level, glob_path, bound, _ in uses)
             and not any(bound == name and not maybe
@@ -1115,6 +1113,8 @@ def format_captures(code, text, binding_code=None, offset=None):
                     depth = max((level for level, _, _ in bindings), default=-1)
                     crate_overrides[key] = [maybe for level, path, maybe in bindings
                                             if level == depth and path not in (crate, '::' + crate)]
+                    if any(bound == '*' and visible(at, first) for at, _, bound in uses):
+                        crate_overrides[key].append(True)
                 overrides = crate_overrides[key]
             # A glob in scope may supply another bare write!, so either argument may be the format string.
             elif compact == name and (any(bound == '*' and visible(at, first) for at, _, bound in uses)
@@ -1130,8 +1130,11 @@ def format_captures(code, text, binding_code=None, offset=None):
                             not any(bound == name and path
                                     not in ('std::' + name, 'core::' + name,
                                             '::std::' + name, '::core::' + name)
-                                    for _, path, bound in uses)
-                            and not re.search(r'\bmacro_rules\s*!\s*' + name + r'\b', binding_code))) else 0)
+                                    for at, path, bound in uses if visible(at, first))
+                            and not any(visible(declaration.start(), first)
+                                        and (offset is None or declaration.start() < offset + first)
+                                        for declaration in re.finditer(
+                                            r'\bmacro_rules\s*!\s*(?:r#)?' + name + r'\b', binding_code)))) else 0)
         if index != format_index and not (overrides and format_index == 1 and index == 0):
             continue
         start = first + len(code[first:last]) - len(code[first:last].lstrip())
@@ -1363,17 +1366,28 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                 methods = [method for method, _, _ in chain]
                 conversion = next((index for index, method in enumerate(methods) if method in PATH_CONVERSIONS), None)
                 # A query of the converted text yields no path; any other call on it may edit it.
-                edited = False
+                edited = queried = False
                 for method in methods[conversion:] if conversion is not None else ():
                     if method in TEXT_QUERIES:
+                        queried = True
                         break
                     if method not in TEXT_KEEPING_CALLS:
                         edited = True
                         break
+                # An operator or an index after converted text may edit the destination.
+                # It keeps the destination at `)`, `;` or `,`, including after block tails.
+                if conversion is not None and not edited and not queried:
+                    edited = re.match(r'(?:\s*\?)*(?:\s*\})*\s*[),;]', code[chain[-1][2] + 1:]) is None
                 if edited:
                     yield '.'
                     continue
                 # A conversion that keeps the text keeps the destination.
+                destination_known = (
+                    not unresolved
+                    and not re.search(r'\.\s*(?:join|push)\s*\(\s*\Z', code[:match.start()])
+                    and all(method in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
+                                       'as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned')
+                            for method in methods))
                 unresolved = unresolved or not (methods and methods[0] in PATH_CONVERSIONS)
                 # parent() and pop() drop the last component, `..` included, and literal joins add
                 # components, in order; once the literal's components run out, a path on the member's
@@ -1401,8 +1415,9 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                         count = code[chain[index][1]:chain[index][2]] if index < stop else ''
                         if index < stop and chain[index][0] == 'next' and not count.strip():
                             index += 1
-                        elif index < stop and chain[index][0] == 'nth' and re.fullmatch(r'\s*\d+\s*', count):
-                            digits = count.strip().lstrip('0') or '0'
+                        elif index < stop and chain[index][0] == 'nth' and re.fullmatch(r'\s*[0-9][0-9_]*\s*', count):
+                            # Rust allows `_` between digits; only ASCII digits form an integer literal.
+                            digits = count.strip().replace('_', '').lstrip('0') or '0'
                             climbs = 10 ** 6 if len(digits) > 6 else int(digits)
                             index += 1
                         elif relative:
@@ -1422,6 +1437,9 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                             break
                         if segment is not None and '\\' not in segment:
                             components += [part for part in segment.split('/') if part not in ('', '.')]
+                        else:
+                            unresolved = True
+                            destination_known = False
                     removed = min(climbs, len(components))
                     del components[len(components) - removed:]
                     if not relative:
@@ -1434,6 +1452,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                 # Only a climb past the member's directory reaches above the repository.
                 if above and (climbed == '..' or climbed.startswith(('../', '/'))):
                     yield '.'
+                    continue
+                if destination_known and (climbed == '..' or climbed.startswith('../')):
                     continue
             # A join of anything but a literal leaves the destination unknown: the base stays a read.
             if unresolved:
@@ -1829,10 +1849,22 @@ def let_join_segments(code, text, start, end):
                             or (inner_name == 'std::mem::drop'
                                 and not _shadowed(code, 'std', 'std', first + low))):
                         continue
+                    argument = body[low:high]
+                    child_literals = list(STRING_LITERAL.finditer(argument))
+                    if any((segment := path_literal(text[first + low + child.start():first + low + child.end()].lstrip('bc'))) is None
+                           or '\\' in segment or segment.startswith('/') or ':' in segment
+                           or '..' in segment.split('/') for child in child_literals):
+                        return None
+                    argument = STRING_LITERAL.sub('@CHILD@', argument)
+                    if child_literals and (re.search(
+                            r'\blet\s+[^=;]*\b' + re.escape(parameter[1]) + r'\b', body)
+                            or any(target == parameter[1] for target, _, _ in assignments)):
+                        return None
                     if not re.fullmatch(
-                            r'\s*&?\s*(?:' + '|'.join(re.escape(name) for name in tainted)
-                            + r')(?:\s*\.\s*(?:as_path|as_ref|to_path_buf)\s*\(\s*\))*\s*',
-                            body[low:high]):
+                            r'\s*&?\s*(?:' + '|'.join(re.escape(name) for name in
+                                                     ({parameter[1]} if child_literals else tainted))
+                            + r')(?:\s*\.\s*(?:(?:as_path|as_ref|to_path_buf)\s*\(\s*\)'
+                            r'|join\s*\(\s*@CHILD@\s*,?\s*\)))*\s*', argument):
                         return None
                     opening = re.search(r'(?:\w+\s*::\s*)*\w+(?:\s*::\s*<[^;{}()]*?>)?\s*\(\s*\Z', body[:low])
                     if (opening is not None and inner_name not in helper_bindings

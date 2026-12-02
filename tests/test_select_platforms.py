@@ -2254,6 +2254,19 @@ class RunFromMemberReadTests(unittest.TestCase):
         # A glob of std::fs supplies the standard reader names.
         text = 'use std::fs::*; ' + prefix + 'read(root.join("crates")); }'
         self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates'])
+        for assertion in ('assert', 'assert_eq', 'assert_ne', 'debug_assert', 'debug_assert_eq', 'debug_assert_ne'):
+            with self.subTest(reader_assertion=assertion):
+                arguments = 'read(root.join("crates/b/file")).is_ok()'
+                if assertion.endswith(('_eq', '_ne')):
+                    arguments += ', true'
+                text = 'use std::fs::*; ' + prefix + assertion + '!(' + arguments + '); }'
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/file'])
+        with self.subTest(standard_glob=True):
+            text = 'use std::*; ' + prefix + 'fs::read(root.join("crates/b/file")); }'
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/file'])
+        with self.subTest(standard_reader_binding=True):
+            text = 'use std::fs::read; ' + prefix + 'let read = std::fs::read; read(root.join("crates/b/file")); }'
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/file'])
         # A local item of the reader's name takes precedence over the glob.
         for item in ('const read: fn(PathBuf) -> PathBuf = std::convert::identity;',
                      'static read: fn(PathBuf) -> PathBuf = std::convert::identity;',
@@ -2369,7 +2382,11 @@ class RunFromMemberReadTests(unittest.TestCase):
                 ('Path::new("..").join("../")', 'ancestors()', ['.']),
                 ('PathBuf::new().join("../")', 'join("/tmp").ancestors()', ['.']),
                 ('TestPathBuf::new().join("../")', 'ancestors()', ['.']),
-                (absolute, 'ancestors().nth(00000005).unwrap()', ['.'])):
+                (absolute, 'ancestors().nth(00000005).unwrap()', ['.']),
+                (absolute, 'ancestors().nth(0_1).unwrap()', ['crates']),
+                (absolute, 'ancestors().nth(000_000_001).unwrap()', ['crates']),
+                (absolute, 'ancestors().nth(1_000_000_000_000).unwrap()', ['.']),
+                (absolute, 'ancestors().nth(١).unwrap()', ['.'])):
             with self.subTest(receiver=receiver, climb=suffix):
                 text = '#[test] fn t() { ' + receiver + '.join("b/c").' + suffix + '; }'
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a',
@@ -2385,9 +2402,24 @@ class RunFromMemberReadTests(unittest.TestCase):
                                  ('to_str().unwrap()', ['crates/b']),
                                  ('to_str().unwrap().len()', ['crates/b']),
                                  ('to_str().is_some()', ['crates/b']),
-                                 ('to_str().unwrap().eq_ignore_ascii_case("X")', ['crates/b'])):
+                                 ('to_str().unwrap().eq_ignore_ascii_case("X")', ['crates/b']),
+                                 ('to_str().unwrap().len() + 1', ['crates/b']),
+                                 # Text the chain hands to an operator or an index may name any path.
+                                 ('to_str().unwrap().to_owned() + "x"', ['.']),
+                                 ('display().to_string()[1..].to_owned()', ['.']),
+                                 ('to_str()? .to_owned() + "x"', ['.']),
+                                 ('to_str()?+"x"', ['.']),
+                                 ('to_str().unwrap() == "b"', ['.'])):
             with self.subTest(conversion=suffix):
                 text = '#[test] fn t() { std::fs::read(Path::new("../").join("b").' + suffix + ').ok(); }'
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a',
+                                                     cwd_relative=True)), expected)
+        for expression, expected in (
+                ('{ Path::new("../").join("b").display().to_string() }', ['crates/b']),
+                ('{ { Path::new("../").join("b").display().to_string() } }', ['crates/b']),
+                ('{ Path::new("../").join("b").display().to_string() } + "x"', ['.'])):
+            with self.subTest(block_tail=expression):
+                text = '#[test] fn t() { let p = ' + expression + '; std::fs::read(p); }'
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a',
                                                      cwd_relative=True)), expected)
         # A discarded or shown closure that passes its parameter to a function may read it.
@@ -2447,9 +2479,35 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(qualified=glob):
                 text = glob + ' ' + prefix + 'std::fs::read(root.join("crates/b/data.txt")); }'
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        with self.subTest(glob='unrelated standard module with external fs'):
+            text = 'use std::fmt::*; ' + prefix + 'fs::read(root.join("crates/b")); }'
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        for assertion in ('assert', 'assert_eq', 'assert_ne', 'debug_assert', 'debug_assert_eq', 'debug_assert_ne'):
+            with self.subTest(assertion_shadow=assertion):
+                arguments = ('{ let read = read_other; read(root.join("crates/b")).is_ok() }'
+                             + (', true' if assertion.endswith(('_eq', '_ne')) else ''))
+                text = 'use std::fs::*; ' + prefix + assertion + '!(' + arguments + '); }'
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
         with self.subTest(helper='method on the path'):
             text = ('fn load(path: PathBuf) { path.read_up(); } ' + prefix + 'load(root.join("crates/b")); }')
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        with self.subTest(helper='literal child path'):
+            text = ('fn load(path: PathBuf) { std::fs::read(path.join("fixture.bin")); } '
+                    + prefix + 'load(root.join("crates/b")); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b'])
+        with self.subTest(helper='child path from mixed alias'):
+            text = ('fn load(path: PathBuf, fallback: PathBuf, use_fallback: bool) { '
+                    'let base = if use_fallback { fallback } else { path }; '
+                    'std::fs::read(base.join("fixture.bin")); } '
+                    + prefix + 'load(root.join("crates/b"), fallback, use_fallback); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        for child, expected in (('../fixture.bin', ['crates/fixture.bin', '.']),
+                                ('/fixture.bin', ['.']), ('C:/fixture.bin', ['.']),
+                                ('dir/../../fixture.bin', ['.'])):
+            with self.subTest(helper_child=child):
+                text = ('fn load(path: PathBuf) { std::fs::read(path.join("' + child + '")); } '
+                        + prefix + 'load(root.join("crates/b")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), expected)
         with self.subTest(explicit_local_item='const generic'):
             text = ('use crate::support::*; use std::fs::read; ' + prefix + 'fn helper<const read: usize>() {} '
                     'read(root.join("crates/b/data.txt")); }')
@@ -2457,6 +2515,21 @@ class RunFromMemberReadTests(unittest.TestCase):
         with self.subTest(outside='unchanged conversion'):
             text = '#[test] fn t() { Path::new("../../../../").join("shared/fixture").to_str().unwrap(); }'
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a', cwd_relative=True)), [])
+        with self.subTest(outside='resolved parent and child'):
+            text = ('#[test] fn t() { std::fs::read(Path::new("../").join("../../../shared/dir")'
+                    '.parent().unwrap().join("fixture.bin")); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a', cwd_relative=True)), [])
+        with self.subTest(outside='unknown join receiver'):
+            text = ('#[test] fn t() { let deep = Path::new("one/two/three"); '
+                    'std::fs::read(deep.join("../").parent().unwrap().join("../../../b/file")); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a', cwd_relative=True)),
+                             ['crates'])
+        for suffix in ('join(destination)', 'change_destination()'):
+            with self.subTest(outside_unknown=suffix):
+                text = ('#[test] fn t() { std::fs::read(Path::new("../").join("../../../shared/dir")'
+                        '.parent().unwrap().' + suffix + '); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a', cwd_relative=True)),
+                                 ['crates'])
         with self.subTest(explicit_local_item='cfg(any())'):
             text = ('use crate::support::*; use std::fs::read; ' + prefix + '#[cfg(any())] const read: u8 = 0; '
                     'read(root.join("crates/b/data.txt")); }')
@@ -2478,6 +2551,10 @@ class RunFromMemberReadTests(unittest.TestCase):
         # A glob that may supply a bare write! leaves either argument the format string.
         for rebinding, call in (('use crate::support::emit as write;', 'std::write!(s, "{up}b/data/x.txt")'),
                                 ('macro_rules! write { ($($t:tt)*) => {} }', 'std::write!(s, "{up}b/data/x.txt")'),
+                                ('macro_rules! r#write { ($($t:tt)*) => { format!($($t)*) } }',
+                                 'write!("{up}b/data/x.txt")'),
+                                ('mod macros { pub mod std { pub use ::std::format as write; } } use macros::*;',
+                                 'std::write!("{up}b/data/x.txt")'),
                                 ('use crate::macros::*;', 'write!("{up}b/data/x.txt", s)'),
                                 ('#[macro_use] mod macros;', 'write!("{up}b/data/x.txt", s)')):
             text = (rebinding + ' fn main() { use std::fmt::Write; let up = "../".repeat(1); '
@@ -2485,6 +2562,13 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(rebinding=rebinding):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
+        with self.subTest(rebinding='raw write macro in unrelated function'):
+            text = ('fn unrelated() { macro_rules! r#write { ($($t:tt)*) => { format!($($t)*) } } } '
+                    'fn main() { use std::fmt::Write; let up = "../".repeat(1); '
+                    'let mut s = String::new(); write!(&mut s, "{up}b/fixture.bin").unwrap(); '
+                    'std::fs::read(s).ok(); }\n')
+            workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+            self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
 
     def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
         text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
