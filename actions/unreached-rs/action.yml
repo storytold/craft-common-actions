@@ -56,11 +56,14 @@ runs:
         UNREACHED_RS_TOKEN: ${{ inputs.token }}
         INPUT_BASE: ${{ inputs.base }}
         EVENT_NAME: ${{ github.event_name }}
+        EVENT_SHA: ${{ github.sha }}
+        PR_HEAD: ${{ github.event.pull_request.head.sha }}
         PR_BASE: ${{ github.event.pull_request.base.sha }}
         PUSH_BEFORE: ${{ github.event.before }}
       run: |
         base="$INPUT_BASE"
-        if [ -z "$base" ] && [ "$EVENT_NAME" = pull_request ] && git -C "$WORKSPACE_DIR" rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+        head_sha=$(git -C "$WORKSPACE_DIR" rev-parse HEAD 2>/dev/null || true)
+        if [ -z "$base" ] && [ "$EVENT_NAME" = pull_request ] && [ -n "$head_sha" ] && [ -n "$PR_HEAD" ] && [ "$head_sha" != "$PR_HEAD" ] && { [ -z "$EVENT_SHA" ] || [ "$head_sha" = "$EVENT_SHA" ]; } && git -C "$WORKSPACE_DIR" rev-parse --verify HEAD^2 >/dev/null 2>&1; then
           base=$(git -C "$WORKSPACE_DIR" rev-parse HEAD^1)
         fi
         if [ -z "$base" ]; then
