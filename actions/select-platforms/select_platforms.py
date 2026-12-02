@@ -77,7 +77,7 @@ PATH_CHANGE_AFTER = re.compile(r'\s*,?\s*\)\s*\.\s*(?:parent|ancestors|pop|set_f
 PATH_CONVERSIONS = {'to_string_lossy', 'to_str', 'to_string', 'display', 'into_os_string', 'as_os_str', 'as_str'}
 TEXT_KEEPING_CALLS = PATH_CONVERSIONS | {'unwrap', 'expect', 'to_owned', 'into', 'clone', 'as_ref', 'as_path',
                                          'to_path_buf', 'into_owned', 'as_deref', 'ok', 'unwrap_or_default',
-                                         'as_bytes', 'as_encoded_bytes', 'into_bytes'}
+                                         'as_bytes', 'as_encoded_bytes', 'into_bytes', 'into_string'}
 # Methods a helper may call on the path it was given without reaching another directory.
 HELPER_PATH_METHODS = {'join', 'push', 'display', 'exists', 'try_exists', 'is_dir', 'is_file', 'is_symlink',
                        'to_str', 'to_string_lossy', 'to_path_buf', 'as_path', 'as_ref', 'as_os_str', 'file_name',
@@ -470,6 +470,9 @@ def _let_shadowed(code, name, position):
     for binding in re.finditer(r'\blet\s+', code[:position]):
         if any(first <= binding.start() < last for first, last in macro_spans):
             continue
+        if re.search(r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]\s*'
+                     r'(?:#\s*\[[^\]]*\]\s*)*\Z', code[:binding.start()]):
+            continue
         depth, pattern_end = 0, binding.end()
         for index in range(binding.end(), position):
             character = code[index]
@@ -549,6 +552,19 @@ def _shadowed(code, name, standard, position):
             for use in re.finditer(r'\buse\b([^;]*);', code)
             if visible(use.start())
             for path, bound in _use_bindings(use[1])]
+    value_items = [len(scope(item.start())) for item in re.finditer(
+        r'(?<![<,]\s)(?<![<,])\b(?:const|static|fn)\s+(?:r#)?' + re.escape(name)
+        + r'\b(?!\s*:\s*\w+\s*[,>])|\bstruct\s+(?:r#)?'
+        + re.escape(name) + r'\s*(?:<[^>{]*>\s*)?[(;]', code)
+        if visible(item.start()) and not re.search(
+            r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\][^;{}]*\Z', code[:item.start()])
+        and not (scope(item.start()) and re.search(
+            r'(?:\A|[\s>])(?:impl|trait)\b(?![^<]*\bfn\b)',
+            re.split(r'[{};]', code[:scope(item.start())[-1]])[-1]))]
+    if (standard.startswith('std::fs::') and FILESYSTEM_READ_CALL.fullmatch(standard[len('std::fs::'):])
+            and any(depth > max((level for level, _, bound, maybe in uses
+                                 if bound == name and not maybe), default=-1) for depth in value_items)):
+        return True
     modules = [(len(scope(module.start())), None, module[1], conditional(module.start()))
                for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code) if visible(module.start())]
     def candidates(bound, depth, with_modules=True):
@@ -612,17 +628,7 @@ def _shadowed(code, name, standard, position):
                                           and resolved(glob_path, level) != {'std::fs::*'}), default=-1)
                         # A local value item of the name in a deeper block hides the import.
                         # A braced struct adds no value of its name.
-                        and not any(len(scope(item.start())) > depth for item in re.finditer(
-                            r'(?<![<,]\s)(?<![<,])\b(?:const|static|fn)\s+(?:r#)?' + re.escape(name)
-                            + r'\b(?!\s*:\s*\w+\s*[,>])|\bstruct\s+(?:r#)?'
-                            + re.escape(name) + r'\s*(?:<[^>{]*>\s*)?[(;]', code)
-                            # `cfg(any())` is never true, so its item is never compiled.
-                            if visible(item.start()) and not re.search(
-                                r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\][^;{}]*\Z', code[:item.start()])
-                            # An associated item of an impl or trait is reached only through a path.
-                            and not (scope(item.start()) and re.search(
-                                r'(?:\A|[\s>])(?:impl|trait)\b(?![^<]*\bfn\b)',
-                                re.split(r'[{};]', code[:scope(item.start())[-1]])[-1])))
+                        and not any(level > depth for level in value_items)
                         and (targets := resolved(path, depth))
                         # A read_dir reached under another name is not confirmed: its iterator checks
                         # follow only the names they record.
@@ -1415,9 +1421,9 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                         count = code[chain[index][1]:chain[index][2]] if index < stop else ''
                         if index < stop and chain[index][0] == 'next' and not count.strip():
                             index += 1
-                        elif index < stop and chain[index][0] == 'nth' and re.fullmatch(r'\s*[0-9][0-9_]*\s*', count):
+                        elif index < stop and chain[index][0] == 'nth' and re.fullmatch(r'\s*[0-9][0-9_]*\s*,?\s*', count):
                             # Rust allows `_` between digits; only ASCII digits form an integer literal.
-                            digits = count.strip().replace('_', '').lstrip('0') or '0'
+                            digits = count.strip().rstrip(',').strip().replace('_', '').lstrip('0') or '0'
                             climbs = 10 ** 6 if len(digits) > 6 else int(digits)
                             index += 1
                         elif relative:
@@ -1833,7 +1839,7 @@ def let_join_segments(code, text, start, end):
                     return None
                 # A path forwarded to another local helper is not followed.
                 if any(not macro and inner.strip() != helper and inner.split('::')[-1].strip() in local_functions
-                       and carries_path(body[low:high], low)
+                       and (inner.strip() in tainted or carries_path(body[low:high], low))
                        for inner, macro, low, high in call_arguments(body)):
                     return None
                 # So is a path passed to a function whose body is not in this file.

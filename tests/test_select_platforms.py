@@ -1605,6 +1605,9 @@ class RunFromMemberReadTests(unittest.TestCase):
                            'crate_dir.join("../").join("b/data/x.txt")',
                            'Path::new("../").join("b").join("data/x.txt")',
                            'Path::new("../",).join("b",).join("data/x.txt",)',
+                           'Path::new("../").join("b/data/x.txt").into_os_string().into_string().unwrap()',
+                           'Path::new(env!("CARGO_MANIFEST_DIR")).join("../b/data/x.txt")'
+                           '.ancestors().nth(0,).unwrap()',
                            'Path::new(r"../").join(r#"b/data/x.txt"#)'):
             with self.subTest(expression=expression):
                 text = f'fn main() {{ std::fs::read({expression}).unwrap(); }}\n'
@@ -2205,6 +2208,8 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertFalse(select_platforms._let_shadowed(code, 'load', code.index('load(q)')))
         code = 'fn t() { stringify!(let load = 0;); load(q); }'
         self.assertFalse(select_platforms._let_shadowed(code, 'load', code.index('load(q)')))
+        code = 'use std::fs::read as load; fn t() { #[cfg(any())] let load = callback; load(q); }'
+        self.assertFalse(select_platforms._let_shadowed(code, 'load', code.index('load(q)')))
         for body, shadowed in (
                 ('if let Some(load) = next() {} load(q);', False),
                 ('while let Some(load) = next() {} load(q);', False),
@@ -2372,6 +2377,8 @@ class RunFromMemberReadTests(unittest.TestCase):
                 (absolute, 'parent().unwrap().parent().unwrap().parent()', ['crates']),
                 (absolute, 'parent()', ['crates']),
                 (absolute, 'ancestors().nth(1).unwrap()', ['crates']),
+                (absolute, 'ancestors().nth(0,).unwrap()', ['crates']),
+                (absolute, 'ancestors().nth(0_1 , ).unwrap()', ['crates']),
                 (absolute, 'ancestors().nth(99999999999999999999).unwrap()', ['.']),
                 (absolute, 'parent().unwrap().join("d/e").parent().unwrap().parent()', ['crates']),
                 (absolute, 'parent().unwrap().join("d",).ancestors().nth(3).unwrap()', ['crates']),
@@ -2400,6 +2407,9 @@ class RunFromMemberReadTests(unittest.TestCase):
                                  ('to_string_lossy().replace("b", "../x")', ['.', 'crates/x']),
                                  ('display()', ['crates/b']),
                                  ('to_str().unwrap()', ['crates/b']),
+                                 ('into_os_string().into_string().unwrap()', ['crates/b']),
+                                 ('into_os_string().into_string().unwrap().replace("b", "../x")',
+                                  ['.', 'crates/x']),
                                  ('to_str().unwrap().len()', ['crates/b']),
                                  ('to_str().is_some()', ['crates/b']),
                                  ('to_str().unwrap().eq_ignore_ascii_case("X")', ['crates/b']),
@@ -2457,6 +2467,15 @@ class RunFromMemberReadTests(unittest.TestCase):
                 text = ('use crate::support::*; use std::fs::read; ' + prefix + item
                         + ' read(root.join("crates/b/data.txt")); }')
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        for item in ('const', 'static'):
+            with self.subTest(helper_reader_item=item):
+                text = ('use std::fs::read as load_file; '
+                        'fn stash(path: PathBuf, out: &mut PathBuf) { '
+                        + item + ' load_file: fn(PathBuf) -> PathBuf = std::convert::identity; '
+                        '*out = load_file(path); } ' + prefix
+                        + 'let mut out = PathBuf::new(); stash(root.join("crates/b/data"), &mut out); '
+                        'std::fs::read(out.with_added_extension("txt")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
         with self.subTest(explicit_local_item='braced struct'):
             text = ('use crate::support::*; use std::fs::read; ' + prefix + 'struct read { x: u8 } '
                     'read(root.join("crates/b/data.txt")); }')
@@ -2495,6 +2514,12 @@ class RunFromMemberReadTests(unittest.TestCase):
             text = ('fn load(path: PathBuf) { std::fs::read(path.join("fixture.bin")); } '
                     + prefix + 'load(root.join("crates/b")); }')
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b'])
+        for capture in ('', 'move '):
+            with self.subTest(helper_captured_path=capture):
+                text = ('fn load(path: PathBuf) { let q = path.clone(); let scan = ' + capture
+                        + '|| { std::fs::read(q.with_added_extension("txt")); }; scan(); } '
+                        + prefix + 'load(root.join("crates/b/data")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
         with self.subTest(helper='child path from mixed alias'):
             text = ('fn load(path: PathBuf, fallback: PathBuf, use_fallback: bool) { '
                     'let base = if use_fallback { fallback } else { path }; '
@@ -2534,6 +2559,12 @@ class RunFromMemberReadTests(unittest.TestCase):
             text = ('use crate::support::*; use std::fs::read; ' + prefix + '#[cfg(any())] const read: u8 = 0; '
                     'read(root.join("crates/b/data.txt")); }')
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        with self.subTest(disabled_binding='cfg(any())'):
+            text = ('use std::fs::read; fn main() { '
+                    'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                    '#[cfg(any())] let read = std::convert::identity; read(root.join("b/data")); }')
+            workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']}, kind='custom-build')
+            self.assertEqual(workspace.undeclared_reads(sources), [])
         with self.subTest(nearer='conditional import'):
             text = ('use std::fs::File as Input; #[test] fn t<Input: Opener>() { #[cfg(unix)] use std::fs::File as Input; '
                     'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
