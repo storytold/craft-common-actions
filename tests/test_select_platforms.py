@@ -2038,6 +2038,26 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[cfg(windows)] use std::fs::File; use crate::support::*; '
             'fn load(path: &Path, out: &mut PathBuf) { *out = File::open(path); } '
             + prefix + 'let mut out = PathBuf::new(); load(&root.join("b"), &mut out); }',
+            *('use ' + imported + '; '
+              'fn stash(path: &Path, out: &mut PathBuf) { use crate::support::*; '
+              '*out = ' + call + '(path); } '
+              + prefix + 'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }'
+              for imported, call in (('std::fs::read as load', 'load'),
+                                     ('std::fs::File', 'File::open'),
+                                     ('std::fs::File as Input', 'Input::open'),
+                                     ('std::fs', 'fs::read'),
+                                     ('std::fs', 'fs::File::open'))),
+            'use std::fs::File as Input; '
+            'fn load(path: &Path) { use crate::support::Input; Input::open(path); } '
+            + prefix + 'load(&root.join("b")); }',
+            'use std::fs::read as Input; fn load(path: &Path) { Input::open(path); } '
+            + prefix + 'load(&root.join("b")); }',
+            'fn load(path: PathBuf) { use crate::support as std; '
+            '::std::fs::read(&path).unwrap(); std::mem::drop(path); } '
+            + prefix + 'load(root.join("b")); }',
+            'use std::fs::read_dir as entries; use entries as read; '
+            + prefix + 'for entry in read::<PathBuf>(root.join("b")).unwrap() { '
+            'std::fs::read(entry.unwrap().path().with_file_name("c")); } }',
             'fn load(p: &Path) { std::fs::read(p.to_string_lossy().replace("old.json", "new.json")).ok(); } '
             + prefix + 'load(&root.join("b/old.json")); }',
             'use std::fs::read as load_bytes; '
@@ -2187,6 +2207,17 @@ class RunFromMemberReadTests(unittest.TestCase):
             text = ('use std::fs::File; fn load(path: &Path) { let File = callback; '
                     'File::open(path).unwrap(); } ' + prefix + 'load(&root.join("b")); }')
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
+        for imported in ('use std::fs::File as Input;',
+                         'use std::fs::File as Original; use Original as Input;'):
+            with self.subTest(file_alias=imported):
+                text = (imported + ' fn load(path: &Path) { Input::open(path).unwrap(); } '
+                        + prefix + 'load(&root.join("b")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
+        for drop in ('std::mem::drop', '::std::mem::drop'):
+            with self.subTest(qualified_drop=drop):
+                text = ('fn load(path: PathBuf) { std::fs::read(&path).unwrap(); '
+                        + drop + '(path); } ' + prefix + 'load(root.join("b")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
         text = 'fn load(path: &Path) { std::fs::File::open(path).unwrap(); } ' + prefix + 'load(&root.join("b")); }'
         self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['b'])
         text = ('fn load(path: &Path) { let file = std::fs::File::open(path).unwrap(); '

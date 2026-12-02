@@ -573,10 +573,10 @@ def _shadowed(code, name, standard, position):
         # Any standard reader of one path stands for another, as `use std::fs::read_to_string as read`.
         parent, _, item = target.rpartition('::')
         return not (standard.startswith('std::fs::') and parent == 'std::fs'
+                    and FILESYSTEM_READ_CALL.fullmatch(standard[len('std::fs::'):])
                     and item != 'canonicalize' and FILESYSTEM_READ_CALL.search(item))
 
-    if (name in ('read', 'read_dir', 'read_to_string', 'metadata', 'open')
-            and standard == 'std::fs::' + name
+    if ((standard.startswith('std::fs') or standard == 'std')
             and any(bound == '*' for _, _, bound, _ in uses)
             and not any(bound == name and not maybe
                         # An explicit import wins over a glob only in the glob's block or a deeper one.
@@ -631,9 +631,15 @@ def _local_function_binds(code, name, position):
 
 def _read_dir_aliases(code):
     """The names that `use` declarations in `code` give to a `read_dir`."""
-    return {bound for use in re.finditer(r'\buse\b([^;]*);', code)
-            for path, bound in _use_bindings(use[1])
-            if re.sub(r'\s+', '', path).split('::')[-1] == 'read_dir'}
+    bindings = [(re.sub(r'\s+', '', path).split('::')[-1], bound)
+                for use in re.finditer(r'\buse\b([^;]*);', code)
+                for path, bound in _use_bindings(use[1])]
+    names = {'read_dir'}
+    while True:
+        expanded = names | {bound for target, bound in bindings if target in names}
+        if expanded == names:
+            return names - {'read_dir'}
+        names = expanded
 
 
 def is_path_reader(code, call, position=None):
@@ -1290,17 +1296,34 @@ def let_join_segments(code, text, start, end):
                 and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
                             for brace in call_scope[len(scope):]))
 
-    file_item = re.search(r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?File\b', code)
-    file_imports = [(tuple(_block_scopes(code, use.start())),
+    file_items = set(re.findall(r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?(\w+)\b', code))
+    file_imports = [(bound, tuple(_block_scopes(code, use.start())),
                      bool((attributes := re.search(
                          r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', code[:use.start()]))
                           and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0])))
                     for use in re.finditer(r'\buse\b([^;]*);', code)
                     for path, bound in _use_bindings(use[1])
-                    if bound == 'File' and re.sub(r'\s+', '', path) in ('std::fs::File', '::std::fs::File')]
+                    if bound != '*']
     glob_imports = [tuple(_block_scopes(code, use.start()))
                     for use in re.finditer(r'\buse\b([^;]*);', code)
                     for _, bound in _use_bindings(use[1]) if bound == '*']
+
+    def file_reader(call, position):
+        if call == '::std::fs::File::open':
+            return True
+        if call in ('std::fs::File::open', 'fs::File::open'):
+            bound, standard = ('std', 'std') if call.startswith('std::') else ('fs', 'std::fs')
+        elif re.fullmatch(r'\w+::open', call):
+            bound, standard = call.split('::')[0], 'std::fs::File'
+            if (bound in file_items or not any(
+                    imported == bound and reader_visible(scope, position)
+                    and (not conditional or not any(reader_visible(glob, position) for glob in glob_imports))
+                    for imported, scope, conditional in file_imports)):
+                return False
+        else:
+            return False
+        return not _shadowed(code, bound, standard, position)
+
     capture_shown = [(first, last) for call, macro, first, last in arguments
                      if macro and call.split('::')[-1].strip()
                      in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
@@ -1467,20 +1490,8 @@ def let_join_segments(code, text, start, end):
                         reader_name = qualified_reader.split('::')[-1]
                         if reader_name in read_dir_names:
                             continue
-                        if not macro and qualified_reader in (
-                                'std::fs::File::open', '::std::fs::File::open', 'fs::File::open', 'File::open'):
-                            bound, standard = (('std', 'std') if qualified_reader.startswith('std::')
-                                               else ('fs', 'std::fs') if qualified_reader.startswith('fs::')
-                                               else ('File', 'std::fs::File'))
-                            if (qualified_reader.startswith('::')
-                                    or ((qualified_reader != 'File::open'
-                                         or (not file_item and any(reader_visible(scope, first + offset + low)
-                                                                   and (not conditional or not any(
-                                                                       reader_visible(glob, first + offset + low)
-                                                                       for glob in glob_imports))
-                                                                   for scope, conditional in file_imports)))
-                                        and not _shadowed(code, bound, standard, first + offset + low))):
-                                reads.append((low, high))
+                        if not macro and file_reader(qualified_reader, first + offset + low):
+                            reads.append((low, high))
                             continue
                         opening = re.search(r'(?:\w+\s*::\s*)*\w+(?:\s*::\s*<[^;{}()]*?>)?\s*\(\s*\Z', value[:low])
                         if (not macro and opening is not None
@@ -1554,6 +1565,10 @@ def let_join_segments(code, text, start, end):
                         continue
                     if inner_name in ('Some', 'Ok', 'Err', 'drop', 'Box::new', 'Path::new', 'PathBuf::from'):
                         continue
+                    if (inner_name == '::std::mem::drop'
+                            or (inner_name == 'std::mem::drop'
+                                and not _shadowed(code, 'std', 'std', first + low))):
+                        continue
                     if not re.fullmatch(
                             r'\s*&?\s*(?:' + '|'.join(re.escape(name) for name in tainted)
                             + r')(?:\s*\.\s*(?:as_path|as_ref|to_path_buf)\s*\(\s*\))*\s*',
@@ -1572,19 +1587,8 @@ def let_join_segments(code, text, start, end):
                     if inner_name == '::std::fs::' + inner_name.split('::')[-1] and (
                             FILESYSTEM_READ_CALL.search(inner) and not inner_name.endswith('::canonicalize')):
                         continue
-                    if inner_name == '::std::fs::File::open':
+                    if file_reader(inner_name, first + low):
                         continue
-                    if inner_name in ('std::fs::File::open', 'fs::File::open', 'File::open'):
-                        bound, standard = (('std', 'std') if inner_name.startswith('std::')
-                                           else ('fs', 'std::fs') if inner_name.startswith('fs::')
-                                           else ('File', 'std::fs::File'))
-                        if ((inner_name != 'File::open'
-                             or (not file_item and any(reader_visible(scope, first + low)
-                                                      and (not conditional or not any(
-                                                          reader_visible(glob, first + low) for glob in glob_imports))
-                                                      for scope, conditional in file_imports)))
-                                and not _shadowed(code, bound, standard, first + low)):
-                            continue
                     if (FILESYSTEM_READ_CALL.search(inner) and inner_name.split('::')[-1] != 'canonicalize'
                             and inner_name in ('std::fs::' + inner_name.split('::')[-1],
                                                'fs::' + inner_name.split('::')[-1], inner_name.split('::')[-1])):
