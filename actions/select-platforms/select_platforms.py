@@ -107,8 +107,16 @@ PATH_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonic
                        r'|(?:Path|WalkDir)\s*::\s*new|PathBuf\s*::\s*from)\Z')
 FILESYSTEM_READ_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize'
                                   r'|WalkDir\s*::\s*new)\Z')
-# A call may give explicit type arguments (`read_dir::<&str>(p)`) before its parentheses.
-CALL_ARGUMENTS = re.compile(r'(?<!\w)(?<!::)(?P<call>(?:::\s*)?\w+(?:\s*::\s*\w+)*)(?:\s*::\s*<[^;{}()]*?>)?\s*(?P<macro>!)?\s*'
+# A call may give explicit type arguments (`read_dir::<&str>(p)`) before its parentheses, tuple and
+# function types (`consume::<(u8, u16)>(p)`, `run::<fn(&str) -> u8>(p)`) among them. The arguments
+# end at their matching `>`, up to four levels of nested `<>` and `()`.
+_TYPE_ATOM = r'(?:->|[^;{}()<>])'
+_TYPE_ARGUMENTS = r'<' + _TYPE_ATOM + r'*>'
+for _ in range(3):
+    _TYPE_ARGUMENTS = (r'<(?:' + _TYPE_ATOM + '|' + _TYPE_ARGUMENTS + r'|\((?:' + _TYPE_ATOM + '|'
+                       + _TYPE_ARGUMENTS + r')*\))*>')
+CALL_ARGUMENTS = re.compile(r'(?<!\w)(?<!::)(?P<call>(?:::\s*)?\w+(?:\s*::\s*\w+)*)'
+                            r'(?:\s*::\s*' + _TYPE_ARGUMENTS + r')?\s*(?P<macro>!)?\s*'
                             r'(?P<open>[(\[{])')
 DATA_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_assert_ne',
                          'print', 'println', 'eprint', 'eprintln'))
@@ -409,7 +417,8 @@ def _let_shadowed(code, name, position):
     for binding in re.finditer(r'\bfor\s+([^;{}]*?)\s+in\b'
                                r'|\b(?:if|while)\s+let\s+([^;{}]*?)=(?!=)'
                                r'|\|([^|;{}]*)\|'
-                               r'|[{,]\s*([^;{}]*?)=>', code[:position]):
+                               r'|[{,]\s*([^;{}]*?)=>'
+                               r'|&&\s*let\s+([^;{}]*?)=(?!=)', code[:position]):
         pattern_group = next(index for index, group in enumerate(binding.groups(), 1) if group is not None)
         if any(first <= binding.start(pattern_group) < last for first, last in macro_spans):
             continue
@@ -419,14 +428,15 @@ def _let_shadowed(code, name, position):
         if not re.search(pattern_word, pattern):
             continue
         start, chain = binding.end(), None
-        if binding[1] is not None or binding[2] is not None:
+        if binding[1] is not None or binding[2] is not None or binding[5] is not None:
             segment_start = start
             while start < len(code):
                 character = code[start]
                 if character == '{' and code[segment_start:start].strip():
                     break
-                # In a let chain, the binding is in scope from the condition after its initializer.
-                if (binding[2] is not None and chain is None and code.startswith('&&', start)
+                # In a let chain, each `let` operand binds from the condition after its own
+                # initializer.
+                if (binding[1] is None and chain is None and code.startswith('&&', start)
                         and code[segment_start:start].strip()):
                     chain = start + 2
                     start += 2
@@ -1093,24 +1103,27 @@ def _file_readers(code):
         for original, alias, at in renames:
             # A path through a renamed module (`use files as active; use active::scan;`) names the
             # module's own function.
-            # Only a rename in scope at the import counts, and a nearer `mod` of the name hides it.
-            import_scope = _block_scopes(code, at)
-
-            def in_scope(declared):
+            # Only a rename in scope where the previous name was declared counts (the import first,
+            # then each alias in turn), and a nearer `mod` of the name hides it.
+            def in_scope(declared, import_scope):
                 scope = _block_scopes(code, declared)
                 return (import_scope[:len(scope)] == scope
                         and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
                                     for brace in import_scope[len(scope):]))
+            declared_at = at
             for _ in range(len(renames)):
                 head, _, rest = original.partition('::')
-                candidates = [(len(_block_scopes(code, other_at)), path) for path, bound, other_at in renames
-                              if bound == head and path != head and in_scope(other_at)]
+                import_scope = _block_scopes(code, declared_at)
+                candidates = [(len(_block_scopes(code, other_at)), path, other_at)
+                              for path, bound, other_at in renames
+                              if bound == head and path != head and in_scope(other_at, import_scope)]
                 modules = [len(_block_scopes(code, module.start()))
                            for module in re.finditer(r'\bmod\s+(?:r#)?' + re.escape(head) + r'\b', code)
-                           if in_scope(module.start())]
+                           if in_scope(module.start(), import_scope)]
                 if not rest or not candidates or max(modules, default=-1) >= max(candidates)[0]:
                     break
-                original = max(candidates)[1] + '::' + rest
+                _, selected, declared_at = max(candidates)
+                original = selected + '::' + rest
             targets = _function_targets(code, original, at)
             resolved = [target for target in targets if target in helpers]
             same_named = {target for target in helpers if target.split('::')[-1] == original.split('::')[-1]}
@@ -1916,16 +1929,23 @@ def let_join_segments(code, text, start, end):
                                for mention in mentions.finditer(value))
 
                 def elements(group, offset):
-                    """The top-level comma-separated parts of a parenthesized `group` with their offsets."""
+                    """The top-level comma-separated parts of a parenthesized `group` with their offsets.
+                    Commas inside `::<...>` type arguments do not split."""
                     stripped = group.strip()
                     start = offset + group.index(stripped) if stripped else offset
                     if (not stripped.startswith('(')
                             or _closing(stripped, 1, '(', ')') != len(stripped)):
                         return None
-                    parts, depth, low = [], 0, 1
+                    parts, depth, angles, low = [], 0, 0, 1
                     for index, character in enumerate(stripped[1:-1], 1):
                         depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
-                        if character == ',' and not depth:
+                        # Patterns and expressions open type arguments with `::<`; a `<` or `>`
+                        # outside them is a comparison or a shift.
+                        if character == '<' and not depth and (angles or re.search(r'::\s*\Z', stripped[:index])):
+                            angles += 1
+                        elif character == '>' and not depth and angles and stripped[index - 1] != '-':
+                            angles -= 1
+                        if character == ',' and not depth and not angles:
                             parts.append((stripped[low:index], start + low))
                             low = index + 1
                     parts.append((stripped[low:-1], start + low))
@@ -2782,7 +2802,8 @@ class Workspace:
             text = sources[path]
             code = codes.get(path)
             found = reads[(path, reader)] | set(include_paths(path, text, code))
-            crate_root = path in self.crate_roots or _is_crate_root(path)
+            # Target metadata names the crate roots; a member without it falls back to file names.
+            crate_root = path in self.crate_roots or (reader in self.legacy_roots and _is_crate_root(path))
             found.update(relative_paths(path, text, self.dirs[reader], code, crate_root=crate_root))
             if self.runs_from_member(path, code if code is not None else text, reader, run_sources):
                 # Literals in build scripts and tests count only when they name tracked files:

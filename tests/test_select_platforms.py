@@ -1412,6 +1412,18 @@ class RunFromMemberReadTests(unittest.TestCase):
         workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']}, kind='custom-build')
         self.assertEqual(workspace.undeclared_reads(sources), [])
 
+    def test_a_module_named_lib_rs_is_not_a_crate_root_when_the_target_names_another(self):
+        # `[lib] path = "src/entry.rs"`: a `crate::*` glob in the module `lib.rs` can bring in the
+        # root's items, so its `std::fs::read` keeps the wider read.
+        text = ('#[test] fn t() { use crate::*; let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                'std::fs::read(root.join("crates/b")); }\n')
+        sources = {'crates/a/src/entry.rs': 'mod lib;\n', 'crates/a/src/lib.rs': text,
+                   'crates/b/src/lib.rs': '', 'crates/b/data/x.txt': 'x\n'}
+        members = {'a': ('crates/a', [('lib', 'crates/a/src/entry.rs')]),
+                   'b': ('crates/b', [('lib', 'crates/b/src/lib.rs')])}
+        workspace = self.workspace(sources, members)
+        self.assertEqual(workspace.undeclared_reads(sources), [('crates/a/src/lib.rs', '.', 'a')])
+
     def test_a_module_of_a_build_script_reads_relative_to_its_member(self):
         workspace, sources = self.two_members('a/build.rs', 'mod helper;\nfn main() { helper::run(); }\n',
                                               kind='custom-build')
@@ -2567,10 +2579,19 @@ class RunFromMemberReadTests(unittest.TestCase):
                         + '("../").parent().unwrap().join("../../../../b/file")).ok(); }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), [])
         for condition, expected in (('Some(read) = Some(callback) && read(root.join("crates/b"))', ['.']),
-                                    ('Some(read) = read(root.join("crates/b")).ok()', ['crates/b'])):
+                                    ('Some(read) = read(root.join("crates/b")).ok()', ['crates/b']),
+                                    # A later `let` operand binds after its own initializer.
+                                    ('Some(n) = Some(1) && let Some(read) = Some(callback) '
+                                     '&& read(root.join("crates/b"))', ['.']),
+                                    ('Some(n) = Some(1) && let Some(read) = read(root.join("crates/b")).ok()',
+                                     ['crates/b'])):
             with self.subTest(let_chain=condition):
                 text = 'use std::fs::read; ' + prefix + 'if let ' + condition + ' {} }'
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), expected)
+        with self.subTest(let_chain='first operand is not a let'):
+            text = ('use std::fs::read; ' + prefix
+                    + 'if ready && let Some(read) = Some(callback) && read(root.join("crates/b")) {} }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
         for assertion in ('::std::assert', 'std::assert', 'core::assert'):
             with self.subTest(qualified_assertion_shadow=assertion):
                 text = ('use std::fs::read; ' + prefix + assertion
@@ -2580,6 +2601,22 @@ class RunFromMemberReadTests(unittest.TestCase):
             text = ('fn helper(path: PathBuf) { let (alias,) = (path,); consume(alias); } '
                     + prefix + 'helper(root.join("crates/b")); }')
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        for binding in ('let (alias, Marker::<u8, u16>(n)) = (Ok::<PathBuf, u32>(path), marker);',
+                        'let (alias, n) = (Ok::<PathBuf, u32>(path), a < b);'):
+            with self.subTest(helper='generic commas in a tuple', binding=binding):
+                text = ('fn helper(path: PathBuf) { ' + binding + ' n.count_ones(); consume(alias); } '
+                        + prefix + 'helper(root.join("crates/b")); }')
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        for body, expected in (
+                # A comparison does not stop each element from taking its own binding.
+                ('let (file, flag) = (path, 1 < 2); std::hint::black_box(flag); std::fs::read(&file).ok();',
+                 ['crates/b']),
+                # Type arguments end at their own `>`, not at a later comparison.
+                ('let _ = (std::mem::drop::<u8>, crate::support::consume(&path), 2 > (0)); '
+                 'std::fs::read(&path).ok();', ['.'])):
+            with self.subTest(helper='comparison in a tuple', body=body):
+                text = 'fn helper(path: PathBuf) { ' + body + ' } ' + prefix + 'helper(root.join("crates/b")); }'
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), expected)
         with self.subTest(helper='imported trait method after as_path'):
             text = ('use crate::scan::Scan; fn load(path: PathBuf) { path.as_path().scan_fixture(); } '
                     + prefix + 'load(root.join("crates/b/data")); }')
@@ -2591,6 +2628,16 @@ class RunFromMemberReadTests(unittest.TestCase):
                         'use ' + module + ' as active; use active::scan as inspect; '
                         'fn main() { for (p, label) in [("../", "root")] { assert_eq!(inspect(p), 1); } }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+        for outer, expected in (('files', ['.']), ('labels', [])):
+            with self.subTest(alias_chain_scope=outer):
+                # `active` resolves `selected` where `active` was declared, not in the inner block.
+                inner = 'labels' if outer == 'files' else 'files'
+                text = ('mod files { pub fn scan(p: &str) -> usize { std::fs::read_dir(p).unwrap().count() } } '
+                        'mod labels { pub fn scan(p: &str) -> usize { p.len() } } '
+                        'use ' + outer + ' as selected; use selected as active; '
+                        'fn main() { use ' + inner + ' as selected; use active::scan as inspect; '
+                        'for (p, label) in [("../", "root")] { assert_eq!(inspect(p), 1); } }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
         with self.subTest(write='std::fs::write import'):
             text = ('use std::fs::write; fn main() { let up = "../".repeat(1); let mut s = String::new(); '
                     'write!(s, "{up}b/data/x.txt").unwrap(); std::fs::read(&s).ok(); }')
@@ -2598,6 +2645,8 @@ class RunFromMemberReadTests(unittest.TestCase):
         # A call runs whether or not its result is bound to `_`.
         for body, expected in (('let _ = crate::support::consume(p);', ['.']),
                                ('let (dir, _) = (".", pair::<&str, Vec<u8>>(p, true));', ['.']),
+                               ('let _ = crate::support::consume::<(u8, u16)>(p);', ['.']),
+                               ('let _ = crate::support::consume::<fn(&str) -> u8>(p);', ['.']),
                                ('let _ = p;', [])):
             with self.subTest(wildcard=body):
                 text = ('fn main() { let check = |p: &str| { ' + body + ' }; '
