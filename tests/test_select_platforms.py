@@ -2432,6 +2432,18 @@ class RunFromMemberReadTests(unittest.TestCase):
             text = '#[test] fn t() { Path::new("../").join("b").to_str().unwrap().as_bytes().is_empty(); }'
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a', cwd_relative=True)),
                              ['crates/b'])
+        with self.subTest(generic_shadow='raw identifier'):
+            text = ('use std::fs::File as Input; #[test] fn t<r#Input: Opener>() { '
+                    'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                    'let stash = |path: &Path, out: &mut PathBuf| { *out = Input::open(path); }; '
+                    'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
+        with self.subTest(qualified='std::fs::read under a std::fs glob'):
+            text = 'use std::fs::*; ' + prefix + 'std::fs::read(root.join("crates/b/data.txt")); }'
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        with self.subTest(helper='method on the path'):
+            text = ('fn load(path: PathBuf) { path.read_up(); } ' + prefix + 'load(root.join("crates/b")); }')
+            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
         with self.subTest(explicit_local_item='const generic'):
             text = ('use crate::support::*; use std::fs::read; ' + prefix + 'fn helper<const read: usize>() {} '
                     'read(root.join("crates/b/data.txt")); }')
@@ -2457,10 +2469,12 @@ class RunFromMemberReadTests(unittest.TestCase):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [])
         # A bare-name rebinding of write does not change what std::write! names.
-        for rebinding in ('use crate::support::emit as write;', 'macro_rules! write { ($($t:tt)*) => {} }'):
+        # A glob that may supply a bare write! leaves either argument the format string.
+        for rebinding, call in (('use crate::support::emit as write;', 'std::write!(s, "{up}b/data/x.txt")'),
+                                ('macro_rules! write { ($($t:tt)*) => {} }', 'std::write!(s, "{up}b/data/x.txt")'),
+                                ('use crate::macros::*;', 'write!("{up}b/data/x.txt", s)')):
             text = (rebinding + ' fn main() { use std::fmt::Write; let up = "../".repeat(1); '
-                    'let mut s = String::new(); std::write!(s, "{up}b/data/x.txt").unwrap(); '
-                    'std::fs::read(&s).ok(); }\n')
+                    'let mut s = String::new(); ' + call + '.unwrap(); std::fs::read(&s).ok(); }\n')
             with self.subTest(rebinding=rebinding):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))

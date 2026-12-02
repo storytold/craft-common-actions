@@ -78,6 +78,14 @@ PATH_CONVERSIONS = {'to_string_lossy', 'to_str', 'to_string', 'display', 'into_o
 TEXT_KEEPING_CALLS = PATH_CONVERSIONS | {'unwrap', 'expect', 'to_owned', 'into', 'clone', 'as_ref', 'as_path',
                                          'to_path_buf', 'into_owned', 'as_deref', 'ok', 'unwrap_or_default',
                                          'as_bytes', 'as_encoded_bytes', 'into_bytes'}
+# Methods a helper may call on the path it was given without reaching another directory.
+HELPER_PATH_METHODS = {'join', 'push', 'display', 'exists', 'try_exists', 'is_dir', 'is_file', 'is_symlink',
+                       'to_str', 'to_string_lossy', 'to_path_buf', 'as_path', 'as_ref', 'as_os_str', 'file_name',
+                       'file_stem', 'extension', 'strip_prefix', 'starts_with', 'ends_with', 'clone', 'to_owned',
+                       'is_absolute', 'is_relative', 'has_root', 'with_extension', 'with_file_name', 'read_dir',
+                       'metadata', 'symlink_metadata', 'capacity',
+                       # Methods of a local collection that holds the path.
+                       'insert', 'contains', 'contains_key', 'get', 'len', 'is_empty', 'iter', 'remove'}
 # Queries of a path's text whose result is not a path.
 TEXT_QUERIES = {'len', 'is_empty', 'starts_with', 'ends_with', 'contains', 'eq', 'ne', 'cmp', 'is_ascii',
                 'is_some', 'is_none', 'is_ok', 'is_err', 'eq_ignore_ascii_case'}
@@ -587,7 +595,11 @@ def _shadowed(code, name, standard, position):
 
     if ((standard.startswith('std::fs') or standard == 'std')
             # A glob of std::fs supplies the standard item under its own name.
-            and any(bound == '*' and not (standard == 'std::fs::' + name
+            # A glob of std::fs binds no `std` or `fs`.
+            and any(bound == '*' and not (standard in ('std', 'std::fs')
+                                          and resolved(glob_path, level) == {'std::fs::*'}
+                                          and not re.search(r'\bextern\s+crate\s+\w+\s+as\s+(?:std|fs)\b', code))
+                    and not (standard == 'std::fs::' + name
                                           and resolved(glob_path, level) == {'std::fs::*'}
                                           and not re.search(r'\b(?:const|static|fn|struct)\s+(?:r#)?'
                                                             + re.escape(name) + r'\b', code)
@@ -1103,6 +1115,9 @@ def format_captures(code, text, binding_code=None, offset=None):
                     crate_overrides[key] = [maybe for level, path, maybe in bindings
                                             if level == depth and path not in (crate, '::' + crate)]
                 overrides = crate_overrides[key]
+            # A glob in scope may supply another bare write!, so either argument may be the format string.
+            elif compact == name and any(bound == '*' and visible(at, first) for at, _, bound in uses):
+                overrides = [True]
         format_index = (1 if name in ('write', 'writeln')
                         and compact in (name, 'std::' + name, 'core::' + name,
                                         '::std::' + name, '::core::' + name)
@@ -1539,7 +1554,7 @@ def let_join_segments(code, text, start, end):
                         parameters.append('')
                     else:
                         parameters[-1] += character
-                if any(re.match(r'\s*' + re.escape(bound) + r'\s*(?:[:=]|$)', parameter)
+                if any(re.match(r'\s*(?:r#)?' + re.escape(bound) + r'\s*(?:[:=]|$)', parameter)
                        for parameter in parameters):
                     return False
                 if re.search(r'\bfn\s+(?:r#)?\w+\b', header) and leaves_scope(index):
@@ -1774,6 +1789,13 @@ def let_join_segments(code, text, start, end):
                         or any(stored['receiver'] not in locals_
                                and carries_path(stored['arguments'], stored.start('arguments'))
                                for stored in stores)):
+                    return None
+                # A method on the path other than a known one may read from anywhere it derives.
+                # Only the parameter itself is checked, until a `let` rebinds its name.
+                if any(method[1] not in HELPER_PATH_METHODS
+                       and not re.search(r'\blet\s[^=;]*\b' + re.escape(parameter[1]) + r'\b', body[:method.start()])
+                       for method in re.finditer(r'(?<![\w.])' + re.escape(parameter[1])
+                                                 + r'\s*\.\s*(\w+)\s*(?:::\s*<[^;{}()]*?>\s*)?\(', body)):
                     return None
                 # A path forwarded to another local helper is not followed.
                 if any(not macro and inner.strip() != helper and inner.split('::')[-1].strip() in local_functions
