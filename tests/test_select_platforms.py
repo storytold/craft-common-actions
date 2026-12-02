@@ -2018,8 +2018,19 @@ class RunFromMemberReadTests(unittest.TestCase):
                 'std::fs::read(p).ok(); }')
         workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
         self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        text = ('use std::format as write; fn main() { let up = "../".repeat(1); '
+                'let p = write!("{up}b/data/x.txt"); std::fs::read(p).ok(); }')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
         prefix = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
         kept = [
+            'use std::fs::read as load_bytes; '
+            'fn stash(p: &Path, out: &mut PathBuf) { '
+            '*out = load_bytes(p.to_string_lossy().replace("old.json", "new.json")); } '
+            + prefix + 'let mut out = PathBuf::new(); stash(&root.join("b/old.json"), &mut out); }',
+            'use crate::support::*; fn load(path: &Path, out: &mut PathBuf) { *out = fs::File::open(path); } '
+            + prefix + 'let mut out = PathBuf::new(); load(&root.join("b"), &mut out); }',
+            'use crate::support::*; ' + prefix + 'read::<PathBuf>(true, root.join("crates")); }',
             'mod other { use std::fs::read as load; } use crate::support::*; '
             'fn stash(path: &Path, out: &mut PathBuf) { *out = load(path); } '
             + prefix + 'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }',

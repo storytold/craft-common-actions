@@ -395,6 +395,11 @@ def _shadowed(code, name, standard, position):
             for path, bound in _use_bindings(use[1])]
     modules = [(len(scope(module.start())), None, module[1], conditional(module.start()))
                for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code) if visible(module.start())]
+    if (name == 'fs' and standard == 'std::fs'
+            and any(bound == '*' for _, _, bound, _ in uses)
+            and not any(bound == 'fs' and path in ('std::fs', '::std::fs')
+                        for _, path, bound, _ in uses)):
+        return True
 
     def candidates(bound, depth, with_modules=True):
         # A module is a candidate only for a path prefix; it is in another namespace than a function.
@@ -866,6 +871,11 @@ def format_captures(code, text):
         format_index = (1 if name in ('write', 'writeln')
                         and re.sub(r'\s+', '', call) in (name, 'std::' + name, 'core::' + name,
                                                         '::std::' + name, '::core::' + name)
+                        and not any(bound == name and re.sub(r'\s+', '', path)
+                                    not in ('std::' + name, 'core::' + name,
+                                            '::std::' + name, '::core::' + name)
+                                    for use in re.finditer(r'\buse\b([^;]*);', code)
+                                    for path, bound in _use_bindings(use[1]))
                         and not re.search(r'\bmacro_rules\s*!\s*' + name + r'\b', code) else 0)
         if index != format_index:
             continue
@@ -1157,8 +1167,7 @@ def let_join_segments(code, text, start, end):
             argument_end = variable and argument_start + variable.end()
         # The argument is the whole literal or name, and the joined path goes straight into a
         # function call as one of its arguments.
-        if (argument_end is None or not re.match(r'\s*\)\s*[,)]', code[argument_end:])
-                or not re.search(r'\w\s*\(\s*&?\s*\Z|,\s*&?\s*\Z', code[:position])):
+        if argument_end is None or not re.match(r'\s*\)\s*[,)]', code[argument_end:]):
             return None
         receivers = [(last - first, call, macro, first, last) for call, macro, first, last in arguments
                      if first <= position and argument_end < last]
@@ -1188,6 +1197,13 @@ def let_join_segments(code, text, start, end):
         # import of the name, is followed through its body below.
         local = call.strip() == helper and (helper in local_closures
                                             or _local_function_binds(code, helper, position))
+        if (FILESYSTEM_READ_CALL.search(call) and not local
+                and (receiver_start != call_sites[receiver_start, receiver_end].end()
+                     or any(site.start() == call_sites[receiver_start, receiver_end].start()
+                            and (first, last) != (receiver_start, receiver_end)
+                            and code[first:last].strip()
+                            for _, _, first, last, site in calls))):
+            return None
         # An unqualified reader is the standard one only when no other is imported under its name.
         if (qualified == helper and FILESYSTEM_READ_CALL.search(call) and not local
                 and _shadowed(code, helper, 'std::fs::' + helper, position)):
@@ -1275,7 +1291,15 @@ def let_join_segments(code, text, start, end):
 
                 def carries_path(value, offset):
                     reads = []
-                    for reader, macro, low, high in call_arguments(value):
+                    for reader, macro, low, high, site in call_arguments(value, with_call=True):
+                        if (macro or low != site.end()
+                                or not re.fullmatch(
+                                    r'\s*,?\s*', value[high:_closing(value, site.end(), '(', ')') - 1])
+                                or not re.fullmatch(
+                                    r'\s*&?\s*(?:' + '|'.join(re.escape(name) for name in tainted)
+                                    + r')(?:\s*\.\s*(?:as_path|as_ref|to_path_buf)\s*\(\s*\))*\s*',
+                                    value[low:high])):
+                            continue
                         qualified_reader = re.sub(r'\s+', '', reader)
                         reader_name = qualified_reader.split('::')[-1]
                         if not macro and qualified_reader in (
