@@ -2364,7 +2364,12 @@ class RunFromMemberReadTests(unittest.TestCase):
                 (absolute, 'parent().unwrap().join("d",).ancestors().nth(3).unwrap()', ['crates']),
                 (absolute, 'ancestors().next().unwrap()', ['crates']),
                 ('Path::new("../")', 'ancestors()', ['crates']),
-                ('Path::new("../")', '.unwrap().'.join(['parent()'] * 5), ['crates'])):
+                ('Path::new("../")', '.unwrap().'.join(['parent()'] * 5), ['crates']),
+                ('PathBuf::new().join("../")', 'ancestors()', ['crates']),
+                ('Path::new("..").join("../")', 'ancestors()', ['.']),
+                ('PathBuf::new().join("../")', 'join("/tmp").ancestors()', ['.']),
+                ('TestPathBuf::new().join("../")', 'ancestors()', ['.']),
+                (absolute, 'ancestors().nth(00000005).unwrap()', ['.'])):
             with self.subTest(receiver=receiver, climb=suffix):
                 text = '#[test] fn t() { ' + receiver + '.join("b/c").' + suffix + '; }'
                 self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a',
@@ -2438,9 +2443,10 @@ class RunFromMemberReadTests(unittest.TestCase):
                     'let stash = |path: &Path, out: &mut PathBuf| { *out = Input::open(path); }; '
                     'let mut out = PathBuf::new(); stash(&root.join("b"), &mut out); }')
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
-        with self.subTest(qualified='std::fs::read under a std::fs glob'):
-            text = 'use std::fs::*; ' + prefix + 'std::fs::read(root.join("crates/b/data.txt")); }'
-            self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
+        for glob in ('use std::fs::*;', 'use std::io::prelude::*;'):
+            with self.subTest(qualified=glob):
+                text = glob + ' ' + prefix + 'std::fs::read(root.join("crates/b/data.txt")); }'
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['crates/b/data.txt'])
         with self.subTest(helper='method on the path'):
             text = ('fn load(path: PathBuf) { path.read_up(); } ' + prefix + 'load(root.join("crates/b")); }')
             self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), ['.'])
@@ -2472,7 +2478,8 @@ class RunFromMemberReadTests(unittest.TestCase):
         # A glob that may supply a bare write! leaves either argument the format string.
         for rebinding, call in (('use crate::support::emit as write;', 'std::write!(s, "{up}b/data/x.txt")'),
                                 ('macro_rules! write { ($($t:tt)*) => {} }', 'std::write!(s, "{up}b/data/x.txt")'),
-                                ('use crate::macros::*;', 'write!("{up}b/data/x.txt", s)')):
+                                ('use crate::macros::*;', 'write!("{up}b/data/x.txt", s)'),
+                                ('#[macro_use] mod macros;', 'write!("{up}b/data/x.txt", s)')):
             text = (rebinding + ' fn main() { use std::fmt::Write; let up = "../".repeat(1); '
                     'let mut s = String::new(); ' + call + '.unwrap(); std::fs::read(&s).ok(); }\n')
             with self.subTest(rebinding=rebinding):

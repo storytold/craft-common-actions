@@ -595,10 +595,11 @@ def _shadowed(code, name, standard, position):
 
     if ((standard.startswith('std::fs') or standard == 'std')
             # A glob of std::fs supplies the standard item under its own name.
-            # A glob of std::fs binds no `std` or `fs`.
+            # A glob of a standard module binds no other `std` and only the standard `fs`.
             and any(bound == '*' and not (standard in ('std', 'std::fs')
-                                          and resolved(glob_path, level) == {'std::fs::*'}
-                                          and not re.search(r'\bextern\s+crate\s+\w+\s+as\s+(?:std|fs)\b', code))
+                                          and all(target is not None and target.startswith(('std::', 'core::'))
+                                                  for target in resolved(glob_path, level))
+                                          and not re.search(r'\bextern\s+crate\s+\w+\s+as\s+(?:r#)?(?:std|fs|core)\b', code))
                     and not (standard == 'std::fs::' + name
                                           and resolved(glob_path, level) == {'std::fs::*'}
                                           and not re.search(r'\b(?:const|static|fn|struct)\s+(?:r#)?'
@@ -1116,7 +1117,8 @@ def format_captures(code, text, binding_code=None, offset=None):
                                             if level == depth and path not in (crate, '::' + crate)]
                 overrides = crate_overrides[key]
             # A glob in scope may supply another bare write!, so either argument may be the format string.
-            elif compact == name and any(bound == '*' and visible(at, first) for at, _, bound in uses):
+            elif compact == name and (any(bound == '*' and visible(at, first) for at, _, bound in uses)
+                                      or re.search(r'#\s*\[\s*macro_use\b', binding_code)):
                 overrides = [True]
         format_index = (1 if name in ('write', 'writeln')
                         and compact in (name, 'std::' + name, 'core::' + name,
@@ -1350,7 +1352,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                 if segment is None or '\\' in segment:
                     unresolved = True
                     break
-                # Resolve literal joins.
+                # Resolve literal joins; a rooted segment replaces the path.
+                token_absolute = token_absolute or segment.startswith('/')
                 literal = posixpath.join(literal, segment)
                 joined_literals.add(argument.start())
                 end = argument.end()
@@ -1378,7 +1381,13 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                 components = [part for part in literal.split('/') if part not in ('', '.')]
                 above, limit = 0, len(base.split('/')) + 1
                 # A path built from the literal alone is relative: its walk ends at the empty path.
-                relative = not (token_absolute or re.search(r'\.\s*(?:join|push)\s*\(\s*\Z', code[:match.start()]))
+                # So is one joined onto `PathBuf::new()`, or onto a relative literal path.
+                relative = not token_absolute and (
+                    not re.search(r'\.\s*(?:join|push)\s*\(\s*\Z', code[:match.start()])
+                    or re.search(r'(?<![\w:])(?:PathBuf\s*::\s*new\s*\(\s*\)|(?:Path\s*::\s*new|PathBuf\s*::\s*from)'
+                                 r'\s*\(\s*"(?![^"]*\.\.)[^"/\\][^"\\]*"\s*\))'
+                                 r'(?:\s*\.\s*(?:join|push)\s*\(\s*"(?![^"]*\.\.)[^"/\\][^"\\]*"\s*,?\s*\))*'
+                                 r'\s*\.\s*(?:join|push)\s*\(\s*\Z', text[:match.start()]))
                 index, stop = 0, len(chain) if conversion is None else conversion
                 while index < stop and above < limit:
                     method, low, high = chain[index]
@@ -1393,7 +1402,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                         if index < stop and chain[index][0] == 'next' and not count.strip():
                             index += 1
                         elif index < stop and chain[index][0] == 'nth' and re.fullmatch(r'\s*\d+\s*', count):
-                            climbs = min(int(count.strip()[:7]), 10 ** 6)
+                            digits = count.strip().lstrip('0') or '0'
+                            climbs = 10 ** 6 if len(digits) > 6 else int(digits)
                             index += 1
                         elif relative:
                             climbs = len(components)
@@ -1406,6 +1416,10 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                         start = low + code[low:high].index(argument) if argument else low
                         segment = (path_literal(text[start:start + len(argument)].lstrip('bc'))
                                    if literal_argument else None)
+                        # A rooted segment replaces the whole path.
+                        if segment is not None and segment.startswith('/'):
+                            above = limit
+                            break
                         if segment is not None and '\\' not in segment:
                             components += [part for part in segment.split('/') if part not in ('', '.')]
                     removed = min(climbs, len(components))
