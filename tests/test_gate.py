@@ -293,7 +293,7 @@ def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_fai
             select = {'result': 'failure', 'outputs': {}}
     needs = context['needs'] = {'select': select}
     legs = []
-    for job_id in ('build', 'lint', 'gate', 'warm-single', 'warm-superseding', 'warm', 'warm-merge', 'result'):
+    for job_id in ('build', 'after-archive', 'lint', 'gate', 'warm-single', 'warm-superseding', 'warm', 'warm-merge', 'result'):
         job = jobs.get(job_id)
         runs = job is not None and condition(job['if'])
         needs[job_id] = {'result': 'success' if runs else 'skipped'}
@@ -365,7 +365,7 @@ class GateWorkflowTests(unittest.TestCase):
     def test_a_saving_leg_trims_its_entry_after_its_last_build_command(self):
         # The trim must follow every command that builds, and it runs only where actions/rust-cache
         # set the unit record, which it does only in a leg that saves.
-        for job, last_build in (('build', 'After the archive'), ('gate', 'Gate')):
+        for job, last_build in (('build', 'Build the test archive'), ('gate', 'Gate')):
             with self.subTest(job=job):
                 names = [s.get('name') for s in JOBS[job]['steps']]
                 trim = JOBS[job]['steps'][names.index('Trim the cache entry to this build')]
@@ -2520,6 +2520,49 @@ class WarmSplitTests(unittest.TestCase):
                 self.assertIn('warm-split needs', out)
 
 
+class AfterArchiveTests(unittest.TestCase):
+    JOB = WORKFLOW['jobs']['after-archive']
+
+    def test_the_leg_runs_beside_the_shards_and_never_saves_the_cache(self):
+        # It waits for the build (its context) but the shards no longer wait for this leg's command.
+        self.assertEqual(self.JOB['needs'], ['select', 'build'])
+        self.assertEqual(self.JOB['name'], 'after-archive (${{ matrix.os }})')
+        self.assertIn("needs.build.result == 'success'", self.JOB['if'])
+        self.assertIn("inputs.after-archive-command != ''", self.JOB['if'])
+        setup = next(s for s in self.JOB['steps'] if s.get('name') == 'Setup')
+        self.assertEqual(setup['with']['cache-save'], 'false')
+        self.assertEqual(setup['with']['writes'], 'false')
+        # Same cache entry as the build, so the command sees the build's output.
+        self.assertEqual(setup['with']['cache-job'],
+                         "${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}")
+        command = next(s for s in self.JOB['steps'] if s.get('name') == 'After the archive')
+        self.assertEqual(command['with']['command'], '${{ inputs.after-archive-command }}')
+        record = next(s for s in self.JOB['steps'] if s.get('name') == 'Record the after-archive result')
+        self.assertEqual(record['if'], 'always()')
+        upload = next(s for s in self.JOB['steps'] if s.get('name') == 'Upload the after-archive result')
+        self.assertEqual(upload['with']['name'], 'gate-after-archive-${{ matrix.os }}')
+
+    def test_the_build_job_no_longer_runs_the_command(self):
+        names = [s.get('name') for s in JOBS['build']['steps']]
+        self.assertNotIn('After the archive', names)
+        self.assertIn('Build the test archive', names)
+
+    def test_the_result_job_downloads_and_counts_the_after_archive_marker(self):
+        steps = JOBS['result']['steps']
+        download = next(s for s in steps if s.get('name') == 'Download the after-archive result')
+        self.assertEqual(download['if'], "inputs.after-archive-command != ''")
+        self.assertEqual(download['with']['pattern'], 'gate-after-archive-${{ matrix.os }}')
+        script = next(s for s in steps if s.get('name') == 'Every leg passed')
+        self.assertEqual(script['env']['AFTER_ARCHIVE'], "${{ inputs.after-archive-command != '' }}")
+        self.assertIn('gate-after-archive-$OS', script['run'])
+        self.assertIn("after-archive ($OS) did not pass", script['run'])
+
+    def test_the_select_job_refuses_after_archive_without_an_archive(self):
+        step = next(s for s in JOBS['select']['steps'] if s.get('id') == 'shards')
+        self.assertEqual(step['env']['AFTER_ARCHIVE'], '${{ inputs.after-archive-command }}')
+        self.assertIn('after-archive-command needs archive-command', step['run'])
+
+
 class LintPartTests(unittest.TestCase):
     JOB = WORKFLOW['jobs']['lint']
 
@@ -2759,11 +2802,12 @@ class ShardInputTests(unittest.TestCase):
     STEP = next(s for s in JOBS['select']['steps'] if s.get('id') == 'shards')
 
     def run_step(self, shards='3', shard='s', archive='', shard_archives='false', members='', select_tests='false',
-                 selected=''):
+                 selected='', after_archive=''):
         status, out, outputs, _ = run_script(self.STEP['run'], {'SHARDS': shards, 'SHARD': shard, 'ARCHIVE': archive,
                                                                 'SHARD_ARCHIVES': shard_archives,
                                                                 'SHARD_MEMBERS': members, 'SELECT_TESTS': select_tests,
-                                                                'SELECTED': selected})
+                                                                'SELECTED': selected,
+                                                                'AFTER_ARCHIVE': after_archive})
         return status, out, outputs
 
     def test_shard_members_give_the_selected_shards(self):
@@ -2808,6 +2852,7 @@ class ShardInputTests(unittest.TestCase):
         for case, message in ((dict(shards='2.5'), 'whole number'), (dict(shards='-1'), 'whole number'),
                               (dict(shard=''), 'needs shard-command'),
                               (dict(shard_archives='true'), 'shard-archives needs archive-command'),
+                              (dict(after_archive='cargo xtask-gate doctest'), 'after-archive-command needs archive-command'),
                               (dict(shards='9', archive='a', shard_archives='true'), 'at most 8 archives')):
             with self.subTest(case=case):
                 status, out, outputs = self.run_step(**case)
@@ -3205,12 +3250,13 @@ class ShardEnvironmentTests(unittest.TestCase):
 class ResultTests(unittest.TestCase):
     STEP = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
 
-    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', ran='', log=False):
+    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', after_archive='false', ran='', log=False):
         with tempfile.TemporaryDirectory() as directory:
             for marker, leg_status in markers.items():
                 Path(directory, marker).write_text(leg_status + '\n')
             status, out, _, _ = run_script(self.STEP['run'], {'RESULT': directory, 'OS': os, 'SHARDS': shards,
-                                                              'BUILD': build, 'RAN': ran})
+                                                              'BUILD': build, 'AFTER_ARCHIVE': after_archive,
+                                                              'RAN': ran})
             return (status, re.findall(r'::error::(.*)', out)) + ((out,) if log else ())
 
     def test_passes_when_every_shard_passed(self):
@@ -3249,6 +3295,20 @@ class ResultTests(unittest.TestCase):
                          (1, ['build (ubuntu-24.04) did not pass']))
         self.assertEqual(self.run_step({**shards, 'gate-build-ubuntu-24.04': 'success'}, build='true'), (0, []))
 
+    def test_with_after_archive_command_it_must_have_passed_too(self):
+        # The after-archive leg counts with the build's: a failed doctest run fails `gate (<os>)`.
+        shards = {f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)}
+        self.assertEqual(self.run_step(shards, after_archive='true'), (1, ['after-archive (ubuntu-24.04) did not pass']))
+        self.assertEqual(self.run_step({**shards, 'gate-after-archive-ubuntu-24.04': 'failure'}, after_archive='true'),
+                         (1, ['after-archive (ubuntu-24.04) did not pass']))
+        self.assertEqual(self.run_step({**shards, 'gate-after-archive-ubuntu-24.04': 'success'}, after_archive='true'),
+                         (0, []))
+        self.assertEqual(self.run_step({**shards}, build='true', after_archive='true'),
+                         (1, ['build (ubuntu-24.04) did not pass', 'after-archive (ubuntu-24.04) did not pass']))
+        # Without the command, the leg does not exist and the aggregate only counts build and shards.
+        self.assertEqual(self.run_step(shards), (0, []))
+        self.assertEqual(self.run_step({}, ran='[]', build='true', after_archive='true'), (0, []))
+
     def test_every_shard_leg_records_its_status_even_when_it_fails(self):
         for name in ("Record the leg's result", "Upload the leg's result"):
             self.assertTrue(step(name)['if'].startswith('always()'), name)
@@ -3268,7 +3328,8 @@ class ResultTests(unittest.TestCase):
             'gate-shard-${{ matrix.os }}-${{ matrix.shard }}': f'{result}/gate-shard-${{{{ matrix.os }}}}-${{{{ matrix.shard }}}}'})
         downloads = [s for s in JOBS['result']['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
         self.assertEqual({s['with']['pattern'] for s in downloads},
-                         {'gate-shard-${{ matrix.os }}-*', 'gate-build-${{ matrix.os }}'})
+                         {'gate-shard-${{ matrix.os }}-*', 'gate-build-${{ matrix.os }}',
+                      'gate-after-archive-${{ matrix.os }}'})
         for s in downloads:
             self.assertEqual((s['with']['path'], s['with']['merge-multiple']), (result, 'true'))
         self.assertEqual(JOBS['result']['steps'][-1]['env']['RESULT'], result)
@@ -3543,15 +3604,18 @@ class ArchiveTests(unittest.TestCase):
                          [f'test {k}/3 ({os})' for os in ('ubuntu-24.04', 'windows-latest') for k in (1, 2, 3)])
 
     def test_the_build_job_builds_uploads_and_saves_the_gate_entry_on_main(self):
-        steps = leg(graph(after_archive_command='cargo test --doc', **ARCHIVED), 'build (ubuntu-24.04)')
+        legs = graph(after_archive_command='cargo test --doc', **ARCHIVED)
+        steps = leg(legs, 'build (ubuntu-24.04)')
         names = [name for name, _, _ in steps]
         self.assertEqual(ran(steps, 'Archive path')[1], {'FILE': '/runner/temp/nextest-archive.tar.zst'})
         self.assertEqual(ran(steps, 'Build the test archive')[0]['command'], ARCHIVED['archive_command'])
-        # The after-archive command runs after the upload; the shards still wait for the whole job.
-        self.assertLess(names.index('Upload the test archive'), names.index('After the archive'))
         # A re-run of the build job replaces the archive its first attempt uploaded.
         self.assertEqual(ran(steps, 'Upload the test archive')[0]['overwrite'], 'true')
-        self.assertEqual(ran(steps, 'After the archive')[0]['command'], 'cargo test --doc')
+        # The after-archive command runs in its own leg beside the shards, not in the build.
+        self.assertNotIn('After the archive', names)
+        self.assertLess(names.index('Upload the test archive'), names.index("Record the build's result"))
+        after = leg(legs, 'after-archive (ubuntu-24.04)')
+        self.assertEqual(ran(after, 'After the archive')[0]['command'], 'cargo test --doc')
         self.assertEqual(ran(steps, 'Upload the test archive')[0]['name'], 'gate-archive-ubuntu-24.04')
         self.assertEqual(ran(steps, CACHE)[0]['job'], 'gate')
         self.assertEqual(ran(steps, CACHE)[0]['save-if'], 'true')
@@ -3606,7 +3670,7 @@ class ShardArchiveTests(unittest.TestCase):
         for u in uploads:
             self.assertEqual((u['overwrite'], u['compression-level'], u['if-no-files-found']), ('true', '0', 'error'))
         self.assertLess(names.index('Archive sizes'), names.index("Upload shard 1's test archive"))
-        self.assertLess(names.index("Upload shard 3's test archive"), names.index('After the archive'))
+        self.assertLess(names.index("Upload shard 3's test archive"), names.index("Record the build's result"))
         for k in (1, 2, 3):
             steps = leg(legs, f'test {k}/3 (windows-latest)')
             self.assertEqual(ran(steps, 'Download the test archive')[0]['name'], f'gate-archive-windows-latest-{k}')
