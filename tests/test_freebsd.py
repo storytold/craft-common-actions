@@ -408,7 +408,7 @@ fi
         self.assertEqual(result.returncode, 0, result)
 
     def test_cross_toolchain_compares_upstream_rust_versions(self):
-        # Ignore FreeBSD PORTREVISION (_N) and an optional epoch prefix when the
+        # Ignore FreeBSD PORTREVISION (_N) and an optional epoch suffix when the
         # Rust release matches. rustc itself rejects an incompatible std (E0514).
         script = CROSS_STEP["run"]
         self.assertIn("E0514", script)
@@ -428,11 +428,11 @@ fi
             ("1.98.1_1", "1.98.1", True, True),
             ("1.98.1", "1.98.1_1", True, True),
             ("1.98.1_1", "1.98.1_2", True, True),
-            ("1,1.98.1_1", "1.98.1", True, True),
-            ("1,1.98.1", "1.98.1_1", True, True),
+            ("1.98.1_1,1", "1.98.1,1", True, True),
+            ("1.98.1,1", "1.98.1_1,1", True, True),
             ("1.98.1", "1.99.0", False, True),
             ("1.98.1_1", "1.99.0", False, True),
-            ("1,1.98.1", "2,1.99.0", False, True),
+            ("1.98.1,1", "1.99.0,1", False, True),
         ]
         for host, cross, ok, notice in cases:
             with self.subTest(host=host, cross=cross):
@@ -449,8 +449,8 @@ fi
                 else:
                     self.assertNotIn("::notice::", combined)
 
-        # The helper itself strips epoch and PORTREVISION and leaves the Rust release.
-        # ${1##*,} contains a '}', so take the function through its closing brace line.
+        # The helper itself strips a trailing epoch and PORTREVISION and leaves the Rust release.
+        # ${1%,*} contains a '}', so take the function through its closing brace line.
         match = re.search(r"pkg_rust_upstream\(\) \{.*?\n\}", script, re.S)
         self.assertIsNotNone(match)
         strip = match.group(0) + '\npkg_rust_upstream "$1"\n'
@@ -458,9 +458,9 @@ fi
             "1.98.1": "1.98.1",
             "1.98.1_1": "1.98.1",
             "1.98.1_12": "1.98.1",
-            "1,1.98.1": "1.98.1",
-            "1,1.98.1_1": "1.98.1",
-            "2,1.99.0_3": "1.99.0",
+            "1.98.1,1": "1.98.1",
+            "1.98.1_1,1": "1.98.1",
+            "1.99.0_3,2": "1.99.0",
         }
         for version, upstream in expected.items():
             with self.subTest(strip=version):
