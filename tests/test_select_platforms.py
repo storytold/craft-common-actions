@@ -2386,6 +2386,225 @@ class RunFromMemberReadTests(unittest.TestCase):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [])
 
+    def test_unrelated_parent_imports_preserve_narrow_reads_through_a_glob(self):
+        for imported in ('std::path::Path', 'std::path::{Path, PathBuf as Buffer}',
+                         'std::{path::{Path, PathBuf as Buffer}, io::Read}',
+                         'crate::support::Scanner as Tool'):
+            with self.subTest(imported=imported):
+                text = ('use ' + imported + '; mod tests { use super::*; #[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'std::fs::read(root.join("b/data")); } }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['b/data'])
+        for imported in ('crate::support::Path as std', 'crate::{support as std}',
+                         'crate::support::*', 'crate::support::{Path, more::*}'):
+            with self.subTest(uncertain_import=imported):
+                text = ('use ' + imported + '; mod tests { use super::*; #[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'std::fs::read(root.join("b/data")); } }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_constructor_pattern_aliases_forwarded_to_helpers_keep_the_wider_read(self):
+        for pattern, value in (('Some(alias)', 'Some(path)'),
+                               ('Ok(alias)', 'Ok(path)'),
+                               ('Err(Some(alias))', 'Err(Some(path))'),
+                               ('Pair(alias, _)', 'Pair(path, 0)'),
+                               ('Holder { file: alias }', 'Holder { file: path }'),
+                               ('Holder { alias }', 'Holder { alias: path }'),
+                               ('Some(Holder { file: Ok(alias) })',
+                                'Some(Holder { file: Ok(path) })')):
+            with self.subTest(pattern=pattern):
+                text = ('fn scan_sibling(path: PathBuf) { '
+                        'std::fs::read(path.parent().unwrap().join("c/data")).ok(); } '
+                        'fn helper(path: PathBuf) { let ' + pattern + ' = ' + value
+                        + ' else { return; }; scan_sibling(alias); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_resolved_parent_and_join_chains_use_the_final_destination(self):
+        for receiver, expected in (
+                ('Path::new("../").join("b").parent().unwrap().join("b/data")', ['b/data']),
+                ('std::path::Path::new("../").join("b").parent().expect("parent").join("b/data")',
+                 ['b/data']),
+                ('PathBuf::from("../").join("b").parent().unwrap().join("b/data")', ['b/data']),
+                ('locate("../").join("b").parent().unwrap().join("b/data")', ['.']),
+                ('Path::new("../").join("b").parent().unwrap().join(target)', ['.'])):
+            with self.subTest(receiver=receiver):
+                text = 'fn main() { std::fs::read(' + receiver + ').ok(); }'
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
+    def test_standard_library_imports_share_shadow_checks_within_a_scope(self):
+        import select_platforms
+        text = ''.join('use std::path::Path as Path' + str(index) + ';\n' for index in range(600))
+        text += 'fn main() { let up = "../".repeat(1); assert_eq!(up.len(), 3); }'
+        select_platforms._file_readers.cache_clear()
+        with patch('select_platforms._shadowed', wraps=select_platforms._shadowed) as shadowed:
+            self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), [])
+            shadowed.assert_called()
+            self.assertLessEqual(shadowed.call_count, 2)
+
+    def test_direct_parent_and_join_directory_entries_keep_the_wider_read(self):
+        text = ('fn main() { for entry in std::fs::read_dir('
+                'Path::new("../").join("b").parent().unwrap().join("b")).unwrap() { '
+                'std::fs::read(entry.unwrap().path().parent().unwrap().parent().unwrap()'
+                '.join("c/data")).ok(); } }')
+        self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_destructured_directory_entries_forwarded_to_helpers_keep_the_wider_read(self):
+        for pattern, value in (('Ok(entries)', 'std::fs::read_dir(path)'),
+                               ('(Ok(entries), _)', '(std::fs::read_dir(path), 0)')):
+            with self.subTest(pattern=pattern):
+                text = ('fn scan(entries: std::fs::ReadDir) { for entry in entries { '
+                        'std::fs::read(entry.unwrap().path().parent().unwrap().parent().unwrap()'
+                        '.join("c/data")).ok(); } } '
+                        'fn helper(path: PathBuf) { let ' + pattern + ' = ' + value
+                        + ' else { return; }; scan(entries); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_destructured_conditional_path_initializers_keep_the_wider_read(self):
+        for value in ('(if flag { (None, 0) } else { (Some(path), 0) })',
+                      '([if flag { None } else { Some(path) }][0], 0)',
+                      '({ if flag { None } else { Some(path) } }, 0)'):
+            with self.subTest(value=value):
+                text = ('fn scan(path: PathBuf) { '
+                        'std::fs::read(path.with_file_name("alt")).ok(); } '
+                        'fn helper(path: PathBuf) { let (Some(alias), _) = ' + value
+                        + ' else { return; }; scan(alias); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_parent_and_join_dot_dot_segments_keep_the_wider_read(self):
+        for chain in ('.join("b/link/../data")', '.join("b/link").join("../data")',
+                      '.join("b/link/../nested").parent().unwrap().join("data")'):
+            with self.subTest(chain=chain):
+                text = ('fn main() { std::fs::read(Path::new("../").join("b").parent().unwrap()'
+                        + chain + ').ok(); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_trait_path_from_parent_and_join_chains_keep_the_wider_read(self):
+        for constructor in ('Path::from', 'std::path::Path::from', 'P::from'):
+            with self.subTest(constructor=constructor):
+                text = ('use std::path::Path as P; '
+                        'trait Locate { fn from(_: &str) -> std::path::PathBuf; } '
+                        'impl Locate for std::path::Path { '
+                        'fn from(_: &str) -> std::path::PathBuf { '
+                        'std::env::var_os("ROOT").unwrap().into() } } '
+                        'fn main() { std::fs::read(' + constructor
+                        + '("../").join("b").parent().unwrap().join("b/data")).ok(); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_parent_and_join_paths_forwarded_to_helpers_keep_the_wider_read(self):
+        for invocation in ('scan(path)', 'scan(&path)'):
+            with self.subTest(invocation=invocation):
+                text = ('fn scan(path: &Path) { std::fs::read(path.with_file_name("alt")).ok(); } '
+                        'fn main() { ' + invocation.replace(
+                            'path', 'Path::new("../").join("b").parent().unwrap().join("b/data")')
+                        + '; }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_shadowed_parent_and_join_constructors_keep_the_wider_read(self):
+        for name, constructor in (('Path', 'new'), ('PathBuf', 'from'), ('P', 'new')):
+            with self.subTest(name=name):
+                text = ('use std::path::Path as P; fn main() { struct ' + name + '; '
+                        'impl ' + name + ' { fn ' + constructor + '(_: &str) -> std::path::PathBuf { '
+                        'std::env::var_os("ROOT").unwrap().into() } } '
+                        'std::fs::read(' + name + '::' + constructor
+                        + '("../").join("b").parent().unwrap().join("data")).ok(); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_nested_constructor_patterns_preserve_derived_path_aliases(self):
+        for value in ('path.to_owned()', 'path.clone().to_owned()', 'path.to_path_buf()',
+                      'path.as_path()', 'path.as_ref()', 'path.into()',
+                      'path.join("nested")', 'path.join(other("nested"))'):
+            with self.subTest(value=value):
+                text = ('fn scan_sibling(path: PathBuf) { '
+                        'std::fs::read(path.with_file_name("alt")).ok(); } '
+                        'fn helper(path: PathBuf) { let (Some(alias), _) = (Some(' + value
+                        + '), 0) else { return; }; scan_sibling(alias); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_parent_and_join_constructors_with_visible_globs_keep_the_wider_read(self):
+        for imported in ('crate::paths::*', 'crate::paths::{nested::*, Other}',
+                         'a::{b::*, c}', 'crate::{paths::{nested::*, Other}, item}'):
+            for constructor in ('Path::new', 'PathBuf::from', 'P::new'):
+                with self.subTest(imported=imported, constructor=constructor):
+                    text = ('use std::path::Path as P; use ' + imported + '; fn main() { '
+                            '::std::fs::read(' + constructor
+                            + '("../").join("b").parent().unwrap().join("b/data")).ok(); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+        for imported in ('std::path::*', '::std::path::*', 'core::convert::*', 'alloc::vec::*'):
+            with self.subTest(standard_glob=imported):
+                text = ('use ' + imported + '; fn main() { ::std::fs::read('
+                        'Path::new("../").join("b").parent().unwrap().join("b/data")).ok(); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['b/data'])
+        for unrelated in ('mod other { use crate::paths::*; }',
+                          'fn other() { use crate::paths::*; }'):
+            with self.subTest(unrelated=unrelated):
+                text = (unrelated + ' fn main() { ::std::fs::read('
+                        'Path::new("../").join("b").parent().unwrap().join("b/data")).ok(); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['b/data'])
+        for unrelated in ('mod other { use std::path::Path as P; }',
+                          'fn other() { use std::path::Path as P; }'):
+            with self.subTest(invisible_alias=unrelated):
+                text = (unrelated + ' fn main() { ::std::fs::read('
+                        'P::new("../").join("b").parent().unwrap().join("b/data")).ok(); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_nested_constructor_patterns_preserve_converted_and_unknown_path_aliases(self):
+        values = [prefix + constructor + '(' + argument + ')'
+                  for prefix in ('', 'std::path::', '::std::path::')
+                  for constructor in ('Path::new', 'PathBuf::from')
+                  for argument in ('path', '&path', 'path.as_ref()', '&path.to_owned()')]
+        values += ['path.into()', '(path).into()', '&PathBuf::from(path).as_ref()',
+                   'convert(path)', '[path][0]', '{ path }']
+        for value in values:
+            with self.subTest(value=value):
+                text = ('fn scan_sibling(path: PathBuf) { '
+                        'std::fs::read(path.with_file_name("alt")).ok(); } '
+                        'fn helper(path: PathBuf) { let (Some(alias), _) = (Some(' + value
+                        + '), 0) else { return; }; scan_sibling(alias); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+        for reader in ('std::fs::read_dir', '::std::fs::read_dir', 'std::fs::read'):
+            with self.subTest(read_result=reader):
+                text = ('fn consume(entries: impl Sized) {} '
+                        'fn helper(path: PathBuf) { let (Ok(entries), _) = (' + reader
+                        + '(path), 0) else { return; }; consume(entries); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                expected = ['b'] if reader == 'std::fs::read' else ['.']
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), expected)
+
+    def test_precise_capture_bounds_do_not_merge_import_cache_scopes(self):
+        for bound in ('', ' + use<>', ' + use <>'):
+            with self.subTest(bound=bound):
+                text = ('use std::path::Path; fn capture() -> impl Sized' + bound + ' { let marker = 0; '
+                        'mod std { pub fn open(path: &str) { '
+                        '::std::fs::read(path).ok(); } } '
+                        'use std::open as load; let scan = |path: &str| load(path); '
+                        'let up = "../".repeat(1); scan(&up); } fn main() { capture(); }')
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+
+    def test_windows_prefixed_parent_and_join_segments_keep_the_wider_read(self):
+        for segment in ('C:/checkout/b/data', 'C:b/data', 'c:/checkout/b/data'):
+            with self.subTest(segment=segment):
+                text = ('fn main() { std::fs::read(Path::new("../").join("b").parent().unwrap()'
+                        '.join("' + segment + '")).ok(); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
     def test_climbs_conversions_closures_and_shadowing_keep_the_wider_read(self):
         # On the member's absolute directory, ancestors() and parent() calls past the literal's
         # components climb above the common path; a relative path's walk ends at the empty path.
