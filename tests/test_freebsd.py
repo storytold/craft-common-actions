@@ -6,6 +6,7 @@ Requires PyYAML (python3-yaml on the hosted Ubuntu runner).
 """
 
 import os
+import shlex
 import json
 from types import SimpleNamespace
 from pathlib import Path
@@ -381,8 +382,10 @@ fi
         self.assertEqual(CROSS_STEP["if"], "matrix.arch == 'aarch64'")
         self.assertEqual(CROSS_STEP["shell"], "freebsd {0}")
         script = CROSS_STEP["run"]
-        # The copied standard library must match the host compiler exactly.
+        # Full package versions may differ by PORTREVISION; a notice is enough.
+        # Upstream Rust versions must still match or the step exits 1.
         self.assertIn('if [ "$host" != "$cross" ]; then', script)
+        self.assertIn('if [ "$(pkg_rust_upstream "$host")" != "$(pkg_rust_upstream "$cross")" ]; then', script)
         self.assertIn("sha256 -q", script)
         self.assertIn("CARGO_BUILD_TARGET=$target", script)
         # After sourcing the env file, require the variable to actually be set.
@@ -403,6 +406,68 @@ fi
         self.assertNotIn("export PKG_CONFIG_LIBDIR=$PKG_CONFIG_PATH", script)
         result = subprocess.run(["/bin/sh", "-n", "-c", script], text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result)
+
+    def test_cross_toolchain_compares_upstream_rust_versions(self):
+        # Ignore FreeBSD PORTREVISION (_N) and an optional epoch suffix when the
+        # Rust release matches. rustc itself rejects an incompatible std (E0514).
+        script = CROSS_STEP["run"]
+        self.assertIn("E0514", script)
+        self.assertIn('tar -xf "$X/cache/rust-$cross.pkg"', script)
+        start = script.index("pkg_rust_upstream()")
+        end = script.index("pkg $P fetch")
+        body = script[start:end]
+
+        def run_guard(host, cross):
+            wrapper = f"host={shlex.quote(host)}\ncross={shlex.quote(cross)}\n{body}"
+            return subprocess.run(["/bin/sh", "-eu", "-c", wrapper],
+                                  text=True, capture_output=True, timeout=10)
+
+        cases = [
+            # host, cross, ok, notice
+            ("1.98.1", "1.98.1", True, False),
+            ("1.98.1_1", "1.98.1", True, True),
+            ("1.98.1", "1.98.1_1", True, True),
+            ("1.98.1_1", "1.98.1_2", True, True),
+            ("1.98.1_1,1", "1.98.1,1", True, True),
+            ("1.98.1,1", "1.98.1_1,1", True, True),
+            ("1.98.1", "1.99.0", False, True),
+            ("1.98.1_1", "1.99.0", False, True),
+            ("1.98.1,1", "1.99.0,1", False, True),
+        ]
+        for host, cross, ok, notice in cases:
+            with self.subTest(host=host, cross=cross):
+                result = run_guard(host, cross)
+                if ok:
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertNotIn("error:", result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertIn("error: lang/rust is", result.stderr)
+                combined = result.stdout + result.stderr
+                if notice:
+                    self.assertIn("::notice::lang/rust is", combined)
+                else:
+                    self.assertNotIn("::notice::", combined)
+
+        # The helper itself strips a trailing epoch and PORTREVISION and leaves the Rust release.
+        # ${1%,*} contains a '}', so take the function through its closing brace line.
+        match = re.search(r"pkg_rust_upstream\(\) \{.*?\n\}", script, re.S)
+        self.assertIsNotNone(match)
+        strip = match.group(0) + '\npkg_rust_upstream "$1"\n'
+        expected = {
+            "1.98.1": "1.98.1",
+            "1.98.1_1": "1.98.1",
+            "1.98.1_12": "1.98.1",
+            "1.98.1,1": "1.98.1",
+            "1.98.1_1,1": "1.98.1",
+            "1.99.0_3,2": "1.99.0",
+        }
+        for version, upstream in expected.items():
+            with self.subTest(strip=version):
+                result = subprocess.run(["/bin/sh", "-eu", "-c", strip, "pkg_rust_upstream", version],
+                                        text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result)
+                self.assertEqual(result.stdout.strip(), upstream, result)
 
     def test_release_workflow_freebsd_matrix(self):
         release_path = ROOT / ".github/workflows/release.yml"

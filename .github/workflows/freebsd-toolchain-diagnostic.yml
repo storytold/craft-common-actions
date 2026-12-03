@@ -85,7 +85,19 @@ jobs:
         pkg $P update -q
         host=$(pkg query %v rust)
         cross=$(pkg $P rquery %v rust)
+        # FreeBSD pkg versions are upstream[_PORTREVISION][,epoch]. The amd64
+        # and aarch64 lang/rust packages can land days apart with only a
+        # rebuild suffix different (for example 1.98.1_1 vs 1.98.1). rustc
+        # itself rejects an incompatible std (E0514), so a same-release
+        # rebuild is safe.
+        pkg_rust_upstream() {
+          v=${1%,*}
+          printf '%s\n' "$v" | sed 's/_[0-9][0-9]*$//'
+        }
         if [ "$host" != "$cross" ]; then
+          echo "::notice::lang/rust is $host for amd64 but $cross for aarch64"
+        fi
+        if [ "$(pkg_rust_upstream "$host")" != "$(pkg_rust_upstream "$cross")" ]; then
           echo "error: lang/rust is $host for amd64 but $cross for aarch64; the standard library must match the compiler" >&2
           exit 1
         fi
