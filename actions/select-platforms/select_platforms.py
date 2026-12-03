@@ -186,12 +186,34 @@ def _closing(code, start, opening, closing):
     """The index just past the bracket that closes the one before `start`, or None."""
     depth = 1
     for index in range(start, len(code)):
-        if code[index] == opening:
+        character = code[index]
+        if character == opening:
             depth += 1
-        elif code[index] == closing:
+        elif character == closing:
             depth -= 1
             if not depth:
                 return index + 1
+    return None
+
+
+def _closing_type_path(code, start):
+    depth = 1
+    index = start
+    while index < len(code):
+        character = code[index]
+        if code.startswith('::', index):
+            index += 2
+            continue
+        if not (character.isalnum() or character == '_'
+                or character.isspace() or character in "<>,&'"):
+            return None
+        if character == '<':
+            depth += 1
+        elif character == '>':
+            depth -= 1
+            if not depth:
+                return index + 1
+        index += 1
     return None
 
 
@@ -1689,7 +1711,15 @@ def _filesystem_arguments_at(code, position):
         index -= 1
 
 
-def _function_result_read_unchanged(code, text, name):
+def _plain_path_argument(code, low, high, start, end):
+    prefix, suffix = code[low:start], code[end:high]
+    return (re.fullmatch(r'\s*(?:(?:&\s*(?:mut\b\s*)?)|\(\s*)*', prefix) is not None
+            and re.fullmatch(r'\s*(?:\)\s*)*', suffix) is not None
+            and prefix.count('(') == suffix.count(')'))
+
+
+@functools.lru_cache(maxsize=64)
+def _function_result_use_index(code, text):
     readers = []
     for reader, macro, low, high in call_arguments(code):
         reader = re.sub(r'\s+', '', reader)
@@ -1719,26 +1749,49 @@ def _function_result_read_unchanged(code, text, name):
                 continue
         readers.append((low, high))
 
-    def direct_read(start, end):
-        return any(low <= start and end <= high
-                   and re.fullmatch(r'\s*&?\s*', code[low:start])
-                   and not code[end:high].strip()
-                   for low, high in readers)
-
+    references = {}
+    declaration = re.compile(r'\bfn\Z')
+    identifier = re.compile(r'(?:::)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?(?P<name>\w+)')
     for call in re.finditer(r'(?<!\w)(?:::)?(?:(?:r#)?\w+\s*(?:::|\.)\s*)*'
-                            r'(?:r#)?' + re.escape(name) + r'\b(?!\s*::\s*(?:r#)?\w)', code):
-        if re.search(r'\bfn\s*\Z', code[:call.start()]):
-            continue
-        opening = re.match(r'\s*\(', code[call.end():])
-        if opening is None or re.search(r'[.:]\s*\Z', code[:call.start()]):
+                            r'(?:r#)?(?P<name>\w+)\b(?!\s*::\s*(?:r#)?\w)', code):
+        preceding = call.start()
+        while preceding and code[preceding - 1].isspace():
+            preceding -= 1
+        if not declaration.search(code, max(0, preceding - 3), preceding):
+            for token in identifier.finditer(code, call.start(), call.end()):
+                references.setdefault(token['name'], []).append((call.start(), token.end()))
+    readers.sort()
+    maximums = []
+    maximum = 0
+    for _, high in readers:
+        maximum = max(maximum, high)
+        maximums.append(maximum)
+    return tuple(low for low, _ in readers), readers, maximums, references
+
+
+def _function_result_read_unchanged(code, text, name):
+    starts, readers, maximums, references = _function_result_use_index(code, text)
+
+    def direct_read(start, end):
+        index = bisect.bisect_right(starts, start) - 1
+        while index >= 0 and maximums[index] >= end:
+            low, high = readers[index]
+            if end <= high and _plain_path_argument(code, low, high, start, end):
+                return True
+            index -= 1
+        return False
+
+    for start, stop in references.get(name, ()):
+        opening = re.match(r'\s*\(', code[stop:])
+        if opening is None or re.search(r'[.:]\s*\Z', code[:start]):
             return False
-        end = _closing(code, call.end() + opening.end(), '(', ')')
+        end = _closing(code, stop + opening.end(), '(', ')')
         if end is None:
             return False
-        if direct_read(call.start(), end):
+        if direct_read(start, end):
             continue
         binding = re.search(r'\blet\s+(?:mut\s+)?(?P<name>\w+)'
-                            r'(?:\s*:[^=;{}]+)?\s*=\s*\Z', code[:call.start()])
+                            r'(?:\s*:[^=;{}]+)?\s*=\s*\Z', code[:start])
         if binding is None or not re.match(r'\s*;', code[end:]):
             return False
         scopes = _block_scopes(code, binding.start())
@@ -1762,7 +1815,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False, crate_r
     if root != _crate_root:
         # The cached scope checks depend on the crate-root setting.
         for cached in (_let_shadowed, _local_function_binds, _closure_flags, _readers_at,
-                       _function_calls, _file_readers, _format_bindings):
+                       _function_calls, _file_readers, _format_bindings, _function_result_use_index):
             cached.cache_clear()
         _crate_root = root
     yield from list(_relative_paths(path, text, directory, code, cwd_relative))
@@ -1895,8 +1948,16 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 # It keeps the destination at `)`, `;` or `,`, including after block tails.
                 if conversion is not None and not edited and not queried:
                     tail_start = chain[-1][2] + 1
-                    tail = re.match(r'(?:\s*\?)*(?P<braces>(?:\s*\})*)\s*', code[tail_start:])
-                    edited = re.match(r'[),;]', code[tail_start + tail.end():]) is None
+                    tail = re.compile(r'(?:\s*\?)*(?P<braces>(?:\s*\})*)\s*').match(code, tail_start)
+                    following_start = tail.end()
+                    qualified_end = (_closing_type_path(code, following_start + 1)
+                                     if code.startswith('<', following_start) else None)
+                    qualified = (qualified_end is not None
+                                 and re.compile(r'\s*::').match(code, qualified_end) is not None)
+                    queried = (not tail['braces'] and not qualified
+                               and re.compile(r'(?:==|!=|<=|>=|<(?![<=])|>(?![>=]))').match(
+                                   code, following_start) is not None)
+                    edited = not queried and re.compile(r'[),;]').match(code, following_start) is None
                     if edited and tail['braces']:
                         scopes = _block_scopes(code, tail_start)
                         functions = [function for brace in scopes[-tail['braces'].count('}'):]
@@ -2068,8 +2129,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                         for path, bound in visible_imports)
                     destination_known = destination_known and any(
                         low <= known_receiver.start() < high
-                        and not code[low:known_receiver.start()].strip()
-                        and not code[chain[-1][2] + 1:high].strip()
+                        and _plain_path_argument(code, low, high, known_receiver.start(), chain[-1][2] + 1)
                         and re.fullmatch(r'(?:::)?std::fs::(?:read|read_to_string|metadata'
                                          r'|symlink_metadata|File::open)', re.sub(r'\s+', '', call))
                         and (call.strip().startswith('::')
@@ -2259,7 +2319,7 @@ def let_join_segments(code, text, start, end):
             return None
         _, call, macro, receiver_start, receiver_end = min(receivers)
         joined_end = code.index(')', argument_end) + 1
-        if (macro or not re.fullmatch(r'\s*&?\s*', code[receiver_start:position])
+        if (macro or not re.fullmatch(r'\s*(?:&\s*(?:mut\b\s*)?)?', code[receiver_start:position])
                 or code[joined_end:receiver_end].strip()):
             return None
         if code[:call_sites[receiver_start, receiver_end].start()].rstrip().endswith('.'):
@@ -2353,7 +2413,11 @@ def let_join_segments(code, text, start, end):
                 parameter = re.fullmatch(r'\s*(?:mut\s+)?(\w+)\s*(?::.*)?', parameters[argument_index])
                 if parameter is None:
                     return None
-                parameter_type = re.sub(r'\s+', '', parameters[argument_index].partition(':')[2])
+                raw_parameter_type = parameters[argument_index].partition(':')[2].strip()
+                reference = re.match(r'&\s*(?:\x27\w+\b\s*)?(?:mut\b\s*)?', raw_parameter_type)
+                path_type = re.sub(r'\s+', '', raw_parameter_type[reference.end():]
+                                   if reference else raw_parameter_type)
+                parameter_type = ('&' if reference else '') + path_type
                 parameter_scope = _block_scopes(code, first - 1)
 
                 def visible_type_scope(at):
@@ -2382,8 +2446,6 @@ def let_join_segments(code, text, start, end):
                                             r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?'
                                             + re.escape(value) + r'\b', code)))
 
-                reference = re.match(r'&(?:\x27\w+)?(?:mut)?', parameter_type)
-                path_type = parameter_type[reference.end():] if reference else parameter_type
                 as_ref = re.fullmatch(r'impl((?:::)?[\w:]+)<((?:::)?[\w:]+)>', parameter_type)
                 standard_path_parameter = (
                     standard_type(path_type, 'std::path::PathBuf')
@@ -2406,6 +2468,12 @@ def let_join_segments(code, text, start, end):
                 assignments = [(assignment[1].strip(), assignment[2], assignment.start(2))
                                for assignment in re.finditer(
                     r'(?:\A|[;{}])(?!\s*let\b)([^;{}=]*[^;{}=!<>+\-*/%&|^])=(?![=>])([^;]*)', body)]
+                if reference and re.search(r'\bmut\b', reference[0]) and (
+                        any(re.fullmatch(r'(?:\*\s*)?' + re.escape(parameter[1]), target)
+                            for target, _, _ in assignments)
+                        or re.search(r'\b' + re.escape(parameter[1])
+                                     + r'\s*\.\s*(?:push|pop|set_file_name|set_extension|clear)\s*\(', body)):
+                    return None
                 stores = list(re.finditer(
                     r'(?P<receiver>[\w.*()\[\]]*?)\s*\.\s*(?:insert|replace|extend|set|get_or_insert'
                     r'|get_or_insert_with|push_back|push_front|append|send)\s*\((?P<arguments>[^;]*)', body))
