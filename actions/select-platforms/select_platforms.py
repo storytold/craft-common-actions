@@ -84,12 +84,15 @@ HELPER_PATH_METHODS = {'join', 'push', 'display', 'exists', 'try_exists', 'is_di
                        'to_str', 'to_string_lossy', 'to_path_buf', 'as_path', 'as_ref', 'as_os_str', 'file_name',
                        'file_stem', 'extension', 'strip_prefix', 'starts_with', 'ends_with', 'clone', 'to_owned',
                        'is_absolute', 'is_relative', 'has_root', 'with_extension', 'with_file_name', 'read_dir',
-                       'metadata', 'symlink_metadata', 'capacity',
+                       'metadata', 'symlink_metadata', 'capacity', 'into_os_string', 'into_boxed_path',
                        # Methods of a local collection that holds the path.
                        'insert', 'contains', 'contains_key', 'get', 'len', 'is_empty', 'iter', 'remove'}
 # Queries of a path's text whose result is not a path.
 TEXT_QUERIES = {'len', 'is_empty', 'starts_with', 'ends_with', 'contains', 'eq', 'ne', 'cmp', 'is_ascii',
                 'is_some', 'is_none', 'is_ok', 'is_err', 'eq_ignore_ascii_case'}
+PATH_QUERIES = {'exists', 'try_exists', 'is_dir', 'is_file', 'is_absolute', 'is_relative', 'has_root',
+                'starts_with', 'ends_with', 'file_name', 'file_stem', 'extension', 'display', 'to_str',
+                'to_string_lossy', 'metadata', 'symlink_metadata'}
 # A string literal in source with literal contents blanked: raw (group 1 holds its hashes) or not,
 # each plain, byte (`b`) or C (`c`).
 STRING_LITERAL = re.compile(r'(?<![\w#])(?:[bc]?r(\#*)"[^"]*"\1|[bc]?"[^"]*")')
@@ -482,6 +485,13 @@ def _token_only_macro_spans(code):
 
 
 @functools.lru_cache(maxsize=256)
+def _shadowing_macro_spans(code):
+    return tuple((first, last) for call, macro, first, last in call_arguments(code)
+                 if macro and re.sub(r'\A(?:::)?(?:std|core)::', '', re.sub(r'\s+', '', call)) not in
+                 ('assert', 'assert_eq', 'assert_ne', 'debug_assert', 'debug_assert_eq', 'debug_assert_ne'))
+
+
+@functools.lru_cache(maxsize=256)
 def _let_shadowed(code, name, position):
     """Whether a local binding or function parameter shadows the imported `name` at `position`.
     Inner explicit imports take precedence over outer bindings. Bindings outside the enclosing
@@ -503,9 +513,7 @@ def _let_shadowed(code, name, position):
     word = r'\b(?:r#)?' + re.escape(name) + r'\b'
     pattern_word = r'(?<![\w:])(?:r#)?' + re.escape(name) + r'\b(?!\s*(?::[^:]|::|[({]))'
     # The standard assertions evaluate their arguments as expressions, also when named by path.
-    macro_spans = [(first, last) for call, macro, first, last in call_arguments(code)
-                   if macro and re.sub(r'\A(?:::)?(?:std|core)::', '', re.sub(r'\s+', '', call)) not in
-                   ('assert', 'assert_eq', 'assert_ne', 'debug_assert', 'debug_assert_eq', 'debug_assert_ne')]
+    macro_spans = _shadowing_macro_spans(code)
 
     for binding in re.finditer(r'\bfor\s+([^;{}]*?)\s+in\b'
                                r'|\b(?:if|while)\s+let\s+([^;{}]*?)=(?!=)'
@@ -1681,6 +1689,71 @@ def _filesystem_arguments_at(code, position):
         index -= 1
 
 
+def _function_result_read_unchanged(code, text, name):
+    readers = []
+    for reader, macro, low, high in call_arguments(code):
+        reader = re.sub(r'\s+', '', reader)
+        if macro or not re.fullmatch(
+                r'(?:::)?(?:std::)?fs::(?:read|read_to_string|read_dir|metadata|symlink_metadata|File::open)'
+                r'|File::open', reader):
+            continue
+        bound, standard = (('std', 'std') if reader.lstrip(':').startswith('std::')
+                           else ('File', 'std::fs::File') if reader == 'File::open'
+                           else ('fs', 'std::fs'))
+        if not reader.startswith('::') and _shadowed(code, bound, standard, low):
+            continue
+        if reader == 'File::open':
+            scope, uses, _, _, module_blocks = _shadow_index(code)
+            call_scope = scope(low)
+            visible = []
+            for depth in range(len(call_scope), -1, -1):
+                visible.append(call_scope[:depth])
+                if depth and call_scope[depth - 1] in module_blocks:
+                    break
+            if (not any(bound in ('File', '*') and not conditional
+                        and path.lstrip(':') == ('std::fs::File' if bound == 'File' else 'std::fs::*')
+                        and (path.startswith('::') or not _shadowed(code, 'std', 'std', low))
+                        for block in visible for _, path, bound, conditional in uses.get(block, ()))
+                    or any(scope(item.start()) in visible for item in re.finditer(
+                        r'\b(?:struct|enum|type|trait|union|mod)\s+(?:r#)?File\b', code))):
+                continue
+        readers.append((low, high))
+
+    def direct_read(start, end):
+        return any(low <= start and end <= high
+                   and re.fullmatch(r'\s*&?\s*', code[low:start])
+                   and not code[end:high].strip()
+                   for low, high in readers)
+
+    for call in re.finditer(r'(?<!\w)(?:::)?(?:(?:r#)?\w+\s*(?:::|\.)\s*)*'
+                            r'(?:r#)?' + re.escape(name) + r'\b(?!\s*::\s*(?:r#)?\w)', code):
+        if re.search(r'\bfn\s*\Z', code[:call.start()]):
+            continue
+        opening = re.match(r'\s*\(', code[call.end():])
+        if opening is None or re.search(r'[.:]\s*\Z', code[:call.start()]):
+            return False
+        end = _closing(code, call.end() + opening.end(), '(', ')')
+        if end is None:
+            return False
+        if direct_read(call.start(), end):
+            continue
+        binding = re.search(r'\blet\s+(?:mut\s+)?(?P<name>\w+)'
+                            r'(?:\s*:[^=;{}]+)?\s*=\s*\Z', code[:call.start()])
+        if binding is None or not re.match(r'\s*;', code[end:]):
+            return False
+        scopes = _block_scopes(code, binding.start())
+        stop = _closing(code, scopes[-1] + 1, '{', '}') if scopes else len(code)
+        if stop is None:
+            return False
+        alias = binding['name']
+        if any(not direct_read(end + use.start(), end + use.end())
+               for use in re.finditer(r'\b' + re.escape(alias) + r'\b', code[end:stop])):
+            return False
+        if any(captured == alias for captured, _ in format_captures(code[end:stop], text[end:stop])):
+            return False
+    return True
+
+
 def relative_paths(path, text, directory, code=None, cwd_relative=False, crate_root=None):
     """See `_relative_paths`; the paths are found before the first one is returned. `crate_root`
     says whether the file is a target's root; without it, the file's name decides."""
@@ -1821,7 +1894,17 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 # An operator or an index after converted text may edit the destination.
                 # It keeps the destination at `)`, `;` or `,`, including after block tails.
                 if conversion is not None and not edited and not queried:
-                    edited = re.match(r'(?:\s*\?)*(?:\s*\})*\s*[),;]', code[chain[-1][2] + 1:]) is None
+                    tail_start = chain[-1][2] + 1
+                    tail = re.match(r'(?:\s*\?)*(?P<braces>(?:\s*\})*)\s*', code[tail_start:])
+                    edited = re.match(r'[),;]', code[tail_start + tail.end():]) is None
+                    if edited and tail['braces']:
+                        scopes = _block_scopes(code, tail_start)
+                        functions = [function for brace in scopes[-tail['braces'].count('}'):]
+                                     if (function := re.search(r'\bfn\s+(?:r#)?(\w+)[^{};]*\Z',
+                                                               code[:brace]))]
+                        edited = not functions or not all(
+                            _function_result_read_unchanged(code, text, function[1])
+                            for function in functions)
                 if edited:
                     yield '.'
                     continue
@@ -2307,6 +2390,7 @@ def let_join_segments(code, text, start, end):
                     or bool(reference and standard_type(path_type, 'std::path::Path'))
                     or bool(as_ref and standard_type(as_ref[1], 'std::convert::AsRef')
                             and standard_type(as_ref[2], 'std::path::Path')))
+                owned_pathbuf_parameter = not reference and standard_type(path_type, 'std::path::PathBuf')
                 body = code[first:last]
                 if re.search(r'\b(?:parent|ancestors|pop|set_file_name|set_extension|with_file_name'
                              r'|with_extension|components|iter|canonicalize|read_link)\s*\(', body):
@@ -2617,15 +2701,29 @@ def let_join_segments(code, text, start, end):
                             r'\blet\s[^=;]*\b' + re.escape(parameter[1]) + r'\b', body[:mention.start()]):
                         continue
                     if not standard_path_parameter and any(
-                            method in ('as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned', 'as_os_str')
+                            method in ('as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned', 'as_os_str',
+                                       'into_os_string', 'into_boxed_path')
                             for method, _, _ in _method_chain(body, mention.end())):
                         return None
-                    at = mention.end()
-                    while (call := re.match(r'\s*\.\s*(as_path|as_ref|to_path_buf|clone|to_owned)\s*\(\s*\)', body[at:])):
-                        at += call.end()
-                        following = re.match(r'\s*\.\s*(\w+)\s*(?:::\s*<[^;{}()]*?>\s*)?\(', body[at:])
-                        if following and following[1] not in HELPER_PATH_METHODS:
-                            return None
+                    if not owned_pathbuf_parameter and any(
+                            method in ('into_os_string', 'into_boxed_path')
+                            for method, _, _ in _method_chain(body, mention.end())):
+                        return None
+                    chain = _method_chain(body, mention.end())
+                    if chain:
+                        for method, low, high in chain[1:]:
+                            if method == 'join' and STRING_LITERAL.fullmatch(body[low:high].strip().rstrip(',').rstrip()):
+                                continue
+                            if (method in PATH_QUERIES
+                                    and not any(start < mention.start() < stop
+                                                for start, (stop, _, _, _) in binding_states.items())
+                                    and not any(offset <= mention.start() < offset + len(value)
+                                                for _, value, offset in assignments)
+                                    and not any(not macro and low <= mention.start() < high
+                                                for _, macro, low, high in call_arguments(body))):
+                                continue
+                            if method not in TEXT_KEEPING_CALLS | {'into_boxed_path'}:
+                                return None
                 # A path forwarded to another local helper is not followed.
                 if any(not macro and inner.strip() != helper and inner.split('::')[-1].strip() in local_functions
                        and (inner.strip() in tainted or carries_path(body[low:high], low)
@@ -2662,7 +2760,8 @@ def let_join_segments(code, text, start, end):
                     if not re.fullmatch(
                             r'\s*&?\s*(?:' + '|'.join(re.escape(name) for name in
                                                      ({parameter[1]} if child_literals else tainted))
-                            + r')(?:\s*\.\s*(?:(?:as_path|as_ref|to_path_buf|clone|to_owned|as_os_str)\s*\(\s*\)'
+                            + r')(?:\s*\.\s*(?:(?:as_path|as_ref|to_path_buf|clone|to_owned|as_os_str'
+                            r'|into_os_string|into_boxed_path)\s*\(\s*\)'
                             r'|join\s*\(\s*@CHILD@\s*,?\s*\)))*\s*', argument):
                         return None
                     opening = re.search(r'(?:\w+\s*::\s*)*\w+(?:\s*::\s*<[^;{}()]*?>)?\s*\(\s*\Z', body[:low])
@@ -2743,6 +2842,7 @@ def let_join_segments(code, text, start, end):
                     segment = path_literal(text[item.start():item.end()]) if item else None
                     # The literal is the whole argument.
                     if (segment is None or '..' in segment.replace('\\', '/').split('/')
+                            or segment.startswith(('/', '\\')) or re.match(r'^[A-Za-z]:', segment)
                             or not re.match(r'\s*,?\s*\)', code[item.end():])):
                         return None
                 # A push on the path parameter must have a literal argument.

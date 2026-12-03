@@ -2836,6 +2836,171 @@ class RunFromMemberReadTests(unittest.TestCase):
                         text = text.replace('path.' + method + '()', 'path.join("data").' + method + '()')
                         self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
 
+    def test_converted_function_tail_preserves_the_read_path(self):
+        for following in ('', 'fn main() {}'):
+            with self.subTest(following=following):
+                text = ('fn path() -> String { std::path::Path::new("../")'
+                        '.join("b/data/x.txt").to_string_lossy().into_owned() } ' + following)
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data/x.txt'])
+                workspace, sources = self.two_members(
+                    'a/build.rs', text, {'a': ['b/data']}, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_converted_function_tail_checks_callers_before_narrowing(self):
+        for body, expected in (
+                ('std::fs::read(path());', ['b/data/x.txt']),
+                ('std::fs::read_to_string(path());', ['b/data/x.txt']),
+                ('std::fs::read_dir(path());', ['b/data/x.txt']),
+                ('std::fs::metadata(path());', ['b/data/x.txt']),
+                ('std::fs::symlink_metadata(path());', ['b/data/x.txt']),
+                ('std::fs::File::open(path());', ['b/data/x.txt']),
+                ('use std::fs::File; File::open(path());', ['b/data/x.txt']),
+                ('holder . path();', ['.']),
+                ('std::fs::read(path().replace("/b/", "/c/"));', ['.']),
+                ('let file = path(); std::fs::read(file);', ['b/data/x.txt']),
+                ('let file = path(); std::fs::read(&file); std::fs::metadata(file);', ['b/data/x.txt']),
+                ('let file = path(); std::fs::read(file.replace("/b/", "/c/"));', ['.']),
+                ('let file = path(); std::fs::read(file); consume(file);', ['.']),
+                ('let file = path(); std::fs::read(format!("{file}"));', ['.']),
+                ('std::fs::read(path()); consume(path());', ['.']),
+                ('std::fs::read(path() + "/other");', ['.']),
+                ('std::fs::read(format!("{}", path()));', ['.']),
+                ('consume(path());', ['.'])):
+            with self.subTest(body=body):
+                text = ('fn path() -> String { std::path::Path::new("../")'
+                        '.join("b/data/x.txt").to_string_lossy().into_owned() } '
+                        'fn main() { ' + body + ' }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 expected)
+
+    def test_converted_function_tail_checks_all_function_references(self):
+        for reference in ('path', 'crate::path', 'self::path', 'super::path', 'holder . path', 'r#path'):
+            for body, expected in (
+                    ('std::fs::read(' + reference + '());', ['b/data/x.txt']),
+                    ('let file = ' + reference + '(); std::fs::read(file);', ['b/data/x.txt']),
+                    ('std::fs::read(' + reference + '().replace("b/data", "c/data"));', ['.']),
+                    ('let f = ' + reference + '; std::fs::read(f());', ['.']),
+                    ('let f = ' + reference + '::<T>; std::fs::read(f());', ['.']),
+                    (reference + '();', ['.'])):
+                with self.subTest(body=body):
+                    text = ('fn path() -> String { std::path::Path::new("../")'
+                            '.join("b/data/x.txt").to_string_lossy().into_owned() } '
+                            'fn main() { ' + body + ' }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     expected)
+
+    def test_converted_function_tail_requires_a_standard_file_binding(self):
+        for declaration, expected in (
+                ('', ['.']),
+                ('use std::fs::File;', ['b/data/x.txt']),
+                ('use std::fs::*;', ['b/data/x.txt']),
+                ('use ::std::fs::File;', ['b/data/x.txt']),
+                ('use custom::File;', ['.']),
+                ('mod unrelated { use std::fs::File; }', ['.']),
+                *((item + ' File {}', ['.']) for item in ('struct', 'enum', 'trait', 'union', 'mod')),
+                ('type File = Redirect;', ['.']),
+                ('use std::fs::*; struct File {}', ['.']),
+                ('use std::fs::*; use custom::File;', ['.']),
+                ('use std::fs::File; fn other() { use custom::File; }', ['b/data/x.txt']),
+                ('use std::fs::File; fn other() { struct File {} }', ['b/data/x.txt'])):
+            with self.subTest(declaration=declaration):
+                text = ('fn path() -> String { std::path::Path::new("../")'
+                        '.join("b/data/x.txt").to_string_lossy().into_owned() } '
+                        + declaration + ' fn main() { File::open(path()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 expected)
+
+    def test_owned_path_conversion_checks_chains_on_derived_aliases(self):
+        for conversion in ('into_os_string', 'into_boxed_path'):
+            for chain in ('to_string_lossy().replace("b/data", "c/data")',
+                          'to_str().unwrap().replace("b/data", "c/data")',
+                          'display().to_string().replace("b/data", "c/data")',
+                          'join("child").to_string_lossy().replace("b/data", "c/data")'):
+                with self.subTest(conversion=conversion, chain=chain):
+                    text = ('fn load(path: std::path::PathBuf) { let raw = path.' + conversion + '(); '
+                            'let target = raw.' + chain + '; std::fs::read(target); } '
+                            'fn main() { let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))'
+                            '.join("../"); load(root.join("b/data/x.txt")); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_helper_converted_path_queries_preserve_narrow_reads(self):
+        for query in ('exists()', 'try_exists()', 'is_dir()', 'is_file()', 'is_absolute()',
+                      'is_relative()', 'has_root()', 'starts_with("prefix")', 'ends_with("suffix")',
+                      'file_name()', 'file_stem()', 'extension()', 'display()', 'to_str()',
+                      'to_string_lossy()', 'metadata()', 'symlink_metadata()'):
+            used = ['b/data/x.txt'] if query in ('display()', 'to_str()', 'to_string_lossy()') else ['.']
+            for expression, expected in (
+                    ('path.as_path().' + query + ';', ['b/data/x.txt']),
+                    ('let result = path.as_path().' + query + ';', used),
+                    ('std::fs::read(path.as_path().' + query + ');', ['.'])):
+                with self.subTest(expression=expression):
+                    text = ('fn load(path: std::path::PathBuf) { ' + expression + ' std::fs::read(path); } '
+                            'fn main() { let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))'
+                            '.join("../"); load(root.join("b/data/x.txt")); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     expected)
+
+    def test_owned_path_conversion_checks_methods_after_literal_joins(self):
+        for chain, expected in (
+                ('', ['b/data']),
+                ('.clone()', ['b/data']),
+                ('.to_string_lossy().replace("/b/", "/c/")', ['.']),
+                ('.with_file_name("other.txt")', ['.']),
+                ('.parent().unwrap()', ['.']),
+                ('.custom_path()', ['.']),
+                ('.join("nested").with_extension("bin")', ['.'])):
+            with self.subTest(chain=chain):
+                text = ('fn load(path: std::path::PathBuf) { '
+                        'let alias = path.into_boxed_path().join("x.txt")' + chain
+                        + '; std::fs::read(alias); } '
+                        'fn main() { let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))'
+                        '.join("../"); load(root.join("b/data")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 expected)
+
+    def test_owned_path_conversions_require_a_standard_path_parameter(self):
+        for parameter, expected in (('std::path::PathBuf', ['b/data/x.txt']), ('T', ['.'])):
+            for method in ('into_os_string', 'into_boxed_path'):
+                for alias in (False, True):
+                    with self.subTest(parameter=parameter, method=method, alias=alias):
+                        argument = 'path.' + method + '()'
+                        body = ('let alias = ' + argument + '; std::fs::read(alias);' if alias
+                                else 'std::fs::read(' + argument + ');')
+                        text = ('fn load(path: ' + parameter + ') { ' + body + ' } '
+                                'fn main() { let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))'
+                                '.join("../"); load(root.join("b/data/x.txt")); }')
+                        self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                         expected)
+
+    def test_owned_path_conversion_chains_keep_wider_reads_after_path_changes(self):
+        for method in ('into_os_string', 'into_boxed_path'):
+            for chain in ('.join("/c/data/x.txt")', '.join(target)', '.parent().unwrap()',
+                          '.with_file_name("other.txt")', '.with_extension("bin")',
+                          '.custom_path()', '.clone().custom_path()'):
+                with self.subTest(method=method, chain=chain):
+                    text = ('fn load(path: std::path::PathBuf) { let alias = path.' + method + '()'
+                            + chain + '; std::fs::read(alias); } '
+                            'fn main() { let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))'
+                            '.join("../"); load(root.join("b/data/x.txt")); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_imported_joined_reads_index_macro_arguments_once_per_file(self):
+        import select_platforms
+        counts = []
+        for count in (1, 800):
+            text = ('use std::fs::read; fn main() { '
+                    'let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                    + 'read(root.join("b/data/x.txt")); ' * count + '}')
+            select_platforms._let_shadowed.cache_clear()
+            select_platforms._shadowing_macro_spans.cache_clear()
+            select_platforms._filesystem_argument_index.cache_clear()
+            with patch('select_platforms.call_arguments', wraps=select_platforms.call_arguments) as calls:
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data/x.txt'] * count)
+                counts.append(calls.call_count)
+        self.assertLessEqual(counts[1], counts[0])
+
     def test_direct_joined_reads_index_call_arguments_once_per_file(self):
         import select_platforms
         counts = []
@@ -3350,6 +3515,30 @@ class RunFromMemberReadTests(unittest.TestCase):
                         'std::fs::read(' + name + '::' + constructor
                         + '("../").join("b").parent().unwrap().join("data")).ok(); }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_owned_path_conversions_require_an_owned_standard_pathbuf_parameter(self):
+        for method in ('into_os_string', 'into_boxed_path'):
+            for imported, parameter_type, borrow, expected in (
+                    ('', 'std::path::PathBuf', '', ['b/data']),
+                    ('', '::std::path::PathBuf', '', ['b/data']),
+                    ('use std::path::PathBuf;', 'PathBuf', '', ['b/data']),
+                    ('use std::path::PathBuf as Buffer;', 'Buffer', '', ['b/data']),
+                    ('', '&std::path::PathBuf', '&', ['.']),
+                    ('', '&mut std::path::PathBuf', '&mut ', ['.']),
+                    ('', '&std::path::Path', '&', ['.']),
+                    ('', "&'a std::path::Path", '&', ['.']),
+                    ('use std::path::PathBuf as Buffer;', '&Buffer', '&', ['.']),
+                    ('', 'impl AsRef<std::path::Path>', '', ['.']),
+                    ('struct PathBuf;', 'PathBuf', '', ['.']),
+                    ('', 'CustomPath', '', ['.'])):
+                with self.subTest(method=method, imported=imported, parameter_type=parameter_type):
+                    text = (imported + ' fn load(path: ' + parameter_type
+                            + ') { std::fs::read(path.' + method + '()).ok(); } '
+                            'fn main() { '
+                            'let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                            'load(' + borrow + 'root.join("b/data")); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     expected)
 
     def test_nested_constructor_patterns_preserve_derived_path_aliases(self):
         for value in ('path.to_owned()', 'path.clone().to_owned()', 'path.to_path_buf()',
