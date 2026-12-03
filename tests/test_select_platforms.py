@@ -2728,6 +2728,155 @@ class RunFromMemberReadTests(unittest.TestCase):
             shadowed.assert_called()
             self.assertLessEqual(shadowed.call_count, 2)
 
+    def test_sibling_module_aliases_use_a_linear_number_of_scope_lookups(self):
+        import select_platforms
+        count = 400
+        text = ''.join('mod sibling' + str(index) + ' { use crate::support as helpers; '
+                       'use helpers::Thing; }\n' for index in range(count))
+        select_platforms._file_readers.cache_clear()
+        with patch('select_platforms._block_scopes', wraps=select_platforms._block_scopes) as scopes:
+            self.assertEqual(select_platforms._file_readers(text), (frozenset(), ()))
+            self.assertLessEqual(scopes.call_count, 4 * count)
+
+    def test_local_reader_uses_the_latest_active_let_binding(self):
+        import select_platforms
+        for body, expected in (
+                ('let read = std::str::from_utf8; let read = std::fs::read;', ['b/data']),
+                ('let read = std::str::from_utf8; { let read = std::fs::read;', ['b/data']),
+                ('let read = std::fs::read; let read = std::str::from_utf8;', ['.']),
+                ('let read = std::str::from_utf8; { let read = std::fs::read; }', ['.'])):
+            with self.subTest(body=body):
+                text = ('use std::fs::read; fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        + body + ' read(root.join("b/data")).ok(); '
+                        + ('} ' if body.count('{') > body.count('}') else '') + '}')
+                self.assertEqual(select_platforms._let_shadowed(text, 'read', text.index('read(root')),
+                                 expected == ['.'])
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
+    def test_macros_after_standard_readers_preserve_earlier_shadowing_bindings(self):
+        import select_platforms
+        for opening, closing in ('()', '[]', '{}'):
+            with self.subTest(delimiter=opening):
+                text = ('use std::fs::read; '
+                        'fn load(path: PathBuf) { std::fs::read(path.with_extension("cfg")).ok(); } '
+                        'macro_rules! redirect { ($reader:ident) => { let $reader = load; }; } '
+                        'fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'let read = load; let read = std::fs::read; redirect!'
+                        + opening + 'read' + closing + '; read(root.join("b/data")); }')
+                self.assertTrue(select_platforms._let_shadowed(text, 'read', text.index('read(root')))
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_macros_before_standard_readers_preserve_earlier_shadowing_bindings(self):
+        import select_platforms
+        text = ('use std::fs::read; '
+                'macro_rules! redirect { () => { use crate::replacement as std; }; } '
+                'fn main() { let read = replacement::fs::read; redirect!(); '
+                'let read = std::fs::read; read(path); }')
+        self.assertTrue(select_platforms._let_shadowed(text, 'read', text.index('read(path)')))
+
+    def test_standard_macros_preserve_the_latest_standard_reader(self):
+        import select_platforms
+        for name in ('env', 'option_env', 'concat', 'stringify', 'line', 'column', 'file',
+                     'module_path', 'cfg', 'include_str', 'include_bytes', 'format',
+                     'format_args', 'print', 'println', 'eprint', 'eprintln', 'write',
+                     'writeln', 'assert', 'assert_eq', 'assert_ne', 'debug_assert',
+                     'debug_assert_eq', 'debug_assert_ne', 'panic', 'unreachable', 'todo',
+                     'unimplemented', 'vec', 'matches', 'dbg'):
+            for prefix in ('', 'std::', 'core::', '::std::', '::core::'):
+                for before_binding in (False, True):
+                    with self.subTest(name=name, prefix=prefix, before_binding=before_binding):
+                        invocation = prefix + name + '!(value); '
+                        text = ('use std::fs::read; fn main() { let read = load; '
+                                + (invocation if before_binding else '')
+                                + 'let read = std::fs::read; '
+                                + ('' if before_binding else invocation) + 'read(path); }')
+                        self.assertFalse(select_platforms._let_shadowed(text, 'read', text.index('read(path)')))
+
+    def test_rebound_standard_macros_preserve_reader_uncertainty(self):
+        import select_platforms
+        for declaration in ('macro_rules! env { () => {} }',
+                            'macro_rules! r#env { () => {} }',
+                            'use custom::env;', 'use custom::{expand as env};',
+                            'use std::env;'):
+            for prefix in ('', 'std::', 'core::', '::std::', '::core::'):
+                with self.subTest(declaration=declaration, prefix=prefix):
+                    text = ('use std::fs::read; ' + declaration
+                            + ' fn main() { let read = load; ' + prefix + 'env!(value); '
+                            + 'let read = std::fs::read; read(path); }')
+                    self.assertTrue(select_platforms._let_shadowed(text, 'read', text.index('read(path)')))
+
+    def test_standard_macro_globs_and_other_macro_paths(self):
+        import select_platforms
+        for declaration, invocation, expected in (
+                ('use std::*;', 'env', False),
+                ('use core::prelude::*;', 'env', False),
+                ('use ::alloc::*;', 'env', False),
+                ('use custom::*;', 'env', True),
+                ('use custom::{nested::*};', 'env', True),
+                ('use custom::*;', '::std::env', False),
+                ('use custom::*;', '::core::env', False),
+                ('', 'custom::env', True),
+                ('', 'alloc::env', True),
+                ('', 'include', True),
+                ('mod core {}', 'core::env', True),
+                ('use custom as core;', 'core::env', True)):
+            with self.subTest(declaration=declaration, invocation=invocation):
+                text = ('use ::std; use std::fs::read; ' + declaration
+                        + ' fn main() { let read = load; ' + invocation + '!(value); '
+                        + 'let read = std::fs::read; read(path); }')
+                self.assertEqual(select_platforms._let_shadowed(text, 'read', text.index('read(path)')),
+                                 expected)
+
+    def test_standard_reader_bindings_ignore_macros_outside_the_intervening_scope(self):
+        import select_platforms
+        for before, after, expected in (
+                ('redirect!(read);', 'read(path);', True),
+                ('', '{ redirect!(read); } read(path);', False),
+                ('', 'assert!(true); read(path);', False),
+                ('', 'std::assert_eq!(1, 1); read(path);', False),
+                ('', 'stringify!(read); read(path);', False),
+                ('', '{ redirect!(read); read(path); }', True),
+                ('macro_rules! assert { ($reader:ident) => { let $reader = load; }; }',
+                 'assert!(read); read(path);', True)):
+            with self.subTest(before=before, after=after):
+                text = ('use std::fs::read; fn main() { let read = load; '
+                        + before + ' let read = std::fs::read; ' + after + ' }')
+                self.assertEqual(select_platforms._let_shadowed(text, 'read', text.index('read(path)')),
+                                 expected)
+
+    def test_conditional_standard_readers_preserve_earlier_shadowing_bindings(self):
+        import select_platforms
+        for attributes in ('#[cfg(windows)]', '#[r#cfg(windows)]', '#[cfg(all())]',
+                           '#[allow(unused)]',
+                           '#[cfg(feature = "reader")] #[allow(unused)]'):
+            with self.subTest(attributes=attributes):
+                text = ('use std::fs::read; '
+                        'fn load(path: PathBuf) { std::fs::read(path.with_extension("cfg")).ok(); } '
+                        'fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'let read = load; ' + attributes + ' let read = std::fs::read; '
+                        'read(root.join("b/data")); }')
+                self.assertTrue(select_platforms._let_shadowed(text, 'read', text.index('read(root')))
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_cfg_attr_standard_readers_preserve_earlier_shadowing_bindings(self):
+        import select_platforms
+        for attributes in ('#[cfg_attr(windows, cfg(any()))]',
+                           '#[cfg_attr(windows, allow(unused))]',
+                           '#[cfg_attr(windows, doc = include_str!["reader.txt"])]',
+                           '#[cfg_attr(windows, cfg(any()))] #[allow(unused)]'):
+            with self.subTest(attributes=attributes):
+                text = ('use std::fs::read; '
+                        'fn load(path: PathBuf) { std::fs::read(path.with_extension("cfg")).ok(); } '
+                        'fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'let read = load; ' + attributes + ' let read = std::fs::read; '
+                        'read(root.join("b/data")); }')
+                self.assertTrue(select_platforms._let_shadowed(text, 'read', text.index('read(root')))
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
     def test_direct_parent_and_join_directory_entries_keep_the_wider_read(self):
         text = ('fn main() { for entry in std::fs::read_dir('
                 'Path::new("../").join("b").parent().unwrap().join("b")).unwrap() { '
@@ -2764,12 +2913,59 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
 
     def test_parent_and_join_dot_dot_segments_keep_the_wider_read(self):
-        for chain in ('.join("b/link/../data")', '.join("b/link").join("../data")',
-                      '.join("b/link/../nested").parent().unwrap().join("data")'):
+        for chain, expected in (
+                ('.join("b/link/../data")', ['.']),
+                ('.join("b/link").join("../data")', ['.', 'data']),
+                ('.join("b/link/../nested").parent().unwrap().join("data")', ['.'])):
             with self.subTest(chain=chain):
                 text = ('fn main() { std::fs::read(Path::new("../").join("b").parent().unwrap()'
                         + chain + ').ok(); }')
-                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
+    def test_long_join_chains_use_a_constant_number_of_normalizations(self):
+        import select_platforms
+        for count in (1, 4000):
+            with self.subTest(count=count):
+                text = ('fn main() { std::fs::read(Path::new("../").parent().unwrap()'
+                        + '.join("sub")' * count + ').ok(); }')
+                with patch('select_platforms.posixpath.normpath',
+                           wraps=select_platforms.posixpath.normpath) as normalize:
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     ['a/' + '/'.join(['sub'] * count)])
+                    self.assertLessEqual(normalize.call_count, 2)
+
+    def test_initial_joins_that_cancel_names_keep_the_wider_read(self):
+        for joins in ('.join("link/../dir/..")', '.join("link").join("../dir/..")',
+                      '.join("link/./../dir/..")'):
+            with self.subTest(joins=joins):
+                text = ('fn main() { std::fs::read(Path::new("../../")' + joins
+                        + '.parent().unwrap().join("fixture.txt")).ok(); }')
+                self.assertEqual(list(relative_paths('crates/a/build.rs', text, 'crates/a',
+                                                     cwd_relative=True)), ['.'])
+
+    def test_removing_canceling_dot_dot_components_preserves_the_final_read(self):
+        for chain in ('.join("crates/b/..").parent().unwrap()',
+                      '.join("crates/b").join("..").parent().unwrap()',
+                      '.parent().unwrap().join("b/..").parent().unwrap()',
+                      '.join("crates/b/../nested").parent().unwrap().parent().unwrap()'):
+            with self.subTest(chain=chain):
+                text = ('fn main() { std::fs::read(Path::new("../../")' + chain
+                        + '.join("fixture.txt")).ok(); }')
+                self.assertEqual(list(relative_paths('crates/a/build.rs', text, 'crates/a',
+                                                     cwd_relative=True)), ['crates/b/fixture.txt'])
+
+    def test_uncertain_parent_and_join_paths_keep_join_argument_fallback_reads(self):
+        text = ('fn main() { std::fs::read(Path::new("../../../")'
+                '.join("workspace/link/../../y").parent().unwrap().join("../b/data")).ok(); }')
+        self.assertEqual(list(relative_paths('crates/a/build.rs', text, 'crates/a',
+                                             cwd_relative=True)), ['crates/b/data'])
+
+    def test_resolved_parent_and_join_arguments_are_not_standalone_reads(self):
+        text = ('fn main() { std::fs::read(Path::new("../../../")'
+                '.parent().unwrap().parent().unwrap().join("../shared/b/..")'
+                '.parent().unwrap().join("fixture.txt")).ok(); }')
+        self.assertEqual(list(relative_paths('crates/a/build.rs', text, 'crates/a',
+                                             cwd_relative=True)), ['shared/b/fixture.txt'])
 
     def test_trait_path_from_parent_and_join_chains_keep_the_wider_read(self):
         for constructor in ('Path::from', 'std::path::Path::from', 'P::from'):

@@ -120,6 +120,12 @@ CALL_ARGUMENTS = re.compile(r'(?<!\w)(?<!::)(?P<call>(?:::\s*)?\w+(?:\s*::\s*\w+
                             r'(?P<open>[(\[{])')
 DATA_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_assert_ne',
                          'print', 'println', 'eprint', 'eprintln'))
+STANDARD_MACROS = frozenset((
+    'env', 'option_env', 'concat', 'stringify', 'line', 'column', 'file', 'module_path',
+    'cfg', 'include_str', 'include_bytes', 'format', 'format_args', 'print', 'println',
+    'eprint', 'eprintln', 'write', 'writeln', 'assert', 'assert_eq', 'assert_ne',
+    'debug_assert', 'debug_assert_eq', 'debug_assert_ne', 'panic', 'unreachable', 'todo',
+    'unimplemented', 'vec', 'matches', 'dbg'))
 # An escape that can spell `.` or `/`, or a line continuation after a dot.
 PATH_ESCAPE = re.compile(r'\\(?:x2[eEfF]|u\{(?:0[0_]*)?2_*[eEfF]_*\})|\.\\\r?\n')
 # TOML strings and comments, for toml_code. A multi-line string may end with one or two quotes of
@@ -522,7 +528,7 @@ def _let_shadowed(code, name, position):
                               code[function.end():end - 1])):
             return True
 
-    for binding in re.finditer(r'\blet\s+', code[:position]):
+    for binding in reversed(list(re.finditer(r'\blet\s+', code[:position]))):
         if any(first <= binding.start() < last for first, last in macro_spans):
             continue
         if re.search(r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]\s*'
@@ -568,7 +574,40 @@ def _let_shadowed(code, name, position):
         if (re.fullmatch(r'\s*=\s*(?:::)?std\s*::\s*fs\s*::\s*'
                                  r'(?:read|read_to_string|metadata)\s*', code[pattern_end:end])
                 and not _shadowed(code, 'std', 'std', binding.start())):
-            continue
+            attribute_end = len(before.rstrip())
+            if before[:attribute_end].endswith(']'):
+                depth, start = 1, attribute_end - 2
+                while start >= 0 and depth:
+                    depth += {'[': -1, ']': 1}.get(before[start], 0)
+                    start -= 1
+                if depth == 0 and before[:start + 1].rstrip().endswith('#'):
+                    continue
+            uses = [(re.sub(r'\s+', '', path), bound)
+                    for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
+                    for path, bound in _use_bindings(use[1])]
+            rebound = {bound for _, bound in uses}
+            rebound.update(re.findall(r'\bmacro_rules\s*!\s*(?:r#)?(\w+)\b', code))
+            uncertain_glob = any(bound == '*' and not re.match(r'(?:::)?(?:std|core|alloc)::', path)
+                                 for path, bound in uses)
+
+            def standard_macro(call):
+                compact = re.sub(r'\s+', '', call['call'])
+                macro_name = compact.split('::')[-1]
+                if macro_name not in STANDARD_MACROS or macro_name in rebound:
+                    return False
+                if compact == macro_name:
+                    return not uncertain_glob
+                if compact not in ('std::' + macro_name, 'core::' + macro_name,
+                                   '::std::' + macro_name, '::core::' + macro_name):
+                    return False
+                crate = compact.split('::')[0]
+                return compact.startswith('::') or not _shadowed(code, crate, crate, call.start())
+
+            if any(call['macro'] and not standard_macro(call)
+                   and (scope := _block_scopes(code, call.start())) == call_scope[:len(scope)]
+                   for call in CALL_ARGUMENTS.finditer(code, 0, position)):
+                continue
+            return False
         return True
     return False
 
@@ -1121,16 +1160,19 @@ def _file_readers(code):
     body start). Non-closure bindings have no body start. A name a `use` gives a reader reads in
     the whole file."""
     renames, scopes, blocks = [], {}, []
+    uses = list(re.finditer(r'\buse\b(?!\s*<)([^;]*);', code))
+    modules = list(re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code))
     braces = iter(re.finditer(r'[{}]', code))
     brace = next(braces, None)
-    for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code):
-        while brace is not None and brace.start() < use.start():
+    for declaration in sorted(uses + modules, key=lambda match: match.start()):
+        while brace is not None and brace.start() < declaration.start():
             if brace[0] == '{':
                 blocks.append(brace.start())
             elif blocks:
                 blocks.pop()
             brace = next(braces, None)
-        scopes[use.start()] = tuple(blocks)
+        scopes[declaration.start()] = tuple(blocks)
+    for use in uses:
         renames.extend((re.sub(r'\s+', '', path), bound, use.start())
                        for path, bound in _use_bindings(use[1]))
     standard_scopes = {}
@@ -1152,6 +1194,21 @@ def _file_readers(code):
                if not standard_import(original, at)
                or (re.fullmatch(r'(?:::)?std::fs::\w+', original)
                    and FILESYSTEM_READ_CALL.search(original))]
+    renames_by_name = {}
+    for original, alias, at in renames:
+        renames_by_name.setdefault(alias, {}).setdefault(scopes[at], []).append((original, at))
+    modules_by_name = {}
+    for module in modules:
+        modules_by_name.setdefault(module[1], set()).add(scopes[module.start()])
+    module_blocks = {module.end() for module in
+                     re.finditer(r'\bmod\s+(?:r#)?\w+\s*(?=\{)', code)}
+
+    def visible_scopes(import_scope):
+        for depth in range(len(import_scope), -1, -1):
+            yield import_scope[:depth]
+            if depth and import_scope[depth - 1] in module_blocks:
+                break
+
     aliases = {alias for original, alias, _ in renames if PATH_CALL.search(original)}
     path_names = set(aliases)
     helpers = _function_calls(code)
@@ -1185,22 +1242,19 @@ def _file_readers(code):
             # module's own function.
             # Only a rename in scope where the previous name was declared counts (the import first,
             # then each alias in turn), and a nearer `mod` of the name hides it.
-            def in_scope(declared, import_scope):
-                scope = _block_scopes(code, declared)
-                return (import_scope[:len(scope)] == scope
-                        and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
-                                    for brace in import_scope[len(scope):]))
             declared_at = at
             for _ in range(len(renames)):
                 head, _, rest = original.partition('::')
-                import_scope = _block_scopes(code, declared_at)
-                candidates = [(len(_block_scopes(code, other_at)), path, other_at)
-                              for path, bound, other_at in renames
-                              if bound == head and path != head and in_scope(other_at, import_scope)]
-                modules = [len(_block_scopes(code, module.start()))
-                           for module in re.finditer(r'\bmod\s+(?:r#)?' + re.escape(head) + r'\b', code)
-                           if in_scope(module.start(), import_scope)]
-                if not rest or not candidates or max(modules, default=-1) >= max(candidates)[0]:
+                if not rest:
+                    break
+                import_scopes = tuple(visible_scopes(scopes[declared_at]))
+                by_scope = renames_by_name.get(head, {})
+                candidates = [(len(scope), path, other_at)
+                              for scope in import_scopes for path, other_at in by_scope.get(scope, ())
+                              if path != head]
+                module_depths = [len(scope) for scope in import_scopes
+                                 if scope in modules_by_name.get(head, ())]
+                if not candidates or max(module_depths, default=-1) >= max(candidates)[0]:
                     break
                 _, selected, declared_at = max(candidates)
                 original = selected + '::' + rest
@@ -1539,6 +1593,24 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
             continue
         if match.start() not in includes and not NAMED_SEGMENT.search(literal):
             end, parent, unresolved = match.end(), literal, False
+            components = []
+            joined_components = []
+            normalization_history = []
+
+            def append_components(segment, initial=False):
+                for part in segment.split('/'):
+                    if part in ('', '.'):
+                        continue
+                    canceled = part == '..' and bool(joined_components) and joined_components[-1] != '..'
+                    components.append((part, canceled and not initial))
+                    if canceled:
+                        normalization_history.append(joined_components.pop())
+                    else:
+                        normalization_history.append(None)
+                        joined_components.append(part)
+
+            append_components(literal, initial=True)
+
             while (join := JOIN_AFTER.match(code, end)) is not None:
                 argument = STRING_LITERAL.match(code, join.end())
                 segment = None
@@ -1550,6 +1622,11 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     break
                 # Resolve literal joins; a rooted segment replaces the path.
                 token_absolute = token_absolute or segment.startswith('/')
+                if segment.startswith('/'):
+                    components.clear()
+                    joined_components.clear()
+                    normalization_history.clear()
+                append_components(segment)
                 literal = posixpath.join(literal, segment)
                 joined_literals.add(argument.start())
                 end = argument.end()
@@ -1585,7 +1662,6 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 # parent() and pop() drop the last component, `..` included, and literal joins add
                 # components, in order; once the literal's components run out, a path on the member's
                 # absolute directory climbs above it.
-                components = [part for part in literal.split('/') if part not in ('', '.')]
                 above, limit = 0, len(base.split('/')) + 1
                 # A path built from the literal alone is relative: its walk ends at the empty path.
                 # So is one joined onto `PathBuf::new()`, or onto a relative literal path.
@@ -1597,7 +1673,6 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                                  r'\s*\.\s*(?:join|push)\s*\(\s*\Z', text[:match.start()]))
                 index, stop = 0, len(chain) if conversion is None else conversion
                 dynamic_join = False
-                joined_name_canceled = False
                 chain_joined_literals = set()
                 while index < stop and above < limit:
                     method, low, high = chain[index]
@@ -1633,16 +1708,8 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                             break
                         if (segment is not None and '\\' not in segment
                                 and not re.match(r'[A-Za-z]:', segment)):
-                            joined_components = [part for part in posixpath.normpath('/'.join(components)).split('/')
-                                                 if part not in ('', '.')]
-                            for part in segment.split('/'):
-                                if part == '..' and joined_components and joined_components[-1] != '..':
-                                    joined_name_canceled = True
-                                    joined_components.pop()
-                                elif part not in ('', '.'):
-                                    joined_components.append(part)
+                            append_components(segment)
                             chain_joined_literals.add(start)
-                            components += [part for part in segment.split('/') if part not in ('', '.')]
                         else:
                             unresolved = True
                             destination_known = False
@@ -1653,13 +1720,19 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                         above = limit
                         break
                     removed = min(climbs, len(components))
-                    del components[len(components) - removed:]
+                    for _ in range(removed):
+                        components.pop()
+                        restored = normalization_history.pop()
+                        if restored is None:
+                            joined_components.pop()
+                        else:
+                            joined_components.append(restored)
                     if not relative:
                         above = min(above + climbs - removed, limit)
                 if above >= limit:
                     yield '.'
                     continue
-                literal = '/'.join(['..'] * above + components)
+                literal = '/'.join(['..'] * above + [part for part, _ in components])
                 climbed = posixpath.normpath(posixpath.join(base, literal))
                 # Only a climb past the member's directory reaches above the repository.
                 if above and (climbed == '..' or climbed.startswith(('../', '/'))):
@@ -1719,8 +1792,9 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                         and (call.strip().startswith('::')
                              or not _shadowed(code, 'std', 'std', low))
                         for call, macro, low, high in call_arguments(code))
-                    if destination_known and joined_name_canceled:
+                    if destination_known and any(canceled for _, canceled in components):
                         destination_known = False
+                    if destination_known:
                         joined_literals.update(chain_joined_literals)
                 if destination_known and known_receiver:
                     if climbed == '..' or climbed.startswith('../'):
