@@ -29,6 +29,7 @@ Writes `os` (a JSON array for the matrix), `platform` (true/false), `reason`, `t
 GITHUB_OUTPUT.
 """
 import argparse
+import bisect
 import fnmatch
 import functools
 import json
@@ -189,6 +190,56 @@ def _closing(code, start, opening, closing):
             if not depth:
                 return index + 1
     return None
+
+
+@functools.lru_cache(maxsize=256)
+def _prefix_attributes(code, position, boundary=None):
+    if boundary is None:
+        boundary = position
+        while boundary:
+            character = code[boundary - 1]
+            if character == ']':
+                depth = 1
+                boundary -= 1
+                while boundary and depth:
+                    boundary -= 1
+                    depth += {'[': -1, ']': 1}.get(code[boundary], 0)
+            elif character in ';{}':
+                break
+            else:
+                boundary -= 1
+    code = code[boundary:position]
+    end = len(code.rstrip())
+    modifiers = re.search(
+        r'(?:\b(?:pub(?:\s*\([^)]*\))?|unsafe|async|const|default|extern(?:\s*"[^"]*")?)\s*)+\Z',
+        code[:end])
+    if modifiers:
+        end = modifiers.start()
+        while end and code[end - 1].isspace():
+            end -= 1
+    attributes = []
+    while end and code[end - 1] == ']':
+        depth, start = 1, end - 2
+        while start >= 0 and depth:
+            depth += {'[': -1, ']': 1}.get(code[start], 0)
+            start -= 1
+        if depth:
+            break
+        marker = start
+        while marker >= 0 and code[marker].isspace():
+            marker -= 1
+        if marker < 0 or code[marker] != '#':
+            break
+        attributes.append(code[marker:end])
+        end = marker
+        while end and code[end - 1].isspace():
+            end -= 1
+    return tuple(reversed(attributes))
+
+
+def _conditional_prefix(code, position):
+    return any(re.match(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attribute)
+               for attribute in _prefix_attributes(code, position))
 
 
 def _attributed_module(code, position):
@@ -446,7 +497,7 @@ def _let_shadowed(code, name, position):
                if (scope := _block_scopes(code, use.start())) == call_scope[:len(scope)]
                and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
                            for brace in call_scope[len(scope):])
-               and not re.search(r'#\s*\[[^\]]*\]\s*\Z', code[:use.start()])
+               and not _prefix_attributes(code, use.start())
                and any(bound == name for _, bound in _use_bindings(use[1]))]
     import_depth = max(imports, default=-1)
     word = r'\b(?:r#)?' + re.escape(name) + r'\b'
@@ -531,8 +582,8 @@ def _let_shadowed(code, name, position):
     for binding in reversed(list(re.finditer(r'\blet\s+', code[:position]))):
         if any(first <= binding.start() < last for first, last in macro_spans):
             continue
-        if re.search(r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]\s*'
-                     r'(?:#\s*\[[^\]]*\]\s*)*\Z', code[:binding.start()]):
+        if any(re.fullmatch(r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]', attribute)
+               for attribute in _prefix_attributes(code, binding.start())):
             continue
         depth, pattern_end = 0, binding.end()
         for index in range(binding.end(), position):
@@ -574,14 +625,8 @@ def _let_shadowed(code, name, position):
         if (re.fullmatch(r'\s*=\s*(?:::)?std\s*::\s*fs\s*::\s*'
                                  r'(?:read|read_to_string|metadata)\s*', code[pattern_end:end])
                 and not _shadowed(code, 'std', 'std', binding.start())):
-            attribute_end = len(before.rstrip())
-            if before[:attribute_end].endswith(']'):
-                depth, start = 1, attribute_end - 2
-                while start >= 0 and depth:
-                    depth += {'[': -1, ']': 1}.get(before[start], 0)
-                    start -= 1
-                if depth == 0 and before[:start + 1].rstrip().endswith('#'):
-                    continue
+            if _prefix_attributes(code, binding.start()):
+                continue
             uses = [(re.sub(r'\s+', '', path), bound)
                     for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
                     for path, bound in _use_bindings(use[1])]
@@ -612,6 +657,82 @@ def _let_shadowed(code, name, position):
     return False
 
 
+@functools.lru_cache(maxsize=64)
+def _shadow_index(code):
+    positions, scopes, blocks = [-1], [()], []
+    prefixes, headers, boundary = {}, {}, 0
+    attribute_end = 0
+    for token in re.finditer(r'#\s*\[|[;{}]|\b(?:use|const|static|fn|struct|mod|extern)\b', code):
+        if token.start() < attribute_end:
+            continue
+        if token[0].startswith('#'):
+            attribute_end = _closing(code, token.end(), '[', ']') or token.end()
+            continue
+        if token[0] not in (';', '{', '}'):
+            prefixes[token.start()] = (boundary, scopes[-1])
+            continue
+        if token[0] == '{':
+            headers[token.start()] = bool(re.search(
+                r'(?:\A|[\s>])(?:impl|trait)\b(?![^<]*\bfn\b)', code[boundary:token.start()]))
+            blocks.append(token.start())
+        elif token[0] == '}' and blocks:
+            blocks.pop()
+        if token[0] != ';':
+            positions.append(token.start() + 1)
+            scopes.append(tuple(blocks))
+        boundary = token.end()
+
+    def scope(at):
+        if at in prefixes:
+            return prefixes[at][1]
+        return scopes[bisect.bisect_right(positions, at) - 1]
+
+    def attributes(at):
+        return _prefix_attributes(code, at, prefixes[at][0])
+
+    def conditional(at):
+        return any(re.match(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attribute)
+                   for attribute in attributes(at))
+
+    def disabled_cfg(at):
+        return any(re.fullmatch(r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]', attribute)
+                   for attribute in attributes(at))
+
+    uses, modules, value_items = {}, {}, {}
+    for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code):
+        if use.start() not in prefixes:
+            continue
+        use_scope = scope(use.start())
+        uses.setdefault(use_scope, []).extend(
+            (len(use_scope), re.sub(r'\s+', '', path), bound, conditional(use.start()))
+            for path, bound in _use_bindings(use[1]))
+    for item in re.finditer(
+        r'(?<![<,]\s)(?<![<,])\b(?:const|static|fn)\s+(?:r#)?(?!fn\b)(?P<value>\w+)'
+        r'\b(?!\s*:\s*\w+\s*[,>])|\bstruct\s+(?:r#)?'
+        r'(?P<struct>\w+)\s*(?:<[^>{]*>\s*)?[(;]', code):
+        if (item.start() in prefixes and not disabled_cfg(item.start())
+                and not (scope(item.start()) and headers[scope(item.start())[-1]])):
+            item_scope = scope(item.start())
+            value_items.setdefault(item_scope, {}).setdefault(item['value'] or item['struct'], []).append(
+                len(item_scope))
+    for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code):
+        if module.start() in prefixes and not disabled_cfg(module.start()):
+            module_scope = scope(module.start())
+            modules.setdefault(module_scope, []).append(
+                (len(module_scope), None, module[1], conditional(module.start())))
+    token_spans = _token_only_macro_spans(code)
+    for crate in re.finditer(
+            r'\bextern\s+crate\s+(?:r#)?(\w+)\s+as\s+(?:r#)?(std|core|alloc)\b', code):
+        if (crate.start() in prefixes and crate[1] != crate[2] and not disabled_cfg(crate.start())
+                and not any(low <= crate.start() < high for low, high in token_spans)):
+            crate_scope = scope(crate.start())
+            modules.setdefault(crate_scope, []).append(
+                (len(crate_scope), None, crate[2], conditional(crate.start())))
+    module_blocks = {module.end() - 1 for module in
+                     re.finditer(r'\bmod\s+(?:r#)?\w+\s*\{', code)}
+    return scope, uses, modules, value_items, module_blocks
+
+
 def _shadowed(code, name, standard, position):
     """Whether `code` declares `name` as something other than the standard item `standard`: a
     `mod` of that name, a `use` that binds the name to another path, or, for a reader function
@@ -619,58 +740,21 @@ def _shadowed(code, name, standard, position):
     if (standard.startswith('std::fs::') and FILESYSTEM_READ_CALL.fullmatch(standard[len('std::fs::'):])
             and _let_shadowed(code, name, position)):
         return True
-
-    def scope(at):
-        blocks = []
-        for brace in re.finditer(r'[{}]', code[:at]):
-            if brace[0] == '{':
-                blocks.append(brace.start())
-            elif blocks:
-                blocks.pop()
-        return blocks
-
+    scope, indexed_uses, indexed_modules, indexed_values, module_blocks = _shadow_index(code)
     call_scope = scope(position)
-
-    def visible(at):
-        # An inline `mod` block between the declaration and the call starts a new module scope.
-        declaration_scope = scope(at)
-        return (call_scope[:len(declaration_scope)] == declaration_scope
-                and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
-                            for brace in call_scope[len(declaration_scope):]))
-
-    def conditional(at):
-        attributes = re.search(r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', code[:at])
-        return bool(attributes and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0]))
-
-    def disabled_cfg(at):
-        return conditional(at) and bool(re.search(
-            r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\][^;{}]*\Z', code[:at]))
-
-    uses = [(len(scope(use.start())), re.sub(r'\s+', '', path), bound, conditional(use.start()))
-            for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
-            if visible(use.start())
-            for path, bound in _use_bindings(use[1])]
-    value_items = [len(scope(item.start())) for item in re.finditer(
-        r'(?<![<,]\s)(?<![<,])\b(?:const|static|fn)\s+(?:r#)?' + re.escape(name)
-        + r'\b(?!\s*:\s*\w+\s*[,>])|\bstruct\s+(?:r#)?'
-        + re.escape(name) + r'\s*(?:<[^>{]*>\s*)?[(;]', code)
-        if visible(item.start()) and not disabled_cfg(item.start())
-        and not (scope(item.start()) and re.search(
-            r'(?:\A|[\s>])(?:impl|trait)\b(?![^<]*\bfn\b)',
-            re.split(r'[{};]', code[:scope(item.start())[-1]])[-1]))]
+    visible_scopes = []
+    for depth in range(len(call_scope), -1, -1):
+        visible_scopes.append(call_scope[:depth])
+        if depth and call_scope[depth - 1] in module_blocks:
+            break
+    uses = [item for block in visible_scopes for item in indexed_uses.get(block, ())]
+    modules = [item for block in visible_scopes for item in indexed_modules.get(block, ())]
+    value_items = [depth for block in visible_scopes
+                   for depth in indexed_values.get(block, {}).get(name, ())]
     if (standard.startswith('std::fs::') and FILESYSTEM_READ_CALL.fullmatch(standard[len('std::fs::'):])
             and any(depth > max((level for level, _, bound, maybe in uses
                                  if bound == name and not maybe), default=-1) for depth in value_items)):
         return True
-    modules = [(len(scope(module.start())), None, module[1], conditional(module.start()))
-               for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code)
-               if visible(module.start()) and not disabled_cfg(module.start())]
-    token_spans = _token_only_macro_spans(code)
-    modules += [(len(scope(crate.start())), None, crate[2], conditional(crate.start()))
-                for crate in re.finditer(
-                    r'\bextern\s+crate\s+(?:r#)?(\w+)\s+as\s+(?:r#)?(std|core|alloc)\b', code)
-                if crate[1] != crate[2] and visible(crate.start()) and not disabled_cfg(crate.start())
-                and not any(low <= crate.start() < high for low, high in token_spans)]
     def candidates(bound, depth, with_modules=True):
         # A module is a candidate only for a path prefix; it is in another namespace than a function.
         # `use std;` or `use std::{self}` binds the crate itself.
@@ -1190,16 +1274,23 @@ def _file_readers(code):
 
     # An import from the standard library is a reader only by its own path, unless the file binds
     # `std` (or `core`, `alloc`) to something else.
-    renames = [(original, alias, at) for original, alias, at in renames
-               if not standard_import(original, at)
-               or (re.fullmatch(r'(?:::)?std::fs::\w+', original)
-                   and FILESYSTEM_READ_CALL.search(original))]
     renames_by_name = {}
     for original, alias, at in renames:
         renames_by_name.setdefault(alias, {}).setdefault(scopes[at], []).append((original, at))
+    renames = [(original, alias, at) for original, alias, at in renames
+               if not standard_import(original, at)
+               or (re.fullmatch(r'(?:::)?std::fs::(?:File::)?\w+', original)
+                   and FILESYSTEM_READ_CALL.search(original))]
     modules_by_name = {}
+    module_bodies = {}
+    module_opening = re.compile(r'\s*\{')
     for module in modules:
         modules_by_name.setdefault(module[1], set()).add(scopes[module.start()])
+        opening = module_opening.match(code, module.end())
+        body = opening.end() if opening else None
+        module_bodies.setdefault((scopes[module.start()], module[1]), []).append(body)
+        if body is not None:
+            scopes[body] = scopes[module.start()] + (body - 1,)
     module_blocks = {module.end() for module in
                      re.finditer(r'\bmod\s+(?:r#)?\w+\s*(?=\{)', code)}
 
@@ -1242,29 +1333,69 @@ def _file_readers(code):
             # module's own function.
             # Only a rename in scope where the previous name was declared counts (the import first,
             # then each alias in turn), and a nearer `mod` of the name hides it.
-            declared_at = at
-            for _ in range(len(renames)):
-                head, _, rest = original.partition('::')
-                if not rest:
-                    break
-                import_scopes = tuple(visible_scopes(scopes[declared_at]))
+            pending = [(original, at, frozenset())]
+            visited = set()
+            terminals = []
+            while pending:
+                original, declared_at, followed = pending.pop()
+                if (original, declared_at) in visited:
+                    continue
+                visited.add((original, declared_at))
+                local = original
+                import_scope = scopes[declared_at]
+                explicit = local.startswith(('crate::', 'self::', 'super::'))
+                if explicit:
+                    module_scopes = [import_scope[:depth + 1] for depth, block in enumerate(import_scope)
+                                     if block in module_blocks]
+                    import_scope = module_scopes[-1] if module_scopes else ()
+                    if local.startswith('crate::'):
+                        import_scope, local = (), local[7:]
+                    elif local.startswith('self::'):
+                        local = local[6:]
+                    while local.startswith('super::'):
+                        module_scopes = module_scopes[:-1]
+                        import_scope = module_scopes[-1] if module_scopes else ()
+                        local = local[7:]
+                head, _, rest = local.partition('::')
+                import_scopes = (import_scope,) if explicit else tuple(visible_scopes(import_scope))
                 by_scope = renames_by_name.get(head, {})
                 candidates = [(len(scope), path, other_at)
                               for scope in import_scopes for path, other_at in by_scope.get(scope, ())
                               if path != head]
                 module_depths = [len(scope) for scope in import_scopes
                                  if scope in modules_by_name.get(head, ())]
-                if not candidates or max(module_depths, default=-1) >= max(candidates)[0]:
+                depth = max((depth for depth, _, _ in candidates), default=-1)
+                if not candidates or max(module_depths, default=-1) >= depth:
+                    selected_modules = [body for scope in import_scopes
+                                        if len(scope) == max(module_depths, default=-1)
+                                        for body in module_bodies.get((scope, head), ())]
+                    if rest and selected_modules:
+                        for body in selected_modules:
+                            if body is None:
+                                terminals.append((original, declared_at, True))
+                            else:
+                                pending.append(('self::' + rest, body, followed))
+                    else:
+                        terminals.append((original, declared_at, False))
+                    continue
+                for level, selected, other_at in candidates:
+                    edge = (selected, other_at)
+                    if level == depth and edge not in followed:
+                        pending.append((selected + ('::' + rest if rest else ''), other_at,
+                                        followed | {edge}))
+            for original, declared_at, unreadable_module in terminals:
+                targets = _function_targets(code, original, declared_at)
+                resolved = [target for target in targets if target in helpers]
+                same_named = {target for target in helpers if target.split('::')[-1] == original.split('::')[-1]}
+                if ((standard_import(original, declared_at)
+                     and original.lstrip(':').startswith('std::fs::')
+                     and FILESYSTEM_READ_CALL.search(original))
+                        or (resolved and any(target in reading_functions for target in resolved))
+                        or (not resolved and (unreadable_module
+                                              or '::' not in original and same_named <= reading_functions)
+                            and original.split('::')[-1] in readers | path_names)):
+                    readers.add(alias)
                     break
-                _, selected, declared_at = max(candidates)
-                original = selected + '::' + rest
-            targets = _function_targets(code, original, at)
-            resolved = [target for target in targets if target in helpers]
-            same_named = {target for target in helpers if target.split('::')[-1] == original.split('::')[-1]}
-            if ((resolved and any(target in reading_functions for target in resolved))
-                    or (not resolved and same_named <= reading_functions
-                        and original.split('::')[-1] in readers | path_names)):
-                readers.add(alias)
         if readers <= path_names:
             break
         path_names.update(readers)
@@ -1300,11 +1431,16 @@ def format_captures(code, text, binding_code=None, offset=None):
                                        for brace in call_scope[len(declaration_scope):])))
 
     def conditional(at):
-        attributes = re.search(r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', binding_code[:at])
-        return bool(attributes and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0]))
+        return _conditional_prefix(binding_code, at)
 
     position, crate_overrides = {}, {}
-    for call, macro, first, last in call_arguments(code):
+    arguments = list(call_arguments(code, with_call=True))
+    explicit_names = {}
+    for call, macro, first, last, site in arguments:
+        named = re.match(r'\s*(?:r#)?(\w+)\s*=(?![=>])', code[first:last])
+        if macro and named:
+            explicit_names.setdefault(site.start(), set()).add(named[1])
+    for call, macro, first, last, site in arguments:
         if not macro:
             continue
         # A first argument follows the opening delimiter; later ones follow a comma.
@@ -1368,7 +1504,7 @@ def format_captures(code, text, binding_code=None, offset=None):
             continue
         for capture in re.finditer(r'\{\{|\}\}|\{(?P<name>\w+)(?:\}|:)',
                                    text[literal.start():literal.end()]):
-            if capture['name'] is not None:
+            if capture['name'] is not None and capture['name'] not in explicit_names.get(site.start(), ()):
                 yield capture['name'], literal.start() + capture.start('name')
 
 
@@ -1630,6 +1766,16 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 literal = posixpath.join(literal, segment)
                 joined_literals.add(argument.start())
                 end = argument.end()
+            if end != match.end():
+                for call, macro, low, high in call_arguments(code):
+                    if macro or not (low <= match.start() < high):
+                        continue
+                    reader = re.sub(r'\s+', '', call)
+                    if re.fullmatch(r'(?:std::)?fs::(?:read|read_to_string|read_dir|metadata|canonicalize|File::open)', reader):
+                        bound, standard = (('std', 'std') if reader.startswith('std::')
+                                           else ('fs', 'std::fs'))
+                        if _shadowed(code, bound, standard, low):
+                            unresolved = True
             # A method after the joins that can change the destination leaves it unknown as well.
             if PATH_CHANGE_AFTER.match(code, end):
                 chain = _method_chain(code, end)
@@ -1858,9 +2004,7 @@ def let_join_segments(code, text, start, end):
     local_functions = set(re.findall(r'\bfn\s+(\w+)', code)) | local_closures
     read_dir_names = _read_dir_aliases(code) | {'read_dir'}
     standard_readers = {(bound, 'std::fs::' + path.split('::')[-1].strip(), tuple(_block_scopes(code, use.start())),
-                         bool((attributes := re.search(
-                             r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', code[:use.start()]))
-                              and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0])))
+                         _conditional_prefix(code, use.start()))
                         for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
                         for path, bound in _use_bindings(use[1])
                         if FILESYSTEM_READ_CALL.search(path) and not path.strip().endswith('canonicalize')}
@@ -1874,9 +2018,7 @@ def let_join_segments(code, text, start, end):
 
     file_items = set(re.findall(r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?(\w+)\b', code))
     file_imports = [(bound, tuple(_block_scopes(code, use.start())),
-                     bool((attributes := re.search(
-                         r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', code[:use.start()]))
-                          and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0])))
+                     _conditional_prefix(code, use.start()))
                     for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
                     for path, bound in _use_bindings(use[1])
                     if bound != '*']
@@ -2092,8 +2234,56 @@ def let_join_segments(code, text, start, end):
                 stores = list(re.finditer(
                     r'(?P<receiver>[\w.*()\[\]]*?)\s*\.\s*(?:insert|replace|extend|set|get_or_insert'
                     r'|get_or_insert_with|push_back|push_front|append|send)\s*\((?P<arguments>[^;]*)', body))
+                captures = list(format_captures(body, text[first:last], code, first))
+                explicit_argument_names = {
+                    low + named.start(1)
+                    for _, macro, low, high in call_arguments(body)
+                    if macro and (named := re.match(r'\s*(?:r#)?(\w+)\s*=(?![=>])', body[low:high]))}
+                writers = []
+                for writer, macro, low, high, site in call_arguments(body, with_call=True):
+                    destination = re.fullmatch(
+                        r'\s*(?:&\s*mut\s*(?:\*\s*)?)?(\w+)(?:\s*\.\s*by_ref\s*\(\s*\))?\s*',
+                        body[low:high])
+                    if (macro and writer.split('::')[-1].strip() in ('write', 'writeln')
+                            and low == site.end() and destination and destination[1] in locals_):
+                        closing = _closing(body, site.end(), site['open'],
+                                           {'(': ')', '[': ']', '{': '}'}[site['open']])
+                        writers.append((destination[1], high, closing))
                 tainted = {parameter[1]}
-                def carries_path(value, offset, read_results=False):
+                formatted = set()
+                binding_states = {}
+                formatted_states = {}
+                formatted_updates = set()
+                assignment_carriers = set()
+
+                def capture_carries(name, at, formatted_only=False):
+                    if name not in (formatted if formatted_only else tainted):
+                        return False
+                    capture_scope = _block_scopes(body, at)
+                    visible = [(len(scope), start, carriers)
+                               for start, (stop, scope, names, carriers) in binding_states.items()
+                               if stop < at and name in names and scope == capture_scope[:len(scope)]]
+                    if not visible:
+                        return not formatted_only
+                    _, start, carriers = max(visible, key=lambda item: item[:2])
+                    stop, binding_scope, _, _ = binding_states[start]
+                    if formatted_only:
+                        return name in formatted_states.get(start, ()) or any(
+                            target == name and offset > stop
+                            and (offset < at or capture_scope != binding_scope
+                                 or _block_scopes(body, offset) != binding_scope)
+                            and not any(other_start != start and name in names and other_stop < offset
+                                        and other_scope == _block_scopes(body, offset)[:len(other_scope)]
+                                        and (len(other_scope), other_start) > (len(binding_scope), start)
+                                        for other_start, (other_stop, other_scope, names, _) in binding_states.items())
+                            for target, offset in formatted_updates)
+                    return name in carriers or any(
+                        target == name and offset > stop and offset in assignment_carriers
+                        and (offset < at or capture_scope != binding_scope
+                             or _block_scopes(body, offset) != binding_scope)
+                        for target, value, offset in assignments)
+
+                def carries_path(value, offset, read_results=False, formatted_only=False):
                     reads = []
                     for reader, macro, low, high, site in call_arguments(value, with_call=True):
                         if (macro or low != site.end()
@@ -2146,8 +2336,15 @@ def let_join_segments(code, text, start, end):
                                     or _shadowed(code, bound, standard, first + offset + low)):
                                 continue
                         reads.append((low, high))
-                    return any(not any(low <= mention.start() < high for low, high in reads)
-                               for mention in mentions.finditer(value))
+                    carried_positions = [mention.start() for mention in mentions.finditer(value)
+                                         if offset + mention.start() not in explicit_argument_names
+                                         and (not formatted_only or capture_carries(
+                                             mention[0], offset + mention.start(), formatted_only=True))]
+                    carried_positions.extend(
+                        at - offset for name, at in captures
+                        if offset <= at < offset + len(value) and capture_carries(name, at))
+                    return any(not any(low <= at < high for low, high in reads)
+                               for at in carried_positions)
 
                 def elements(group, offset):
                     """The top-level comma-separated parts of a parenthesized `group` with their offsets.
@@ -2172,7 +2369,7 @@ def let_join_segments(code, text, start, end):
                     parts.append((stripped[low:-1], start + low))
                     return [(part, at) for part, at in parts if part.strip()]
 
-                def forwards_path(value, offset):
+                def forwards_path(value, offset, formatted_only=False):
                     depth, pending_ifs = 0, 0
                     for token in re.finditer(r'\b(?:if|else)\b|[()\[\]{};]', value):
                         if token[0] == ';' and not depth:
@@ -2185,16 +2382,16 @@ def let_join_segments(code, text, start, end):
                                 pending_ifs -= 1
                                 continue
                             if not re.match(r'\s*\{', value[token.end():]):
-                                return carries_path(value, offset, read_results=True)
+                                return carries_path(value, offset, read_results=True, formatted_only=formatted_only)
                             if pending_ifs:
                                 pending_ifs -= 1
                                 continue
                             value = value[:token.start()]
                             break
                         depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(token[0], 0)
-                    return carries_path(value, offset, read_results=True)
+                    return carries_path(value, offset, read_results=True, formatted_only=formatted_only)
 
-                def bound_carriers(pattern, value, offset):
+                def bound_carriers(pattern, value, offset, formatted_only=False):
                     depth = 0
                     for index, character in enumerate(pattern):
                         if (character == ':' and not depth and pattern[index - 1:index] != ':'
@@ -2206,18 +2403,23 @@ def let_join_segments(code, text, start, end):
                     patterns, values = elements(pattern, 0), elements(value, offset)
                     if patterns and values and len(patterns) == len(values) and '..' not in pattern:
                         return {name for (part, _), (element, at) in zip(patterns, values)
-                                for name in bound_carriers(part, element, at)}
+                                for name in bound_carriers(part, element, at, formatted_only)}
                     if re.search(r'\w\s*[({]', pattern):
                         return (set(names.findall(pattern))
-                                if forwards_path(value, offset) else set())
-                    return set(names.findall(pattern)) if carries_path(value, offset) else set()
+                                if forwards_path(value, offset, formatted_only) else set())
+                    return (set(names.findall(pattern))
+                            if carries_path(value, offset, formatted_only=formatted_only) else set())
 
                 expression_keyword = re.compile(r'\b(match|if|loop|unsafe|else|const|async|try)\b')
                 token_spans = _token_only_macro_spans(code)
                 while True:
+                    previous_assignments = set(assignment_carriers)
+                    previous_formatted_states = dict(formatted_states)
+                    previous_formatted_updates = set(formatted_updates)
                     mentions = re.compile(r'\b(?:' + '|'.join(re.escape(name) for name in tainted) + r')\b')
                     # A tuple pattern matched against a tuple binds each name to its own element.
                     grown = set(tainted)
+                    grown_formatted = set(formatted)
                     for binding in re.finditer(r'\blet\s+([^=;]+?)\s*=(?!=)', body):
                         if any(low <= first + binding.start() < high for low, high in token_spans):
                             continue
@@ -2259,19 +2461,50 @@ def let_join_segments(code, text, start, end):
                             stop += 1
                         if stop == len(body):
                             uncertain = True
+                        names = set(re.findall(r'\b(?!(?:mut|ref)\b)[A-Za-z_]\w*\b', binding[1]))
+                        formatted_carriers = set()
                         if uncertain:
-                            grown.update(re.findall(r'\b(?!(?:mut|ref)\b)[A-Za-z_]\w*\b', binding[1]))
+                            carriers = names
+                            grown.update(carriers)
                         else:
-                            grown.update(bound_carriers(binding[1], body[binding.end():stop], binding.end()))
+                            carriers = bound_carriers(binding[1], body[binding.end():stop], binding.end())
+                            grown.update(carriers)
+                            formatted_carriers = bound_carriers(
+                                binding[1], body[binding.end():stop], binding.end(), formatted_only=True)
+                            grown_formatted.update(formatted_carriers)
+                        formatted_states[binding.start()] = formatted_carriers
+                        binding_states[binding.start()] = (
+                            stop, _block_scopes(body, binding.start()), names, carriers)
+                    assignment_carriers.update(offset for target, value, offset in assignments
+                                               if target in locals_ and carries_path(value, offset))
                     grown |= {target for target, value, offset in assignments
-                              if target in locals_ and carries_path(value, offset)}
+                              if offset in assignment_carriers}
+                    assigned_formats = {(target, offset) for target, value, offset in assignments
+                                        if target in locals_ and carries_path(value, offset, formatted_only=True)}
+                    grown_formatted.update(target for target, _ in assigned_formats)
+                    formatted_updates.update(assigned_formats)
                     # A collection the helper declares itself takes the path with it.
                     grown |= {stored['receiver'] for stored in stores
                               if stored['receiver'] in locals_
                               and carries_path(stored['arguments'], stored.start('arguments'))}
-                    if grown == tainted:
+                    stored_formats = {(stored['receiver'], stored.start('arguments')) for stored in stores
+                                      if stored['receiver'] in locals_ and carries_path(
+                                          stored['arguments'], stored.start('arguments'), formatted_only=True)}
+                    grown_formatted.update(target for target, _ in stored_formats)
+                    formatted_updates.update(stored_formats)
+                    written_formats = {(sink, high) for sink, low, high in writers
+                                       if carries_path(body[low:high], low)}
+                    written = {sink for sink, _ in written_formats}
+                    grown |= written
+                    grown_formatted |= written
+                    formatted_updates.update(written_formats)
+                    if (grown == tainted and grown_formatted == formatted
+                            and assignment_carriers == previous_assignments
+                            and formatted_states == previous_formatted_states
+                            and formatted_updates == previous_formatted_updates):
                         break
                     tainted = grown
+                    formatted = grown_formatted
                 if (any(target not in locals_ and carries_path(value, offset)
                         for target, value, offset in assignments)
                         or any(stored['receiver'] not in locals_
@@ -2319,6 +2552,8 @@ def let_join_segments(code, text, start, end):
                                 and not _shadowed(code, 'std', 'std', first + low))):
                         continue
                     argument = body[low:high]
+                    if carries_path(argument, low, formatted_only=True):
+                        return None
                     child_literals = list(STRING_LITERAL.finditer(argument))
                     if any((segment := path_literal(text[first + low + child.start():first + low + child.end()].lstrip('bc'))) is None
                            or '\\' in segment or segment.startswith('/') or ':' in segment

@@ -2718,6 +2718,228 @@ class RunFromMemberReadTests(unittest.TestCase):
                 text = 'fn main() { std::fs::read(' + receiver + ').ok(); }'
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
 
+    def test_helper_format_captures_preserve_the_parent_read(self):
+        for body in (
+                'std::fs::read(format!("{path:?}.txt")).ok();',
+                'let label = path.display(); std::fs::read(format!("{label}.txt")).ok();',
+                'let label = path.display(); let file = format!("{label}.txt"); std::fs::read(file).ok();',
+                'let label = path.display(); consume(format_args!("{label}.txt"));',
+                'let label = path.display(); let mut file = String::new(); '
+                'write!(file, "{label}.txt").unwrap(); std::fs::read(file).ok();'):
+            with self.subTest(body=body):
+                text = ('fn load(path: PathBuf) { ' + body + ' } fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'load(root.join("b/data")); }')
+                self.assertIn('.', relative_paths('a/build.rs', text, 'a', cwd_relative=True))
+                workspace, sources = self.two_members(
+                    'a/build.rs', text, {'a': ['b/data']}, kind='custom-build')
+                self.assertIn(('a/build.rs', '.', 'a'), workspace.undeclared_reads(sources))
+
+    def test_qualified_reader_reexports_follow_scoped_alias_chains(self):
+        for prefix, opening, closing in (
+                ('self::', '', ''), ('crate::', '', ''),
+                ('super::', 'mod child { ', ' }'),
+                ('self::', 'mod child { ', ' }')):
+            with self.subTest(prefix=prefix, opening=opening):
+                reader = ('mod files { pub fn inspect(p: &str) -> usize { '
+                          'std::fs::read_dir(p).unwrap().count() } } ')
+                imported = 'use crate::files::inspect as imported; '
+                text = reader + (imported + opening if prefix == 'super::' else opening + imported)
+                text += ('use ' + prefix + 'imported as renamed; use self::renamed as classify; '
+                         'fn main() { for (p, label) in [("../", "root")] { '
+                         'assert_eq!(classify(p), 1); } }' + closing)
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_qualified_reader_reexports_resolve_in_the_declaring_module(self):
+        for imports in (
+                'pub use crate::files::inspect;',
+                'use crate::files as source; pub use self::source::inspect;',
+                'use super::files::inspect as imported; pub use self::imported as inspect;'):
+            with self.subTest(imports=imports):
+                text = ('mod files { pub fn inspect(p: &str) -> usize { '
+                        'std::fs::read_dir(p).unwrap().count() } } '
+                        'mod reexports { ' + imports + ' } '
+                        'mod caller { use crate::reexports::inspect as classify; '
+                        'fn run() { for (p, label) in [("../", "root")] { '
+                        'assert_eq!(classify(p), 1); } } }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_out_of_line_reader_reexports_keep_terminal_name_fallback(self):
+        for imported in ('reexports::inspect', 'crate::reexports::inspect', 'self::reexports::inspect'):
+            with self.subTest(imported=imported):
+                text = ('mod reexports; fn inspect(p: &str) -> usize { '
+                        'std::fs::read_dir(p).unwrap().count() } use ' + imported + ' as classify; '
+                        'fn main() { for (p, label) in [("../", "root")] { '
+                        'assert_eq!(classify(p), 1); } }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_conditional_reader_import_attributes_preserve_the_prefix_boundary(self):
+        for attribute in ('#[doc = stringify!({})]', '#[doc = stringify!(;)]',
+                          '#[doc = stringify!([{};])]'):
+            with self.subTest(attribute=attribute):
+                text = ('use replacement::fs; fn main() { #[cfg(unix)] ' + attribute
+                        + ' use std::fs; fs::read(Path::new("../").join("b/data")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_helper_formatted_values_follow_the_visible_binding(self):
+        for body, expected in (
+                ('let file = format!("{path}"); drop(file); let file = path; '
+                 'std::fs::read(file);', ['b/data']),
+                ('let file = format!("{path}"); { let file = path; '
+                 'std::fs::read(file); }', ['b/data']),
+                ('let file = format!("{path}"); { let file = path; } '
+                 'std::fs::read(file);', ['.']),
+                ('let file = format!("{path}"); std::fs::read(file); '
+                 'let file = path;', ['.'])):
+            with self.subTest(body=body):
+                text = ('fn load(path: PathBuf) { ' + body + ' } fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'load(root.join("b/data")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
+    def test_helper_explicit_format_arguments_override_implicit_captures(self):
+        for expression, expected in (('"local.txt"', ['b/data']), ('path.display()', ['.'])):
+            for macro in ('format', 'format_args', 'std::write'):
+                with self.subTest(expression=expression, macro=macro):
+                    formatted = macro + '!("{label}", label = ' + expression + ')'
+                    read = 'std::fs::read(' + formatted + '); '
+                    if macro == 'std::write':
+                        read = ('let mut file = String::new(); '
+                                'std::write!(file, "{label}", label = ' + expression + ').unwrap(); '
+                                'std::fs::read(file); ')
+                    text = ('fn load(path: PathBuf) { let label = path.display(); '
+                            + read + '} fn main() { '
+                            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                            'load(root.join("b/data")); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
+    def test_reader_alias_chains_end_at_standard_filesystem_readers(self):
+        for prefix in ('std::fs::', '::std::fs::'):
+            for reader in ('read', 'read_to_string', 'read_dir', 'metadata', 'canonicalize', 'File::open'):
+                with self.subTest(prefix=prefix, reader=reader):
+                    text = ('use ' + prefix + reader + ' as imported; '
+                            'use self::imported as classify; fn main() { '
+                            'for (p, label) in [("../", "root")] { assert_eq!(classify(p), 1); } }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+        for imports in ('use std::fs as files; use files::read_dir as imported;',
+                        'use std::fs::File as Input; use Input::open as imported;'):
+            with self.subTest(imports=imports):
+                text = (imports + ' use self::imported as classify; fn main() { '
+                        'for (p, label) in [("../", "root")] { assert_eq!(classify(p), 1); } }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_reader_alias_chains_follow_every_target_at_the_selected_scope(self):
+        for reading, other in (('a_files::inspect', 'z_labels::inspect'),
+                               ('z_files::inspect', 'a_labels::inspect')):
+            with self.subTest(reading=reading):
+                text = ('mod ' + reading.split('::')[0] + ' { pub fn inspect(p: &str) -> usize { '
+                        'std::fs::read_dir(p).unwrap().count() } } '
+                        'mod ' + other.split('::')[0] + ' { pub fn inspect(p: &str) -> usize { 1 } } '
+                        '#[cfg(unix)] use crate::' + reading + ' as imported; '
+                        '#[cfg(windows)] use crate::' + other + ' as imported; '
+                        'use self::imported as classify; fn main() { '
+                        'for (p, label) in [("../", "root")] { assert_eq!(classify(p), 1); } }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_helper_format_writers_resolve_mutably_borrowed_locals(self):
+        for destination in ('&mut file', '&mut *file', 'file.by_ref()'):
+            with self.subTest(destination=destination):
+                text = ('fn load(path: PathBuf) { let label = path.display(); '
+                        'let mut file = String::new(); write!(' + destination + ', "{label}.txt").unwrap(); '
+                        'std::fs::read(file).ok(); } fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'load(root.join("b/data")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_helper_format_captures_include_assignments_after_the_binding(self):
+        for assignment in ('label = path.display().to_string();',
+                           'if flag { label = path.display().to_string(); }',
+                           'label = format!("{path}");'):
+            with self.subTest(assignment=assignment):
+                text = ('fn load(path: PathBuf) { let mut label = String::new(); ' + assignment
+                        + ' std::fs::read(format!("{label}.txt")).ok(); } fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'load(root.join("b/data")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+        for body, expected in (
+                ('loop { std::fs::read(format!("{label}.txt")).ok(); '
+                 'label = path.display().to_string(); }', ['.']),
+                ('let mut scan = || { std::fs::read(format!("{label}.txt")).ok(); '
+                 'label = path.display().to_string(); }; scan(); scan();', ['.']),
+                ('std::fs::read(format!("{label}.txt")).ok(); '
+                 'label = path.display().to_string();', ['b/data']),
+                ('label = path.display().to_string(); let label = "local"; '
+                 'std::fs::read(format!("{label}.txt")).ok();', ['b/data'])):
+            with self.subTest(body=body):
+                text = ('fn load(path: PathBuf) { let mut label = String::new(); ' + body
+                        + ' } fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'load(root.join("b/data")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
+    def test_format_captures_resolve_local_path_shadowing(self):
+        for body, expected in (
+                ('let path = "local.txt"; std::fs::read(format!("{path}"));', ['b/data']),
+                ('let path = "local.txt"; { std::fs::read(format!("{path}")); }', ['b/data']),
+                ('{ let path = "local.txt"; } std::fs::read(format!("{path}"));', ['.']),
+                ('std::fs::read(format!("{path}")); let path = "local.txt";', ['.']),
+                ('let path = path.display(); std::fs::read(format!("{path}"));', ['.']),
+                ('let label = path.display(); let label = "local.txt"; '
+                 'std::fs::read(format!("{label}"));', ['b/data'])):
+            with self.subTest(body=body):
+                text = ('fn load(path: PathBuf) { ' + body + ' } fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'load(root.join("b/data")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
+    def test_shadow_index_bounds_source_slices_for_unrelated_methods(self):
+        import select_platforms
+
+        class CountedSource(str):
+            sliced = 0
+
+            def __getitem__(self, key):
+                result = super().__getitem__(key)
+                if isinstance(key, slice):
+                    self.sliced += len(result)
+                return result
+
+        code = CountedSource('use std::fs::read; struct Reader; impl Reader { '
+                             + ''.join('fn method_' + str(index) + '() {} ' for index in range(4000))
+                             + '} fn main() { read(path); }')
+        select_platforms._shadow_index.cache_clear()
+        select_platforms._shadow_index(code)
+        self.assertLessEqual(code.sliced, 20 * len(code))
+
+    def test_unresolved_qualified_reader_alias_does_not_use_a_local_namesake(self):
+        import select_platforms
+        for imported in ('labels::inspect', 'crate::labels::inspect', 'self::labels::inspect'):
+            with self.subTest(imported=imported):
+                text = ('mod labels {} fn inspect(p: &str) -> usize { '
+                        'std::fs::read_dir(p).unwrap().count() } use ' + imported + ' as classify; '
+                        'fn main() { for (p, label) in [("../", "root")] { '
+                        'assert_eq!(classify(p), 1); } }')
+                readers, _ = select_platforms._file_readers(blank_literals(text))
+                self.assertIn('inspect', readers)
+                self.assertNotIn('classify', readers)
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), [])
+
+    def test_sibling_standard_imports_use_a_linear_number_of_declaration_parses(self):
+        import select_platforms
+        counts = []
+        for count in (100, 400):
+            with self.subTest(functions=count):
+                text = ''.join('#[test] fn test_' + str(index) + '() { use std::path::Path; }\n'
+                               for index in range(count))
+                text += 'fn main() { let up = "../".repeat(1); assert_eq!(up.len(), 3); }'
+                select_platforms._file_readers.cache_clear()
+                with patch('select_platforms._use_bindings', wraps=select_platforms._use_bindings) as bindings:
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), [])
+                    self.assertGreaterEqual(bindings.call_count, count)
+                    self.assertLessEqual(bindings.call_count, 20 * count)
+                    counts.append(bindings.call_count)
+        self.assertLessEqual(counts[1], 5 * counts[0])
+
     def test_standard_library_imports_share_shadow_checks_within_a_scope(self):
         import select_platforms
         text = ''.join('use std::path::Path as Path' + str(index) + ';\n' for index in range(600))
