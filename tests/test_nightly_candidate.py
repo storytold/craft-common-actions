@@ -542,6 +542,41 @@ class CandidateTests(unittest.TestCase):
             with self.subTest(attempt=attempt), self.assertRaisesRegex(ValueError, 'job source/attempt/result'):
                 self.admit()
 
+    def _jobs_reply(self, extra):
+        original = self.f.reply
+        def reply(provider, suffix):
+            data = original(provider, suffix)
+            if urlsplit(suffix).path == '/actions/runs/600/attempts/1/jobs':
+                rows = [self.f.job, *extra]
+                data['total_count'] = len(rows)
+                data['jobs'] = rows
+            return data
+        return patch.object(self.f, 'reply', side_effect=reply)
+
+    def test_skipped_unexpanded_matrix_jobs_sharing_a_name_are_admitted(self):
+        # GitHub names skipped matrix legs with the unexpanded template, so several
+        # skipped jobs can share a name that is not required evidence.
+        skipped = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'gate / cache warm (${{ matrix.os }})',
+                   'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
+                   'status': 'completed', 'conclusion': 'skipped', 'completed_at': DONE}
+        other = {**skipped, 'id': 703, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/704'}
+        with self._jobs_reply([skipped, other]):
+            receipt = self.admit()
+            self.assertEqual(receipt['workflows'][0]['jobs'][0]['name'], 'Test')
+            self.assertEqual(self.revalidate(receipt), receipt)
+
+    def test_duplicate_non_skipped_or_required_job_names_still_refuse(self):
+        skipped = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'Other',
+                   'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
+                   'status': 'completed', 'conclusion': 'success', 'completed_at': DONE}
+        with self._jobs_reply([skipped, {**skipped, 'id': 703, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/704'}]):
+            with self.assertRaisesRegex(ValueError, 'ambiguous job inventory'):
+                self.admit()
+        required = {**skipped, 'name': 'Test', 'conclusion': 'skipped'}
+        with self._jobs_reply([required]):
+            with self.assertRaisesRegex(ValueError, 'ambiguous job inventory'):
+                self.admit()
+
     def add_second_workflow(self):
         wanted = copy.deepcopy(self.f.policy['required_workflows'][0])
         wanted.update(workflow_id=61, workflow_path='.github/workflows/lint.yml')
