@@ -2338,6 +2338,71 @@ class WarmSplitTests(unittest.TestCase):
             self.assertFalse((out / 'target').exists())
             self.assertTrue((first / 'warm.tar').exists())
 
+    def test_a_leg_that_restored_nothing_beside_restored_legs_saves_nothing(self):
+        # A leg whose cache download failed restores nothing while the other legs restore an entry.
+        empty = hashlib.sha256().hexdigest()
+        hit, missed = f'deps-true-{"a" * 64}-key', f'deps-false-{"a" * 64}-key-restored-{empty}'
+        for report_skip, restored, nothing in ((True, '123', ''), (False, '123', ''), (True, hit, missed)):
+            with self.subTest(report_skip=report_skip, nothing=nothing), tempfile.TemporaryDirectory() as temp:
+                first = self.artifact(temp, 1, entry=restored)
+                self.artifact(temp, 2, base='', entry=nothing)
+                status, output, out = self.merge(temp, report_skip=report_skip, entry=restored)
+                self.assertNotIn('different commits or cache entries', output)
+                if report_skip:
+                    self.assertEqual(status, 0, output)
+                    self.assertIn('::notice::a warm leg restored no cache entry', output)
+                    self.assertEqual(Path(temp, 'github-output').read_text(), 'skip=true\n')
+                else:
+                    self.assertEqual(status, 1, output)
+                    self.assertIn('::error::a warm leg restored no cache entry', output)
+                self.assertFalse((out / 'target').exists())
+                self.assertTrue((first / 'warm.tar').exists())
+
+    def test_a_merge_that_restored_nothing_beside_mixed_legs_saves_nothing(self):
+        empty = hashlib.sha256().hexdigest()
+        missed = f'deps-false-{"a" * 64}-key-restored-{empty}'
+        for report_skip in (True, False):
+            for nothing in ('', missed):
+                with self.subTest(report_skip=report_skip, nothing=nothing), tempfile.TemporaryDirectory() as temp:
+                    first = self.artifact(temp, 1)
+                    second = self.artifact(temp, 2, base='', entry=nothing)
+                    status, output, out = self.merge(temp, base='', entry=nothing, report_skip=report_skip)
+                    if report_skip:
+                        self.assertEqual(status, 0, output)
+                        self.assertIn('::notice::a warm leg restored no cache entry', output)
+                        self.assertEqual(Path(temp, 'github-output').read_text(), 'skip=true\n')
+                    else:
+                        self.assertEqual(status, 1, output)
+                        self.assertIn('::error::a warm leg restored no cache entry', output)
+                    self.assertFalse((out / 'target').exists())
+                    self.assertTrue((first / 'warm.tar').exists())
+                    self.assertTrue((second / 'warm.tar').exists())
+
+    def test_two_legs_that_restored_different_entries_still_fail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1)
+            self.artifact(temp, 2, base='', entry='')
+            self.artifact(temp, 3, entry='456')
+            status, output, out = self.merge(temp, shards=3)
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::the warm legs restored different commits or cache entries', output)
+            self.assertFalse((out / 'target').exists())
+        # A dependency fallback restore beside a hit is a different entry, not a leg that restored nothing.
+        hit, fallback = f'deps-true-{"a" * 64}-key', f'deps-false-{"a" * 64}-key-restored-{"b" * 64}'
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1, entry=hit)
+            self.artifact(temp, 2, base='', entry=fallback)
+            status, output, out = self.merge(temp, entry=hit)
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::the warm legs restored different commits or cache entries', output)
+        # A leg that restored nothing does not hide a merge leg that restored an unrelated entry.
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1, entry=hit)
+            self.artifact(temp, 2, base='', entry='')
+            status, output, out = self.merge(temp, entry=f'deps-true-{"c" * 64}-other')
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::the merge leg restored a different cache identity', output)
+
     def test_empty_warm_bases_allow_an_empty_or_populated_merge_base(self):
         for restored in ('', NEW):
             with self.subTest(restored=restored), tempfile.TemporaryDirectory() as temp:

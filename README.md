@@ -631,7 +631,9 @@ directory. The merge leg must restore the same commit as the warm legs, unless t
 nothing and built every unit they use. With overlapping main runs, a merge leg whose base was
 replaced passes and saves nothing; the next main run saves. A replacement must have workspace
 run IDs in both entries, or dependency identities with the same key after removing any trailing
-`-restored-<64 lowercase hex>` digest. Other cache identity mismatches fail. The merge leg's setup uses
+`-restored-<64 lowercase hex>` digest. When some warm legs restored nothing (for example after a
+failed cache download) and the other legs agree on one entry, the merge leg also passes and saves
+nothing. Other cache identity mismatches fail. The merge leg's setup uses
 `actions/rust-cache`'s `save-mode: approved`, and the post step saves only after the merge leg's
 `Save the cache entry` step has run.
 The warm legs' artifacts are kept for one day, so rerunning the merge job after they expire
