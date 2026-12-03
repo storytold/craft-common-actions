@@ -48,6 +48,42 @@ class ParseFingerprintLogTests(unittest.TestCase):
             categories,
             ["env_changed", "config_changed", "mtime_changed", "missing_fingerprint"],
         )
+        # Ensure colons inside '{ test: false }' do not truncate the unit name.
+        self.assertEqual(
+            summary["root_causes"][1],
+            {
+                "unit": "app-ui v0.1.0/Check { test: false }",
+                "category": "config_changed",
+                "reason": "two configurations differ",
+            },
+        )
+        self.assertEqual(
+            summary["root_causes"][0]["unit"],
+            "app-text v0.1.0/BuildScript (build-script-build)",
+        )
+        self.assertIn("env var `CRAFT_FONTS_DIR` changed", summary["root_causes"][0]["reason"])
+
+    def test_pairs_two_line_cargo_unit_and_reason_records(self):
+        two_line_log = """\
+INFO cargo::core::compiler::fingerprint: fingerprint error for app-render v0.1.0/Lib { test: false }
+INFO cargo::core::compiler::fingerprint:     dirty: stale: changed "crates/render/src/lib.rs"
+INFO cargo::core::compiler::fingerprint: fingerprint error for app-ui v0.1.0/Test { panic: "unwind" }
+INFO cargo::core::compiler::fingerprint:     dirty: unit dependency `app-render` changed
+"""
+        summary = audit.parse_fingerprint_log(two_line_log)
+        self.assertEqual(summary["total_dirty_units"], 2)
+        self.assertEqual(summary["root_cause_count"], 1)
+        self.assertEqual(summary["cascaded_dep_rebuilds"], 1)
+        self.assertEqual(
+            summary["root_causes"],
+            [
+                {
+                    "unit": "app-render v0.1.0/Lib { test: false }",
+                    "category": "mtime_changed",
+                    "reason": 'stale: changed "crates/render/src/lib.rs"',
+                }
+            ],
+        )
 
     def test_build_script_and_empty_logs(self):
         empty = audit.parse_fingerprint_log("\n   \nCompiling ok v0.1.0\n")

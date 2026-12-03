@@ -21,11 +21,47 @@ CATEGORIES = (
     "other",
 )
 
-_FINGERPRINT_LINE_RE = re.compile(
-    r"(?:fingerprint error for|dirty:?)\s+(?P<unit>.+?):\s*(?P<reason>.*)$"
+_UNIT_HEADER_RE = re.compile(r"fingerprint error for\s+(?P<rest>.+)$")
+_INDENTED_REASON_RE = re.compile(
+    r"(?:cargo::(?:core::)?compiler::fingerprint:\s{2,}(?:dirty|err|Caused by):\s*|^\s+(?:dirty|err|Caused by):\s*)(?P<detail>.+)$"
 )
-_CONTINUATION_ERR_RE = re.compile(r"^\s*(?:Caused by:|err:)\s*(?P<detail>.+)$")
+_STANDALONE_DIRTY_RE = re.compile(r"dirty:\s*(?P<rest>.+)$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _split_unit_and_reason(rest):
+    """Split '<unit>: <reason>' without breaking on colons inside '{...}', '(...)', '[...]', or URLs."""
+    depth_curly = 0
+    depth_paren = 0
+    depth_sq = 0
+    in_backtick = False
+    n = len(rest)
+    for i, ch in enumerate(rest):
+        if ch == "`":
+            in_backtick = not in_backtick
+        elif not in_backtick:
+            if ch == "{":
+                depth_curly += 1
+            elif ch == "}" and depth_curly > 0:
+                depth_curly -= 1
+            elif ch == "(":
+                depth_paren += 1
+            elif ch == ")" and depth_paren > 0:
+                depth_paren -= 1
+            elif ch == "[":
+                depth_sq += 1
+            elif ch == "]" and depth_sq > 0:
+                depth_sq -= 1
+            elif (
+                ch == ":"
+                and depth_curly == 0
+                and depth_paren == 0
+                and depth_sq == 0
+                and i + 1 < n
+                and rest[i + 1] == " "
+            ):
+                return rest[:i].strip(), rest[i + 2 :].strip()
+    return rest.strip(), ""
 
 
 def strip_ansi(text):
@@ -70,24 +106,29 @@ def parse_fingerprint_log(text):
         line = raw_line.strip()
         if not line:
             continue
-        match = _FINGERPRINT_LINE_RE.search(line)
-        if match:
+        header = _UNIT_HEADER_RE.search(raw_line)
+        if header:
             if current is not None:
                 events.append(current)
-            current = {
-                "unit": match.group("unit").strip(),
-                "reason": match.group("reason").strip(),
-            }
+            unit, reason = _split_unit_and_reason(header.group("rest"))
+            current = {"unit": unit, "reason": reason}
             continue
         if current is not None:
-            cont = _CONTINUATION_ERR_RE.search(raw_line)
+            cont = _INDENTED_REASON_RE.search(raw_line)
             if cont:
                 detail = cont.group("detail").strip()
                 current["reason"] = f"{current['reason']}; {detail}".strip("; ")
                 continue
-            if "cargo::compiler::fingerprint" not in raw_line and raw_line.startswith((" ", "\t")):
+            if "cargo::" not in raw_line and raw_line.startswith((" ", "\t")):
                 current["reason"] = f"{current['reason']}; {line}".strip("; ")
                 continue
+        standalone = _STANDALONE_DIRTY_RE.search(raw_line)
+        if standalone:
+            if current is not None:
+                events.append(current)
+            unit, reason = _split_unit_and_reason(standalone.group("rest"))
+            current = {"unit": unit, "reason": reason}
+            continue
         if current is not None:
             events.append(current)
             current = None
