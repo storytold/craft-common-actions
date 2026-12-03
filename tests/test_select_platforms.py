@@ -2422,6 +2422,290 @@ class RunFromMemberReadTests(unittest.TestCase):
                         'helper(root.join("b")); }')
                 self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
 
+    def test_block_initializer_aliases_forwarded_to_helpers_keep_the_wider_read(self):
+        for binding in ('alias = { log(); path }',
+                        '[alias] = [{ log(); path }; 1]',
+                        'Some(alias) = Some({ log(); path }) else { return; }'):
+            with self.subTest(binding=binding):
+                text = ('fn scan_sibling(path: PathBuf) { '
+                        'std::fs::read(path.with_file_name("c")).ok(); } '
+                        'fn helper(path: PathBuf) { let ' + binding + '; scan_sibling(alias); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_conditional_let_bindings_preserve_narrow_helper_reads(self):
+        for body in ('if let Some(n) = Some(1) { std::fs::read(path).ok(); }',
+                     'while let Some(n) = Some(1) { std::fs::read(path).ok(); break; }',
+                     'match Some(1) { value if let Some(n) = value => { '
+                     'std::fs::read(path).ok(); }, _ => {} }',
+                     'if true && let Some(n) = Some(1) { std::fs::read(path).ok(); }'):
+            with self.subTest(body=body):
+                text = ('fn helper(path: &Path) { ' + body + ' } #[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(&root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['b'])
+
+    def test_conditional_let_else_aliases_keep_the_wider_read(self):
+        for value in ('if flag { None } else { Some(path) }.or(None)',
+                      'if first { Some(path) } else if second { None } else { None }.or(None)',
+                      'if first { None } else if second { Some(path) } else { None }.or(None)',
+                      'if first { None } else if second { None } else { Some(path) }.or(None)',
+                      'if flag { log(); None } else { log(); Some(path) }.or(None)'):
+            with self.subTest(value=value):
+                text = ('fn scan_sibling(path: PathBuf) { '
+                        'std::fs::read(path.with_file_name("c")).ok(); } '
+                        'fn helper(path: PathBuf) { let Some(alias) = ' + value
+                        + ' else { return; }; scan_sibling(alias); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_match_guard_let_expression_arms_preserve_narrow_helper_reads(self):
+        text = ('fn helper(path: &Path) { match Some(1) { '
+                '_ if let Some(n) = Some(1) => std::fs::read(path).ok(), _ => None, } } '
+                '#[test] fn t() { '
+                'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                'helper(&root.join("b")); }')
+        self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['b'])
+
+    def test_conditional_let_block_expressions_keep_the_wider_read(self):
+        for condition in ('if', 'while', 'if enabled == true &&', 'while enabled == true &&'):
+            for value in ('match enabled { true => Some(path), _ => None }',
+                          'if enabled { Some(path) } else { None }',
+                          'if enabled && ready { Some(path) } else { None }',
+                          'if enabled { None } else if ready { Some(path) } else { None }',
+                          'loop { break Some(path); }',
+                          'unsafe { Some(path) }',
+                          '{ Some(path) }',
+                          'match if enabled { true } else { false } '
+                          '{ true => Some(path), _ => None }'):
+                with self.subTest(condition=condition, value=value):
+                    text = ('fn scan_sibling(path: PathBuf) { '
+                            'std::fs::read(path.with_file_name("c")).ok(); } '
+                            'fn helper(path: PathBuf) { ' + condition
+                            + ' let Some(alias) = ' + value
+                            + ' { scan_sibling(alias); '
+                            + ('break;' if condition.startswith('while') else '') + ' } } '
+                            '#[test] fn t() { '
+                            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                            'helper(root.join("b")); }')
+                    self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_let_chain_path_aliases_forwarded_to_helpers_keep_the_wider_read(self):
+        for keyword in ('if', 'while'):
+            for condition in ('mode == 1 && let Some(alias) = Some(path)',
+                              'mode == 1 && let Some(alias) = &&Some(path)',
+                              'mode == 1 && let Some(alias) = *&&Some(path)',
+                              'mode == 1 && let Some(alias) = && &&Some(path)',
+                              'let Some(alias) = Some(path) && mode == 1',
+                              'mode == 1 && let Some(first) = Some(path) '
+                              '&& let Some(alias) = Some(first) && ready'):
+                with self.subTest(keyword=keyword, condition=condition):
+                    text = ('fn scan_sibling(path: PathBuf) { '
+                            'std::fs::read(path.parent().unwrap().join("c/data")).ok(); } '
+                            'fn helper(path: PathBuf) { ' + keyword + ' ' + condition
+                            + ' { scan_sibling(alias); ' + ('break;' if keyword == 'while' else '') + ' } } '
+                            '#[test] fn t() { '
+                            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                            'helper(root.join("b")); }')
+                    self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_const_generic_let_initializers_keep_the_wider_read(self):
+        for keyword in ('if', 'while', 'if mode == 1 &&', 'while mode == 1 &&'):
+            for value in ('Some::<Wrap<{ 1 + 1 }>>(path)',
+                          'Some::<Wrap<{ if ready { 1 } else { 2 } }>>(path)',
+                          'Some::<Wrap<{ 4 > 2 }, Other<{ 1 << 2 }>>>(path)',
+                          'Some::<Wrap<fn() -> Other<{ 2 }>>>(path)'):
+                with self.subTest(keyword=keyword, value=value):
+                    text = ('fn scan_sibling(path: PathBuf) { '
+                            'std::fs::read(path.with_file_name("c")).ok(); } '
+                            'fn helper(path: PathBuf) { ' + keyword + ' let Some(alias) = ' + value
+                            + ' { scan_sibling(alias); ' + ('break;' if keyword.startswith('while') else '')
+                            + ' } } #[test] fn t() { '
+                            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                            'helper(root.join("b")); }')
+                    self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_else_if_initializers_without_paths_preserve_narrow_helper_reads(self):
+        for value in ('if flag { Count(1) } else if other { Count(2) } else { Count(3) }',
+                      'if flag { Count(1) } else if other { Count(2) } '
+                      'else if ready { Count(3) } else { Count(4) }',
+                      'if flag { Count(1) } else if other { log(); Count(2) } else { Count(3) }'):
+            with self.subTest(value=value):
+                text = ('fn log_count(n: u32) { std::hint::black_box(n); } '
+                        'fn helper(path: PathBuf) { std::fs::read(&path).ok(); '
+                        'let Count(n) = ' + value + '; log_count(n); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['b'])
+
+    def test_macro_let_tokens_preserve_narrow_helper_reads(self):
+        for initializer in ('stringify!(let alias = 1)',
+                            'stringify![let alias = 1]',
+                            'stringify!{let alias = 1}',
+                            'stringify!(nested!(let alias = 1))',
+                            '"let alias = 1"'):
+            with self.subTest(initializer=initializer):
+                text = ('fn log_count(n: u32) { std::hint::black_box(n); } '
+                        'fn helper(path: PathBuf) { let alias = 2; let _ = ' + initializer
+                        + '; log_count(alias); std::fs::read(path).ok(); } #[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['b'])
+
+    def test_token_only_macro_bodies_preserve_narrow_helper_reads(self):
+        tokens_cases = [prefix + name + '!(let alias = 1)'
+                       for name in ('stringify', 'concat', 'include_str', 'line', 'file', 'column',
+                                    'module_path', 'cfg', 'env', 'option_env')
+                       for prefix in ('', 'std::', 'core::', '::std::', '::core::')]
+        tokens_cases.append('use std::io::*; ::std::stringify!(let alias = 1)')
+        for tokens in tokens_cases:
+            with self.subTest(tokens=tokens):
+                text = ('fn log_count(n: u32) { std::hint::black_box(n); } '
+                        'fn helper(path: PathBuf) { let alias = 2; ' + tokens
+                        + '; log_count(alias); std::fs::read(path).ok(); } #[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['b'])
+
+    def test_helper_local_macro_let_aliases_keep_the_wider_read(self):
+        text = ('fn scan_sibling(path: PathBuf) { '
+                'std::fs::read(path.parent().unwrap().join("c/data")).ok(); } '
+                'fn helper(path: PathBuf) { '
+                'macro_rules! scan { () => { let alias = path; scan_sibling(alias); }; } '
+                'scan!(); } #[test] fn t() { '
+                'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                'helper(root.join("b")); }')
+        self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_rebound_token_only_macros_keep_the_wider_read(self):
+        for prefix, declaration, invocation, suffix in (
+                ('', 'macro_rules! stringify { ($value:expr) => { $value }; }', 'stringify', ''),
+                ('', 'use custom::stringify;', 'stringify', ''),
+                ('', 'use custom::{expand as stringify};', 'stringify', ''),
+                ('', 'use custom::*;', 'stringify', ''),
+                ('', '', 'custom::stringify', ''),
+                ('', 'extern crate custom as std;', 'std::stringify', ''),
+                ('macro_rules! stringify { ($value:expr) => { $value }; } mod child { ',
+                 '', 'stringify', ' }')):
+            with self.subTest(prefix=prefix, declaration=declaration, invocation=invocation):
+                text = (prefix + 'fn scan_sibling(path: PathBuf) { '
+                        'std::fs::read(path.parent().unwrap().join("c/data")).ok(); } '
+                        'fn helper(path: PathBuf) { ' + declaration + ' '
+                        + invocation + '!({ let alias = path; scan_sibling(alias); }); } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }' + suffix)
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_executable_macro_let_aliases_keep_the_wider_read(self):
+        for expression in ('assert!({ let alias = path; scan_sibling(alias); true })',
+                           'vec![{ let alias = path; scan_sibling(alias); 1 }]',
+                           'println!("{}", { let alias = path; scan_sibling(alias); 1 })'):
+            with self.subTest(expression=expression):
+                text = ('fn scan_sibling(path: PathBuf) { '
+                        'std::fs::read(path.with_file_name("c")).ok(); } '
+                        'fn helper(path: PathBuf) { ' + expression + '; } '
+                        '#[test] fn t() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'helper(root.join("b")); }')
+                self.assertEqual(list(relative_paths('a/src/lib.rs', text, 'a')), ['.'])
+
+    def test_inherited_write_macros_check_captures_in_every_argument(self):
+        for name in ('write', 'writeln', 'r#write', 'r#writeln'):
+            declaration = ('macro_rules! ' + name
+                           + ' { ($sink:expr, $label:expr, $fmt:literal) => { format!($fmt) }; '
+                           '($fmt:literal) => { format!($fmt) } } ')
+            for arguments in ('"{up}b/data"', 'sink, "label", "{up}b/data"'):
+                for path, prefix, suffix in (
+                        ('a/src/child.rs', '', ''),
+                        ('a/src/child.rs', 'use ::std::' + name + '; ' + declaration, ''),
+                        ('a/src/child.rs', 'fn unrelated() { use ::std::' + name + '; } ', ''),
+                        ('a/src/lib.rs', declaration, ''),
+                        ('a/src/lib.rs', 'mod parent { ' + declaration + 'mod child { ', '} }')):
+                    with self.subTest(name=name, arguments=arguments, path=path, prefix=prefix):
+                        text = (prefix + '#[test] fn t() { let up = "../".repeat(1); '
+                                'let p = ' + name + '!(' + arguments + '); std::fs::read(p).ok(); }' + suffix)
+                        self.assertEqual(list(relative_paths(path, text, 'a', cwd_relative=True)), ['.'])
+
+    def test_invisible_write_macros_preserve_standard_format_arguments(self):
+        for name in ('write', 'writeln', 'r#write', 'r#writeln'):
+            declaration = ('macro_rules! ' + name
+                           + ' { ($sink:expr, $label:expr, $fmt:literal) => { format!($fmt) } }')
+            for before, after in (('fn main() {', declaration + ' }'),
+                                  ('fn unrelated() { ' + declaration + ' } fn main() {', '}'),
+                                  ('mod unrelated { ' + declaration + ' } fn main() {', '}'),
+                                  ('fn main() {', '} ' + declaration),
+                                  ('fn main() { { ' + declaration + ' }', '}')):
+                with self.subTest(name=name, before=before, after=after):
+                    text = (before + ' use std::fmt::Write; '
+                            'let up = "../".repeat(1); let mut sink = String::new(); '
+                            + name + '!(&mut sink, "{}", "{up}").unwrap(); ' + after)
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), [])
+
+    def test_explicit_standard_write_imports_preserve_child_format_arguments(self):
+        for name in ('write', 'writeln'):
+            for prefix in ('std::', '::std::'):
+                for module in ('', 'fmt::', 'io::'):
+                    with self.subTest(name=name, prefix=prefix, module=module):
+                        text = ('use ' + prefix + module + name + '; '
+                                '#[test] fn t() { let up = "../".repeat(1); '
+                                'let mut sink = String::new(); '
+                                + name + '!(&mut sink, "{}", "{up}").unwrap(); }')
+                        self.assertEqual(list(relative_paths('a/src/child.rs', text, 'a',
+                                                             cwd_relative=True)), [])
+
+    def test_token_only_crate_aliases_preserve_standard_parent_and_join_reads(self):
+        for invocation in ('stringify', 'std::stringify', 'core::stringify',
+                           '::std::stringify', '::core::stringify'):
+            for opening, closing in (('(', ')'), ('[', ']'), ('{', '}')):
+                with self.subTest(invocation=invocation, opening=opening):
+                    text = ('mod reader { ' + invocation + '!' + opening
+                            + 'extern crate self as std;' + closing + '; '
+                            'pub fn run() { std::fs::read(::std::path::Path::new("../")'
+                            '.join("b/file").parent().unwrap().join("fixture.bin")); } }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     ['b/fixture.bin'])
+
+    def test_extern_crate_aliases_keep_parent_and_join_reads_wide(self):
+        for crate in ('self', 'redirect'):
+            for alias in ('std', 'core', 'alloc'):
+                with self.subTest(crate=crate, alias=alias):
+                    text = ('pub mod fs { pub fn read(path: ::std::path::PathBuf) { '
+                            '::std::fs::read(path.with_file_name("../../b/data")).ok(); } } '
+                            'mod reader { extern crate ' + crate + ' as ' + alias + '; '
+                            + ('' if alias == 'std' else 'use ' + alias + '::*; ')
+                            + 'pub fn run() { ' + ('std' if alias == 'std' else '::std')
+                            + '::fs::read(::std::path::Path::new("../")'
+                            '.join("a/file").parent().unwrap().join("fixture.bin")); } }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_same_name_extern_crate_aliases_preserve_standard_crates(self):
+        from select_platforms import _shadowed
+        for crate in ('std', 'core', 'alloc'):
+            with self.subTest(crate=crate):
+                text = ('mod reader { extern crate ' + crate + ' as ' + crate + '; '
+                        'pub fn run() { std::fs::read(::std::path::Path::new("../")'
+                        '.join("b/file").parent().unwrap().join("fixture.bin")); } }')
+                code = blank_literals(text)
+                self.assertFalse(_shadowed(code, crate, crate, code.index('std::fs::read')))
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/fixture.bin'])
+
+    def test_disabled_extern_crate_aliases_preserve_standard_reads(self):
+        for attributes, expected in (('#[cfg(any())]', ['b/fixture.bin']),
+                                     ('#[cfg(any())] #[allow(unused)]', ['b/fixture.bin']),
+                                     ('#[cfg(feature = "redirect")]', ['.'])):
+            with self.subTest(attributes=attributes):
+                text = ('mod reader { ' + attributes + ' extern crate self as std; '
+                        'pub fn run() { std::fs::read(::std::path::Path::new("../")'
+                        '.join("b/file").parent().unwrap().join("fixture.bin")); } }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
     def test_resolved_parent_and_join_chains_use_the_final_destination(self):
         for receiver, expected in (
                 ('Path::new("../").join("b").parent().unwrap().join("b/data")', ['b/data']),

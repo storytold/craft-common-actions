@@ -389,6 +389,42 @@ def _use_bindings(imported):
 
 
 @functools.lru_cache(maxsize=256)
+def _token_only_macro_spans(code):
+    uses = [(re.sub(r'\s+', '', path), bound)
+            for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
+            for path, bound in _use_bindings(use[1])]
+    rebound = {bound for _, bound in uses}
+    rebound.update(re.findall(r'\bmacro_rules\s*!\s*(?:r#)?(\w+)\b', code))
+    spans = []
+    for call, macro, first, last in call_arguments(code):
+        compact = re.sub(r'\s+', '', call)
+        name = compact.split('::')[-1]
+        if (not macro or name not in ('stringify', 'concat', 'include_str', 'line', 'file',
+                                      'column', 'module_path', 'cfg', 'env', 'option_env')
+                or name in rebound
+                or compact not in (name, 'std::' + name, 'core::' + name,
+                                    '::std::' + name, '::core::' + name)):
+            continue
+        if not compact.startswith('::') and '*' in rebound:
+            continue
+        spans.append((compact, first, last))
+    while True:
+        crates = {item[1] for item in re.finditer(r'\bmod\s+(?:r#)?(std|core)\b', code)
+                  if not any(first <= item.start() < last for _, first, last in spans)}
+        crates.update(crate[2] for crate in re.finditer(
+            r'\bextern\s+crate\s+(?:r#)?(\w+)\s+as\s+(?:r#)?(std|core)\b', code)
+                      if crate[1] != crate[2]
+                      and not any(first <= crate.start() < last for _, first, last in spans))
+        crates.update(bound for path, bound in uses
+                      if bound in ('std', 'core') and path not in (bound, '::' + bound))
+        retained = [(compact, first, last) for compact, first, last in spans
+                    if compact.startswith('::') or compact.split('::')[0] not in crates]
+        if retained == spans:
+            return tuple((first, last) for _, first, last in spans)
+        spans = retained
+
+
+@functools.lru_cache(maxsize=256)
 def _let_shadowed(code, name, position):
     """Whether a local binding or function parameter shadows the imported `name` at `position`.
     Inner explicit imports take precedence over outer bindings. Bindings outside the enclosing
@@ -567,6 +603,10 @@ def _shadowed(code, name, standard, position):
         attributes = re.search(r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', code[:at])
         return bool(attributes and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0]))
 
+    def disabled_cfg(at):
+        return conditional(at) and bool(re.search(
+            r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\][^;{}]*\Z', code[:at]))
+
     uses = [(len(scope(use.start())), re.sub(r'\s+', '', path), bound, conditional(use.start()))
             for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
             if visible(use.start())
@@ -575,8 +615,7 @@ def _shadowed(code, name, standard, position):
         r'(?<![<,]\s)(?<![<,])\b(?:const|static|fn)\s+(?:r#)?' + re.escape(name)
         + r'\b(?!\s*:\s*\w+\s*[,>])|\bstruct\s+(?:r#)?'
         + re.escape(name) + r'\s*(?:<[^>{]*>\s*)?[(;]', code)
-        if visible(item.start()) and not re.search(
-            r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\][^;{}]*\Z', code[:item.start()])
+        if visible(item.start()) and not disabled_cfg(item.start())
         and not (scope(item.start()) and re.search(
             r'(?:\A|[\s>])(?:impl|trait)\b(?![^<]*\bfn\b)',
             re.split(r'[{};]', code[:scope(item.start())[-1]])[-1]))]
@@ -585,7 +624,14 @@ def _shadowed(code, name, standard, position):
                                  if bound == name and not maybe), default=-1) for depth in value_items)):
         return True
     modules = [(len(scope(module.start())), None, module[1], conditional(module.start()))
-               for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code) if visible(module.start())]
+               for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code)
+               if visible(module.start()) and not disabled_cfg(module.start())]
+    token_spans = _token_only_macro_spans(code)
+    modules += [(len(scope(crate.start())), None, crate[2], conditional(crate.start()))
+                for crate in re.finditer(
+                    r'\bextern\s+crate\s+(?:r#)?(\w+)\s+as\s+(?:r#)?(std|core|alloc)\b', code)
+                if crate[1] != crate[2] and visible(crate.start()) and not disabled_cfg(crate.start())
+                and not any(low <= crate.start() < high for low, high in token_spans)]
     def candidates(bound, depth, with_modules=True):
         # A module is a candidate only for a path prefix; it is in another namespace than a function.
         # `use std;` or `use std::{self}` binds the crate itself.
@@ -1244,18 +1290,23 @@ def format_captures(code, text, binding_code=None, offset=None):
                     for at, path, bound in uses)
                                       or re.search(r'#\s*\[\s*macro_use\b', binding_code)):
                 overrides = [True]
+        standard_import = (name in ('write', 'writeln') and any(
+            bound == name and visible(at, first) and not conditional(at)
+            and re.fullmatch(r'(?:::)?(?:std|core)::(?:(?:fmt|io)::)?' + name, path)
+            for at, path, bound in _format_bindings(binding_code)[0])
+                           and not re.search(r'\bmacro_rules\s*!\s*(?:r#)?' + name + r'\b', binding_code))
+        uncertain_write = (name in ('write', 'writeln') and compact == name
+                           and (overrides or (not _crate_root and not standard_import) or any(
+                               (offset is None or declaration.start() < offset + first)
+                               and visible(declaration.start(), first, textual=True)
+                               for declaration in re.finditer(
+                                   r'\bmacro_rules\s*!\s*(?:r#)?' + name + r'\b', binding_code))))
         format_index = (1 if name in ('write', 'writeln')
                         and compact in (name, 'std::' + name, 'core::' + name,
                                         '::std::' + name, '::core::' + name)
-                        and all(overrides)
-                        # A bare `write!` resolves through the imports and macro_rules! in scope; a
-                        # qualified one names the crate's macro.
-                        and (compact != name or (
-                            not any(visible(declaration.start(), first, textual=True)
-                                        and (offset is None or declaration.start() < offset + first)
-                                        for declaration in re.finditer(
-                                            r'\bmacro_rules\s*!\s*(?:r#)?' + name + r'\b', binding_code)))) else 0)
-        if index != format_index and not (overrides and format_index == 1 and index == 0):
+                        and all(overrides) else 0)
+        if (not uncertain_write and index != format_index
+                and not (overrides and format_index == 1 and index == 0)):
             continue
         start = first + len(code[first:last]) - len(code[first:last].lstrip())
         literal = STRING_LITERAL.match(code, start, last)
@@ -2048,9 +2099,22 @@ def let_join_segments(code, text, start, end):
                     return [(part, at) for part, at in parts if part.strip()]
 
                 def forwards_path(value, offset):
-                    depth = 0
-                    for token in re.finditer(r'\belse\b|[()\[\]{}]', value):
+                    depth, pending_ifs = 0, 0
+                    for token in re.finditer(r'\b(?:if|else)\b|[()\[\]{};]', value):
+                        if token[0] == ';' and not depth:
+                            value = value[:token.start()]
+                            break
+                        if token[0] == 'if' and not depth:
+                            pending_ifs += 1
                         if token[0] == 'else' and not depth:
+                            if re.match(r'\s*if\b', value[token.end():]) and pending_ifs:
+                                pending_ifs -= 1
+                                continue
+                            if not re.match(r'\s*\{', value[token.end():]):
+                                return carries_path(value, offset, read_results=True)
+                            if pending_ifs:
+                                pending_ifs -= 1
+                                continue
                             value = value[:token.start()]
                             break
                         depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(token[0], 0)
@@ -2074,12 +2138,57 @@ def let_join_segments(code, text, start, end):
                                 if forwards_path(value, offset) else set())
                     return set(names.findall(pattern)) if carries_path(value, offset) else set()
 
+                expression_keyword = re.compile(r'\b(match|if|loop|unsafe|else|const|async|try)\b')
+                token_spans = _token_only_macro_spans(code)
                 while True:
                     mentions = re.compile(r'\b(?:' + '|'.join(re.escape(name) for name in tainted) + r')\b')
                     # A tuple pattern matched against a tuple binds each name to its own element.
-                    grown = tainted | {name for binding in re.finditer(
-                        r'\blet\s+([^=;]+?)\s*=(?!=)([^;]*)', body)
-                        for name in bound_carriers(binding[1], binding[2], binding.start(2))}
+                    grown = set(tainted)
+                    for binding in re.finditer(r'\blet\s+([^=;]+?)\s*=(?!=)', body):
+                        if any(low <= first + binding.start() < high for low, high in token_spans):
+                            continue
+                        conditional_binding = re.search(r'(?:\b(?:if|while)|&&)\s*\Z', body[:binding.start()])
+                        depth, angles, stop, expression_blocks = 0, 0, binding.end(), 0
+                        uncertain = False
+                        while stop < len(body):
+                            character = body[stop]
+                            if character == ';' and not depth:
+                                uncertain = bool(conditional_binding)
+                                break
+                            if not depth:
+                                if character == '<' and (angles or re.search(r'::\s*\Z', body[:stop])):
+                                    angles += 1
+                                elif character == '>' and angles and body[stop - 1] != '-':
+                                    angles -= 1
+                            if conditional_binding and not depth and not angles:
+                                if (body.startswith('=>', stop)
+                                        or (body.startswith('&&', stop) and re.search(
+                                            r'(?:"#*|[\w\')\]}])\s*\Z', body[binding.end():stop]))):
+                                    uncertain = bool(expression_blocks)
+                                    break
+                                keyword = expression_keyword.match(body, stop)
+                                if keyword:
+                                    if keyword[1] != 'else' or not re.match(r'\s*if\b', body[stop + 4:]):
+                                        expression_blocks += 1
+                                    stop = keyword.end()
+                                    continue
+                                if character == '{':
+                                    prefix = body[binding.end():stop].rstrip()
+                                    if expression_blocks:
+                                        expression_blocks -= 1
+                                    elif prefix and not prefix.endswith(('!', '&', '|', '=', '>', '+', '-')):
+                                        break
+                            depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
+                            if depth < 0:
+                                uncertain = True
+                                break
+                            stop += 1
+                        if stop == len(body):
+                            uncertain = True
+                        if uncertain:
+                            grown.update(re.findall(r'\b(?!(?:mut|ref)\b)[A-Za-z_]\w*\b', binding[1]))
+                        else:
+                            grown.update(bound_carriers(binding[1], body[binding.end():stop], binding.end()))
                     grown |= {target for target, value, offset in assignments
                               if target in locals_ and carries_path(value, offset)}
                     # A collection the helper declares itself takes the path with it.
