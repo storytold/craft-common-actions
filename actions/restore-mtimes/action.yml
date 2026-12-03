@@ -33,6 +33,7 @@ runs:
           mkdir -p "$META"
           git rev-parse HEAD > "$META/commit"
           pins > "$META/pins"
+          printf '%s\n' "${CARGO_HOME:-$HOME/.cargo}" > "$META/cargo-home"
           echo "recorded cache commit $(cat "$META/commit")"
           exit 0
         fi
@@ -68,4 +69,49 @@ runs:
           echo "external checkouts: pins unchanged, old mtimes set"
         else
           echo "external checkouts: pins differ or absent, left as checked out"
+        fi
+        # Align CARGO_HOME when restoring an ARC-built cache on a hosted Linux runner so Cargo's
+        # dependency fingerprints stay fresh. Only the fixed runner-defined ARC path is ever
+        # created or symlinked; arbitrary paths in cache metadata are ignored.
+        ARC_CARGO_HOME=/home/runner/_work/_temp/rust-cache-cargo-home
+        if [ -s "$META/cargo-home" ] && [ "$(uname -s)" = Linux ]; then
+          recorded=""
+          IFS= read -r recorded < "$META/cargo-home" || true
+          recorded="${recorded%$'\r'}"
+          current=${CARGO_HOME:-$HOME/.cargo}
+          if [ -n "$recorded" ] && [ "$recorded" != "$current" ]; then
+            case "$recorded" in
+              "$ARC_CARGO_HOME")
+                if [ ! -e "$ARC_CARGO_HOME" ]; then
+                  mkdir -p "$current"
+                  parent=$(dirname "$ARC_CARGO_HOME")
+                  if [ ! -d "$parent" ]; then
+                    if [ -w "$(dirname "$parent")" ] 2>/dev/null; then
+                      mkdir -p "$parent" || echo "::warning::cargo-home alignment skipped: failed to create $parent"
+                    elif command -v sudo >/dev/null 2>&1; then
+                      sudo -n mkdir -p "$parent" || echo "::warning::cargo-home alignment skipped: sudo mkdir failed for $parent"
+                    else
+                      echo "::warning::cargo-home alignment skipped: cannot create $parent without write access or sudo"
+                    fi
+                  fi
+                  if [ -d "$parent" ]; then
+                    if [ -w "$parent" ]; then
+                      ln -s "$current" "$ARC_CARGO_HOME" || echo "::warning::cargo-home alignment skipped: failed to symlink $ARC_CARGO_HOME -> $current"
+                    elif command -v sudo >/dev/null 2>&1; then
+                      sudo -n ln -s "$current" "$ARC_CARGO_HOME" || echo "::warning::cargo-home alignment skipped: sudo ln failed for $ARC_CARGO_HOME -> $current"
+                    else
+                      echo "::warning::cargo-home alignment skipped: cannot write to $parent without write access or sudo"
+                    fi
+                  fi
+                  if [ -e "$ARC_CARGO_HOME" ] && [ -n "${GITHUB_ENV:-}" ]; then
+                    echo "CARGO_HOME=$ARC_CARGO_HOME" >> "$GITHUB_ENV"
+                    echo "cargo-home aligned: $ARC_CARGO_HOME -> $current"
+                  fi
+                fi
+                ;;
+              *)
+                echo "::notice::cargo-home alignment skipped: recorded path is not in the fixed allowlist"
+                ;;
+            esac
+          fi
         fi

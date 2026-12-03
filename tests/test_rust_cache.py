@@ -21,11 +21,14 @@ INPUTS = ACTION['inputs']
 STEPS = ACTION['runs']['steps']
 GATE = yaml.load((ROOT / '.github/workflows/gate.yml').read_text(), Loader=yaml.BaseLoader)
 OWN_ACTION = re.compile(r'^storytold/craft-common-actions/actions/[a-z0-9-]+@main$')
-PINNED = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9._-]+@[0-9a-f]{40}$')
+PINNED = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9._/-]+@[0-9a-f]{40}$')
 CACHES = [s for s in STEPS if 'rust-cache' in s.get('uses', '')]
-# The fixed-key entry (plain and aligned), and cache-workspace-crates' rolling entry: the newest
-# entry's restore (plain and aligned) and the run's own save (plain and on the runner's cargo home).
-PLAIN, ALIGNED, NEWEST, NEWEST_ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER = CACHES
+# The fixed-key entry (plain and aligned) uses Swatinem/rust-cache; cache-workspace-crates' rolling
+# entry uses actions/cache/restore and actions/cache with relative target + .ci-cache-meta paths so
+# hosted PR runners and self-hosted cluster runners share one cache version.
+PLAIN, ALIGNED = CACHES
+ROLLING_RESTORE = next(s for s in STEPS if s.get('name') == 'Rust cache (newest workspace entry)')
+ROLLING_SAVE = next(s for s in STEPS if s.get('name') == "Rust cache (this run's workspace entry)")
 
 
 def step(name):
@@ -253,7 +256,7 @@ class DefinitionTests(unittest.TestCase):
 
     def test_every_cache_step_runs_the_same_pinned_action(self):
         self.assertEqual([s['uses'] for s in CACHES],
-                         ['Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'] * 6)
+                         ['Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'] * 2)
 
     def test_every_rust_cache_pin_is_the_actions(self):
         # StepSecurity's v2.9.1 (851174d9) prunes Cargo's new build-dir layout, its v2.9.2
@@ -274,11 +277,9 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual(INPUTS['save-if']['default'], 'false')
         for s in (PLAIN, ALIGNED):
             self.assertEqual(s['with']['save-if'], '${{ steps.save.outputs.save }}')
-        for s in (NEWEST, NEWEST_ALIGNED):
-            self.assertEqual(s['with']['save-if'], 'false')
-        for s in (RUN_ENTRY, RUN_ENTRY_RUNNER):
-            self.assertEqual(s['with']['save-if'], 'true')
-            self.assertIn("steps.save.outputs.save == 'true'", s['if'])
+        self.assertEqual(ROLLING_RESTORE['uses'], 'actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25')
+        self.assertEqual(ROLLING_SAVE['uses'], 'actions/cache@caa296126883cff596d87d8935842f9db880ef25')
+        self.assertIn("steps.save.outputs.save == 'true'", ROLLING_SAVE['if'])
         policy = step('Cache save policy')
         self.assertEqual(policy['env'], {'SAVE': '${{ inputs.save-if }}'})
         self.assertEqual(policy['shell'], 'bash')
@@ -299,14 +300,11 @@ class DefinitionTests(unittest.TestCase):
 
     def test_a_failed_job_saves_nothing_by_default(self):
         self.assertEqual(INPUTS['cache-on-failure']['default'], 'false')
-        for s in (PLAIN, ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER):
+        for s in (PLAIN, ALIGNED):
             self.assertEqual(s['with']['cache-on-failure'], '${{ inputs.cache-on-failure }}')
 
     def test_the_aligned_cache_steps_differ_only_in_cargo_home(self):
-        pairs = ((PLAIN, ALIGNED, "steps.cargo-home.outputs.mode == ''", "steps.cargo-home.outputs.mode != ''"),
-                 (NEWEST, NEWEST_ALIGNED, "steps.cargo-home.outputs.mode == ''", "steps.cargo-home.outputs.mode != ''"),
-                 (RUN_ENTRY, RUN_ENTRY_RUNNER, "steps.cargo-home.outputs.mode != 'runner'",
-                  "steps.cargo-home.outputs.mode == 'runner'"))
+        pairs = ((PLAIN, ALIGNED, "steps.cargo-home.outputs.mode == ''", "steps.cargo-home.outputs.mode != ''"),)
         for plain, aligned, plain_mode, aligned_mode in pairs:
             with self.subTest(step=plain['name']):
                 self.assertIn(plain_mode, plain['if'])
@@ -320,24 +318,32 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual(INPUTS['restore']['default'], 'true')
         for s in (PLAIN, ALIGNED):
             self.assertIn("inputs.cache-workspace-crates != 'true'", s['if'])
-        for s in (NEWEST, NEWEST_ALIGNED):
-            self.assertIn("inputs.cache-workspace-crates == 'true' && inputs.restore != 'false'", s['if'])
-            self.assertEqual(s['with']['shared-key'], '${{ steps.entry.outputs.crates }}')
-            # Without the environment and lockfile hashes, rust-cache's key is the restore prefix.
-            self.assertEqual(s['with']['add-rust-environment-hash-key'], 'false')
-        self.assertIn("inputs.cache-workspace-crates == 'true'", RUN_ENTRY['if'])
-        self.assertEqual(RUN_ENTRY['with']['shared-key'], '${{ steps.run-entry.outputs.key }}')
+        self.assertIn("inputs.cache-workspace-crates == 'true' && inputs.restore != 'false'", ROLLING_RESTORE['if'])
+        self.assertTrue(ROLLING_RESTORE['with']['key'].startswith('${{ inputs.cache-version }}-rust-${{ steps.entry.outputs.crates-os }}-'))
+        self.assertTrue(ROLLING_RESTORE['with']['restore-keys'].startswith('${{ inputs.cache-version }}-rust-${{ steps.entry.outputs.crates-os }}-'))
+        self.assertIn("inputs.cache-workspace-crates == 'true'", ROLLING_SAVE['if'])
+        self.assertIn('${{ steps.run-entry.outputs.key }}', ROLLING_SAVE['with']['key'])
         # The run's key is named after the restored entry, so the restore has to come first.
         names = [s.get('name') for s in STEPS]
-        self.assertLess(names.index(NEWEST_ALIGNED['name']), names.index('Run entry'))
-        self.assertLess(names.index('Run entry'), names.index(RUN_ENTRY['name']))
-        self.assertEqual(step('Run entry')['if'] + " && steps.cargo-home.outputs.mode != 'runner'", RUN_ENTRY['if'])
-        self.assertEqual(RUN_ENTRY['with']['cache-workspace-crates'], 'true')
-        # The same paths, so the saved entries match the restore's cache version.
-        for s in (NEWEST, NEWEST_ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER):
-            self.assertEqual(s['with']['cache-directories'], '.ci-cache-meta')
-            self.assertNotIn('cache-bin', s['with'])
-            self.assertNotIn('cache-targets', s['with'])
+        self.assertLess(names.index(ROLLING_RESTORE['name']), names.index('Run entry'))
+        self.assertLess(names.index('Run entry'), names.index(ROLLING_SAVE['name']))
+        self.assertEqual(step('Run entry')['if'], ROLLING_SAVE['if'])
+        # Exact same relative Cargo output path list on restore and save, independent of CARGO_HOME,
+        # so hosted PR runners and self-hosted cluster runners share one @actions/cache version hash
+        # without caching arbitrary build-script outputs.
+        self.assertEqual(ROLLING_RESTORE['with']['path'], ROLLING_SAVE['with']['path'])
+        self.assertEqual(ROLLING_RESTORE['with']['path'].splitlines(), [
+            '${{ steps.target.outputs.relative }}/*/.fingerprint',
+            '${{ steps.target.outputs.relative }}/*/build',
+            '${{ steps.target.outputs.relative }}/*/deps',
+            '${{ steps.target.outputs.relative }}/*/*/.fingerprint',
+            '${{ steps.target.outputs.relative }}/*/*/build',
+            '${{ steps.target.outputs.relative }}/*/*/deps',
+            '${{ steps.target.outputs.relative }}/CACHEDIR.TAG',
+            '.ci-cache-meta',
+        ])
+        for s in (ROLLING_RESTORE, ROLLING_SAVE):
+            self.assertNotIn('env', s)
 
 
 class CacheEntryTests(unittest.TestCase):
@@ -359,9 +365,24 @@ class CacheEntryTests(unittest.TestCase):
 
     def test_workspace_crates_name_the_rolling_entry_and_its_runner_prefix(self):
         status, written, _ = self.run_step('p', 'gate', CRATES='true', RUNNER_OS='Linux', RUNNER_ARCH='X64')
-        self.assertEqual((status, written), (0, 'key=p-gate\ncrates=p-gate-crates\ncrates-os=p-gate-crates-Linux-x64\n'))
+        self.assertEqual(status, 0)
+        outputs = dict(line.split('=', 1) for line in written.splitlines())
+        self.assertEqual(outputs['key'], 'p-gate')
+        self.assertEqual(outputs['crates'], 'p-gate-crates')
+        self.assertRegex(outputs['os-abi'], r'^Linux-x64-[A-Za-z0-9._-]+$')
+        self.assertRegex(outputs['crates-os'], r'^p-gate-[A-Za-z0-9._-]+-crates-Linux-x64$')
+
+        status, written, _ = self.run_step('p', 'gate', CRATES='true', RUNNER_OS='macOS', RUNNER_ARCH='ARM64')
+        self.assertEqual(status, 0)
+        outputs = dict(line.split('=', 1) for line in written.splitlines())
+        self.assertRegex(outputs['os-abi'], r'^Darwin-arm64-[A-Za-z0-9._-]+$')
+        self.assertRegex(outputs['crates-os'], r'^p-gate-[A-Za-z0-9._-]+-crates-Darwin-arm64$')
+
         status, written, _ = self.run_step('p', 'gate', CRATES='true', RUNNER_OS='Windows', RUNNER_ARCH='X64')
+        self.assertEqual(status, 0)
+        self.assertIn('os-abi=Windows_NT-x64\n', written)
         self.assertIn('crates-os=p-gate-crates-Windows_NT-x64\n', written)
+
         status, _, out = self.run_step('p', 'gate', CRATES='true', RUNNER_OS='Plan9', RUNNER_ARCH='X64')
         self.assertEqual(status, 1)
         self.assertIn('::error::', out)
@@ -491,19 +512,21 @@ class TargetDirectoryTests(unittest.TestCase):
             return result.returncode, output.read_text() if output.exists() else ''
 
     def test_unset_is_rust_caches_default(self):
-        self.assertEqual(self.resolve(None), (0, 'workspaces=. -> target\n'))
-        self.assertEqual(self.resolve(''), (0, 'workspaces=. -> target\n'))
+        self.assertEqual(self.resolve(None), (0, 'workspaces=. -> target\nrelative=target\n'))
+        self.assertEqual(self.resolve(''), (0, 'workspaces=. -> target\nrelative=target\n'))
 
     def test_a_target_outside_the_checkout_is_reached_relatively(self):
         # The photocraft Windows layout: checkout D:\a\app\app, target D:\t.
-        self.assertEqual(self.resolve('$ROOT/t'), (0, 'workspaces=. -> ../../../t\n'))
+        self.assertEqual(self.resolve('$ROOT/t'), (0, 'workspaces=. -> ../../../t\nrelative=../../../t\n'))
 
     def test_a_relative_target_stays_relative(self):
-        self.assertEqual(self.resolve('build/out'), (0, 'workspaces=. -> build/out\n'))
+        self.assertEqual(self.resolve('build/out'), (0, 'workspaces=. -> build/out\nrelative=build/out\n'))
 
     def test_every_cache_step_uses_it(self):
         for s in CACHES:
             self.assertEqual(s['with']['workspaces'], '${{ steps.target.outputs.workspaces }}')
+        for s in (ROLLING_RESTORE, ROLLING_SAVE):
+            self.assertIn('${{ steps.target.outputs.relative }}', s['with']['path'])
 
 
 class SavePolicyTests(unittest.TestCase):

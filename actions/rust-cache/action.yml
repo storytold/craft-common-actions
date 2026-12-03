@@ -122,8 +122,38 @@ runs:
             ARM64) arch=arm64 ;;
             *) echo "::error::cache-workspace-crates: unknown runner architecture '$RUNNER_ARCH'"; exit 1 ;;
           esac
+          abi_tag=""
+          if [ "$RUNNER_OS" = Linux ]; then
+            distro="linux"
+            if [ -r /etc/os-release ]; then
+              os_id=""
+              os_ver=""
+              while IFS='=' read -r k v; do
+                v="${v%\"}"
+                v="${v#\"}"
+                case "$k" in
+                  ID) os_id="$v" ;;
+                  VERSION_ID) os_ver="$v" ;;
+                esac
+              done < /etc/os-release
+              if [ -n "$os_id" ]; then
+                distro="${os_id}${os_ver:+-$os_ver}"
+              fi
+            fi
+            glibc=""
+            if command -v ldd >/dev/null 2>&1; then
+              glibc=$(ldd --version 2>&1 | awk 'NR==1 {print $NF}')
+            fi
+            distro=$(printf '%s' "$distro" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')
+            glibc=$(printf '%s' "$glibc" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')
+            abi_tag="$distro${glibc:+-glibc$glibc}"
+          elif [ "$RUNNER_OS" = macOS ]; then
+            abi_tag=$(uname -r 2>/dev/null | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')
+          fi
+          os_abi="$os-$arch${abi_tag:+-$abi_tag}"
           echo "crates=$PROFILE-$JOB-crates" >>"$GITHUB_OUTPUT"
-          echo "crates-os=$PROFILE-$JOB-crates-$os-$arch" >>"$GITHUB_OUTPUT"
+          echo "os-abi=$os_abi" >>"$GITHUB_OUTPUT"
+          echo "crates-os=$PROFILE-$JOB${abi_tag:+-$abi_tag}-crates-$os-$arch" >>"$GITHUB_OUTPUT"
         fi
 
     # rust-cache reads an *empty* save-if as `true` (it trims the input and falls back to true when
@@ -180,7 +210,9 @@ runs:
             print(f"::error::CARGO_TARGET_DIR {target} is on another drive than the checkout, which rust-cache can only reach by a relative path")
             raise SystemExit(1)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            output.write(f"workspaces=. -> {relative.replace(os.sep, '/')}\n")
+            rel = relative.replace(os.sep, '/')
+            output.write(f"workspaces=. -> {rel}\n")
+            output.write(f"relative={rel}\n")
         PYTHON
 
     # rust-cache hashes every CARGO*, CC*, CFLAGS*, CXX*, CMAKE* and RUST* variable it can see
@@ -285,37 +317,26 @@ runs:
         save-if: ${{ steps.save.outputs.save }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
-    # cache-workspace-crates: a rolling entry. rust-cache never replaces an entry whose key exists,
-    # and its key changes only with the lockfile, so a fixed key would keep the first saved commit
-    # until Cargo.lock changes, and the diff restore-mtimes touches would grow toward a full
-    # rebuild. Each saving run therefore writes an entry of its own (see Run entry), and the restore
-    # below leaves the environment and lockfile hashes out of its key, so rust-cache's restore key
-    # is `<job>-crates-<os>-<arch>` and GitHub returns the newest entry under that prefix. Both
-    # steps cache the same paths, so the saved entries match the restore's version. Toolchain and
-    # lockfile changes still restore the newest entry; Cargo rebuilds what they touch.
+    # cache-workspace-crates: a rolling entry. Because @actions/cache hashes the exact path list
+    # into its cache version, using relative target + .ci-cache-meta paths (without CARGO_HOME)
+    # ensures hosted PR runners (/home/runner/work/...) and self-hosted cluster runners
+    # (/home/runner/_work/... with /cache/cargo) share the exact same cache version and hit rate.
     - name: Rust cache (newest workspace entry)
-      if: inputs.cache-workspace-crates == 'true' && inputs.restore != 'false' && steps.cargo-home.outputs.mode == ''
-      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      if: inputs.cache-workspace-crates == 'true' && inputs.restore != 'false'
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
-        prefix-key: ${{ inputs.cache-version }}-rust
-        shared-key: ${{ steps.entry.outputs.crates }}
-        add-rust-environment-hash-key: "false"
-        workspaces: ${{ steps.target.outputs.workspaces }}
-        cache-directories: .ci-cache-meta
-        save-if: "false"
-
-    - name: Rust cache (newest workspace entry, aligned environment)
-      if: inputs.cache-workspace-crates == 'true' && inputs.restore != 'false' && steps.cargo-home.outputs.mode != ''
-      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      env:
-        CARGO_HOME: ${{ steps.cargo-home.outputs.cargo-home }}
-      with:
-        prefix-key: ${{ inputs.cache-version }}-rust
-        shared-key: ${{ steps.entry.outputs.crates }}
-        add-rust-environment-hash-key: "false"
-        workspaces: ${{ steps.target.outputs.workspaces }}
-        cache-directories: .ci-cache-meta
-        save-if: "false"
+        path: |
+          ${{ steps.target.outputs.relative }}/*/.fingerprint
+          ${{ steps.target.outputs.relative }}/*/build
+          ${{ steps.target.outputs.relative }}/*/deps
+          ${{ steps.target.outputs.relative }}/*/*/.fingerprint
+          ${{ steps.target.outputs.relative }}/*/*/build
+          ${{ steps.target.outputs.relative }}/*/*/deps
+          ${{ steps.target.outputs.relative }}/CACHEDIR.TAG
+          .ci-cache-meta
+        key: ${{ inputs.cache-version }}-rust-${{ steps.entry.outputs.crates-os }}-
+        restore-keys: |
+          ${{ inputs.cache-version }}-rust-${{ steps.entry.outputs.crates-os }}-
 
     # The run's entry is named after the entry the restore above brought back, by the run id that
     # entry recorded in .ci-cache-meta/entry: `<job>-crates-<os>-<arch>-<parent run>-0`. Runs that
@@ -354,39 +375,24 @@ runs:
         echo "key=$PREFIX-$suffix" >>"$GITHUB_OUTPUT"
         echo "this run's entry: $PREFIX-$suffix"
 
-    # Its restore usually finds nothing and leaves the restored files alone. An overlapping run that
-    # restored the same parent may have saved this key in the seconds since the restore above: an
-    # exact match then restores that sibling's entry and the post step skips the save ("Cache
-    # up-to-date"), and a match with another lockfile hash restores it and cleans the target
-    # directory first. Either way the build stays correct. The post step trims the target directory
-    # to dependencies and workspace crates and saves.
+    # Saves the trimmed target directory and .ci-cache-meta with the exact same relative path list
+    # as the restore step above so every runner shares the cache version. Unit cleanup for Cargo's
+    # build-dir unit layout is handled by actions/cache-trim before the post step saves; saving
+    # only on success() is intentional so failed builds do not publish a broken rolling entry.
     - name: Rust cache (this run's workspace entry)
-      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true' && steps.cargo-home.outputs.mode != 'runner'
-      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true'
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
-        prefix-key: ${{ inputs.cache-version }}-rust
-        shared-key: ${{ steps.run-entry.outputs.key }}
-        workspaces: ${{ steps.target.outputs.workspaces }}
-        cache-directories: .ci-cache-meta
-        cache-workspace-crates: "true"
-        save-if: "true"
-        cache-on-failure: ${{ inputs.cache-on-failure }}
-
-    # The same save with the runner-provided cargo home's job-private stand-in, so the entry's paths
-    # match the restore's above and the runner's own cache is never pruned.
-    - name: Rust cache (this run's workspace entry, runner cargo home)
-      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true' && steps.cargo-home.outputs.mode == 'runner'
-      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      env:
-        CARGO_HOME: ${{ steps.cargo-home.outputs.cargo-home }}
-      with:
-        prefix-key: ${{ inputs.cache-version }}-rust
-        shared-key: ${{ steps.run-entry.outputs.key }}
-        workspaces: ${{ steps.target.outputs.workspaces }}
-        cache-directories: .ci-cache-meta
-        cache-workspace-crates: "true"
-        save-if: "true"
-        cache-on-failure: ${{ inputs.cache-on-failure }}
+        path: |
+          ${{ steps.target.outputs.relative }}/*/.fingerprint
+          ${{ steps.target.outputs.relative }}/*/build
+          ${{ steps.target.outputs.relative }}/*/deps
+          ${{ steps.target.outputs.relative }}/*/*/.fingerprint
+          ${{ steps.target.outputs.relative }}/*/*/build
+          ${{ steps.target.outputs.relative }}/*/*/deps
+          ${{ steps.target.outputs.relative }}/CACHEDIR.TAG
+          .ci-cache-meta
+        key: ${{ inputs.cache-version }}-rust-${{ steps.run-entry.outputs.key }}-${{ hashFiles('**/Cargo.lock') }}
 
     - name: Record the dependency cache restore
       if: inputs.cache-workspace-crates != 'true'
