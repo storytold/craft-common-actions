@@ -1656,6 +1656,31 @@ def _is_crate_root(path):
             or location.parent.name in ('tests', 'examples', 'benches', 'bin'))
 
 
+@functools.lru_cache(maxsize=64)
+def _filesystem_argument_index(code):
+    spans = sorted((low, high, re.sub(r'\s+', '', call))
+                   for call, macro, low, high in call_arguments(code)
+                   if not macro and re.fullmatch(
+                       r'(?:::)?(?:std::)?fs::(?:read|read_to_string|read_dir|metadata'
+                       r'|symlink_metadata|canonicalize|File::open)', re.sub(r'\s+', '', call)))
+    maximums = []
+    maximum = 0
+    for _, high, _ in spans:
+        maximum = max(maximum, high)
+        maximums.append(maximum)
+    return tuple(low for low, _, _ in spans), spans, maximums
+
+
+def _filesystem_arguments_at(code, position):
+    starts, spans, maximums = _filesystem_argument_index(code)
+    index = bisect.bisect_right(starts, position) - 1
+    while index >= 0 and maximums[index] > position:
+        low, high, reader = spans[index]
+        if position < high:
+            yield reader, low, high
+        index -= 1
+
+
 def relative_paths(path, text, directory, code=None, cwd_relative=False, crate_root=None):
     """See `_relative_paths`; the paths are found before the first one is returned. `crate_root`
     says whether the file is a target's root; without it, the file's name decides."""
@@ -1729,6 +1754,8 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
             continue
         if match.start() not in includes and not NAMED_SEGMENT.search(literal):
             end, parent, unresolved = match.end(), literal, False
+            relative_parent = parent
+            rooted_join = False
             components = []
             joined_components = []
             normalization_history = []
@@ -1755,10 +1782,14 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 # A backslash separates components on Windows, so the segment is not resolved.
                 if segment is None or '\\' in segment or re.match(r'[A-Za-z]:', segment):
                     unresolved = True
+                    if rooted_join:
+                        parent = relative_parent
                     break
                 # Resolve literal joins; a rooted segment replaces the path.
                 token_absolute = token_absolute or segment.startswith('/')
                 if segment.startswith('/'):
+                    rooted_join = True
+                    parent = segment
                     components.clear()
                     joined_components.clear()
                     normalization_history.clear()
@@ -1767,17 +1798,14 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 joined_literals.add(argument.start())
                 end = argument.end()
             if end != match.end():
-                for call, macro, low, high in call_arguments(code):
-                    if macro or not (low <= match.start() < high):
-                        continue
-                    reader = re.sub(r'\s+', '', call)
+                for reader, low, high in _filesystem_arguments_at(code, match.start()):
                     if re.fullmatch(r'(?:std::)?fs::(?:read|read_to_string|read_dir|metadata|canonicalize|File::open)', reader):
                         bound, standard = (('std', 'std') if reader.startswith('std::')
                                            else ('fs', 'std::fs'))
                         if _shadowed(code, bound, standard, low):
                             unresolved = True
             # A method after the joins that can change the destination leaves it unknown as well.
-            if PATH_CHANGE_AFTER.match(code, end):
+            if PATH_CHANGE_AFTER.match(code, end) or (rooted_join and _method_chain(code, end)):
                 chain = _method_chain(code, end)
                 methods = [method for method, _, _ in chain]
                 conversion = next((index for index, method in enumerate(methods) if method in PATH_CONVERSIONS), None)
@@ -1850,8 +1878,13 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                                    if literal_argument else None)
                         # A rooted segment replaces the whole path.
                         if segment is not None and segment.startswith('/'):
-                            above = limit
-                            break
+                            rooted_join = True
+                            parent = segment
+                            above = 0
+                            relative = False
+                            components.clear()
+                            joined_components.clear()
+                            normalization_history.clear()
                         if (segment is not None and '\\' not in segment
                                 and not re.match(r'[A-Za-z]:', segment)):
                             append_components(segment)
@@ -1860,6 +1893,8 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                             unresolved = True
                             destination_known = False
                             dynamic_join = True
+                            if rooted_join:
+                                parent = relative_parent
                     # A segment that is not a literal may be rooted and replace the path, so a later
                     # climb can reach any directory.
                     if climbs and dynamic_join:
@@ -1873,12 +1908,22 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                             joined_components.pop()
                         else:
                             joined_components.append(restored)
-                    if not relative:
+                    if not relative and not rooted_join:
                         above = min(above + climbs - removed, limit)
                 if above >= limit:
                     yield '.'
                     continue
+                if rooted_join and (
+                        dynamic_join
+                        or any(method not in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
+                                              'as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned')
+                               for method in methods[:stop])
+                        or any(method not in TEXT_KEEPING_CALLS for method in methods[stop:])):
+                    parent = relative_parent
+                    unresolved = True
                 literal = '/'.join(['..'] * above + [part for part, _ in components])
+                if rooted_join:
+                    literal = '/' + literal
                 climbed = posixpath.normpath(posixpath.join(base, literal))
                 # Only a climb past the member's directory reaches above the repository.
                 if above and (climbed == '..' or climbed.startswith(('../', '/'))):
@@ -1911,15 +1956,24 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                         standard = next((path for path, bound in visible_imports
                                          if bound == receiver and path.lstrip(':') in
                                          ('std::path::Path', 'std::path::PathBuf')),
-                                        'std::path::' + receiver)
+                                        next((path.removesuffix('*') + receiver
+                                              for path, bound in visible_imports
+                                              if bound == '*' and path.lstrip(':') == 'std::path::*'
+                                              and receiver in ('Path', 'PathBuf')), ''))
                         standard_receiver = (
-                            not _shadowed(code, receiver, standard.lstrip(':'), match.start())
+                            bool(standard)
+                            and not any(
+                                (scope := _block_scopes(code, include.start())) == call_scope[:len(scope)]
+                                and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+                                            for brace in call_scope[len(scope):])
+                                for include in re.finditer(r'\binclude\s*!', code))
+                            and not _shadowed(code, receiver, standard.lstrip(':'), match.start())
                             and not re.search(r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?'
                                               + re.escape(receiver) + r'\b', code)
                             and not re.search(r'[<,]\s*(?:r#)?' + re.escape(receiver)
                                               + r'\s*[:,>=]', code))
                     destination_known = (
-                        destination_known and standard_receiver and not token_absolute
+                        destination_known and standard_receiver and (not token_absolute or rooted_join)
                         and (standard.lstrip(':'), known_receiver['constructor']) in (
                             ('std::path::Path', 'new'), ('std::path::PathBuf', 'from'),
                             ('std::path::PathBuf', 'new')))
@@ -1930,20 +1984,20 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                                  and _shadowed(code, path.split('::')[0], path.split('::')[0], match.start())))
                         for path, bound in visible_imports)
                     destination_known = destination_known and any(
-                        not macro and low <= known_receiver.start() < high
+                        low <= known_receiver.start() < high
                         and not code[low:known_receiver.start()].strip()
                         and not code[chain[-1][2] + 1:high].strip()
                         and re.fullmatch(r'(?:::)?std::fs::(?:read|read_to_string|metadata'
                                          r'|symlink_metadata|File::open)', re.sub(r'\s+', '', call))
                         and (call.strip().startswith('::')
                              or not _shadowed(code, 'std', 'std', low))
-                        for call, macro, low, high in call_arguments(code))
+                        for call, low, high in _filesystem_arguments_at(code, known_receiver.start()))
                     if destination_known and any(canceled for _, canceled in components):
                         destination_known = False
                     if destination_known:
                         joined_literals.update(chain_joined_literals)
                 if destination_known and known_receiver:
-                    if climbed == '..' or climbed.startswith('../'):
+                    if climbed == '..' or climbed.startswith(('../', '/')):
                         continue
                     if any(method in ('join', 'push') for method in methods):
                         unresolved = False
@@ -1959,11 +2013,11 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
             if joined is not None:
                 for segment in joined:
                     resolved = posixpath.normpath(posixpath.join(base, literal, segment))
-                    if resolved != '..' and not resolved.startswith('../'):
+                    if resolved != '..' and not resolved.startswith(('../', '/')):
                         yield resolved
                 continue
         resolved = posixpath.normpath(posixpath.join(base, literal))
-        if resolved != '..' and not resolved.startswith('../'):
+        if resolved != '..' and not resolved.startswith(('../', '/')):
             yield resolved
 
 
@@ -2216,6 +2270,43 @@ def let_join_segments(code, text, start, end):
                 parameter = re.fullmatch(r'\s*(?:mut\s+)?(\w+)\s*(?::.*)?', parameters[argument_index])
                 if parameter is None:
                     return None
+                parameter_type = re.sub(r'\s+', '', parameters[argument_index].partition(':')[2])
+                parameter_scope = _block_scopes(code, first - 1)
+
+                def visible_type_scope(at):
+                    scope = _block_scopes(code, at)
+                    return (scope == parameter_scope[:len(scope)]
+                            and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+                                        for brace in parameter_scope[len(scope):]))
+
+                type_imports = [(re.sub(r'\s+', '', path), bound)
+                                for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
+                                if visible_type_scope(use.start())
+                                for path, bound in _use_bindings(use[1])]
+
+                def standard_type(value, standard):
+                    if value.startswith('::'):
+                        return value == '::' + standard
+                    if '::' in value:
+                        return (value == standard
+                                and not _shadowed(code, 'std', 'std', first - 1))
+                    imported = [path for path, bound in type_imports if bound == value]
+                    return (bool(value == standard.split('::')[-1]
+                                 or any(path.lstrip(':') == standard for path in imported))
+                            and not _shadowed(code, value, standard, first - 1)
+                            and not any(visible_type_scope(item.start())
+                                        for item in re.finditer(
+                                            r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?'
+                                            + re.escape(value) + r'\b', code)))
+
+                reference = re.match(r'&(?:\x27\w+)?(?:mut)?', parameter_type)
+                path_type = parameter_type[reference.end():] if reference else parameter_type
+                as_ref = re.fullmatch(r'impl((?:::)?[\w:]+)<((?:::)?[\w:]+)>', parameter_type)
+                standard_path_parameter = (
+                    standard_type(path_type, 'std::path::PathBuf')
+                    or bool(reference and standard_type(path_type, 'std::path::Path'))
+                    or bool(as_ref and standard_type(as_ref[1], 'std::convert::AsRef')
+                            and standard_type(as_ref[2], 'std::path::Path')))
                 body = code[first:last]
                 if re.search(r'\b(?:parent|ancestors|pop|set_file_name|set_extension|with_file_name'
                              r'|with_extension|components|iter|canonicalize|read_link)\s*\(', body):
@@ -2525,6 +2616,10 @@ def let_join_segments(code, text, start, end):
                     if mention[0] == parameter[1] and re.search(
                             r'\blet\s[^=;]*\b' + re.escape(parameter[1]) + r'\b', body[:mention.start()]):
                         continue
+                    if not standard_path_parameter and any(
+                            method in ('as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned', 'as_os_str')
+                            for method, _, _ in _method_chain(body, mention.end())):
+                        return None
                     at = mention.end()
                     while (call := re.match(r'\s*\.\s*(as_path|as_ref|to_path_buf|clone|to_owned)\s*\(\s*\)', body[at:])):
                         at += call.end()
@@ -2567,7 +2662,7 @@ def let_join_segments(code, text, start, end):
                     if not re.fullmatch(
                             r'\s*&?\s*(?:' + '|'.join(re.escape(name) for name in
                                                      ({parameter[1]} if child_literals else tainted))
-                            + r')(?:\s*\.\s*(?:(?:as_path|as_ref|to_path_buf)\s*\(\s*\)'
+                            + r')(?:\s*\.\s*(?:(?:as_path|as_ref|to_path_buf|clone|to_owned|as_os_str)\s*\(\s*\)'
                             r'|join\s*\(\s*@CHILD@\s*,?\s*\)))*\s*', argument):
                         return None
                     opening = re.search(r'(?:\w+\s*::\s*)*\w+(?:\s*::\s*<[^;{}()]*?>)?\s*\(\s*\Z', body[:low])
