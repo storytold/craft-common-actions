@@ -22,8 +22,11 @@ description: >-
   the merge job's start time written by actions/rust-cache. It fails when a shard's artifact is missing or
   incomplete or when the legs restored different commits or cache identities. The merge leg must restore
   the same commit and cache identity as the warm legs. Workspace legs with empty cache metadata
-  may merge into any restored base; dependency legs require the same exact-hit status and shared key.
-  With overlapping main runs, a merge leg whose base was replaced saves nothing; the next main run saves.
+  may merge into any restored base. A replacement must have workspace run IDs in both entries,
+  or dependency identities with the same key after removing any trailing `-restored-<64 lowercase hex>` digest.
+  Other mismatches fail. With overlapping main runs, a merge leg whose base was replaced unpacks
+  nothing and saves nothing; the next main run saves. By default the step fails; with report-skip
+  it passes and sets the `skip` output to `true`, and the caller's save step must not run.
   warm-command must build each workspace member with the same features in every shard, since Cargo
   writes a member's profile-level file (for example `target/debug/libfoo.rlib`) at one path for every feature set.
   Obsolete files are pruned before extraction using the paths and directories in all archive headers.
@@ -44,15 +47,31 @@ inputs:
   shards:
     description: "The number of warm legs, one per shard"
     required: true
+  report-skip:
+    description: >-
+      `true`: a replaced base passes and sets the `skip` output instead of failing. Only a caller
+      whose save step runs on `skip == 'false'` may set it; with the default, a replaced base fails
+      the step, so a save in rust-cache's post step never runs.
+    required: false
+    default: "false"
+
+outputs:
+  skip:
+    description: >-
+      With report-skip: `true` when another run saved an entry between the warm legs' restore and
+      this leg's, so this run must save nothing; `false` after a merge.
+    value: ${{ steps.unpack.outputs.skip }}
 
 runs:
   using: "composite"
   steps:
     - name: Unpack the warm legs' files
+      id: unpack
       shell: bash
       env:
         MERGE: ${{ github.action_path }}/merge.py
         DIRECTORY: ${{ inputs.directory }}
         PREFIX: ${{ inputs.prefix }}
         SHARDS: ${{ inputs.shards }}
+        REPORT_SKIP: ${{ inputs.report-skip }}
       run: python "$MERGE"

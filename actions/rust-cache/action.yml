@@ -59,6 +59,14 @@ inputs:
       and, where the caller saves, writes a fresh entry
     required: false
     default: "true"
+  save-mode:
+    description: >-
+      When a saving call saves. `post`: rust-cache's post step saves at the end of a successful job.
+      `approved`: the post step saves only when a later step of the job has written
+      `CRAFT_CACHE_SAVE_APPROVED=true` to GITHUB_ENV. The runner evaluates the post step's inputs
+      when the post step runs, so the key, paths and binary list stay the ones this call recorded.
+    required: false
+    default: "post"
 
 runs:
   using: "composite"
@@ -134,8 +142,19 @@ runs:
       shell: bash
       env:
         SAVE: ${{ inputs.save-if }}
+        SAVE_MODE: ${{ inputs.save-mode }}
       run: |
         set -euo pipefail
+        case "$SAVE_MODE" in
+          post|approved) ;;
+          *)
+            echo "::error::save-mode must be post or approved"
+            exit 1
+            ;;
+        esac
+        if [ "$SAVE_MODE" = approved ]; then
+          echo "CRAFT_CACHE_SAVE_APPROVED=" >>"$GITHUB_ENV"
+        fi
         # The input is a caller's decision, never code: it is matched against two words, not
         # evaluated. Whitespace and case are ASCII only, deliberately. rust-cache's own trim leaves
         # U+0085 (NEL) in place and so refuses a value wrapped in it, which this matches; it does
@@ -265,7 +284,8 @@ runs:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.key }}
         workspaces: ${{ steps.target.outputs.workspaces }}
-        save-if: ${{ steps.save.outputs.save }}
+        # Evaluated again when the post step runs, so save-mode approved reads the job's env then.
+        save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && steps.save.outputs.save || 'false' }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
     # An empty CARGO_HOME (align-environment) is falsy to rust-cache, so it leaves the variable out
@@ -282,7 +302,7 @@ runs:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.key }}
         workspaces: ${{ steps.target.outputs.workspaces }}
-        save-if: ${{ steps.save.outputs.save }}
+        save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && steps.save.outputs.save || 'false' }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
     # cache-workspace-crates: a rolling entry. rust-cache never replaces an entry whose key exists,
@@ -369,7 +389,8 @@ runs:
         workspaces: ${{ steps.target.outputs.workspaces }}
         cache-directories: .ci-cache-meta
         cache-workspace-crates: "true"
-        save-if: "true"
+        # Evaluated again when the post step runs, so save-mode approved reads the job's env then.
+        save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && 'true' || 'false' }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
     # The same save with the runner-provided cargo home's job-private stand-in, so the entry's paths
@@ -385,7 +406,7 @@ runs:
         workspaces: ${{ steps.target.outputs.workspaces }}
         cache-directories: .ci-cache-meta
         cache-workspace-crates: "true"
-        save-if: "true"
+        save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && 'true' || 'false' }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
     - name: Record the dependency cache restore

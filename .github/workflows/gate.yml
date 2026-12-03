@@ -1394,6 +1394,8 @@ jobs:
           cache-version: ${{ inputs.cache-version }}
           cache-job: ${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}
           cache-save: "true"
+          # rust-cache's post step saves only after the Save the cache entry step ran.
+          cache-save-mode: approved
           cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
           cold-build: ${{ inputs.cold-build }}
           sccache: ${{ inputs.sccache }}
@@ -1426,24 +1428,34 @@ jobs:
 
       # No build runs here: the entry is the restored one with every warm leg's files on top, and
       # the legs' unit records tell the trim which units to keep. The restored commit must match
-      # theirs unless they restored nothing. A replaced base fails and this run saves nothing.
+      # theirs unless they restored nothing. A replaced base (another main run saved an entry in
+      # between) unpacks nothing and sets skip to true; the job passes and saves nothing.
       - name: Unpack the warm legs' files
+        id: unpack
         uses: storytold/craft-common-actions/actions/warm-merge@main
         with:
           directory: ${{ runner.temp }}/gate-warm-in
           prefix: ${{ steps.warm-names.outputs.prefix }}
           shards: ${{ inputs.test-shards }}
+          report-skip: "true"
 
       - name: Record the cache commit
-        if: inputs.cache-workspace-crates
+        if: inputs.cache-workspace-crates && steps.unpack.outputs.skip == 'false'
         uses: storytold/craft-common-actions/actions/restore-mtimes@main
         with:
           mode: record
 
       - name: Trim the cache entry to this build
-        if: env.CRAFT_CACHE_UNITS != ''
+        if: env.CRAFT_CACHE_UNITS != '' && steps.unpack.outputs.skip == 'false'
         continue-on-error: true
         uses: storytold/craft-common-actions/actions/cache-trim@main
+
+      # Setup's rust-cache uses save-mode approved: its post step saves the entry, under the key and
+      # paths Setup computed, only when this step ran, so only after a merge.
+      - name: Save the cache entry
+        if: steps.unpack.outputs.skip == 'false'
+        shell: bash
+        run: echo "CRAFT_CACHE_SAVE_APPROVED=true" >> "$GITHUB_ENV"
 
   # With test-shards, the gate's result per runner under the `gate (<os>)` name the unsharded leg
   # has, so required checks stay as they are: it passes only when every one of that runner's shards
