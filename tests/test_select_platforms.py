@@ -1644,6 +1644,91 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace),
                          ('all', 'every member depends on a, b', None))
 
+    def test_cfg_struct_missing_fields_fail_safe(self):
+        for initializer in ('Pair { a, b: 2 }', 'Pair { b: 2, ..base }'):
+            for wrapper in ('BODY', 'for _ in [0] { BODY }',
+                            'while flag { BODY break; }', 'loop { BODY break; }'):
+                with self.subTest(initializer=initializer, wrapper=wrapper):
+                    text = ('struct Pair { a: i32, b: i32 } fn f() { let a = 1; '
+                            'let base = Pair { a: 1, b: 2 }; '
+                            + wrapper.replace('BODY', '#[cfg(unix)] let Pair { a: first, b: second } = '
+                                              + initializer + ';') + ' }')
+                    workspace, sources = self.two_members('a/src/lib.rs', text)
+                    compiled = workspace.compiled_sources(sources)
+                    workspace.undeclared_reads(sources, compiled)
+                    self.assertTrue(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                    repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                    self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_wildcard_and_rest_destructuring_preserves_fixture_owner(self):
+        for pattern, value in (('(_, member)', '("b", "a")'),
+                               ('(.., member)', '("b", "ignored", "a")'),
+                               ('(_, .., member)', '("b", "ignored", "a")'),
+                               ('Some((_, member))', 'Some(("b", "a"))'),
+                               ('[_, member]', '["b", "a"]'),
+                               ('[_, .., member]', '["b", "ignored", "a"]'),
+                               ('[_, rest @ .., member]', '["b", "ignored", "ignored", "a"]'),
+                               ('[_, member]', '["a"; 2]')):
+            for wrapper in ('let PATTERN = VALUE; BODY',
+                            'for PATTERN in [VALUE] { BODY }',
+                            'while let PATTERN = VALUE { BODY break; }',
+                            'loop { let PATTERN = VALUE; BODY break; }'):
+                with self.subTest(pattern=pattern, wrapper=wrapper):
+                    body = wrapper.replace('PATTERN', pattern).replace('VALUE', value).replace(
+                        'BODY', 'std::fs::read(std::path::Path::new("../").join(member).join("data/x.txt"));')
+                    sources = {'a/src/lib.rs': '', 'a/tests/read.rs': '#[test] fn f() { ' + body + ' }',
+                               'a/data/x.txt': 'a', 'b/src/lib.rs': '', 'b/data/x.txt': 'b'}
+                    workspace = self.workspace(sources, {
+                        'a': ('a', [('lib', 'a/src/lib.rs'), ('test', 'a/tests/read.rs')]),
+                        'b': ('b', [('lib', 'b/src/lib.rs')])})
+                    compiled = workspace.compiled_sources(sources)
+                    self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                    self.assertIn('a/data/x.txt', workspace.resolved_reads[('a/tests/read.rs', 'a')])
+                    self.assertFalse(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+
+    def test_nested_concat_include_consumes_parent_candidates(self):
+        for macro in ('include_str', 'include_bytes'):
+            for argument in ('concat!(concat!(env!("CARGO_MANIFEST_DIR"), "/.."), "/b/data/x.txt")',
+                             'concat!(concat!(concat!(env!("CARGO_MANIFEST_DIR"), "/.."), "/b"), "/data/x.txt")'):
+                with self.subTest(macro=macro, argument=argument):
+                    text = 'const DATA: &[u8] = ' + macro + '!(' + argument + ');'
+                    workspace, sources = self.two_members('a/src/lib.rs', text, {'a': ['b/data/x.txt']})
+                    self.assertEqual(workspace.undeclared_reads(sources), [])
+                    self.assertFalse(workspace.uncertainties)
+                    workspace.reads['a'] = []
+                    self.assertEqual(workspace.undeclared_reads(sources),
+                                     [('a/src/lib.rs', 'b/data/x.txt', 'a')])
+
+    def test_standard_open_options_preserves_undeclared_reads(self):
+        for constructor in ('std::fs::OpenOptions::new()', 'Options::new()',
+                            'std::fs::OpenOptions::default()', 'std::fs::File::options()'):
+            for setup, expression in (('', constructor + '.read(true).open(path)'),
+                                      ('', constructor + '.read(true).open(std::path::Path::new("../b/data/x.txt"))'),
+                                      ('', constructor + '.read(true).open("../b/data/x.txt")'),
+                                      ('let mut options = ' + constructor + '; options.read(true); ',
+                                       'options.open(path)')):
+                with self.subTest(constructor=constructor, setup=setup):
+                    text = ('use std::fs::OpenOptions as Options; fn main() { '
+                            'let path = std::path::Path::new("../b/data/x.txt"); '
+                            + setup + expression + '; }')
+                    workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                    self.assertEqual(workspace.undeclared_reads(sources),
+                                     [('a/build.rs', 'b/data/x.txt', 'a')])
+                    self.assertFalse(workspace.uncertainties)
+
+    def test_path_free_open_options_keeps_selective_runs(self):
+        for body in ('std::fs::OpenOptions::new().read(true).write(false);',
+                     'std::fs::OpenOptions::default().read(true).create_new(false);',
+                     'let mut options = std::fs::File::options(); options.append(true);'):
+            with self.subTest(body=body):
+                workspace, sources = self.two_members('a/src/lib.rs', 'fn f() { ' + body + ' }')
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertFalse(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+
     def test_cfg_attr_includes_track_documentation_reads(self):
         for attribute in ('cfg_attr(unix, doc = INCLUDE)',
                           'cfg_attr(all(), cfg_attr(unix, doc = INCLUDE))'):

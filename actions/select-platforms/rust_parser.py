@@ -1675,9 +1675,36 @@ class Analysis:
         while pending:
             current, bound = pending.pop()
             if current is not None and current.type in ('tuple_pattern', 'slice_pattern', 'tuple_struct_pattern') and bound.items:
-                children = [n for n in current.named_children if n.type not in COMMENTS and n != field(current, 'type')]
-                pending.extend(reversed([(child, bound.items[i] if i < len(bound.items) else UNKNOWN)
-                                         for i, child in enumerate(children)]))
+                children = [n for n in current.children if (n.is_named or n.type == '_')
+                            and n.type not in COMMENTS and n != field(current, 'type')]
+                if current.type == 'tuple_struct_pattern' and len(children) == 1:
+                    constructor = self.unit.resolve(self.unit.path(field(current, 'type')),
+                                                    current.start_byte, self.crate_root)
+                    if constructor in {'::' + crate + '::' + variant
+                                       for crate in ('std', 'core', 'alloc')
+                                       for variant in ('option::Option::Some', 'result::Result::Ok',
+                                                       'result::Result::Err')}:
+                        pending.append((children[0], bound))
+                        continue
+                rests = [i for i, child in enumerate(children)
+                         if child.type == 'remaining_field_pattern' or child.type == 'captured_pattern'
+                         and any(n.type == 'remaining_field_pattern' for n in child.named_children)]
+                minimum = len(children) - len(rests)
+                valid = len(rests) <= 1 and (len(bound.items) >= minimum if rests
+                                             else len(bound.items) == minimum)
+                if not valid:
+                    self.uncertain('A destructuring pattern cannot be matched to its value')
+                bindings = []
+                for i, child in enumerate(children):
+                    if i in rests:
+                        if child.type == 'captured_pattern':
+                            items = bound.items[i:len(bound.items) - (len(children) - i - 1)]
+                            rest = replace(merge_values(items), text=None, items=items, fields=()) if valid else UNKNOWN
+                            bindings.append((child, rest))
+                        continue
+                    index = len(bound.items) - (len(children) - i) if rests and i > rests[0] else i
+                    bindings.append((child, bound.items[index] if valid else UNKNOWN))
+                pending.extend(reversed(bindings))
             else:
                 self.bind_leaf(current, bound, env)
 
@@ -1685,17 +1712,16 @@ class Analysis:
         if pattern is None:
             return
         names = self.unit.pattern_names(pattern)
-        if pattern.type == 'struct_pattern' and value.fields:
+        if pattern.type == 'struct_pattern':
             for child in pattern.named_children:
                 if child.type == 'field_pattern':
                     name = self.unit.text(field(child, 'name'))
-                    if name in value.fields:
-                        self.bind(field(child, 'pattern') or field(child, 'name'),
-                                  value.items[value.fields.index(name)], env)
-        elif pattern.type in ('tuple_pattern', 'slice_pattern', 'tuple_struct_pattern') and value.items:
-            patterns = [n for n in pattern.named_children if n.type not in COMMENTS and n != field(pattern, 'type')]
-            for index, child in enumerate(patterns):
-                self.bind(child, value.items[index] if index < len(value.items) else UNKNOWN, env)
+                    bound = UNKNOWN
+                    if name in value.fields and value.fields.index(name) < len(value.items):
+                        bound = value.items[value.fields.index(name)]
+                    else:
+                        self.uncertain('A destructured struct field cannot be evaluated')
+                    self.bind(field(child, 'pattern') or field(child, 'name'), bound, env)
         else:
             for name in names:
                 env[name] = value
@@ -1892,6 +1918,13 @@ class Analysis:
             while pending:
                 current, values = pending[-1]
                 if len(values) == len(current.args):
+                    if current.node is not None and field(current.node, 'length') is not None:
+                        length = integer(values[-1].text or '') if values else None
+                        if length is None or not 0 <= length <= 512:
+                            self.uncertain('An array repeat length cannot be evaluated within the analysis budget')
+                            values = [replace(merge_values(values), text=None, items=(), changed=True)]
+                        else:
+                            values = values[:1] * length
                     result = replace(merge_values(values), items=tuple(values), text_kind=None)
                     pending.pop()
                     if not pending:
@@ -1948,7 +1981,8 @@ class Analysis:
             self.bind(field(node, 'pattern'), value, env)
             if self.unit.conditional(node):
                 for bound_name in self.unit.pattern_names(field(node, 'pattern')):
-                    env[bound_name] = merge_values((previous.get(bound_name, env[bound_name]), env[bound_name]))
+                    bound = env.get(bound_name, UNKNOWN)
+                    env[bound_name] = merge_values((previous.get(bound_name, bound), bound))
             alternative = field(node, 'alternative')
             if alternative:
                 self.evaluate(self.unit.expr(alternative), dict(env), data)
@@ -2166,6 +2200,13 @@ class Analysis:
                 return receiver
             receiver = self.method_receivers.pop(id(expression)) if id(expression) in self.method_receivers else self.evaluate(args[0], env, data)
             values = [self.evaluate(arg, env, data) for arg in args[1:]]
+            if receiver.text_kind == 'open_options':
+                if name in ('read', 'write', 'append', 'truncate', 'create', 'create_new') and len(values) == 1:
+                    if values[0].text_kind == 'display' and values[0].text in ('true', 'false'):
+                        return receiver
+                if name == 'open' and len(values) == 1:
+                    self.record(values[0], exact=True)
+                    return UNKNOWN
             if name in PRESERVING:
                 if receiver.origins and receiver.bound is not None and (
                         not receiver.verified or name in ('into_os_string', 'into_boxed_path') and not receiver.owned):
@@ -2480,6 +2521,10 @@ class Analysis:
             constructor = isinstance(resolved, str) and resolved in (
                 '::std::path::Path::new', '::std::path::PathBuf::from', '::std::path::PathBuf::new')
             expansion = not name.startswith('::') and self.unit.enclosing_expansion(expression.start)
+            if not expansion and not values and resolved in (
+                    '::std::fs::OpenOptions::new', '::std::fs::OpenOptions::default',
+                    '::std::fs::File::options'):
+                return Value(text_kind='open_options')
             string_type, _, string_method = (resolved.rpartition('::') if isinstance(resolved, str)
                                              else ('', '', ''))
             if not expansion and string_type in ('::std::string::String', '::alloc::string::String'):
@@ -2664,6 +2709,10 @@ class Analysis:
                     origin = posixpath.normpath(text)
                 if (origin is not None and all(v.trusted for v in values)
                         and (not values[0].rooted or suffix.startswith('/'))):
+                    for value in values:
+                        intermediate = posixpath.normpath(value.text) if value.rooted else self.relative(value.text)
+                        if intermediate is not None:
+                            self.candidates.discard(intermediate)
                     self.candidates.add(origin)
                 return Value(text,
                              frozenset().union(*(v.origins for v in values)),
