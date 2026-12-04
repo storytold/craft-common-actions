@@ -1373,6 +1373,38 @@ The shared `release.yml` imports the certificate with this action, so an app's o
 calls `release.yml@main` gets main's action, and one that pins `release.yml` to a commit signs with
 that commit's action.
 
+## Draft pull requests (fast path)
+
+A caller can keep WIP pushes cheap: draft pull requests run the light legs
+only, and marking the pull request **Ready for review** starts the full run
+it skipped. Three pieces, all in the caller's `ci.yml` (the gate workflow
+itself needs no change):
+
+1. Trigger the full run when the draft ends: add `ready_for_review` to
+   `on.pull_request.types` (`[opened, synchronize, reopened, labeled,
+   ready_for_review]`).
+2. Guard every heavy leg with the draft clause, so drafts skip it and a
+   maintainer can still force a full run on a draft with the `full-ci` label
+   (read from the pull request object, so later pushes of a labeled draft
+   keep running fully):
+
+   ```yaml
+   if: <the leg's normal condition> && (github.event.pull_request.draft != true || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+   ```
+
+   Use `!= true`, never `== false`: `github.event.pull_request` is unset for
+   `push`, `schedule` and `workflow_dispatch`, and the unset attribute compares
+   unequal to `true`, which keeps those events running.
+3. Skip nothing silently: on a draft the heavy checks are absent rather than
+   green, so nothing reports success without running. Branch protection stays
+   intact because a ready pull request re-runs everything before merge.
+
+A test in the caller's lint suite pins the wiring (heavy legs carry the guard,
+light legs do not, `ready_for_review` is in the trigger types); see
+`photocraft`'s `scripts/test-ci-draft-fast-path.py` for the pattern. A draft's
+run group is the pull request ref with cancel-in-progress, so the full
+`ready_for_review` run replaces the cancelled draft run of the same PR.
+
 ## Job time limits
 
 Limits live on executable jobs in these reusable workflows, since caller jobs
