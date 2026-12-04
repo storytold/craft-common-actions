@@ -3988,6 +3988,16 @@ class RunFromMemberReadTests(unittest.TestCase):
                 '.join("c/data")).ok(); } }')
         self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
 
+    def test_unrelated_directory_aliases_preserve_standard_file_reads(self):
+        for reader in ('std::fs::read', '::std::fs::read', 'read'):
+            with self.subTest(reader=reader):
+                text = ('mod unrelated { use std::fs::read_dir as entries; use entries as read; } '
+                        'use std::fs::read; fn main() { '
+                        'let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'let data = ' + reader + '(root.join("b/data/x.txt")).unwrap(); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data/x.txt'])
+
     def test_destructured_directory_entries_forwarded_to_helpers_keep_the_wider_read(self):
         for pattern, value in (('Ok(entries)', 'std::fs::read_dir(path)'),
                                ('(Ok(entries), _)', '(std::fs::read_dir(path), 0)')):
@@ -4101,6 +4111,22 @@ class RunFromMemberReadTests(unittest.TestCase):
                         'std::fs::read(' + name + '::' + constructor
                         + '("../").join("b").parent().unwrap().join("data")).ok(); }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_local_type_items_shadow_imported_filesystem_modules(self):
+        for declaration in ('struct fs;', 'enum fs {}', 'mod fs {}', 'type fs = Custom;',
+                            'use custom as fs;'):
+            with self.subTest(declaration=declaration):
+                text = ('use std::fs; fn main() { ' + declaration
+                        + ' fs::read(std::path::Path::new("../").join("b/data/x.txt")'
+                        '.parent().unwrap()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+        for declaration in ('struct fs;', 'enum fs {}', 'mod fs {}', 'type fs = Custom;'):
+            with self.subTest(tokens=declaration):
+                text = ('use std::fs; fn main() { stringify!(' + declaration + '); '
+                        'fs::read(std::path::Path::new("../").join("b/data/x.txt")'
+                        '.parent().unwrap()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['b/data'])
 
     def test_owned_path_conversions_require_an_owned_standard_pathbuf_parameter(self):
         for method in ('into_os_string', 'into_boxed_path'):
@@ -4241,6 +4267,18 @@ class RunFromMemberReadTests(unittest.TestCase):
                             + count + suffix + ',).unwrap()); }')
                     self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
                                      [expected])
+
+    def test_radix_integer_ancestor_lookups_preserve_read_destinations(self):
+        for prefix in ('0x', '0o', '0b'):
+            for suffix in ('', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize',
+                           'i8', 'i16', 'i32', 'i64', 'i128', 'isize'):
+                for count, expected in (('0', 'b/data/x.txt'), ('_0_1', 'b/data')):
+                    with self.subTest(prefix=prefix, suffix=suffix, count=count):
+                        text = ('fn main() { std::fs::read(std::path::Path::new("../")'
+                                '.join("b/data/x.txt").ancestors().nth('
+                                + prefix + count + suffix + ',).unwrap()); }')
+                        self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                         [expected])
 
     def test_method_readers_keep_the_wider_ancestor_dependency(self):
         for spacing in ('', ' ', '\n'):

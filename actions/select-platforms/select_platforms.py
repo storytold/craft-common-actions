@@ -752,7 +752,7 @@ def _shadow_index(code):
     positions, scopes, blocks = [-1], [()], []
     prefixes, headers, boundary = {}, {}, 0
     attribute_end = 0
-    for token in re.finditer(r'#\s*\[|[;{}]|\b(?:use|const|static|fn|struct|mod|extern)\b', code):
+    for token in re.finditer(r'#\s*\[|[;{}]|\b(?:use|const|static|fn|struct|enum|type|trait|union|mod|extern)\b', code):
         if token.start() < attribute_end:
             continue
         if token[0].startswith('#'):
@@ -807,8 +807,9 @@ def _shadow_index(code):
             item_scope = scope(item.start())
             value_items.setdefault(item_scope, {}).setdefault(item['value'] or item['struct'], []).append(
                 len(item_scope))
-    for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code):
-        if module.start() in prefixes and not disabled_cfg(module.start()):
+    for module in re.finditer(r'\b(?:mod|struct|enum|type|trait|union)\s+(?:r#)?(\w+)\b', code):
+        if (module.start() in prefixes and not disabled_cfg(module.start())
+                and not any(low <= module.start() < high for low, high in token_spans)):
             module_scope = scope(module.start())
             modules.setdefault(module_scope, []).append(
                 (len(module_scope), None, module[1], conditional(module.start())))
@@ -1120,17 +1121,35 @@ def _local_function_binds(code, name, position):
     return bool(functions) and max(functions) > max(imports, default=-1)
 
 
-def _read_dir_aliases(code):
-    """The names that `use` declarations in `code` give to a `read_dir`."""
-    bindings = [(re.sub(r'\s+', '', path).split('::')[-1], bound)
-                for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
-                for path, bound in _use_bindings(use[1])]
-    names = {'read_dir'}
-    while True:
-        expanded = names | {bound for target, bound in bindings if target in names}
-        if expanded == names:
-            return names - {'read_dir'}
-        names = expanded
+def _is_read_dir_call(code, call, position):
+    scope_at, uses, modules, _, module_blocks = _shadow_index(code)
+
+    def resolves(path, scope, seen=frozenset()):
+        if path is None:
+            return True
+        if path.lstrip(':').startswith('std::'):
+            return path.lstrip(':') == 'std::fs::read_dir'
+        if path.startswith('::'):
+            return path.split('::')[-1] == 'read_dir'
+        path = path.removeprefix('self::')
+        first, _, rest = path.partition('::')
+        if (first, scope) in seen:
+            return True
+        for depth in range(len(scope), -1, -1):
+            block = scope[:depth]
+            bindings = [(target, maybe) for _, target, bound, maybe in
+                        (*uses.get(block, ()), *modules.get(block, ())) if bound == first]
+            if bindings:
+                if any(resolves(target + ('::' + rest if rest else '') if target is not None else None,
+                                block, seen | {(first, scope)}) for target, _ in bindings):
+                    return True
+                if not all(maybe for _, maybe in bindings):
+                    return False
+            if depth and scope[depth - 1] in module_blocks:
+                break
+        return path.split('::')[-1] == 'read_dir'
+
+    return resolves(re.sub(r'\s+', '', call), scope_at(position))
 
 
 def is_path_reader(code, call, position=None):
@@ -2008,11 +2027,15 @@ def _function_result_read_unchanged(code, text, name):
 
 
 def _ancestor_count(argument):
-    literal = re.fullmatch(r'\s*([0-9][0-9_]*)(?:[ui](?:8|16|32|64|128|size))?\s*,?\s*', argument)
+    literal = re.fullmatch(r'\s*(0x_*[0-9a-fA-F][0-9a-fA-F_]*'
+                           r'|0o_*[0-7][0-7_]*|0b_*[01][01_]*|[0-9][0-9_]*)'
+                           r'(?:[ui](?:8|16|32|64|128|size))?\s*,?\s*', argument)
     if literal is None:
         return None
-    digits = literal[1].replace('_', '').lstrip('0') or '0'
-    return 10 ** 6 if len(digits) > 6 else int(digits)
+    digits = literal[1].replace('_', '')
+    base = {'0x': 16, '0o': 8, '0b': 2}.get(digits[:2], 10)
+    digits = (digits[2:] if base != 10 else digits).lstrip('0') or '0'
+    return 10 ** 6 if len(digits) > 20 else min(int(digits, base), 10 ** 6)
 
 
 def relative_paths(path, text, directory, code=None, cwd_relative=False, crate_root=None):
@@ -2488,7 +2511,6 @@ def let_join_segments(code, text, start, end):
     called = [(first, last) for call, macro, first, last in arguments if not macro]
     local_closures = set(re.findall(r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(?:move\s+)?\|', code))
     local_functions = set(re.findall(r'\bfn\s+(\w+)', code)) | local_closures
-    read_dir_names = _read_dir_aliases(code) | {'read_dir'}
     standard_readers = {(bound, 'std::fs::' + path.split('::')[-1].strip(), tuple(_block_scopes(code, use.start())),
                          _conditional_prefix(code, use.start()))
                         for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
@@ -2830,7 +2852,7 @@ def let_join_segments(code, text, start, end):
                             continue
                         qualified_reader = re.sub(r'\s+', '', reader)
                         reader_name = qualified_reader.split('::')[-1]
-                        if reader_name in read_dir_names and not read_results:
+                        if not read_results and _is_read_dir_call(code, qualified_reader, first + offset + low):
                             continue
                         if not macro and file_reader(qualified_reader, first + offset + low):
                             reads.append((low, high))
@@ -3188,10 +3210,10 @@ def let_join_segments(code, text, start, end):
                     for directory_call in CALL_ARGUMENTS.finditer(body):
                         target = re.sub(r'\s+', '', directory_call['call'])
                         # A `read_dir` under any name that a `use` gives it.
-                        if target.split('::')[-1] not in read_dir_names:
+                        if not _is_read_dir_call(code, target, first + directory_call.start()):
                             continue
                         directory_end = _closing(body, directory_call.end(), '(', ')')
-                        if (target not in read_dir_names | {'fs::read_dir', 'std::fs::read_dir', '::std::fs::read_dir'}
+                        if (('::' in target and target not in {'fs::read_dir', 'std::fs::read_dir', '::std::fs::read_dir'})
                                 or (target.startswith('::std::') and _absolute_crate_shadowed(code, 'std'))
                                 or directory_call['open'] != '(' or directory_call['macro']
                                 or directory_end is None
@@ -3226,7 +3248,7 @@ def let_join_segments(code, text, start, end):
                             or segment.startswith(('/', '\\')) or re.match(r'^[A-Za-z]:', segment)
                             or not re.match(r'\s*,?\s*\)', code[item.end():])):
                         return None
-        elif helper in read_dir_names:
+        elif _is_read_dir_call(code, qualified, position):
             call_start = call_sites[receiver_start, receiver_end].start()
             directory_end = _closing(code, receiver_start, '(', ')')
             if (directory_end is None or call_start is None
