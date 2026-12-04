@@ -7,10 +7,11 @@ name: "Main CI turn"
 #     uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
 #   my-job:
 #     needs: turn
-#     if: ${{ !cancelled() && needs.turn.outputs.run != 'false' }}
+#     if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' }}
 #
-# Waiting happens here, on a GitHub-hosted runner, never on the job's own runner. On every event but
-# a push to the default branch the job is skipped and `run` is empty, so the jobs run as before.
+# Waiting happens here, on a GitHub-hosted runner, never on the job's own runner. A newer push
+# cancels a waiting turn, so the run concludes cancelled. On every event but a push to the default
+# branch the job is skipped and `run` is empty, so the jobs run as before.
 on:
   workflow_call:
     inputs:
@@ -19,6 +20,11 @@ on:
         type: number
         required: false
         default: 30
+      key:
+        description: "Tells two calls of this workflow in one calling workflow apart, so their turns do not cancel each other; one call needs none"
+        type: string
+        required: false
+        default: ""
     outputs:
       run:
         description: "'false' when a newer commit supersedes this run; otherwise 'true', or empty when the turn did not run"
@@ -32,6 +38,14 @@ jobs:
     # Other runs find this job and its `Start main CI` step by name (actions/main-ci-turn).
     name: main CI turn
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.interval-minutes > 0
+    # As gate.yml's turn: a newer push cancels a waiting turn, a re-run waits behind it, and where
+    # the turn does not apply the group is the run's own.
+    concurrency:
+      group: >-
+        ${{ format('main-ci-jobs-turn-{0}-{1}-{2}', github.workflow,
+        (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.interval-minutes > 0) && github.ref || github.run_id,
+        inputs.key) }}
+      cancel-in-progress: ${{ github.run_attempt == '1' }}
     runs-on: ubuntu-24.04
     # Above the action's wait-minutes, so a long wait ends in a run rather than a timeout.
     timeout-minutes: 320

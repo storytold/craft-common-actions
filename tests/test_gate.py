@@ -266,15 +266,15 @@ def composite(action, given, context):
 
 
 def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, select_outputs=None, turn=None,
-          **call):
+          turn_result=None, **call):
     """The legs a call runs, as GitHub would expand them: (job, name, matrix, steps that run with
     their evaluated `with` and `env`, the shared setup's steps in its place). Every leg and step is
     assumed to pass. `selection` holds the outputs of the select job's select-platforms step, and
     `select_outputs` sets outputs of the select job's other steps, and `turn` the main CI turn's
-    outputs (by default it did not run)."""
+    outputs and `turn_result` its result (by default it did not run)."""
     jobs = workflow['jobs']
     context = caller(**call)
-    context['needs'] = {'main-ci-turn': {'result': 'success' if turn else 'skipped', 'outputs': dict(turn or {})}}
+    context['needs'] = {'main-ci-turn': {'result': turn_result or ('success' if turn else 'skipped'), 'outputs': dict(turn or {})}}
     expression = Expression(context)
 
     def condition(text):
@@ -3754,11 +3754,35 @@ class MainCiTurnTests(unittest.TestCase):
              ARCHIVED)
 
     def test_a_superseded_main_run_runs_no_leg(self):
-        # Every job must wait for the turn, or a superseded push still starts it on its runner.
+        # Every job must wait for the turn, or a superseded push still starts it on its runner. A
+        # newer push cancels a waiting turn, which leaves no outputs.
         for call in self.CALLS:
             with self.subTest(call=sorted(call)):
                 self.assertTrue(graph(turn={'run': 'true'}, **call))
                 self.assertEqual(graph(turn={'run': 'false'}, **call), [])
+                self.assertEqual(graph(turn_result='cancelled', **call), [])
+
+    def test_a_failed_turn_runs_every_leg(self):
+        for call in self.CALLS:
+            with self.subTest(call=sorted(call)):
+                self.assertEqual(graph(turn_result='failure', **call), graph(**call))
+
+    def test_only_later_pushes_of_the_same_call_share_a_turn_group(self):
+        concurrency = JOBS['main-ci-turn']['concurrency']
+
+        def group(run_id, event='push', ref='main', **inputs):
+            context = caller(event=event, ref=ref, **inputs)
+            context['github'].update(workflow='CI', ref=f'refs/heads/{ref}', run_id=run_id)
+            return Expression(context)(concurrency['group'].strip())
+
+        # A newer push cancels the older run's waiting turn...
+        self.assertEqual(group(1), group(2))
+        # ...but never the turn of another gate call in the same run,
+        self.assertNotEqual(group(1), group(1, os='["windows-latest"]'))
+        self.assertNotEqual(group(1), group(1, cache_name='wasm'))
+        # nor anything in runs the turn does not apply to.
+        self.assertNotEqual(group(1, event='pull_request', ref='1/merge'), group(2, event='pull_request', ref='1/merge'))
+        self.assertNotEqual(group(1, main_ci_interval_minutes=0), group(2, main_ci_interval_minutes=0))
 
     def test_a_run_given_its_turn_runs_what_a_run_without_one_runs(self):
         for call in self.CALLS:

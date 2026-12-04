@@ -934,13 +934,22 @@ job waits for it (actions/main-ci-turn):
   cancels it.
 - When it ends, the run for the newest tip of the default branch starts, at least
   `main-ci-interval-minutes` (default 30) after the previous start.
-- A run whose commit is no longer the tip skips every leg. Its `main CI turn` job passes with a
-  `Main CI superseded` notice and a job summary line, its `Start main CI` step is skipped, and the
-  workflow's `main-ci-turn` output is `superseded`. The run's overall conclusion is still success,
-  so read the legs (skipped) or the turn job, not the run, to tell a superseded commit from a tested one.
+- A newer push cancels the turn of an older run that is still waiting, through the turn job's
+  concurrency group, so that run concludes cancelled and skips every leg. The working run's turn
+  has already ended, so the group does not reach it.
+- An older run whose turn starts only after the newer run's turn has ended is outside the group's
+  reach; the turn sees the newer run and skips every leg itself. Only this run concludes success: its
+  `main CI turn` job passes with a `Main CI superseded` notice and a job summary line, its `Start
+  main CI` step is skipped, and the workflow's `main-ci-turn` output is `superseded`.
+- When no newer run will test anything (the tip did not start this workflow, or its turn was
+  cancelled by an older turn that joined the group after it), the run tests its own commit and the
+  summary says so.
 - A run waiting for its turn does not count as working, so waiting runs never block each other. A
-  second run of the same commit leaves it to the first. A re-run of all jobs tests its commit even
-  when it is no longer the tip; it waits only for the working run, not the interval.
+  second run of the same commit leaves it to the first. A re-run of all jobs waits behind a waiting
+  turn instead of cancelling it, and tests its commit even when it is no longer the tip; it waits
+  only for the working run, not the interval.
+- Two gate calls in one workflow need different `os` or `cache-name`, or their turns cancel each
+  other.
 - When GitHub cannot be read, or after 300 minutes of waiting, the run starts anyway and the job
   summary says why.
 
@@ -959,14 +968,15 @@ push runs at once (the summary says so). Each poll costs one or two API requests
 
 An app's own jobs outside the gate do not wait for the gate's turn. To have them wait and skip
 with it, call `main-ci-turn.yml` with the same interval and gate each job on it; the wait happens
-on a GitHub-hosted runner, never on the job's own runner:
+on a GitHub-hosted runner, never on the job's own runner. A second call in the same workflow needs
+its own `key`:
 
 ```yaml
   turn:
     uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
   test-without-heif:
     needs: turn
-    if: ${{ !cancelled() && needs.turn.outputs.run != 'false' }}
+    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' }}
 ```
 
 #### Caller Example:

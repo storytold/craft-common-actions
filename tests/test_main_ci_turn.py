@@ -41,8 +41,16 @@ class Decide:
 
 
 class DecideTests(unittest.TestCase):
-    def test_a_commit_that_is_no_longer_the_tip_is_superseded(self):
-        self.assertEqual(Decide(tip='d')(), 'superseded')
+    def test_a_commit_that_is_no_longer_the_tip_is_superseded_by_a_newer_run(self):
+        for newer in ([turn_job(status='in_progress')], [], [turn_job(minutes_ago=1)]):
+            self.assertEqual(Decide(tip='d')((run(101, 'd'), newer)), 'superseded')
+
+    def test_an_old_commit_is_still_tested_when_no_newer_run_will_test_anything(self):
+        # The tip's turn was cancelled (an older turn joined the group after it), or the tip did
+        # not start this workflow at all.
+        cancelled = (run(101, 'd', status='completed', conclusion='cancelled'), [turn_job(conclusion='cancelled', started=False)])
+        self.assertEqual(Decide(tip='d')(cancelled), 'run')
+        self.assertEqual(Decide(tip='d')(), 'run')
 
     def test_the_tip_waits_while_another_run_works_and_never_cancels_it(self):
         self.assertEqual(Decide()((run(90, 'a'), [turn_job(minutes_ago=40)])), 'wait')

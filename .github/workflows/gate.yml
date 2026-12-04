@@ -264,13 +264,13 @@ on:
         required: false
         default: 0
       main-ci-interval-minutes:
-        description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits skip every leg (the `main CI turn` job says so). The wait happens on a GitHub-hosted runner. 0 runs every push at once, as before"
+        description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits end cancelled. The wait happens on a GitHub-hosted runner. 0 runs every push at once, as before"
         type: number
         required: false
         default: 30
     outputs:
       main-ci-turn:
-        description: "On pushes to the default branch with main-ci-interval-minutes above 0: `run`, or `superseded` when a newer commit took the turn and every leg was skipped; empty otherwise"
+        description: "On pushes to the default branch with main-ci-interval-minutes above 0: `run`, or `superseded` when a newer commit took the turn and every leg was skipped; empty otherwise, and when a newer push cancelled the turn"
         value: ${{ jobs.main-ci-turn.outputs.decision }}
 
 permissions:
@@ -290,6 +290,17 @@ jobs:
   main-ci-turn:
     name: main CI turn
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.main-ci-interval-minutes > 0
+    # A newer push's turn cancels an older run's turn while it still waits, so the older run
+    # concludes cancelled; a run whose turn has ended is not in the group. The group holds one gate
+    # call of the workflow: two calls in one workflow differ in `os` or `cache-name`. A re-run waits
+    # behind the waiting turn instead of cancelling it. Where the turn does not apply, the group is
+    # the run's own, so it cancels nothing.
+    concurrency:
+      group: >-
+        ${{ format('main-ci-turn-{0}-{1}-{2}-{3}', github.workflow,
+        (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.main-ci-interval-minutes > 0) && github.ref || github.run_id,
+        inputs.os, inputs.cache-name) }}
+      cancel-in-progress: ${{ github.run_attempt == '1' }}
     runs-on: ubuntu-24.04
     # Above the action's wait-minutes, so a long wait ends in a run rather than a timeout.
     timeout-minutes: 320
@@ -315,7 +326,7 @@ jobs:
   select:
     name: select legs
     needs: main-ci-turn
-    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split) }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -539,7 +550,7 @@ jobs:
     needs: [main-ci-turn, select]
     # A skipped select (no select-os) still runs the build; a failed one does not, and neither does
     # a selection that runs no shard.
-    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && needs.select.outputs.markdown-only != 'true' && inputs.test-shards != 0 && inputs.archive-command != '' && needs.select.outputs.shards != '[]' }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && needs.select.outputs.markdown-only != 'true' && inputs.test-shards != 0 && inputs.archive-command != '' && needs.select.outputs.shards != '[]' }}
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -842,7 +853,7 @@ jobs:
   # setup-command and the caller cache, and never waits for the build job.
   lint:
     needs: [main-ci-turn, select]
-    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.lint-command != '' }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.lint-command != '' }}
     name: lint (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -905,7 +916,7 @@ jobs:
     # gate; a failed one does not, and neither does a selection that runs no shard. Without
     # test-shards no `result` job reports `gate (<os>)`, so a failed select still starts the legs,
     # and their first step fails them.
-    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && (needs.select.result != 'failure' || inputs.test-shards == 0) && needs.select.outputs.markdown-only != 'true' && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs.select.outputs.shards != '[]' }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && (needs.select.result != 'failure' || inputs.test-shards == 0) && needs.select.outputs.markdown-only != 'true' && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs.select.outputs.shards != '[]' }}
     # The test part keeps the `gate (<os>)` check name callers already know. With test-shards the
     # shard legs take its place, and the `result` job reports `gate (<os>)`.
     name: ${{ matrix.part == 'warm' && 'cache warm' || matrix.part == 'shard' && format('test {0}/{1}', matrix.shard, inputs.test-shards) || 'gate' }} (${{ matrix.os }})
@@ -1070,7 +1081,7 @@ jobs:
   # cancels nothing. The gate's test legs have no concurrency group.
   warm-single:
     needs: [main-ci-turn, select, build]
-    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -1085,7 +1096,7 @@ jobs:
 
   warm-superseding:
     needs: [main-ci-turn, select, build]
-    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -1107,7 +1118,7 @@ jobs:
   warm:
     needs: [main-ci-turn, select]
     if: >-
-      ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result == 'success' && inputs.warm-split && inputs.warm-command != ''
+      ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result == 'success' && inputs.warm-split && inputs.warm-command != ''
       && inputs.archive-command == '' && github.event_name != 'pull_request'
       && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
     name: cache warm ${{ matrix.shard }}/${{ inputs.test-shards }} (${{ matrix.os }})
@@ -1499,7 +1510,7 @@ jobs:
   # job's `needs` cannot pick one runner's legs.
   result:
     needs: [main-ci-turn, select, build, gate]
-    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && inputs.test-shards != 0 }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && inputs.test-shards != 0 }}
     name: gate (${{ matrix.os }})
     runs-on: ubuntu-24.04
     timeout-minutes: 5

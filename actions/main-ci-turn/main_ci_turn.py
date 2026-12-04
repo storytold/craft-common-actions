@@ -2,7 +2,9 @@
 """Decides when a push's main CI run does its work: now, after waiting, or not at all (superseded).
 
 One run per workflow does real work at a time. When it ends, the run for the newest tip of the default
-branch starts, at least INTERVAL_MINUTES after the previous start; runs for older commits end at once.
+branch starts, at least INTERVAL_MINUTES after the previous start. A newer push's turn job cancels an
+older waiting one through the job's concurrency group; this script ends, as superseded, the older runs
+that group does not reach (a turn job that starts after the newer run's turn has ended).
 
 A run's state is read from its jobs: a `main CI turn` job still running means the run is waiting
 (so waiting runs never block each other), and one whose `Start main CI` step ran means the run's
@@ -21,8 +23,9 @@ import urllib.request
 
 TURN_JOB = 'main CI turn'
 START_STEP = 'Start main CI'
-# A run decision is confirmed once after this many seconds, so a push that lands while two runs
-# decide is seen before either starts.
+# A run or superseded decision is confirmed once after this many seconds, so a push that lands while
+# two runs decide is seen before either starts, and a turn job the concurrency group just cancelled
+# shows as cancelled.
 SETTLE_SECONDS = 20
 RETRIES = 3
 
@@ -51,7 +54,8 @@ def is_turn_job(name):
 
 def classify(run, jobs):
     """(state, start): state is `running` (its work started and the run has not ended), `waiting`
-    (a turn job is still deciding), `idle` or `done`; start is when its work started, or None."""
+    (a turn job is still deciding), `idle` (no job yet), `ended` (every turn ended without starting
+    the work: superseded or cancelled) or `done`; start is when its work started, or None."""
     turns = [j for j in jobs if is_turn_job(j.get('name', '')) and j.get('conclusion') != 'skipped']
     pending, start = False, None
     for job in turns:
@@ -72,7 +76,7 @@ def classify(run, jobs):
     if pending:
         return 'waiting', None
     if turns:
-        return 'idle', None
+        return 'ended', None
     # No turn job: a run from before the turn existed, or with a turn of interval 0, is working; a
     # run with no jobs yet has not reached its turn.
     return ('running' if jobs else 'idle'), None
@@ -81,10 +85,18 @@ def classify(run, jobs):
 def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
     """('run' | 'wait' | 'superseded', reason). `own` is this run (id, head_sha), `runs` the
     workflow's push runs on the default branch, newest first, `jobs_of(run)` a run's latest jobs.
-    A re-run (`rerun`) tests its commit even if it is no longer the tip, and keeps no interval."""
-    if not rerun and tip != own['head_sha']:
-        return 'superseded', f'{short(own["head_sha"])} is no longer the tip of {branch}; the tip is {short(tip)}'
+    A re-run (`rerun`) tests its commit even if it is no longer the tip, and keeps no interval. A run
+    whose commit is no longer the tip still tests it when no newer run will test anything: the tip
+    did not start this workflow (a paths filter), or its turn was cancelled."""
     others = [r for r in runs if r['id'] != own['id']]
+    behind = ''
+    if not rerun and tip != own['head_sha']:
+        for run in sorted((r for r in others if r['id'] > own['id']), key=lambda r: -r['id']):
+            state, start = classify(run, jobs_of(run))
+            if state in ('running', 'waiting', 'idle') or start:
+                return 'superseded', (f'{short(own["head_sha"])} is no longer the tip of {branch} (the tip is '
+                                      f'{short(tip)}), and run {run["id"]} tests a newer commit')
+        behind = f'; the tip {short(tip)} has no run of this workflow that will test it, so this run tests {short(own["head_sha"])}'
     if not rerun:
         for run in sorted(others, key=lambda r: r['id']):
             if run['id'] > own['id'] or run['head_sha'] != own['head_sha']:
@@ -97,7 +109,7 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
         if state == 'running':
             return 'wait', f'waiting for run {run["id"]} ({short(run["head_sha"])}) to finish'
     if rerun or interval <= 0:
-        return 'run', 'no other main CI run is running'
+        return 'run', 'no other main CI run is running' + behind
     since = now - dt.timedelta(minutes=interval)
     last = None
     for run in others:
@@ -110,7 +122,7 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
     if last and now < last + dt.timedelta(minutes=interval):
         return 'wait', (f'the last main CI run started at {hhmm(last)}; the next may start at '
                         f'{hhmm(last + dt.timedelta(minutes=interval))} ({interval} min apart)')
-    return 'run', 'no other main CI run is running' + (f'; the last started at {hhmm(last)}' if last else '')
+    return 'run', 'no other main CI run is running' + (f'; the last started at {hhmm(last)}' if last else '') + behind
 
 
 class GitHub:
@@ -216,7 +228,7 @@ def main():
     github = GitHub(env.get('GITHUB_API_URL', 'https://api.github.com'), env.get('GITHUB_SERVER_URL', 'https://github.com'),
                     env['GITHUB_REPOSITORY'], env.get('TOKEN', ''))
     began = dt.datetime.now(dt.timezone.utc)
-    workflow, confirming, failures, said = None, False, 0, None
+    workflow, confirming, failures, said = None, None, 0, None
     while True:
         now = dt.datetime.now(dt.timezone.utc)
         read = {}
@@ -228,11 +240,8 @@ def main():
 
         try:
             tip = github.tip(branch)
-            runs = []
-            if rerun or tip == sha:
-                workflow = workflow or github.workflow_id(own['id'])
-                runs = github.runs(workflow, branch)
-            decision, reason = decide(own, tip, runs, jobs_of, now, interval, rerun, branch)
+            workflow = workflow or github.workflow_id(own['id'])
+            decision, reason = decide(own, tip, github.runs(workflow, branch), jobs_of, now, interval, rerun, branch)
             failures = 0
         except ApiError as error:
             if error.status in (403, 404):
@@ -244,16 +253,14 @@ def main():
             print(f'::warning::GitHub API read failed ({error}); trying again')
             time.sleep(SETTLE_SECONDS)
             continue
-        if decision == 'superseded':
-            return finish(decision, reason, sha)
-        if decision == 'run':
-            if confirming:
+        if decision in ('run', 'superseded'):
+            if confirming == decision:
                 waited = int((now - began).total_seconds() // 60)
-                return finish('run', reason + (f' (waited {waited} min)' if waited else ''), sha)
-            confirming = True
+                return finish(decision, reason + (f' (waited {waited} min)' if waited and decision == 'run' else ''), sha)
+            confirming = decision
             time.sleep(SETTLE_SECONDS)
             continue
-        confirming = False
+        confirming = None
         if now - began >= wait:
             return finish('run', f'waited {int(wait.total_seconds() // 60)} min ({reason}), so it runs anyway', sha)
         if reason != said:
