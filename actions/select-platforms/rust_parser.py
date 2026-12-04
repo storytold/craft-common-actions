@@ -340,6 +340,7 @@ class RustUnit:
         self.scope_of = {}
         self.scope_nodes = {}
         self.attributes = {}
+        self.disabled_nodes = {}
         self.expressions = {}
         self.glob_cache = {}
         self.resolve_cache = {}
@@ -387,11 +388,29 @@ class RustUnit:
         return result
 
     def disabled(self, node):
-        for attribute in self.attrs(node):
-            if attribute and ident(attribute[0].value) == 'cfg' and len(attribute) > 1:
-                if token_key(attribute[1].children) == 'any()':
-                    return True
-        return False
+        pending = []
+        result = False
+        while node is not None:
+            if node.id in self.disabled_nodes:
+                result = self.disabled_nodes[node.id]
+                break
+            pending.append(node.id)
+            owner = node
+            if node.type in ('attribute_item', 'inner_attribute_item'):
+                owner = node.next_named_sibling
+                while owner is not None and owner.type in COMMENTS | {'attribute_item', 'inner_attribute_item'}:
+                    owner = owner.next_named_sibling
+            for attribute in self.attrs(owner):
+                if attribute and ident(attribute[0].value) == 'cfg' and len(attribute) > 1:
+                    if token_key(attribute[1].children) == 'any()':
+                        result = True
+                        break
+            if result:
+                break
+            node = node.parent
+        for node_id in pending:
+            self.disabled_nodes[node_id] = result
+        return result
 
     def conditional(self, node):
         return any(a and ident(a[0].value) in ('cfg', 'cfg_attr') for a in self.attrs(node))
@@ -1001,14 +1020,19 @@ def _unit(source):
 
 
 def macro_calls(parsed):
-    for node in parsed.by_kind.get('macro_invocation', ()):
-        body = next((n for n in node.named_children if n.type == 'token_tree'), None)
+    roots = [(node, False) for node in parsed.by_kind.get('macro_invocation', ())]
+    roots.extend((node, True) for node in parsed.by_kind.get('attribute', ()))
+    for node, attribute in roots:
+        if parsed.disabled(node):
+            continue
+        body = node if attribute else next((n for n in node.named_children if n.type == 'token_tree'), None)
         if body is None:
             continue
-        invocation = parsed.expr(node)
-        yield invocation, tokens(body, parsed)
-        if invocation.value.split('::')[-1] == 'stringify' and parsed.macro_standard(invocation):
-            continue
+        if not attribute:
+            invocation = parsed.expr(node)
+            yield invocation, tokens(body, parsed)
+            if invocation.value.split('::')[-1] == 'stringify' and parsed.macro_standard(invocation):
+                continue
         pending = [body]
         while pending:
             group = pending.pop()
@@ -1027,7 +1051,7 @@ def macro_calls(parsed):
                 parts = tokens(arguments, parsed)
                 value = ''.join(parsed.text(n) for n in children[start:index + 1])
                 expression = Expr('macro', value, tuple(parse_tokens(part) for part in split_tokens(parts)),
-                                  children[start].start_byte, arguments.end_byte)
+                                  children[start].start_byte, arguments.end_byte, arguments)
                 yield expression, parts
                 if value.split('::')[-1] == 'stringify' and parsed.macro_standard(expression):
                     opaque.add(arguments.id)
@@ -1206,6 +1230,8 @@ def module_levels(parsed, node, outline=False):
     options = []
     for attribute in parsed.attrs(node):
         for keys, literal in attribute_paths(attribute):
+            if literal is not None and ('\\' in literal or len(literal) > 1 and literal[1] == ':'):
+                parsed.uncertainties.add('A path has platform-dependent separators or a drive prefix')
             if literal is None:
                 parsed.uncertainties.add('A module path attribute cannot be evaluated')
             value = False if literal is None else (('file', literal) if outline else ('path', literal))
@@ -1452,9 +1478,13 @@ class Analysis:
         self.uncertainties.add(reason)
 
     def relative(self, text):
-        if text is None or any(c in text for c in ('\n', '\r', '\0', '\\')):
+        if text is None or any(c in text for c in ('\n', '\r', '\0')):
             return None
         relative = text[1:] if text.startswith('/../') else text
+        while relative.startswith('./'):
+            relative = relative[2:]
+        if '\\' in relative:
+            return None
         if not relative.startswith('../') and relative != '..':
             return None
         return posixpath.normpath(posixpath.join(self.directory, relative))
@@ -1493,6 +1523,8 @@ class Analysis:
 
     def record(self, value, exact=False):
         requested_exact = exact
+        if exact and value.text is not None and ('\\' in value.text or len(value.text) > 1 and value.text[1] == ':'):
+            self.destination(value)
         if exact and not value.origins and value.text is not None and not value.rooted:
             origin = self.relative(value.text)
             if origin is not None and (self.cwd_relative or self.manifest_relative
@@ -2005,9 +2037,54 @@ class Analysis:
                 for index, element in enumerate(target.args):
                     if element.kind == 'name':
                         env[element.value] = value.items[index] if index < len(value.items) else value
+            elif target.kind == 'field' and name == '=':
+                fields = []
+                base = target
+                while base.kind in ('field', 'borrow') and base.args:
+                    if base.kind == 'field':
+                        fields.append(base.value)
+                    base = base.args[0]
+                aggregate = env.get(base.value, UNKNOWN) if base.kind == 'name' else UNKNOWN
+                parents = []
+                for field_name in reversed(fields):
+                    index = aggregate.fields.index(field_name) if field_name in aggregate.fields else integer(field_name)
+                    if index is None or index >= len(aggregate.items):
+                        self.uncertain('An assignment destination cannot be updated')
+                        break
+                    parents.append((aggregate, index))
+                    aggregate = aggregate.items[index]
+                else:
+                    updated = value
+                    for aggregate, index in reversed(parents):
+                        items = list(aggregate.items)
+                        items[index] = updated
+                        updated = replace(merge_values(items), items=tuple(items), fields=aggregate.fields,
+                                          text_kind=None)
+                    if base.kind == 'name':
+                        env[base.value] = updated
+                    else:
+                        self.uncertain('An assignment destination cannot be updated')
+            else:
+                self.uncertain('An assignment destination cannot be updated')
             return value
         if kind == 'binary':
-            values = [self.evaluate(arg, env, data) for arg in args]
+            left = self.evaluate(args[0], env, data)
+            if name in ('&&', '||'):
+                truth = left.text if left.text_kind == 'display' else None
+                if truth == ('false' if name == '&&' else 'true'):
+                    return left
+                if truth not in ('true', 'false'):
+                    local = dict(env)
+                    right = self.evaluate(args[1], local, data)
+                    for key in env:
+                        env[key] = merge_values((env[key], local.get(key, UNKNOWN)))
+                else:
+                    right = self.evaluate(args[1], env, data)
+                if truth in ('true', 'false'):
+                    return right
+                values = [left, right]
+            else:
+                values = [left, self.evaluate(args[1], env, data)]
             value = merge_values(values)
             if name in ('==', '!=', '<', '>', '<=', '>=', '&&', '||'):
                 for operand in values:
@@ -2022,7 +2099,7 @@ class Analysis:
             return replace(value, text=None, changed=True)
         if kind == 'field':
             value = self.evaluate(args[0], env, data)
-            index = integer(name)
+            index = value.fields.index(name) if name in value.fields else integer(name)
             if index is None:
                 target = self.lookup('self::' + name, expression.start, env)
                 if target.function is not None:
@@ -2185,7 +2262,9 @@ class Analysis:
                         part not in ('', '.', '..') for part in receiver.text.split('/')):
                     return replace(receiver, text=None, changed=True)
                 if receiver.text is not None and receiver.verified and receiver.pathish:
-                    return replace(receiver, text=posixpath.dirname(receiver.text.rstrip('/')))
+                    text = (posixpath.normpath(posixpath.join(receiver.text, '..')) if receiver.rooted
+                            else posixpath.dirname(receiver.text.rstrip('/')))
+                    return replace(receiver, text=text)
                 self.uncertain('A parent call has an unverified path receiver')
                 return replace(receiver, text=None, changed=True)
             if name == 'ancestors':
@@ -2200,7 +2279,8 @@ class Analysis:
                         and receiver.verified and receiver.pathish):
                     text = receiver.text
                     for _ in range(count):
-                        text = posixpath.dirname(text.rstrip('/'))
+                        text = (posixpath.normpath(posixpath.join(text, '..')) if receiver.rooted
+                                else posixpath.dirname(text.rstrip('/')))
                     if receiver.assumed and receiver.rooted:
                         origins = frozenset(('.',)) if count >= len(self.directory.split('/')) + 2 else receiver.origins
                         return replace(receiver, text=text, function=None, origins=origins,
@@ -2223,6 +2303,18 @@ class Analysis:
                         for item in receiver.items or (receiver,):
                             self.invoke(function.function, (item,), env, data=True)
                 self.used.update(receiver.origins)
+                return UNKNOWN
+            collection_methods = {
+                'HashMap': {'insert'}, 'BTreeMap': {'insert'},
+                'HashSet': {'insert'}, 'BTreeSet': {'insert'},
+                'Vec': {'insert', 'push'}, 'BinaryHeap': {'push'},
+                'VecDeque': {'insert', 'push_front', 'push_back'},
+                'LinkedList': {'push_front', 'push_back'},
+            }
+            if (receiver.text_kind is not None and receiver.text_kind.startswith('collection:')
+                    and name in collection_methods.get(receiver.text_kind.split(':')[1], ()) and all(
+                        v.text is not None and not v.origins and not v.pathish and not v.directory
+                        for v in (receiver, *values))):
                 return UNKNOWN
             if name == 'insert':
                 self.uncertain('A collection method has no verified binding')
@@ -2395,6 +2487,10 @@ class Analysis:
                                    if not any(name in constructor for name in ('BTree', 'LinkedList')))
             if not expansion and (resolved in path_free_constructors and not values
                                   or resolved in path_free_calls and not any(v.origins for v in values)):
+                collection = resolved.rsplit('::', 2)[-2]
+                if collection in ('HashMap', 'HashSet', 'BTreeMap', 'BTreeSet', 'Vec',
+                                  'VecDeque', 'BinaryHeap', 'LinkedList'):
+                    return Value('', text_kind='collection:' + collection)
                 return UNKNOWN
             if resolved in ('::std::path::Path::parent', '::std::path::Path::join') and values:
                 self.uncertain('An associated path method requires receiver analysis')
@@ -2439,6 +2535,9 @@ class Analysis:
             value = values[0] if values else UNKNOWN
             if value.text is None:
                 self.uncertain('An include path cannot be evaluated')
+                return UNKNOWN
+            if '\\' in value.text or len(value.text) > 1 and value.text[1] == ':':
+                self.destination(value)
                 return UNKNOWN
             self.used.update(value.origins)
             if not value.text.startswith('/'):
@@ -2626,6 +2725,8 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
         if value.text is None:
             parsed.uncertainties.add('An include path cannot be evaluated')
             continue
+        if '\\' in value.text or len(value.text) > 1 and value.text[1] == ':':
+            parsed.uncertainties.add('A path has platform-dependent separators or a drive prefix')
         if value.rooted and directory is None:
             if uncertainties is not None:
                 uncertainties.add('An include path depends on an unknown compilation member')

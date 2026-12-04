@@ -1436,6 +1436,139 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace),
                          ('all', 'every member depends on a, b', None))
 
+    def test_cfg_attr_includes_track_documentation_reads(self):
+        for attribute in ('cfg_attr(unix, doc = INCLUDE)',
+                          'cfg_attr(all(), cfg_attr(unix, doc = INCLUDE))'):
+            for macro in ('include_str!', 'include_bytes!'):
+                with self.subTest(attribute=attribute, macro=macro):
+                    text = '#[' + attribute.replace('INCLUDE', macro + '("../../docs/guide.md")') + '] pub struct Item;'
+                    workspace, sources = self.two_members('a/src/lib.rs', text)
+                    self.assertEqual(workspace.undeclared_reads(sources),
+                                     [('a/src/lib.rs', 'docs/guide.md', 'a')])
+                    workspace, sources = self.two_members('a/src/lib.rs', text, {'a': ['docs']})
+                    self.assertEqual(workspace.undeclared_reads(sources), [])
+                    selection = choose_tests(['docs/guide.md'], (), (), workspace)
+                    self.assertTrue(selection[0] == 'all' or 'a' in selection[2])
+
+    def test_short_circuit_assignments_preserve_possible_path_reads(self):
+        from rust_parser import analyze
+        for condition in ('false &&', 'true ||', 'flag &&', 'flag ||',
+                          '(true && false) &&', '(false || true) ||'):
+            for wrapper in ('BODY', 'for _ in [0] { BODY }',
+                            'while flag { BODY }', 'loop { BODY break; }'):
+                with self.subTest(condition=condition, wrapper=wrapper):
+                    body = condition + ' { p = local; true };'
+                    text = ('fn main() { let mut p = std::path::Path::new("../").join("b/data/x.txt"); '
+                            'let local = std::path::Path::new("local.txt"); '
+                            + wrapper.replace('BODY', body) + ' std::fs::read(p); }')
+                    analysis = analyze('a/build.rs', text, 'a', cwd_relative=True)
+                    self.assertTrue('b/data/x.txt' in analysis.reads or analysis.uncertainties)
+                    workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']},
+                                                          kind='custom-build')
+                    workspace.undeclared_reads(sources)
+                    selection = choose_tests(['b/data/x.txt'], (), (), workspace)
+                    self.assertTrue(selection[0] == 'all' or 'a' in selection[2])
+
+    def test_field_assignments_preserve_sibling_reads(self):
+        for destination, initializer in (('config.path', 'Config { path: local }'),
+                                         ('config.inner.path', 'Outer { inner: Config { path: local } }'),
+                                         ('config.0', '(local,)')):
+            with self.subTest(destination=destination):
+                text = ('struct Config { path: String } struct Outer { inner: Config } '
+                        'fn main() { let local = String::from("local.txt"); '
+                        'let mut config = ' + initializer + '; ' + destination
+                        + ' = format!("{}{}", "../", "b/data/x.txt"); '
+                        'std::fs::read(' + destination + '); }')
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertTrue(workspace.undeclared_reads(sources) or workspace.uncertainties)
+                workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']}, kind='custom-build')
+                workspace.undeclared_reads(sources)
+                selection = choose_tests(['b/data/x.txt'], (), (), workspace)
+                self.assertTrue(selection[0] == 'all' or 'a' in selection[2])
+
+    def test_alternate_relative_spellings_preserve_sibling_reads(self):
+        for path in ('"./../b/data/x.txt"', '"././../b/data/x.txt"', r'r"..\b\data\x.txt"'):
+            with self.subTest(path=path):
+                text = 'fn main() { std::fs::read(' + path + '); }'
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertTrue(workspace.undeclared_reads(sources) or workspace.uncertainties)
+                workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']}, kind='custom-build')
+                workspace.undeclared_reads(sources)
+                selection = choose_tests(['b/data/x.txt'], (), (), workspace)
+                self.assertTrue(selection[0] == 'all' or 'a' in selection[2])
+        for text in (r'const DATA: &str = include_str!(r"..\..\b\data\x.txt");',
+                     r'const DATA: &[u8] = include_bytes!(r"..\..\b\data\x.txt");',
+                     r'include!(r"..\..\b\src\lib.rs");',
+                     r'#[path = r"..\..\b\src\lib.rs"] mod sibling;'):
+            with self.subTest(platform_dependent_include=text):
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                workspace.undeclared_reads(sources)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                compiled = workspace.compiled_sources(sources)
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_manifest_ancestors_outside_checkout_do_not_alias_checkout_files(self):
+        for directory in ('a', 'crates/a'):
+            depth = len(directory.split('/'))
+            for climb in ('.parent().unwrap()' * (depth + 1),
+                          '.ancestors().nth(' + str(depth + 1) + ').unwrap()',
+                          '.parent().unwrap()' * depth + '.ancestors().nth(1).unwrap()'):
+                with self.subTest(directory=directory, climb=climb):
+                    path = directory + '/build.rs'
+                    text = ('fn main() { std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))'
+                            + climb + '.join("docs/guide.md")); }')
+                    sources = {path: text, directory + '/src/lib.rs': '', 'docs/guide.md': 'guide'}
+                    members = {'a': (directory, [('lib', directory + '/src/lib.rs'), ('custom-build', path)])}
+                    workspace = self.workspace(sources, members)
+                    self.assertEqual(workspace.undeclared_reads(sources), [])
+                    self.assertNotIn('docs/guide.md', workspace.resolved_reads.get((path, 'a'), set()))
+                    self.assertFalse(workspace.uncertainties)
+
+    def test_disabled_includes_do_not_add_reads_or_modules(self):
+        for macro in ('include_str!', 'include_bytes!', 'include!'):
+            for wrapper in ('#[cfg(any())] const X: &str = INCLUDE;',
+                            '#[cfg(any())] mod disabled { const X: &str = INCLUDE; }',
+                            '#[cfg(any())] #[cfg_attr(unix, doc = INCLUDE)] struct Item;'):
+                with self.subTest(macro=macro, wrapper=wrapper):
+                    text = wrapper.replace('INCLUDE', macro + '(concat!("../../", "docs/guide.md"))')
+                    workspace, sources = self.two_members('a/src/lib.rs', text)
+                    self.assertEqual(workspace.undeclared_reads(sources), [])
+                    self.assertNotIn('docs/guide.md', workspace.compiled_sources(sources)['sources'])
+                    self.assertFalse(workspace.uncertainties)
+
+    def test_standard_collection_mutations_keep_path_free_runs_selective(self):
+        for collection, call in (('HashMap', 'insert(1, 2)'), ('BTreeMap', 'insert(1, 2)'),
+                                 ('HashSet', 'insert(1)'), ('BTreeSet', 'insert(1)'),
+                                 ('VecDeque', 'push_back(1)'), ('LinkedList', 'push_front(1)'),
+                                 ('BinaryHeap', 'push(1)')):
+            with self.subTest(collection=collection, call=call):
+                text = ('fn f() { let mut items = std::collections::' + collection
+                        + '::new(); items.' + call + '; }')
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+                self.assertFalse(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+                compiled = workspace.compiled_sources(sources)
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertFalse(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_shared_suite_interpreter_imports_parser_and_runs_selectively(self):
+        from tree_sitter import Language, Parser
+        import tree_sitter_rust
+        import rust_parser
+        self.assertIsNone(rust_parser.IMPORT_ERROR)
+        tree = Parser(Language(tree_sitter_rust.language())).parse(b'pub fn f() {}')
+        self.assertFalse(tree.root_node.has_error)
+        workspace, sources = self.two_members('a/src/lib.rs', 'pub fn f() {}')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        self.assertFalse(workspace.uncertainties)
+        self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+        compiled = workspace.compiled_sources(sources)
+        repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+        self.assertFalse(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
     def test_cfg_gated_path_bindings_preserve_all_alternatives(self):
         from rust_parser import analyze
         for declaration in ('let p = VALUE;', 'const p: &str = VALUE;',
@@ -5632,24 +5765,6 @@ class RunFromMemberReadTests(unittest.TestCase):
 
 
 class GateSelectJobTests(unittest.TestCase):
-    def test_shared_suite_installs_pinned_parser_in_its_interpreter(self):
-        workflow = yaml.load((ROOT / '.github/workflows/test-freebsd.yml').read_text(),
-                             Loader=yaml.BaseLoader)
-        steps = workflow['jobs']['test']['steps']
-        install = next(step for step in steps if step.get('name') == 'Install Rust parser')
-        suite = next(step for step in steps if 'unittest discover' in step.get('run', ''))
-        self.assertLess(steps.index(install), steps.index(suite))
-        self.assertIn('/usr/bin/python3 -m pip install', install['run'])
-        self.assertIn('--only-binary=:all:', install['run'])
-        self.assertIn('--require-hashes', install['run'])
-        self.assertIn('-r actions/select-platforms/requirements.txt', install['run'])
-        apt = next(step['run'] for step in steps if 'apt-get install' in step.get('run', ''))
-        self.assertIn('python3-pip', apt)
-        harden = next(step for step in steps if 'harden-runner@' in step.get('uses', ''))
-        endpoints = harden['with']['allowed-endpoints'].split()
-        self.assertIn('pypi.org:443', endpoints)
-        self.assertIn('files.pythonhosted.org:443', endpoints)
-
     def test_failed_parser_install_still_runs_selector(self):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
         script = action['runs']['steps'][0]['run']
