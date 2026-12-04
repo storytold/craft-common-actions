@@ -529,7 +529,22 @@ class CallerEnvironmentTests(unittest.TestCase):
             return result.returncode, github_env.read_text().splitlines()
 
     def test_the_step_reads_its_inputs_from_env(self):
-        self.assertEqual(set(self.STEP['env']), {'ALL', 'LINUX', 'WINDOWS', 'DEV_DEBUG', 'DEV_STRIP'})
+        self.assertEqual(set(self.STEP['env']), {'ALL', 'LINUX', 'WINDOWS', 'DEV_DEBUG', 'DEV_STRIP', 'DEV_CGU'})
+
+    def test_dev_cgu_sets_codegen_units(self):
+        self.assertEqual(self.run_step(DEV_CGU='32'), (0, ['CARGO_PROFILE_DEV_CODEGEN_UNITS=32']))
+
+    def test_dev_cgu_defaults_to_no_setting(self):
+        rc, lines = self.run_step()
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(line.startswith('CARGO_PROFILE_DEV_CODEGEN_UNITS=') for line in lines))
+
+    def test_dev_cgu_rejects_non_integer_zero_and_negative(self):
+        for value in ('abc', '0', '-4', '32x'):
+            with self.subTest(value=value):
+                rc, lines = self.run_step(DEV_CGU=value)
+                self.assertEqual(rc, 1)
+                self.assertFalse(any(line.startswith('CARGO_PROFILE_DEV_CODEGEN_UNITS=') for line in lines))
 
     def test_writes_shared_and_per_os_lines(self):
         inputs = {'ALL': 'A=1\n\nB=two words', 'LINUX': 'ONLY_LINUX=1', 'WINDOWS': 'ONLY_WINDOWS=1',
