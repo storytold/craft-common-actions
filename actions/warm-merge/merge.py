@@ -47,6 +47,16 @@ class BaseReplaced(ValueError):
     """The merge leg restored another entry in the warm legs' cache lineage."""
 
 
+# actions/rust-cache's digest of an empty restored target directory (SHA-256 of zero entries).
+EMPTY_TARGET = hashlib.sha256().hexdigest()
+
+
+def restored_nothing(identity):
+    """A leg whose cache download missed or failed: no commit, and no entry or an empty target's."""
+    base, entry = identity
+    return not base and (not entry or re.fullmatch(rf'deps-false-[^\r\n]+-restored-{EMPTY_TARGET}', entry))
+
+
 def check_base(legs, restored):
     """Requires matching identities or empty legs; reports replacements in the same cache lineage."""
     if restored == legs:
@@ -503,10 +513,19 @@ def main():
             records.append(rewrite((leg / 'units.jsonl').read_text(encoding='utf-8'), root, target))
         except ValueError as error:
             raise ValueError(f'{leg.name}: {error}') from error
-    if len(bases) != 1:
-        raise ValueError('the warm legs restored different commits or cache entries')
+    merge_base = (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY'].strip())
     try:
-        check_base(bases.pop(), (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY'].strip()))
+        if len(bases) != 1:
+            restored = {identity for identity in bases if not restored_nothing(identity)}
+            if len(restored) != 1:
+                raise ValueError('the warm legs restored different commits or cache entries')
+            if not restored_nothing(merge_base):
+                # The merge leg must still match the legs that restored an entry.
+                check_base(restored.pop(), merge_base)
+            # A leg whose cache download missed or failed restored nothing and built every unit cold.
+            raise BaseReplaced('a warm leg restored no cache entry while the others restored one; '
+                               'this run saves nothing (the next main run saves)')
+        check_base(bases.pop(), merge_base)
     except BaseReplaced as replaced:
         if os.environ.get('REPORT_SKIP', '').strip().lower() != 'true':
             # A caller that saves in rust-cache's post step must fail here to save nothing.
