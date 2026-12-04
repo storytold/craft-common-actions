@@ -2705,6 +2705,22 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
                                  ['b/fixture.bin'])
 
+    def test_root_extern_crate_aliases_keep_absolute_standard_reads_wide(self):
+        for declaration, expected in (
+                ('extern crate self as std;', ['.']),
+                ('extern crate redirect as std;', ['.']),
+                ('#[cfg(feature = "redirect")] extern crate self as std;', ['.']),
+                ('#[cfg(any())] extern crate self as std;', ['b/seed']),
+                ('extern crate std as std;', ['b/seed']),
+                ('mod other { extern crate self as std; }', ['b/seed'])):
+            for reader in ('::std::fs::read::<_>', '::std::fs::metadata'):
+                with self.subTest(declaration=declaration, reader=reader):
+                    text = (declaration + ' fn main() { '
+                            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                            + reader + '(root.join("b/seed")); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     expected)
+
     def test_disabled_extern_crate_aliases_preserve_standard_reads(self):
         for attributes, expected in (('#[cfg(any())]', ['b/fixture.bin']),
                                      ('#[cfg(any())] #[allow(unused)]', ['b/fixture.bin']),
@@ -2714,6 +2730,25 @@ class RunFromMemberReadTests(unittest.TestCase):
                         'pub fn run() { std::fs::read(::std::path::Path::new("../")'
                         '.join("b/file").parent().unwrap().join("fixture.bin")); } }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
+    def test_root_extern_crate_aliases_cover_absolute_reader_and_constructor_paths(self):
+        sources = [
+            'fn main() { ::std::fs::read(::std::path::Path::new("../")'
+            '.join("b/file").parent().unwrap().join("seed")); }',
+            'use ::std::fs::read; fn main() { '
+            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); read(root.join("b/seed")); }',
+            'fn load(path: PathBuf) { ::std::fs::read(path); } fn main() { '
+            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); load(root.join("b/seed")); }',
+            'fn load(path: PathBuf) { ::std::fs::File::open(path); } fn main() { '
+            'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); load(root.join("b/seed")); }',
+            'fn path() -> String { ::std::path::Path::new("../")'
+            '.join("b/seed").to_string_lossy().into_owned() } fn main() { ::std::fs::read(path()); }',
+        ]
+        for source in sources:
+            for declaration, expected in (('', ['b/seed']), ('extern crate self as std; ', ['.'])):
+                with self.subTest(source=source, declaration=declaration):
+                    self.assertEqual(list(relative_paths('a/build.rs', declaration + source, 'a',
+                                                         cwd_relative=True)), expected)
 
     def test_resolved_parent_and_join_chains_use_the_final_destination(self):
         for receiver, expected in (
@@ -3568,6 +3603,38 @@ class RunFromMemberReadTests(unittest.TestCase):
         select_platforms._shadow_index(code)
         self.assertLessEqual(code.sliced, 20 * len(code))
 
+    def test_reader_parameter_shadow_checks_bound_scope_scan_characters(self):
+        import re
+        import select_platforms
+
+        code = ('use std::fs::read; '
+                + ''.join('fn other_' + str(index) + '(read: Reader) {} ' for index in range(800))
+                + 'fn main() { ' + 'read(root.join("b/seed")); ' * 40 + '}')
+        inspected = 0
+        original = select_platforms._block_scopes
+
+        def scopes(source, position):
+            nonlocal inspected
+            inspected += position
+            self.assertLessEqual(inspected, 100 * len(code))
+            return original(source, position)
+
+        select_platforms._shadow_index.cache_clear()
+        with patch('select_platforms._block_scopes', side_effect=scopes):
+            for call in re.finditer(r'read\(root', code):
+                self.assertFalse(select_platforms._let_shadowed(code, 'read', call.start()))
+
+    def test_token_only_macros_do_not_declare_local_reader_functions(self):
+        import select_platforms
+
+        for macro in ('stringify', 'std::stringify', '::std::stringify'):
+            with self.subTest(macro=macro):
+                text = ('use std::fs::read; fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        + macro + '!(fn read() {}); read(root.join("b/seed")); }')
+                self.assertFalse(select_platforms._local_function_binds(text, 'read', text.index('read(root')))
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['b/seed'])
+
     def test_unresolved_qualified_reader_alias_does_not_use_a_local_namesake(self):
         import select_platforms
         for imported in ('labels::inspect', 'crate::labels::inspect', 'self::labels::inspect'):
@@ -4004,6 +4071,23 @@ class RunFromMemberReadTests(unittest.TestCase):
                         + lookup + '.unwrap()); }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
                                  ['b/data/x.txt'])
+
+    def test_zero_ancestor_lookups_preserve_manifest_constructor_destinations(self):
+        for constructor in ('Path::new', 'PathBuf::from', '::std::path::Path::new'):
+            for lookup in ('next()', 'nth(0)', 'nth(000_0 ,)'):
+                with self.subTest(constructor=constructor, lookup=lookup):
+                    text = ('use std::path::{Path, PathBuf}; fn main() { std::fs::read('
+                            + constructor + '(env!("CARGO_MANIFEST_DIR")).join("../")'
+                            '.join("b/file").ancestors().' + lookup + '.unwrap()); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     ['b/file'])
+        for declaration in ('macro_rules! env { ($name:literal) => { "elsewhere" }; }',
+                            'use custom::env;'):
+            with self.subTest(declaration=declaration):
+                text = ('use std::path::Path; ' + declaration + ' fn main() { std::fs::read('
+                        'Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join("b/file")'
+                        '.ancestors().nth(0).unwrap()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
 
     def test_climbs_conversions_closures_and_shadowing_keep_the_wider_read(self):
         # On the member's absolute directory, ancestors() and parent() calls past the literal's

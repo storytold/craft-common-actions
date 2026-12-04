@@ -471,6 +471,26 @@ def _use_bindings(imported):
 
 
 @functools.lru_cache(maxsize=256)
+def _root_crate_aliases(code, token_spans):
+    aliases, depth = set(), 0
+    for token in re.finditer(r'[{}]|\bextern\s+crate\s+(?:r#)?(\w+)\s+as\s+(?:r#)?(std|core|alloc)\b', code):
+        if token[0] == '{':
+            depth += 1
+        elif token[0] == '}':
+            depth = max(0, depth - 1)
+        elif (depth == 0 and token[1] != token[2]
+              and not any(low <= token.start() < high for low, high in token_spans)
+              and not any(re.fullmatch(r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]', attribute)
+                          for attribute in _prefix_attributes(code, token.start()))):
+            aliases.add(token[2])
+    return frozenset(aliases)
+
+
+def _absolute_crate_shadowed(code, name):
+    return name in _root_crate_aliases(code, _token_only_macro_spans(code))
+
+
+@functools.lru_cache(maxsize=256)
 def _token_only_macro_spans(code):
     uses = [(re.sub(r'\s+', '', path), bound)
             for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
@@ -499,8 +519,10 @@ def _token_only_macro_spans(code):
                       and not any(first <= crate.start() < last for _, first, last in spans))
         crates.update(bound for path, bound in uses
                       if bound in ('std', 'core') and path not in (bound, '::' + bound))
+        root_aliases = _root_crate_aliases(code, tuple((first, last) for _, first, last in spans))
         retained = [(compact, first, last) for compact, first, last in spans
-                    if compact.startswith('::') or compact.split('::')[0] not in crates]
+                    if (compact.split('::')[1] not in root_aliases if compact.startswith('::')
+                        else compact.split('::')[0] not in crates)]
         if retained == spans:
             return tuple((first, last) for _, first, last in spans)
         spans = retained
@@ -518,7 +540,8 @@ def _let_shadowed(code, name, position):
     """Whether a local binding or function parameter shadows the imported `name` at `position`.
     Inner explicit imports take precedence over outer bindings. Bindings outside the enclosing
     function are not counted."""
-    call_scope = _block_scopes(code, position)
+    scope_at = _shadow_index(code)[0]
+    call_scope = list(scope_at(position))
 
     def visible(declaration_scope):
         return (call_scope[:len(declaration_scope)] == declaration_scope
@@ -526,7 +549,7 @@ def _let_shadowed(code, name, position):
                             for brace in call_scope[len(declaration_scope):]))
 
     imports = [len(scope) for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
-               if (scope := _block_scopes(code, use.start())) == call_scope[:len(scope)]
+               if (scope := list(scope_at(use.start()))) == call_scope[:len(scope)]
                and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
                            for brace in call_scope[len(scope):])
                and not _prefix_attributes(code, use.start())
@@ -593,20 +616,18 @@ def _let_shadowed(code, name, position):
             start = chain
         if end is None or not start <= position < end:
             continue
-        declaration_scope = _block_scopes(code, start)
+        declaration_scope = list(scope_at(start))
         if visible(declaration_scope) and len(declaration_scope) >= import_depth:
             return True
-    for function in re.finditer(r'\bfn\s+(?:r#)?\w+\s*(?:<[^;{}]*?>\s*)?\(', code[:position]):
-        end = _closing(code, function.end(), '(', ')')
-        if end is None:
+    parameters = _function_parameter_spans(code)
+    for brace in call_scope:
+        if brace not in parameters:
             continue
-        body = re.match(r'[^;{}]*\{', code[end:])
-        if body is None:
-            continue
-        declaration_scope = _block_scopes(code, end + body.end())
+        start, end = parameters[brace]
+        declaration_scope = list(scope_at(brace + 1))
         if (visible(declaration_scope) and len(declaration_scope) >= import_depth
                 and re.search(r'(?:\A|,)\s*(?:mut\s+)?' + word + r'\s*:(?!:)',
-                              code[function.end():end - 1])):
+                              code[start:end - 1])):
             return True
 
     for binding in reversed(list(re.finditer(r'\blet\s+', code[:position]))):
@@ -630,7 +651,7 @@ def _let_shadowed(code, name, position):
         before = code[:binding.start()]
         if re.search(r'(?:\b(?:if|while)|&&)\s*\Z', before):
             continue
-        declaration_scope = _block_scopes(code, binding.start())
+        declaration_scope = list(scope_at(binding.start()))
         if not visible(declaration_scope) or len(declaration_scope) < import_depth:
             continue
         # Tokens inside a macro's or a call's parentheses, as in `stringify!(let x = 0;)`, bind nothing.
@@ -675,11 +696,12 @@ def _let_shadowed(code, name, position):
                 if compact not in ('std::' + macro_name, 'core::' + macro_name,
                                    '::std::' + macro_name, '::core::' + macro_name):
                     return False
-                crate = compact.split('::')[0]
-                return compact.startswith('::') or not _shadowed(code, crate, crate, call.start())
+                crate = compact.lstrip(':').split('::')[0]
+                return (not _absolute_crate_shadowed(code, crate) if compact.startswith('::')
+                        else not _shadowed(code, crate, crate, call.start()))
 
             if any(call['macro'] and not standard_macro(call)
-                   and (scope := _block_scopes(code, call.start())) == call_scope[:len(scope)]
+                   and (scope := list(scope_at(call.start()))) == call_scope[:len(scope)]
                    for call in CALL_ARGUMENTS.finditer(code, 0, position)):
                 continue
             return False
@@ -905,7 +927,7 @@ def _shadowed(code, name, standard, position):
         if path is None or (path, depth) in seen:
             return {None}
         if path.startswith('::'):
-            return {path[2:]}
+            return {None} if _absolute_crate_shadowed(code, path[2:].split('::')[0]) else {path[2:]}
         first, _, rest = path.partition('::')
         targets = set()
         for other_depth, target in candidates(first, depth):
@@ -1013,6 +1035,17 @@ def _shadowed(code, name, standard, position):
                for target in resolved(path, depth))
 
 
+@functools.lru_cache(maxsize=64)
+def _function_parameter_spans(code):
+    parameters = {}
+    for function in re.finditer(r'\bfn\s+(?:r#)?\w+\s*(?:<[^;{}]*?>\s*)?\(', code):
+        end = _closing(code, function.end(), '(', ')')
+        body = re.compile(r'[^;{}]*\{').match(code, end) if end is not None else None
+        if body is not None:
+            parameters[body.end() - 1] = (function.end(), end)
+    return parameters
+
+
 def _block_scopes(code, at):
     """The offsets of the `{` of every block open at `at`, outermost first."""
     blocks = []
@@ -1038,8 +1071,10 @@ def _local_function_binds(code, name, position):
             return None
         return len(scope)
 
+    token_spans = _token_only_macro_spans(code)
     functions = [depth for function in re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code)
-                 if (depth := depth_in_scope(function.start())) is not None]
+                 if not any(low <= function.start() < high for low, high in token_spans)
+                 and (depth := depth_in_scope(function.start())) is not None]
     imports = [depth for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
                if (depth := depth_in_scope(use.start())) is not None
                and any(bound == name for _, bound in _use_bindings(use[1]))]
@@ -1400,7 +1435,7 @@ def _file_readers(code):
 
     def standard_import(original, at):
         if original.startswith(('::std::', '::core::', '::alloc::')):
-            return True
+            return not _absolute_crate_shadowed(code, original.split('::')[1])
         if not original.startswith(('std::', 'core::', 'alloc::')):
             return False
         name = original.split('::')[0]
@@ -1591,7 +1626,10 @@ def format_captures(code, text, binding_code=None, offset=None):
         overrides = []
         if name in ('write', 'writeln'):
             uses, items = _format_bindings(binding_code)
-            if crate in ('std', 'core'):
+            if compact.startswith(('::std::', '::core::')) and _absolute_crate_shadowed(
+                    binding_code, compact.split('::')[1]):
+                overrides = [True]
+            elif crate in ('std', 'core'):
                 scope = tuple(_block_scopes(binding_code, offset + first)) if offset is not None else ()
                 key = crate, scope
                 if key not in crate_overrides:
@@ -1612,14 +1650,16 @@ def format_captures(code, text, binding_code=None, offset=None):
             elif compact == name and (any(visible(at, first) and (
                     bound == '*' or bound == name and not (
                         re.match(r'(?:::)?(?:std|core)::(?:(?:r#)?\w+::|' + name + r'\Z)', re.sub(r'\s+', '', path))
-                        and (re.match(r'\s*::', path) or not re.search(
-                            r'\bmod\s+(?:r#)?(?:std|core)\b|\bas\s+(?:r#)?(?:std|core)\b', binding_code))))
+                        and (not _absolute_crate_shadowed(binding_code, re.sub(r'\s+', '', path).split('::')[1])
+                             if re.match(r'\s*::', path) else not re.search(
+                                 r'\bmod\s+(?:r#)?(?:std|core)\b|\bas\s+(?:r#)?(?:std|core)\b', binding_code))))
                     for at, path, bound in uses)
                                       or re.search(r'#\s*\[\s*macro_use\b', binding_code)):
                 overrides = [True]
         standard_import = (name in ('write', 'writeln') and any(
             bound == name and visible(at, first) and not conditional(at)
             and re.fullmatch(r'(?:::)?(?:std|core)::(?:(?:fmt|io)::)?' + name, path)
+            and (not path.startswith('::') or not _absolute_crate_shadowed(binding_code, path.split('::')[1]))
             for at, path, bound in _format_bindings(binding_code)[0])
                            and not re.search(r'\bmacro_rules\s*!\s*(?:r#)?' + name + r'\b', binding_code))
         uncertain_write = (name in ('write', 'writeln') and compact == name
@@ -1688,10 +1728,12 @@ def repeat_is_data(code, text, name, after):
                     # A tuple struct or variant constructor only holds the value, and drop reads nothing.
                     and not callee.split('::')[-1].strip()[:1].isupper()
                     and callee.split('::')[-1].strip() not in TEXT_QUERIES
-                    and re.sub(r'\s+', '', callee) not in ('drop', 'mem::drop', 'std::mem::drop', '::std::mem::drop',
-                                                           'core::mem::drop', '::core::mem::drop',
-                                                           'str::len', 'str::is_empty', 'String::len',
-                                                           'String::is_empty')
+                    and (re.sub(r'\s+', '', callee) not in (
+                        'drop', 'mem::drop', 'std::mem::drop', '::std::mem::drop',
+                        'core::mem::drop', '::core::mem::drop',
+                        'str::len', 'str::is_empty', 'String::len', 'String::is_empty')
+                         or (re.sub(r'\s+', '', callee).startswith(('::std::', '::core::'))
+                             and _absolute_crate_shadowed(code, re.sub(r'\s+', '', callee).split('::')[1])))
                     and (argument := re.fullmatch(r'\s*&?\s*(?:mut\s+)?(\w+)\s*', body[low:high]))
                     and argument[1] in names
                     # A `let` of the name before the call rebinds it.
@@ -1837,7 +1879,8 @@ def _function_result_use_index(code, text):
         bound, standard = (('std', 'std') if reader.lstrip(':').startswith('std::')
                            else ('File', 'std::fs::File') if reader == 'File::open'
                            else ('fs', 'std::fs'))
-        if not reader.startswith('::') and _shadowed(code, bound, standard, low):
+        if (_absolute_crate_shadowed(code, bound) if reader.startswith('::')
+                else _shadowed(code, bound, standard, low)):
             continue
         if reader == 'File::open':
             scope, uses, _, _, module_blocks = _shadow_index(code)
@@ -1849,7 +1892,8 @@ def _function_result_use_index(code, text):
                     break
             if (not any(bound in ('File', '*') and not conditional
                         and path.lstrip(':') == ('std::fs::File' if bound == 'File' else 'std::fs::*')
-                        and (path.startswith('::') or not _shadowed(code, 'std', 'std', low))
+                        and (not _absolute_crate_shadowed(code, 'std') if path.startswith('::')
+                             else not _shadowed(code, 'std', 'std', low))
                         for block in visible for _, path, bound, conditional in uses.get(block, ()))
                     or any(scope(item.start()) in visible for item in re.finditer(
                         r'\b(?:struct|enum|type|trait|union|mod)\s+(?:r#)?File\b', code))):
@@ -1948,6 +1992,18 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
     constructor_calls = {call.end(): call for call in re.finditer(
         r'(?<![\w:.])(?P<receiver>(?:(?:::\s*)?std\s*::\s*path\s*::\s*)?(?:r#)?\w+)'
         r'\s*::\s*(?P<constructor>new|from)(?:\s*::\s*<[^;{}()]*?>)?\s*\(\s*', code)}
+    manifest_constructors = {}
+    token_macro_arguments = {low for low, _ in _token_only_macro_spans(code)}
+    for start, call in constructor_calls.items():
+        manifest = re.compile(r'env\s*!\s*\(\s*').match(code, start)
+        argument = STRING_LITERAL.match(code, manifest.end()) if manifest else None
+        if argument is None or path_literal(text[argument.start():argument.end()]) != 'CARGO_MANIFEST_DIR':
+            continue
+        if code.index('(', start, manifest.end()) + 1 not in token_macro_arguments:
+            continue
+        join = re.compile(r'\s*,?\s*\)\s*,?\s*\)\s*\.\s*join\s*\(\s*').match(code, argument.end())
+        if join:
+            manifest_constructors[join.end()] = call
     nonstandard_types = set(re.findall(r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?(\w+)\b', code))
     nonstandard_types.update(re.findall(r'(?=[<,]\s*(?:r#)?(\w+)\s*[:,>=])', code))
     # The literals of include_str!/include_bytes! calls and of `#[path]` attributes, found in the
@@ -2097,7 +2153,8 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                         original_path_lookups.update((index, index + 1))
                 destination_known = (
                     bool(chain) and not unresolved
-                    and not re.search(r'\.\s*(?:join|push)\s*\(\s*\Z', code[:match.start()])
+                    and (match.start() in manifest_constructors
+                         or not re.search(r'\.\s*(?:join|push)\s*\(\s*\Z', code[:match.start()]))
                     and all(index in original_path_lookups
                             or method in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
                                        'as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned')
@@ -2215,13 +2272,14 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                          for _, path, bound, _ in indexed_uses.get(block, ())],
                         any(block in include_scopes for block in visible_scopes))
                 visible_imports, enclosing_include = imports_by_scope[call_scope]
-                known_receiver = constructor_calls.get(match.start())
+                known_receiver = constructor_calls.get(match.start()) or manifest_constructors.get(match.start())
                 if known_receiver:
                     receiver = re.sub(r'\s+', '', known_receiver['receiver'])
                     if '::' in receiver:
                         standard = receiver.lstrip(':')
-                        standard_receiver = (receiver.startswith('::std::')
-                                             or not _shadowed(code, 'std', 'std', match.start()))
+                        standard_receiver = (not _absolute_crate_shadowed(code, 'std')
+                                             if receiver.startswith('::std::')
+                                             else not _shadowed(code, 'std', 'std', match.start()))
                     else:
                         standard = next((path for path, bound in visible_imports
                                          if bound == receiver and path.lstrip(':') in
@@ -2243,16 +2301,16 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     destination_known = destination_known and not any(
                         bound == '*'
                         and (not re.match(r'(?:::)?(?:std|core|alloc)::', path)
-                             or (not path.startswith('::')
-                                 and _shadowed(code, path.split('::')[0], path.split('::')[0], match.start())))
+                             or (_absolute_crate_shadowed(code, path.split('::')[1]) if path.startswith('::')
+                                 else _shadowed(code, path.split('::')[0], path.split('::')[0], match.start())))
                         for path, bound in visible_imports)
                     destination_known = destination_known and any(
                         low <= known_receiver.start() < high
                         and _plain_path_argument(code, low, high, known_receiver.start(), chain[-1][2] + 1)
                         and re.fullmatch(r'(?:::)?std::fs::(?:read|read_to_string|metadata'
                                          r'|symlink_metadata|File::open)', re.sub(r'\s+', '', call))
-                        and (call.strip().startswith('::')
-                             or (not enclosing_include and not _shadowed(code, 'std', 'std', low)))
+                        and (not _absolute_crate_shadowed(code, 'std') if call.strip().startswith('::')
+                             else (not enclosing_include and not _shadowed(code, 'std', 'std', low)))
                         for call, low, high in _filesystem_arguments_at(code, known_receiver.start()))
                     if destination_known and any(canceled for _, canceled in components):
                         destination_known = False
@@ -2344,7 +2402,7 @@ def let_join_segments(code, text, start, end):
 
     def file_reader(call, position):
         if call == '::std::fs::File::open':
-            return True
+            return not _absolute_crate_shadowed(code, 'std')
         if call in ('std::fs::File::open', 'fs::File::open'):
             bound, standard = ('std', 'std') if call.startswith('std::') else ('fs', 'std::fs')
         elif re.fullmatch(r'\w+::open', call):
@@ -2448,6 +2506,8 @@ def let_join_segments(code, text, start, end):
             return None
         helper = call.split('::')[-1].strip()
         qualified = re.sub(r'\s+', '', call)
+        if qualified.startswith('::std::') and _absolute_crate_shadowed(code, 'std'):
+            return None
         if '::' in qualified and qualified not in ('::std::fs::' + helper, 'std::fs::' + helper, 'fs::' + helper):
             return None
         # `fs::` names the standard library only when the file declares no other `fs`.
@@ -2552,7 +2612,7 @@ def let_join_segments(code, text, start, end):
 
                 def standard_type(value, standard):
                     if value.startswith('::'):
-                        return value == '::' + standard
+                        return value == '::' + standard and not _absolute_crate_shadowed(code, 'std')
                     if '::' in value:
                         return (value == standard
                                 and not _shadowed(code, 'std', 'std', first - 1))
@@ -2684,7 +2744,8 @@ def let_join_segments(code, text, start, end):
                             continue
                         if qualified_reader != 'std::fs::' + reader_name:
                             if qualified_reader == '::std::fs::' + reader_name:
-                                reads.append((low, high))
+                                if not _absolute_crate_shadowed(code, 'std'):
+                                    reads.append((low, high))
                                 continue
                             if qualified_reader not in (reader_name, 'fs::' + reader_name):
                                 continue
@@ -2927,7 +2988,7 @@ def let_join_segments(code, text, start, end):
                         continue
                     if inner_name in ('Some', 'Ok', 'Err', 'drop', 'Box::new', 'Path::new', 'PathBuf::from'):
                         continue
-                    if (inner_name == '::std::mem::drop'
+                    if ((inner_name == '::std::mem::drop' and not _absolute_crate_shadowed(code, 'std'))
                             or (inner_name == 'std::mem::drop'
                                 and not _shadowed(code, 'std', 'std', first + low))):
                         continue
@@ -2962,7 +3023,8 @@ def let_join_segments(code, text, start, end):
                             and not _local_function_binds(code, inner_name, first + low)):
                         continue
                     if inner_name == '::std::fs::' + inner_name.split('::')[-1] and (
-                            FILESYSTEM_READ_CALL.search(inner) and not inner_name.endswith('::canonicalize')):
+                            FILESYSTEM_READ_CALL.search(inner) and not inner_name.endswith('::canonicalize')
+                            and not _absolute_crate_shadowed(code, 'std')):
                         continue
                     if file_reader(inner_name, first + low):
                         continue
@@ -3018,6 +3080,7 @@ def let_join_segments(code, text, start, end):
                             continue
                         directory_end = _closing(body, directory_call.end(), '(', ')')
                         if (target not in read_dir_names | {'fs::read_dir', 'std::fs::read_dir', '::std::fs::read_dir'}
+                                or (target.startswith('::std::') and _absolute_crate_shadowed(code, 'std'))
                                 or directory_call['open'] != '(' or directory_call['macro']
                                 or directory_end is None
                                 or not re.search(r'(?:\A|[;{}])\s*\Z', body[:directory_call.start()])
