@@ -925,6 +925,50 @@ Use it for caller-specific test inputs whose contents are pinned and verified by
 fetcher. For example, a corpus-enabled workspace can fetch its locked corpus before running the
 gate and export `CRAFT_PSD_CORPUS` through `$GITHUB_ENV`; a failed fetch stops the job before tests.
 
+#### Main CI turn
+
+On a push to the default branch, a `main CI turn` job runs first, on `ubuntu-24.04`, and every other
+job waits for it (actions/main-ci-turn):
+
+- One run of the calling workflow does its work at a time. It runs to the end; a newer push never
+  cancels it.
+- When it ends, the run for the newest tip of the default branch starts, at least
+  `main-ci-interval-minutes` (default 30) after the previous start.
+- A run whose commit is no longer the tip skips every leg. Its `main CI turn` job passes with a
+  `Main CI superseded` notice and a job summary line, its `Start main CI` step is skipped, and the
+  workflow's `main-ci-turn` output is `superseded`. The run's overall conclusion is still success,
+  so read the legs (skipped) or the turn job, not the run, to tell a superseded commit from a tested one.
+- A run waiting for its turn does not count as working, so waiting runs never block each other. A
+  second run of the same commit leaves it to the first. A re-run of all jobs tests its commit even
+  when it is no longer the tip; it waits only for the working run, not the interval.
+- When GitHub cannot be read, or after 300 minutes of waiting, the run starts anyway and the job
+  summary says why.
+
+Pull requests, schedules and manual runs skip the turn and run as before. A repository picks its
+own spacing, or turns the turn off with 0:
+
+```yaml
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      main-ci-interval-minutes: 60
+```
+
+The turn reads the workflow's runs and jobs with the run's `GITHUB_TOKEN`. In a public repository
+`contents: read` is enough; a private repository's caller must also grant `actions: read`, or every
+push runs at once (the summary says so). Each poll costs one or two API requests, once a minute.
+
+An app's own jobs outside the gate do not wait for the gate's turn. To have them wait and skip
+with it, call `main-ci-turn.yml` with the same interval and gate each job on it; the wait happens
+on a GitHub-hosted runner, never on the job's own runner:
+
+```yaml
+  turn:
+    uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+  test-without-heif:
+    needs: turn
+    if: ${{ !cancelled() && needs.turn.outputs.run != 'false' }}
+```
+
 #### Caller Example:
 ```yaml
 name: CI
@@ -938,8 +982,8 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run. Every push to main gets its own run, so each
-# state of main is checked to the end.
+# A newer push to a PR branch cancels its older run. Every push to main gets its own run, which the
+# gate's main CI turn lets work one at a time, skipping the ones a newer commit supersedes.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -1198,6 +1242,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/cache-prune`: For a caller job with `permissions: actions: write`. Deletes a branch's cache entries that no run will restore again: all but the newest rolling `cache-workspace-crates` entry per job, OS and architecture; and of the other rust-cache entries, and of `<name>-<sha256>` entries for the names in `content-keys`, each older entry once nothing has used it since the newest of its family was created. A job's rolling entry also replaces its plain rust-cache entries for the same OS and architecture (the ones written before the job turned `cache-workspace-crates` on), each once nothing has used it since the newest rolling entry was created; a plain entry never replaces a rolling one. Other entries (apt packages, tool caches) stay. Families leave out the environment and lockfile hashes, so a toolchain or lockfile update replaces the old entry; two jobs sharing one key name with different toolchains or environments would count as one family. `watch: true` runs beside the run's jobs and prunes each time one of `saving-jobs` (regular expressions on the jobs API's names, matching the skipped job's name too) finishes, ending when none is queued or running, once the cache list shows an entry created after the last one started (at most three more 30-second polls), or after `watch-minutes`, with one more pass; `dry-run: true` only lists. A failed pass warns and the next one tries again; a failure that stops the script warns and exits 1, so run it with `continue-on-error: true`. `clear-rolling-on-save` (a regular expression naming the one job that saves the rolling entry) is for a cold build instead: when that job's `save-step` (default `Post Setup`) starts, it deletes the `rolling-family` entries (required) created before the run started, then exits 1 unless the step succeeds and the new entry is listed, waiting at most `watch-minutes` from that job's start. It deletes nothing and fails on a run whose `github.ref` is not `ref` or when `cache-save` is not `true`; `tolerated-steps` lists the saving job's steps whose failure does not stop the deletion; see the cold-build note under the dependency cache above.
 - `actions/restore-mtimes`: For a `cache-workspace-crates` entry. `mode: record`, in the job that saves the entry, writes the commit it was built from and the commits of the craft-i18n and craft-fonts checkouts to `.ci-cache-meta`, which the entry keeps. `mode: restore`, after the restore, gives every tracked file an old mtime and touches the files that differ between that commit and HEAD, so Cargo rebuilds only the units that read a changed file; the external checkouts get old mtimes only while they are at the recorded commits. Without a marker, or when the commit cannot be fetched, it changes nothing and Cargo rebuilds every workspace crate.
 - `actions/gate-setup`: The setup a `gate.yml` job runs after its checkout: craft-fonts and craft-i18n, the caller's environment, Linux packages, the Rust toolchain and cargo tools, the dependency cache through `actions/rust-cache` (with `actions/restore-mtimes` for `cache-workspace-crates`), sccache, and the caller's setup command and its cache. It takes `gate.yml`'s inputs plus which parts a job needs; other workflows have no use for it.
+- `actions/main-ci-turn`: The wait `gate.yml` and `main-ci-turn.yml` run before main CI (see "Main CI turn" under `gate.yml`). Run it in a job named `main CI turn` on a GitHub-hosted runner, followed by a step named `Start main CI` with `if: steps.<id>.outputs.run == 'true'`; other runs read both names. Outputs `run` (`false` when superseded), `decision` and `reason`.
 - `actions/gate-run`: Runs one of `gate.yml`'s commands with bash; with `timeout-minutes`, GNU `timeout` stops the command after that many minutes, and the log lists the processes still running a minute before.
 - `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. With `shard-members` (one line per test shard, as `gate.yml` takes it) it also writes `shards`, a JSON array of the shards that run. Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
 

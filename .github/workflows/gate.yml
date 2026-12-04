@@ -263,6 +263,15 @@ on:
         type: number
         required: false
         default: 0
+      main-ci-interval-minutes:
+        description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits skip every leg (the `main CI turn` job says so). The wait happens on a GitHub-hosted runner. 0 runs every push at once, as before"
+        type: number
+        required: false
+        default: 30
+    outputs:
+      main-ci-turn:
+        description: "On pushes to the default branch with main-ci-interval-minutes above 0: `run`, or `superseded` when a newer commit took the turn and every leg was skipped; empty otherwise"
+        value: ${{ jobs.main-ci-turn.outputs.decision }}
 
 permissions:
   contents: read
@@ -275,11 +284,38 @@ env:
   GIT_CONFIG_VALUE_0: main
 
 jobs:
+  # On pushes to the default branch, waits until this run may start (actions/main-ci-turn): every
+  # other job needs it and is skipped when a newer commit supersedes the run. Skipped on every other
+  # event, so the jobs run as before. Other runs find this job and its `Start main CI` step by name.
+  main-ci-turn:
+    name: main CI turn
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.main-ci-interval-minutes > 0
+    runs-on: ubuntu-24.04
+    # Above the action's wait-minutes, so a long wait ends in a run rather than a timeout.
+    timeout-minutes: 320
+    outputs:
+      run: ${{ steps.turn.outputs.run }}
+      decision: ${{ steps.turn.outputs.decision }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Wait for the turn
+        id: turn
+        uses: storytold/craft-common-actions/actions/main-ci-turn@main
+        with:
+          interval-minutes: ${{ inputs.main-ci-interval-minutes }}
+      - name: Start main CI
+        if: steps.turn.outputs.run == 'true'
+        run: echo "Main CI starts for ${GITHUB_SHA::7}."
+
   # Runs only with select-os, select-tests or test-shards; otherwise it is skipped and the gate runs
   # every leg in `os`.
   select:
     name: select legs
-    if: (inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split
+    needs: main-ci-turn
+    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -500,10 +536,10 @@ jobs:
   # shard legs download instead of building. Where the dependency cache saves, this job saves the
   # gate's entry (and, with cache-workspace-crates, records the commit the entry was built from).
   build:
-    needs: select
+    needs: [main-ci-turn, select]
     # A skipped select (no select-os) still runs the build; a failed one does not, and neither does
     # a selection that runs no shard.
-    if: ${{ !cancelled() && needs.select.result != 'failure' && needs.select.outputs.markdown-only != 'true' && inputs.test-shards != 0 && inputs.archive-command != '' && needs.select.outputs.shards != '[]' }}
+    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && needs.select.outputs.markdown-only != 'true' && inputs.test-shards != 0 && inputs.archive-command != '' && needs.select.outputs.shards != '[]' }}
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -805,8 +841,8 @@ jobs:
   # path. It builds in check mode, so it keeps a dependency-cache entry of its own (`lint`), skips
   # setup-command and the caller cache, and never waits for the build job.
   lint:
-    needs: select
-    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.lint-command != '' }}
+    needs: [main-ci-turn, select]
+    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.lint-command != '' }}
     name: lint (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -864,12 +900,12 @@ jobs:
         run: git diff --exit-code -- Cargo.lock
 
   gate:
-    needs: [select, build]
+    needs: [main-ci-turn, select, build]
     # A skipped select (no select-os, no test-shards) or build (no archive-command) still runs the
     # gate; a failed one does not, and neither does a selection that runs no shard. Without
     # test-shards no `result` job reports `gate (<os>)`, so a failed select still starts the legs,
     # and their first step fails them.
-    if: ${{ !cancelled() && (needs.select.result != 'failure' || inputs.test-shards == 0) && needs.select.outputs.markdown-only != 'true' && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs.select.outputs.shards != '[]' }}
+    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && (needs.select.result != 'failure' || inputs.test-shards == 0) && needs.select.outputs.markdown-only != 'true' && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs.select.outputs.shards != '[]' }}
     # The test part keeps the `gate (<os>)` check name callers already know. With test-shards the
     # shard legs take its place, and the `result` job reports `gate (<os>)`.
     name: ${{ matrix.part == 'warm' && 'cache warm' || matrix.part == 'shard' && format('test {0}/{1}', matrix.shard, inputs.test-shards) || 'gate' }} (${{ matrix.os }})
@@ -1033,8 +1069,8 @@ jobs:
   # runner, and each arrival cancels the previous job; on a re-run it gets a per-attempt group and
   # cancels nothing. The gate's test legs have no concurrency group.
   warm-single:
-    needs: [select, build]
-    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
+    needs: [main-ci-turn, select, build]
+    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -1048,8 +1084,8 @@ jobs:
     steps: *gate-steps
 
   warm-superseding:
-    needs: [select, build]
-    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
+    needs: [main-ci-turn, select, build]
+    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -1069,9 +1105,9 @@ jobs:
   # entry, saves none, runs warm-command for its own shard and uploads the files of the target
   # directory its build wrote. `warm-merge` puts them into the one entry the shards restore.
   warm:
-    needs: select
+    needs: [main-ci-turn, select]
     if: >-
-      ${{ !cancelled() && needs.select.result == 'success' && inputs.warm-split && inputs.warm-command != ''
+      ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && needs.select.result == 'success' && inputs.warm-split && inputs.warm-command != ''
       && inputs.archive-command == '' && github.event_name != 'pull_request'
       && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
     name: cache warm ${{ matrix.shard }}/${{ inputs.test-shards }} (${{ matrix.os }})
@@ -1462,8 +1498,8 @@ jobs:
   # passed, and with archive-command its build job too. It waits for every gate leg, since a matrix
   # job's `needs` cannot pick one runner's legs.
   result:
-    needs: [select, build, gate]
-    if: ${{ !cancelled() && inputs.test-shards != 0 }}
+    needs: [main-ci-turn, select, build, gate]
+    if: ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && inputs.test-shards != 0 }}
     name: gate (${{ matrix.os }})
     runs-on: ubuntu-24.04
     timeout-minutes: 5

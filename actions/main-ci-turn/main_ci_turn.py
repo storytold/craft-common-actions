@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Decides when a push's main CI run does its work: now, after waiting, or not at all (superseded).
+
+One run per workflow does real work at a time. When it ends, the run for the newest tip of the default
+branch starts, at least INTERVAL_MINUTES after the previous start; runs for older commits end at once.
+
+A run's state is read from its jobs: a `main CI turn` job still running means the run is waiting
+(so waiting runs never block each other), and one whose `Start main CI` step ran means the run's
+work started at that job's end. A failed or timed-out turn job counts as started, since its
+callers then run (they fail open).
+"""
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TURN_JOB = 'main CI turn'
+START_STEP = 'Start main CI'
+# A run decision is confirmed once after this many seconds, so a push that lands while two runs
+# decide is seen before either starts.
+SETTLE_SECONDS = 20
+RETRIES = 3
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(f'HTTP {status}: {message}' if status else message)
+        self.status = status
+
+
+def parse_time(text):
+    return dt.datetime.fromisoformat(text.replace('Z', '+00:00')) if text else None
+
+
+def short(sha):
+    return (sha or '')[:7]
+
+
+def hhmm(when):
+    return when.strftime('%H:%M UTC')
+
+
+def is_turn_job(name):
+    return name == TURN_JOB or name.endswith(' / ' + TURN_JOB)
+
+
+def classify(run, jobs):
+    """(state, start): state is `running` (its work started and the run has not ended), `waiting`
+    (a turn job is still deciding), `idle` or `done`; start is when its work started, or None."""
+    turns = [j for j in jobs if is_turn_job(j.get('name', '')) and j.get('conclusion') != 'skipped']
+    pending, start = False, None
+    for job in turns:
+        if job.get('status') != 'completed':
+            pending = True
+            continue
+        conclusion = job.get('conclusion')
+        started = conclusion in ('failure', 'timed_out') or (
+            conclusion == 'success'
+            and any(s.get('name') == START_STEP and s.get('conclusion') == 'success' for s in job.get('steps') or []))
+        when = parse_time(job.get('completed_at'))
+        if started and when and (start is None or when > start):
+            start = when
+    if run.get('status') == 'completed':
+        return 'done', start
+    if start:
+        return 'running', start
+    if pending:
+        return 'waiting', None
+    if turns:
+        return 'idle', None
+    # No turn job: a run from before the turn existed, or with a turn of interval 0, is working; a
+    # run with no jobs yet has not reached its turn.
+    return ('running' if jobs else 'idle'), None
+
+
+def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
+    """('run' | 'wait' | 'superseded', reason). `own` is this run (id, head_sha), `runs` the
+    workflow's push runs on the default branch, newest first, `jobs_of(run)` a run's latest jobs.
+    A re-run (`rerun`) tests its commit even if it is no longer the tip, and keeps no interval."""
+    if not rerun and tip != own['head_sha']:
+        return 'superseded', f'{short(own["head_sha"])} is no longer the tip of {branch}; the tip is {short(tip)}'
+    others = [r for r in runs if r['id'] != own['id']]
+    if not rerun:
+        for run in sorted(others, key=lambda r: r['id']):
+            if run['id'] > own['id'] or run['head_sha'] != own['head_sha']:
+                continue
+            state, start = classify(run, jobs_of(run))
+            if state in ('running', 'waiting') or (start and run.get('conclusion') != 'cancelled'):
+                return 'superseded', f'run {run["id"]} already tests {short(own["head_sha"])}'
+    for run in sorted((r for r in others if r.get('status') != 'completed'), key=lambda r: r['id']):
+        state, _ = classify(run, jobs_of(run))
+        if state == 'running':
+            return 'wait', f'waiting for run {run["id"]} ({short(run["head_sha"])}) to finish'
+    if rerun or interval <= 0:
+        return 'run', 'no other main CI run is running'
+    since = now - dt.timedelta(minutes=interval)
+    last = None
+    for run in others:
+        updated = parse_time(run.get('updated_at'))
+        if updated and updated < since:
+            continue
+        _, start = classify(run, jobs_of(run))
+        if start and (last is None or start > last):
+            last = start
+    if last and now < last + dt.timedelta(minutes=interval):
+        return 'wait', (f'the last main CI run started at {hhmm(last)}; the next may start at '
+                        f'{hhmm(last + dt.timedelta(minutes=interval))} ({interval} min apart)')
+    return 'run', 'no other main CI run is running' + (f'; the last started at {hhmm(last)}' if last else '')
+
+
+class GitHub:
+    def __init__(self, api, server, repo, token):
+        self.api, self.server, self.repo, self.token = api.rstrip('/'), server.rstrip('/'), repo, token
+        self.final = {}
+
+    def get(self, path, accept='application/vnd.github+json'):
+        request = urllib.request.Request(f'{self.api}/repos/{self.repo}/{path}', headers={
+            'Accept': accept, 'Authorization': f'Bearer {self.token}', 'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'main-ci-turn'})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                body = response.read().decode()
+        except urllib.error.HTTPError as error:
+            try:
+                message = json.loads(error.read().decode()).get('message', '')
+            except (ValueError, OSError):
+                message = error.reason
+            raise ApiError(error.code, message) from None
+        except (urllib.error.URLError, OSError) as error:
+            raise ApiError(0, str(error)) from None
+        return body if accept != 'application/vnd.github+json' else json.loads(body)
+
+    def tip(self, branch):
+        # A public repository's tip reads over git without touching the API rate limit.
+        try:
+            out = subprocess.run(['git', 'ls-remote', '--exit-code', f'{self.server}/{self.repo}.git', f'refs/heads/{branch}'],
+                                 capture_output=True, text=True, timeout=60,
+                                 env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+            if out.returncode == 0 and out.stdout.split():
+                return out.stdout.split()[0]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return self.get(f'commits/{urllib.parse.quote(branch, safe="")}', accept='application/vnd.github.sha').strip()
+
+    def workflow_id(self, run_id):
+        return self.get(f'actions/runs/{run_id}')['workflow_id']
+
+    def runs(self, workflow_id, branch):
+        query = urllib.parse.urlencode({'branch': branch, 'event': 'push', 'per_page': 100, 'exclude_pull_requests': 'true'})
+        return self.get(f'actions/workflows/{workflow_id}/runs?{query}')['workflow_runs']
+
+    def jobs(self, run):
+        """A run's latest jobs. A run that has ended, or whose work started, keeps its answer, so it
+        is read once."""
+        if run['id'] in self.final:
+            return self.final[run['id']]
+        jobs, page = [], 1
+        while True:
+            data = self.get(f'actions/runs/{run["id"]}/jobs?filter=latest&per_page=100&page={page}')
+            jobs += data['jobs']
+            if len(jobs) >= data.get('total_count', 0) or not data['jobs']:
+                break
+            page += 1
+        if run.get('status') == 'completed' or classify(run, jobs)[1]:
+            self.final[run['id']] = jobs
+        return jobs
+
+
+def write(name, text):
+    path = os.environ.get(name)
+    if path:
+        with open(path, 'a', encoding='utf-8') as handle:
+            handle.write(text + '\n')
+
+
+def finish(decision, reason, sha):
+    run = decision != 'superseded'
+    reason = ' '.join(reason.split())
+    write('GITHUB_OUTPUT', f'run={"true" if run else "false"}')
+    write('GITHUB_OUTPUT', f'decision={"run" if run else "superseded"}')
+    write('GITHUB_OUTPUT', f'reason={reason}')
+    if run:
+        line = f'Main CI runs for {short(sha)}: {reason}.'
+        print(line)
+    else:
+        line = f'Superseded: this run tests nothing; the jobs that wait for this turn are skipped. {reason}.'
+        print('::notice title=Main CI superseded::' + line.replace('%', '%25'))
+    write('GITHUB_STEP_SUMMARY', line)
+    return 0
+
+
+def number(name, default, lowest=0):
+    try:
+        return max(lowest, int(float(os.environ.get(name) or default)))
+    except ValueError:
+        print(f'::warning::{name}={os.environ.get(name)!r} is not a number; using {default}')
+        return max(lowest, default)
+
+
+def main():
+    env = os.environ
+    sha = env['GITHUB_SHA']
+    branch = env.get('DEFAULT_BRANCH') or env.get('GITHUB_REF_NAME', '')
+    interval = number('INTERVAL_MINUTES', 30)
+    if env.get('GITHUB_EVENT_NAME') != 'push' or env.get('GITHUB_REF_NAME') != branch or interval <= 0:
+        return finish('run', 'the turn applies only to pushes to the default branch with an interval above 0', sha)
+    wait = dt.timedelta(minutes=number('WAIT_MINUTES', 300))
+    poll = number('POLL_SECONDS', 60, lowest=60)
+    rerun = number('GITHUB_RUN_ATTEMPT', 1) > 1
+    own = {'id': int(env['GITHUB_RUN_ID']), 'head_sha': sha}
+    github = GitHub(env.get('GITHUB_API_URL', 'https://api.github.com'), env.get('GITHUB_SERVER_URL', 'https://github.com'),
+                    env['GITHUB_REPOSITORY'], env.get('TOKEN', ''))
+    began = dt.datetime.now(dt.timezone.utc)
+    workflow, confirming, failures, said = None, False, 0, None
+    while True:
+        now = dt.datetime.now(dt.timezone.utc)
+        read = {}
+
+        def jobs_of(run):
+            if run['id'] not in read:
+                read[run['id']] = github.jobs(run)
+            return read[run['id']]
+
+        try:
+            tip = github.tip(branch)
+            runs = []
+            if rerun or tip == sha:
+                workflow = workflow or github.workflow_id(own['id'])
+                runs = github.runs(workflow, branch)
+            decision, reason = decide(own, tip, runs, jobs_of, now, interval, rerun, branch)
+            failures = 0
+        except ApiError as error:
+            if error.status in (403, 404):
+                return finish('run', f'could not read this workflow\'s runs ({error}), so it runs without waiting; '
+                                     'a private repository\'s caller must grant `actions: read`', sha)
+            failures += 1
+            if failures >= RETRIES:
+                return finish('run', f'GitHub API reads failed {failures} times ({error}), so it runs without waiting', sha)
+            print(f'::warning::GitHub API read failed ({error}); trying again')
+            time.sleep(SETTLE_SECONDS)
+            continue
+        if decision == 'superseded':
+            return finish(decision, reason, sha)
+        if decision == 'run':
+            if confirming:
+                waited = int((now - began).total_seconds() // 60)
+                return finish('run', reason + (f' (waited {waited} min)' if waited else ''), sha)
+            confirming = True
+            time.sleep(SETTLE_SECONDS)
+            continue
+        confirming = False
+        if now - began >= wait:
+            return finish('run', f'waited {int(wait.total_seconds() // 60)} min ({reason}), so it runs anyway', sha)
+        if reason != said:
+            print(reason)
+            said = reason
+        time.sleep(poll)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as error:  # noqa: BLE001 - any failure runs the CI rather than skip it
+        sys.exit(finish('run', f'the turn check failed ({type(error).__name__}: {error}), so it runs without waiting',
+                        os.environ.get('GITHUB_SHA', '')))

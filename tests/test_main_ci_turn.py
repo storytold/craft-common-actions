@@ -1,0 +1,116 @@
+"""actions/main-ci-turn: one main CI run works at a time, then the newest tip goes, spaced by the interval."""
+from pathlib import Path
+import contextlib
+import datetime as dt
+import io
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'actions/main-ci-turn'))
+import main_ci_turn as turn  # noqa: E402
+
+NOW = dt.datetime(2026, 12, 4, 12, 0, tzinfo=dt.timezone.utc)
+
+
+def at(minutes_ago):
+    return (NOW - dt.timedelta(minutes=minutes_ago)).isoformat().replace('+00:00', 'Z')
+
+
+def turn_job(status='completed', started=True, conclusion='success', minutes_ago=0, prefix='gate / '):
+    return {'name': prefix + turn.TURN_JOB, 'status': status, 'conclusion': conclusion if status == 'completed' else None,
+            'completed_at': at(minutes_ago) if status == 'completed' else None,
+            'steps': [{'name': turn.START_STEP, 'conclusion': 'success' if started else 'skipped'}]}
+
+
+def run(id_, sha, status='in_progress', minutes_ago=0, conclusion=None):
+    return {'id': id_, 'head_sha': sha, 'status': status, 'conclusion': conclusion, 'updated_at': at(minutes_ago)}
+
+
+class Decide:
+    def __init__(self, own=(100, 'c'), tip='c', interval=30, rerun=False):
+        self.own, self.tip, self.interval, self.rerun = {'id': own[0], 'head_sha': own[1]}, tip, interval, rerun
+
+    def __call__(self, *runs_and_jobs):
+        runs = [r for r, _ in runs_and_jobs]
+        jobs = {r['id']: j for r, j in runs_and_jobs}
+        return turn.decide(self.own, self.tip, runs, lambda r: jobs[r['id']], NOW, self.interval, self.rerun, 'main')[0]
+
+
+class DecideTests(unittest.TestCase):
+    def test_a_commit_that_is_no_longer_the_tip_is_superseded(self):
+        self.assertEqual(Decide(tip='d')(), 'superseded')
+
+    def test_the_tip_waits_while_another_run_works_and_never_cancels_it(self):
+        self.assertEqual(Decide()((run(90, 'a'), [turn_job(minutes_ago=40)])), 'wait')
+
+    def test_waiting_runs_do_not_block_each_other(self):
+        # An older run still in its turn would see a newer tip and end; it is not working.
+        older = (run(95, 'b'), [turn_job(status='in_progress')])
+        self.assertEqual(Decide()(older), 'run')
+
+    def test_the_interval_spaces_starts_even_after_the_previous_run_ended(self):
+        ended = (run(90, 'a', status='completed', conclusion='success', minutes_ago=5), [turn_job(minutes_ago=20)])
+        self.assertEqual(Decide()(ended), 'wait')
+        self.assertEqual(Decide(interval=15)(ended), 'run')
+
+    def test_a_superseded_run_sets_no_start(self):
+        skipped = (run(90, 'a', status='completed', conclusion='success', minutes_ago=5), [turn_job(started=False, minutes_ago=5)])
+        self.assertEqual(Decide()(skipped), 'run')
+
+    def test_a_failed_turn_counts_as_started_since_its_jobs_then_run(self):
+        failed = (run(90, 'a'), [turn_job(conclusion='failure', started=False, minutes_ago=50)])
+        self.assertEqual(Decide()(failed), 'wait')
+
+    def test_a_run_without_a_turn_job_is_working_once_it_has_jobs(self):
+        self.assertEqual(Decide()((run(90, 'a'), [{'name': 'build', 'status': 'in_progress'}])), 'wait')
+        self.assertEqual(Decide()((run(90, 'a', status='queued'), [])), 'run')
+
+    def test_a_second_run_of_the_same_commit_leaves_it_to_the_first(self):
+        first = (run(99, 'c'), [turn_job(status='in_progress')])
+        self.assertEqual(Decide()(first), 'superseded')
+        self.assertEqual(Decide(own=(98, 'c'))(first), 'run')
+
+    def test_a_rerun_tests_its_commit_after_the_working_run_without_the_interval(self):
+        working = (run(90, 'a'), [turn_job(minutes_ago=10)])
+        ended = (run(90, 'a', status='completed', conclusion='failure', minutes_ago=1), [turn_job(minutes_ago=10)])
+        self.assertEqual(Decide(tip='d', rerun=True)(working), 'wait')
+        self.assertEqual(Decide(tip='d', rerun=True)(ended), 'run')
+
+
+class FailOpenTests(unittest.TestCase):
+    SHA = 'c' * 40
+
+    def main(self, **methods):
+        with tempfile.TemporaryDirectory() as temp:
+            output, summary = Path(temp, 'output'), Path(temp, 'summary')
+            env = {'GITHUB_SHA': self.SHA, 'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF_NAME': 'main', 'DEFAULT_BRANCH': 'main',
+                   'GITHUB_RUN_ID': '100', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_REPOSITORY': 'o/r', 'INTERVAL_MINUTES': '30',
+                   'GITHUB_OUTPUT': str(output), 'GITHUB_STEP_SUMMARY': str(summary)}
+            with mock.patch.dict(os.environ, env), mock.patch.object(turn.time, 'sleep'), \
+                    mock.patch.multiple(turn.GitHub, **methods), contextlib.redirect_stdout(io.StringIO()):
+                turn.main()
+            return dict(line.split('=', 1) for line in output.read_text().splitlines()), summary.read_text()
+
+    @staticmethod
+    def fails(status):
+        def read(*_):
+            raise turn.ApiError(status, 'unavailable')
+        return read
+
+    def test_unreadable_runs_run_the_ci_and_say_why(self):
+        outputs, summary = self.main(tip=lambda *_: self.SHA, workflow_id=self.fails(403))
+        self.assertEqual(outputs['run'], 'true')
+        self.assertIn('actions: read', summary)
+
+    def test_repeated_read_failures_run_the_ci(self):
+        outputs, summary = self.main(tip=self.fails(0))
+        self.assertEqual(outputs['run'], 'true')
+        self.assertIn('failed', summary)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -41,6 +41,12 @@ WRITES = ("github.event_name != 'pull_request' && (github.ref_name == github.eve
           " || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch'))")
 
 
+def waits_for(job):
+    """The jobs a gate job needs beside the main CI turn, which every job needs."""
+    needs = JOBS[job]['needs']
+    return [n for n in ([needs] if isinstance(needs, str) else needs) if n != 'main-ci-turn']
+
+
 def step(name):
     """A step of the gate job, or else of the shared setup."""
     return next(s for s in STEPS + SETUP_STEPS if s.get('name') == name)
@@ -259,13 +265,16 @@ def composite(action, given, context):
             if 'if' not in s or Expression.truthy(expression.evaluate(s['if'].strip().removeprefix('${{').removesuffix('}}')))]
 
 
-def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, select_outputs=None, **call):
+def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, select_outputs=None, turn=None,
+          **call):
     """The legs a call runs, as GitHub would expand them: (job, name, matrix, steps that run with
     their evaluated `with` and `env`, the shared setup's steps in its place). Every leg and step is
     assumed to pass. `selection` holds the outputs of the select job's select-platforms step, and
-    `select_outputs` sets outputs of the select job's other steps."""
+    `select_outputs` sets outputs of the select job's other steps, and `turn` the main CI turn's
+    outputs (by default it did not run)."""
     jobs = workflow['jobs']
     context = caller(**call)
+    context['needs'] = {'main-ci-turn': {'result': 'success' if turn else 'skipped', 'outputs': dict(turn or {})}}
     expression = Expression(context)
 
     def condition(text):
@@ -291,7 +300,7 @@ def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_fai
         del context['steps']
         if select_failed:
             select = {'result': 'failure', 'outputs': {}}
-    needs = context['needs'] = {'select': select}
+    needs = context['needs'] = {**context['needs'], 'select': select}
     legs = []
     for job_id in ('build', 'lint', 'gate', 'warm-single', 'warm-superseding', 'warm', 'warm-merge', 'result'):
         job = jobs.get(job_id)
@@ -378,7 +387,7 @@ class GateWorkflowTests(unittest.TestCase):
                 self.assertFalse([s for s in later if 'gate-run' in s.get('uses', '')])
 
     def test_first_party_actions_share_reviewed_revision(self):
-        expected = {'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge'}
+        expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge'}
         actual = set()
         prefix = 'storytold/craft-common-actions/actions/'
         for _, job in JOBS.items():
@@ -680,8 +689,8 @@ class WarmSplitTests(unittest.TestCase):
                                 for k in (1, 2, 3)]
                          + [('warm-merge', 'cache warm (ubuntu-24.04)'), ('warm-merge', 'cache warm (windows-latest)')])
         # The merge leg waits only for the warm legs, never for the test shards.
-        self.assertEqual(JOBS['warm-merge']['needs'], ['select', 'warm'])
-        self.assertEqual(JOBS['warm']['needs'], 'select')
+        self.assertEqual(waits_for('warm-merge'), ['select', 'warm'])
+        self.assertEqual(waits_for('warm'), ['select'])
 
     def test_pull_requests_run_no_warm_leg(self):
         names = self.names(event='pull_request', ref='x', **SPLIT)
@@ -2594,7 +2603,7 @@ class LintPartTests(unittest.TestCase):
         self.assertEqual(graph(lint_command=''), graph())
 
     def test_lint_never_waits_for_the_build(self):
-        self.assertEqual(self.JOB['needs'], 'select')
+        self.assertEqual(waits_for('lint'), ['select'])
 
     def test_the_test_part_keeps_the_gate_check_name(self):
         names = [name for _, name, _, _ in graph(lint_command='cargo clippy', warm_command='cargo test --no-run',
@@ -2664,8 +2673,8 @@ class ShardTests(unittest.TestCase):
             ('warm-single', 'cache warm (ubuntu-24.04)'), ('warm-single', 'cache warm (windows-latest)'),
             ('result', 'gate (ubuntu-24.04)'), ('result', 'gate (windows-latest)')])
         # Without archive-command the build job is skipped, so the shards wait only for `select`.
-        self.assertEqual(JOBS['gate']['needs'], ['select', 'build'])
-        self.assertEqual(JOBS['result']['needs'], ['select', 'build', 'gate'])
+        self.assertEqual(waits_for('gate'), ['select', 'build'])
+        self.assertEqual(waits_for('result'), ['select', 'build', 'gate'])
 
     def test_every_shard_restores_the_gate_entry_and_only_shard_1_saves_it(self):
         legs = graph(**SHARDED)
@@ -3128,7 +3137,7 @@ class MarkdownOnlyTests(unittest.TestCase):
                 context = caller(event='pull_request', test_shards=3, markdown_only_skips_tests=enabled)
                 self.assertEqual(context['inputs']['select-os'], '[]')
                 expression = Expression(context)
-                self.assertTrue(expression.evaluate(JOBS['select']['if']))
+                self.assertTrue(expression.evaluate(JOBS['select']['if'].strip().removeprefix('${{').removesuffix('}}')))
                 for selected in (checkout, self.STEP):
                     self.assertEqual(expression.evaluate(selected['if']), enabled)
 
@@ -3631,8 +3640,8 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(ran(steps, 'Gate')[0]['command'], SHARDED['shard_command'])
 
     def test_only_the_shards_wait_for_the_build(self):
-        self.assertEqual(JOBS['lint']['needs'], 'select')
-        self.assertEqual(JOBS['gate']['needs'], ['select', 'build'])
+        self.assertEqual(waits_for('lint'), ['select'])
+        self.assertEqual(waits_for('gate'), ['select', 'build'])
         self.assertIn("needs.build.result != 'failure'", JOBS['gate']['if'])
 
 
@@ -3736,6 +3745,25 @@ class WorkspaceCrateTests(unittest.TestCase):
 
 # The profile half of the cache key, and the rest of the key's layout, are tested where they now
 # live: tests/test_rust_cache.py.
+
+
+class MainCiTurnTests(unittest.TestCase):
+    CALLS = (dict(lint_command='cargo clippy', warm_command='cargo test --no-run'),
+             dict(SHARDED, lint_command='cargo clippy', warm_command='cargo test --no-run'),
+             dict(SPLIT, lint_command='cargo clippy'),
+             ARCHIVED)
+
+    def test_a_superseded_main_run_runs_no_leg(self):
+        # Every job must wait for the turn, or a superseded push still starts it on its runner.
+        for call in self.CALLS:
+            with self.subTest(call=sorted(call)):
+                self.assertTrue(graph(turn={'run': 'true'}, **call))
+                self.assertEqual(graph(turn={'run': 'false'}, **call), [])
+
+    def test_a_run_given_its_turn_runs_what_a_run_without_one_runs(self):
+        for call in self.CALLS:
+            with self.subTest(call=sorted(call)):
+                self.assertEqual(graph(turn={'run': 'true'}, **call), graph(**call))
 
 
 if __name__ == '__main__':

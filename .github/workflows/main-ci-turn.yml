@@ -1,0 +1,52 @@
+name: "Main CI turn"
+
+# The turn gate.yml takes before its legs, for an app's own jobs outside the gate (jobs on cluster
+# runners above all), so they wait and skip with it. Call it as a job and gate each job on it:
+#
+#   turn:
+#     uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+#   my-job:
+#     needs: turn
+#     if: ${{ !cancelled() && needs.turn.outputs.run != 'false' }}
+#
+# Waiting happens here, on a GitHub-hosted runner, never on the job's own runner. On every event but
+# a push to the default branch the job is skipped and `run` is empty, so the jobs run as before.
+on:
+  workflow_call:
+    inputs:
+      interval-minutes:
+        description: "Least time between the starts of two main CI runs of the calling workflow; 0 skips the turn, so every push runs at once. Use the value the workflow's gate.yml call has"
+        type: number
+        required: false
+        default: 30
+    outputs:
+      run:
+        description: "'false' when a newer commit supersedes this run; otherwise 'true', or empty when the turn did not run"
+        value: ${{ jobs.turn.outputs.run }}
+
+permissions:
+  contents: read
+
+jobs:
+  turn:
+    # Other runs find this job and its `Start main CI` step by name (actions/main-ci-turn).
+    name: main CI turn
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.interval-minutes > 0
+    runs-on: ubuntu-24.04
+    # Above the action's wait-minutes, so a long wait ends in a run rather than a timeout.
+    timeout-minutes: 320
+    outputs:
+      run: ${{ steps.turn.outputs.run }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Wait for the turn
+        id: turn
+        uses: storytold/craft-common-actions/actions/main-ci-turn@main
+        with:
+          interval-minutes: ${{ inputs.interval-minutes }}
+      - name: Start main CI
+        if: steps.turn.outputs.run == 'true'
+        run: echo "Main CI starts for ${GITHUB_SHA::7}."
