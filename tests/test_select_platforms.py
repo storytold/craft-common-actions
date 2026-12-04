@@ -484,6 +484,13 @@ raise SystemExit(select_platforms.main(sys.argv[3:]))
 
 
 class PlatformCfgTests(unittest.TestCase):
+    def test_consecutive_doc_comments_preserve_multiline_cfg(self):
+        for marker in ('///', '//!'):
+            with self.subTest(marker=marker):
+                text = '\n'.join(marker + line for line in (
+                    ' ```rust', ' #[cfg(', '     windows', ' )]', ' fn example() {}', ' ```'))
+                self.assertTrue(has_platform_cfg(text))
+
     def test_predicates(self):
         cases = {
             '#[cfg(windows)]': True,
@@ -1416,6 +1423,82 @@ class RunFromMemberReadTests(unittest.TestCase):
         targets = [('lib', 'a/src/lib.rs')] + ([(kind, path)] if path != 'a/src/lib.rs' else [])
         members = {'a': ('a', targets), 'b': ('b', [('lib', 'b/src/lib.rs')])}
         return self.workspace(sources, members, reads), sources
+
+    def test_nested_manifest_concat_preserves_include_paths(self):
+        text = ('const DATA: &str = include_str!(concat!('
+                'concat!(env!("CARGO_MANIFEST_DIR"), "/../b"), "/data/x.txt"));')
+        workspace, sources = self.two_members('a/src/lib.rs', text)
+        self.assertEqual(workspace.undeclared_reads(sources),
+                         [('a/src/lib.rs', 'b/data/x.txt', 'a')])
+        workspace, sources = self.two_members('a/src/lib.rs', text, {'a': ['b/data']})
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        self.assertFalse(workspace.uncertainties)
+        self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace),
+                         ('all', 'every member depends on a, b', None))
+
+    def test_character_literals_preserve_selective_outputs(self):
+        for literal in ("'/'", r"'\n'", r"'\''", r"'\x2f'", r"'\u{1f600}'", "'\u00e9'", "'\"'"):
+            with self.subTest(literal=literal):
+                text = 'pub const SEPARATOR: char = ' + literal + ';'
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertFalse(workspace.uncertainties)
+                self.assertEqual(choose_tests(['a/src/lib.rs'], (), (), workspace)[2], {'a'})
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertFalse(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+
+    def test_format_template_paths_reach_filesystem_readers(self):
+        for template in ('"../b/data/x.txt"', '"../b/data/{}", "x.txt"',
+                         '"../b/data/{file}", file = "x.txt"'):
+            with self.subTest(template=template):
+                text = 'fn main() { std::fs::read(format!(' + template + ')).ok(); }'
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources),
+                                 [('a/build.rs', 'b/data/x.txt', 'a')])
+                workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']},
+                                                      kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+                self.assertFalse(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace),
+                                 ('all', 'every member depends on a, b', None))
+
+    def test_unresolved_format_paths_select_every_platform_and_test(self):
+        for template in ('"../b/{missing}"', '"../b/{:>12}", "data/x.txt"'):
+            with self.subTest(template=template):
+                text = 'fn main() { std::fs::read(format!(' + template + ')).ok(); }'
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_chained_repeats_stop_before_allocating_over_budget(self):
+        import rust_parser
+
+        class GuardedString(str):
+            def __mul__(self, count):
+                if len(self) * count > 1024 * 1024:
+                    raise AssertionError('Repeat allocated beyond the analysis budget')
+                return GuardedString(super().__mul__(count))
+
+        decode = rust_parser.decode_literal
+
+        def guarded_decode(token):
+            text = decode(token)
+            return GuardedString(text) if text is not None else None
+
+        text = 'fn unused() { let text = "x".repeat(10000).repeat(10000).repeat(10000); }'
+        with patch('rust_parser.decode_literal', side_effect=guarded_decode):
+            workspace, sources = self.two_members('a/src/lib.rs', text)
+            compiled = workspace.compiled_sources(sources)
+            workspace.undeclared_reads(sources, compiled)
+            self.assertTrue(workspace.uncertainties)
+            self.assertEqual(choose_tests(['a/src/lib.rs'], (), (), workspace)[0], 'all')
+            repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+            self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
 
     def test_a_build_script_reads_relative_to_its_member(self):
         text = 'fn main() { std::fs::read("../b/data/x.txt").ok(); }\n'
@@ -5033,6 +5116,89 @@ class RunFromMemberReadTests(unittest.TestCase):
 
 
 class GateSelectJobTests(unittest.TestCase):
+    def test_parser_hashes_cover_supported_python_platform_wheels(self):
+        expected = {
+            'tree-sitter==0.25.2': '''
+72a510931c3c25f134aac2daf4eb4feca99ffe37a35896d7150e50ac3eee06c7
+44488e0e78146f87baaa009736886516779253d6d6bac3ef636ede72bc6a8234
+c2f8e7d6b2f8489d4a9885e3adcaef4bc5ff0a275acd990f120e29c4ab3395c5
+20b570690f87f1da424cd690e51cc56728d21d63f4abd4b326d382a30353acc7
+a0ec41b895da717bc218a42a3a7a0bfcfe9a213d7afaa4255353901e0e21f696
+7712335855b2307a21ae86efe949c76be36c6068d76df34faa27ce9ee40ff444
+a925364eb7fbb9cdce55a9868f7525a1905af512a559303bd54ef468fd88cb37
+b8ca72d841215b6573ed0655b3a5cd1133f9b69a6fa561aecad40dca9029d75b
+cc0351cfe5022cec5a77645f647f92a936b38850346ed3f6d6babfbeeeca4d26
+1799609636c0193e16c38f366bda5af15b1ce476df79ddaae7dd274df9e44266
+3e65ae456ad0d210ee71a89ee112ac7e72e6c2e5aac1b95846ecc7afa68a194c
+49ee3c348caa459244ec437ccc7ff3831f35977d143f65311572b8ba0a5f265f
+56ac6602c7d09c2c507c55e58dc7026b8988e0475bd0002f8a386cce5e8e8adc
+b3d11a3a3ac89bb8a2543d75597f905a9926f9c806f40fcca8242922d1cc6ad5
+ddabfff809ffc983fc9963455ba1cecc90295803e06e140a4c83e94c1fa3d960
+c0c0ab5f94938a23fe81928a21cc0fac44143133ccc4eb7eeb1b92f84748331c
+dd12d80d91d4114ca097626eb82714618dcdfacd6a5e0955216c6485c350ef99
+b43a9e4c89d4d0839de27cd4d6902d33396de700e9ff4c5ab7631f277a85ead9
+fbb1706407c0e451c4f8cc016fec27d72d4b211fdd3173320b1ada7a6c74c3ac
+6d0302550bbe4620a5dc7649517c4409d74ef18558276ce758419cf09e578897
+0c8b6682cac77e37cfe5cf7ec388844957f48b7bd8d6321d0ca2d852994e10d5
+0628671f0de69bb279558ef6b640bcfc97864fe0026d840f872728a86cd6b6cd
+f5ddcd3e291a749b62521f71fc953f66f5fd9743973fd6dd962b092773569601
+bd88fbb0f6c3a0f28f0a68d72df88e9755cf5215bae146f5a1bdc8362b772053
+b878e296e63661c8e124177cc3084b041ba3f5936b43076d57c487822426f614
+d77605e0d353ba3fe5627e5490f0fbfe44141bafa4478d88ef7954a61a848dae
+463c032bd02052d934daa5f45d183e0521ceb783c2548501cf034b0beba92c9b
+b3f63a1796886249bd22c559a5944d64d05d43f2be72961624278eff0dcc5cb8
+65d3c931013ea798b502782acab986bbf47ba2c452610ab0776cf4a8ef150fc0
+bda059af9d621918efb813b22fb06b3fe00c3e94079c6143fcb2c565eb44cb87
+eac4e8e4c7060c75f395feec46421eb61212cb73998dbe004b7384724f3682ab
+260586381b23be33b6191a07cea3d44ecbd6c01aa4c6b027a0439145fcbc3358
+7d2ee1acbacebe50ba0f85fff1bc05e65d877958f00880f49f9b2af38dce1af0
+4973b718fcadfb04e59e746abfbb0288694159c6aeecd2add59320c03368c721
+b8d4429954a3beb3e844e2872610d2a4800ba4eb42bb1990c6a4b1949b18459f
+''',
+            'tree-sitter-rust==0.24.2': '''
+3620cfd12340efa43082d45df76349ff511893a9c361da2f8d6d51e307020a59
+01a46622735498493f29f3e628a90de95c96a07bfbeb88996243eb986b1cee36
+e033c5a93b57c88e0a835880de39fc802909ff69f57aaff6000211c196ea5190
+9d76d1208c3638b871236090759dfc13d478921320653a6c9da5336e7c58f65a
+87930163a462408c49ab62c667e74029bc26b4cc7123dd1bdc7352215786c64a
+da2b86099028fd42c6cd32878b7b16b01f8aac0f7b0e98742b7fa6bc3cf09b89
+4529c125d928882ddfb879fdc6bc0704913261ecc078b6fa7902559e0daf200d
+66ba90f61bd54f4c4f5d30434957daf64507c16b0313df76becb37d63f70a227
+''',
+        }
+        requirements = {}
+        for line in (ACTION_DIR / 'requirements.txt').read_text().splitlines():
+            token = line.strip().removesuffix('\\').strip()
+            if not token or token.startswith('#'):
+                continue
+            if token.startswith('--hash=sha256:'):
+                requirements[package].add(token.removeprefix('--hash=sha256:'))
+            else:
+                package = token
+                requirements[package] = set()
+        self.assertEqual(set(requirements), set(expected))
+        for package, hashes in expected.items():
+            with self.subTest(package=package):
+                self.assertEqual(requirements[package], set(hashes.split()))
+
+    def test_shared_suite_installs_pinned_parser_in_its_interpreter(self):
+        workflow = yaml.load((ROOT / '.github/workflows/test-freebsd.yml').read_text(),
+                             Loader=yaml.BaseLoader)
+        steps = workflow['jobs']['test']['steps']
+        install = next(step for step in steps if step.get('name') == 'Install Rust parser')
+        suite = next(step for step in steps if 'unittest discover' in step.get('run', ''))
+        self.assertLess(steps.index(install), steps.index(suite))
+        self.assertIn('/usr/bin/python3 -m pip install', install['run'])
+        self.assertIn('--only-binary=:all:', install['run'])
+        self.assertIn('--require-hashes', install['run'])
+        self.assertIn('-r actions/select-platforms/requirements.txt', install['run'])
+        apt = next(step['run'] for step in steps if 'apt-get install' in step.get('run', ''))
+        self.assertIn('python3-pip', apt)
+        harden = next(step for step in steps if 'harden-runner@' in step.get('uses', ''))
+        endpoints = harden['with']['allowed-endpoints'].split()
+        self.assertIn('pypi.org:443', endpoints)
+        self.assertIn('files.pythonhosted.org:443', endpoints)
+
     def test_failed_parser_install_still_runs_selector(self):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
         script = action['runs']['steps'][0]['run']

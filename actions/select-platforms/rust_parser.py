@@ -16,6 +16,7 @@ except (ImportError, OSError, ValueError, TypeError) as error:
 
 
 LITERALS = frozenset(('string_literal', 'raw_string_literal', 'char_literal'))
+MAX_STRING_LENGTH = 1024 * 1024
 COMMENTS = frozenset(('line_comment', 'block_comment'))
 READERS = frozenset(('read', 'read_dir', 'read_to_string', 'open', 'metadata',
                      'symlink_metadata', 'canonicalize', 'read_link'))
@@ -60,11 +61,13 @@ def walk(node):
 
 def decode_literal(token):
     """Decode one literal token, including raw, byte, and C strings."""
-    quote = token.find('"')
-    if quote < 0 or token.rfind('"') == quote:
+    character_literal = token.startswith(("'", "b'"))
+    delimiter = "'" if character_literal else '"'
+    quote = token.find(delimiter)
+    if quote < 0 or token.rfind(delimiter) == quote:
         return None
     prefix = token[:quote]
-    value = token[quote + 1:token.rfind('"')]
+    value = token[quote + 1:token.rfind(delimiter)]
     if 'r' in prefix:
         return value
     output, index = [], 0
@@ -92,7 +95,7 @@ def decode_literal(token):
                 if len(digits) != 2 or any(c not in '0123456789abcdefABCDEF' for c in digits):
                     return None
                 number = int(digits, 16)
-                if number > 127:
+                if number > 127 and not (character_literal and prefix == 'b'):
                     return None
                 output.append(chr(number))
                 index += 2
@@ -112,7 +115,8 @@ def decode_literal(token):
                 return None
     except (IndexError, ValueError):
         return None
-    return ''.join(output)
+    result = ''.join(output)
+    return result if not character_literal or len(result) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -1061,6 +1065,8 @@ def rust_platform_cfg(text):
         if expression.value.split('::')[-1] == 'cfg':
             if predicate_platform(parts):
                 return True
+    documentation_groups = []
+    previous = None
     for node in parsed.nodes:
         if node.type in COMMENTS and is_doc_comment(parsed.text(node)):
             comment = parsed.text(node)
@@ -1068,11 +1074,20 @@ def rust_platform_cfg(text):
                 content = comment[3:]
             else:
                 content = comment[3:-2]
-            # Documentation code is parsed independently of the containing Rust file.
-            lines = [line.strip().removeprefix('*').lstrip() for line in content.splitlines()]
-            code = '\n'.join(line for line in lines if not line.startswith('```'))
-            if code and code != parsed.source and rust_platform_cfg(code):
-                return True
+            consecutive = (previous is not None and node.type == previous.type == 'line_comment'
+                           and parsed.text(previous)[:3] == comment[:3]
+                           and node.start_point.row <= previous.end_point.row + 1
+                           and not parsed.data[previous.end_byte:node.start_byte].strip())
+            if consecutive:
+                documentation_groups[-1].append(content)
+            else:
+                documentation_groups.append([content])
+            previous = node
+    for group in documentation_groups:
+        lines = [line.strip().removeprefix('*').lstrip() for line in '\n'.join(group).splitlines()]
+        code = '\n'.join(line for line in lines if not line.startswith('```'))
+        if code and code != parsed.source and rust_platform_cfg(code):
+            return True
     return False
 
 
@@ -1370,6 +1385,11 @@ class Analysis:
 
     def record(self, value, exact=False):
         requested_exact = exact
+        if exact and not value.origins and value.text is not None and not value.rooted:
+            origin = self.relative(value.text)
+            if origin is not None and (self.cwd_relative or self.manifest_relative
+                                       or value.text.startswith('/../')):
+                value = replace(value, origins=frozenset((origin,)))
         self.used.update(value.origins)
         if exact and value.text is None and not (value.bound is not None and value.directory and not value.changed):
             self.uncertain('A filesystem path argument cannot be evaluated')
@@ -2003,6 +2023,9 @@ class Analysis:
             if name == 'repeat':
                 count = integer(values[0].text or '') if values else None
                 if receiver.text is not None and count is not None and 0 <= count <= 10000:
+                    if len(receiver.text) * count > MAX_STRING_LENGTH:
+                        self.uncertain('Rust path analysis exceeded its work budget')
+                        return replace(receiver, text=None, changed=True)
                     return replace(receiver, text=receiver.text * count)
                 return replace(receiver, text=None, changed=True)
             if name in ('any', 'all'):
@@ -2192,8 +2215,8 @@ class Analysis:
             values = [self.evaluate(arg, env) for arg in expression.args]
             if values and all(v.text is not None for v in values):
                 text = ''.join(v.text for v in values)
+                suffix = ''.join(v.text for v in values[1:])
                 if values[0].rooted and values[0].text == self.directory:
-                    suffix = ''.join(v.text for v in values[1:])
                     if suffix.startswith('/'):
                         components, base, offset = suffix[1:].split('/'), self.directory, 0
                         while offset < len(components) and components[offset] == '..':
@@ -2240,7 +2263,10 @@ class Analysis:
                 chunks.append((template or '')[offset:])
                 result = merge_values(values)
                 self.used.update(result.origins)
-                result = replace(result, text=''.join(chunks) if all(v.text is not None for v in values) else None,
+                evaluable = template is not None and all(v.text is not None for v in values) and all(
+                    ':' not in template[low:high] and '!' not in template[low:high]
+                    for _, low, high in fields)
+                result = replace(result, text=''.join(chunks) if evaluable else None,
                                  changed=result.changed or bool(result.origins))
                 if writer:
                     while writer.args and (writer.kind == 'borrow' or writer.kind == 'method' and writer.value == 'by_ref'):
