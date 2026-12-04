@@ -102,7 +102,7 @@ on:
         required: false
         default: false
       after-archive-command:
-        description: "With archive-command: a command the build job runs after it has uploaded the archive, for checks that need the build directory (doctests, say). The shards wait for the whole build job, so its time adds to the gate's. `gate (<os>)` passes only when it passed too. Empty runs none"
+        description: "With archive-command: a command that runs in its own `after-archive (<os>)` leg beside the test shards, once the build has uploaded the archive, for checks that need the build directory (doctests, say). The leg restores the same dependency cache as the build and never saves it, so the shards no longer wait for the command. `gate (<os>)` passes only when the leg passed too. Needs archive-command. Empty runs none"
         type: string
         required: false
         default: ""
@@ -393,8 +393,13 @@ jobs:
           SELECTED: ${{ steps.select.outputs.shards }}
           WARM_SPLIT: ${{ inputs.warm-split }}
           WARM: ${{ inputs.warm-command }}
+          AFTER_ARCHIVE: ${{ inputs.after-archive-command }}
         run: |
           set -euo pipefail
+          if [ -n "${AFTER_ARCHIVE:-}" ] && [ -z "$ARCHIVE" ]; then
+            echo "::error::after-archive-command needs archive-command: it runs beside the shards the archive feeds"
+            exit 1
+          fi
           if [ "${WARM_SPLIT:-false}" = true ] && { [ "$SHARDS" = 0 ] || [ -z "${WARM:-}" ] || [ -n "$ARCHIVE" ]; }; then
             echo "::error::warm-split needs test-shards and warm-command, and no archive-command: it splits the warm leg by shard"
             exit 1
@@ -817,13 +822,6 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-      - name: After the archive
-        if: inputs.after-archive-command != ''
-        uses: storytold/craft-common-actions/actions/gate-run@main
-        with:
-          command: ${{ inputs.after-archive-command }}
-          timeout-minutes: ${{ inputs.gate-timeout-minutes }}
-
       # Before rust-cache's post step saves: the entry keeps only the build units this job's build
       # recorded (actions/cache-trim). actions/rust-cache sets CRAFT_CACHE_UNITS only in a leg
       # that saves. A trim that stops part-way has deleted only units the build did not use, so it
@@ -848,6 +846,85 @@ jobs:
         with:
           name: gate-build-${{ matrix.os }}
           path: ${{ runner.temp }}/gate-result/gate-build-${{ matrix.os }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  # With after-archive-command: one `after-archive (<os>)` leg per runner beside the test shards.
+  # The build job ends once the archive is uploaded and the cache entry trimmed, so the shards start
+  # as soon as it does, and this leg runs the command beside them instead of ahead of them. It
+  # restores the same dependency cache as the build (and never saves: the build's entry is the
+  # trimmed one), so the command sees the same build output. The `result` job counts this leg with
+  # the build's, so a failed command still fails `gate (<os>)`.
+  after-archive:
+    needs: [select, build]
+    if: ${{ !cancelled() && inputs.after-archive-command != '' && needs.build.result == 'success' }}
+    name: after-archive (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    steps:
+      - *harden-runner
+      - *checkout
+
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
+          require-craft-fonts: ${{ inputs.require-craft-fonts }}
+          env: ${{ inputs.env }}
+          linux-env: ${{ inputs.linux-env }}
+          windows-env: ${{ inputs.windows-env }}
+          dev-debug: ${{ inputs.dev-debug }}
+          dev-strip: ${{ inputs.dev-strip }}
+          free-disk-space: ${{ inputs.free-disk-space }}
+          packages: ${{ inputs.packages }}
+          toolchain: ${{ inputs.toolchain }}
+          targets: ${{ inputs.targets }}
+          tools: ${{ inputs.tools }}
+          cache-version: ${{ inputs.cache-version }}
+          cache-job: ${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}
+          cache-save: "false"
+          cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
+          cold-build: ${{ inputs.cold-build }}
+          sccache: ${{ inputs.sccache }}
+          writes: "false"
+          cache-paths: ${{ inputs.cache-paths }}
+          cache-key: ${{ inputs.cache-key }}
+          cache-key-files: ${{ inputs.cache-key-files }}
+          setup-command: ${{ inputs.setup-command }}
+
+      - *test-selection
+
+      - name: After the archive
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ inputs.after-archive-command }}
+          timeout-minutes: ${{ inputs.gate-timeout-minutes }}
+
+      # The `result` job reads it, alongside the build's marker.
+      - name: Record the after-archive result
+        if: always()
+        shell: bash
+        env:
+          RESULT: ${{ runner.temp }}/gate-result/gate-after-archive-${{ matrix.os }}
+          STATUS: ${{ job.status }}
+        run: mkdir -p "$(dirname "$RESULT")" && echo "$STATUS" > "$RESULT"
+
+      - name: Upload the after-archive result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-after-archive-${{ matrix.os }}
+          path: ${{ runner.temp }}/gate-result/gate-after-archive-${{ matrix.os }}
           if-no-files-found: error
           overwrite: true
           retention-days: 1
@@ -1556,6 +1633,13 @@ jobs:
           pattern: gate-build-${{ matrix.os }}
           path: ${{ runner.temp }}/gate-result
           merge-multiple: true
+      - name: Download the after-archive result
+        if: inputs.after-archive-command != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gate-after-archive-${{ matrix.os }}
+          path: ${{ runner.temp }}/gate-result
+          merge-multiple: true
       - name: Every leg passed
         shell: bash
         env:
@@ -1564,6 +1648,7 @@ jobs:
           SHARDS: ${{ inputs.test-shards }}
           RAN: ${{ needs.select.outputs.shards }}
           BUILD: ${{ inputs.archive-command != '' }}
+          AFTER_ARCHIVE: ${{ inputs.after-archive-command != '' }}
           MARKDOWN_ONLY: ${{ needs.select.outputs.markdown-only }}
           SELECT_RESULT: ${{ needs.select.result }}
         run: |
@@ -1581,6 +1666,10 @@ jobs:
           fi
           if [[ "$ran" = *[0-9]* ]] && [ "${BUILD:-false}" = true ] && [ "$(cat "$RESULT/gate-build-$OS" 2>/dev/null)" != success ]; then
             echo "::error::build ($OS) did not pass"
+            status=1
+          fi
+          if [[ "$ran" = *[0-9]* ]] && [ "${AFTER_ARCHIVE:-false}" = true ] && [ "$(cat "$RESULT/gate-after-archive-$OS" 2>/dev/null)" != success ]; then
+            echo "::error::after-archive ($OS) did not pass"
             status=1
           fi
           for shard in $(seq 1 "$SHARDS"); do
