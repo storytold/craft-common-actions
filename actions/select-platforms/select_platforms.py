@@ -729,6 +729,7 @@ def _shadow_index(code):
                    for attribute in attributes(at))
 
     uses, modules, value_items = {}, {}, {}
+    token_spans = _token_only_macro_spans(code)
     for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code):
         if use.start() not in prefixes or disabled_cfg(use.start()):
             continue
@@ -741,6 +742,7 @@ def _shadow_index(code):
         r'\b(?!\s*:\s*\w+\s*[,>])|\bstruct\s+(?:r#)?'
         r'(?P<struct>\w+)\s*(?:<[^>{]*>\s*)?[(;]', code):
         if (item.start() in prefixes and not disabled_cfg(item.start())
+                and not any(low <= item.start() < high for low, high in token_spans)
                 and not (scope(item.start()) and headers[scope(item.start())[-1]])):
             item_scope = scope(item.start())
             value_items.setdefault(item_scope, {}).setdefault(item['value'] or item['struct'], []).append(
@@ -750,7 +752,6 @@ def _shadow_index(code):
             module_scope = scope(module.start())
             modules.setdefault(module_scope, []).append(
                 (len(module_scope), None, module[1], conditional(module.start())))
-    token_spans = _token_only_macro_spans(code)
     for crate in re.finditer(
             r'\bextern\s+crate\s+(?:r#)?(\w+)\s+as\s+(?:r#)?(std|core|alloc)\b', code):
         if (crate.start() in prefixes and crate[1] != crate[2] and not disabled_cfg(crate.start())
@@ -2085,12 +2086,22 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     yield '.'
                     continue
                 # A conversion that keeps the text keeps the destination.
+                original_path_lookups = set()
+                for index, (method, low, high) in enumerate(chain[:-1]):
+                    if method != 'ancestors' or code[low:high].strip():
+                        continue
+                    lookup, low, high = chain[index + 1]
+                    count = code[low:high]
+                    if ((lookup == 'next' and not count.strip())
+                            or (lookup == 'nth' and re.fullmatch(r'\s*0[0_]*\s*,?\s*', count))):
+                        original_path_lookups.update((index, index + 1))
                 destination_known = (
-                    not unresolved
+                    bool(chain) and not unresolved
                     and not re.search(r'\.\s*(?:join|push)\s*\(\s*\Z', code[:match.start()])
-                    and all(method in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
+                    and all(index in original_path_lookups
+                            or method in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
                                        'as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned')
-                            for method in methods))
+                            for index, method in enumerate(methods)))
                 unresolved = unresolved or not (methods and methods[0] in PATH_CONVERSIONS)
                 # parent() and pop() drop the last component, `..` included, and literal joins add
                 # components, in order; once the literal's components run out, a path on the member's
@@ -2174,9 +2185,10 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     continue
                 if rooted_join and (
                         dynamic_join
-                        or any(method not in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
+                        or any(index not in original_path_lookups
+                               and method not in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
                                               'as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned')
-                               for method in methods[:stop])
+                               for index, method in enumerate(methods[:stop]))
                         or any(method not in TEXT_KEEPING_CALLS for method in methods[stop:])):
                     parent = relative_parent
                     unresolved = True
@@ -2249,7 +2261,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 if destination_known and known_receiver:
                     if climbed == '..' or climbed.startswith(('../', '/')):
                         continue
-                    if any(method in ('join', 'push') for method in methods):
+                    if original_path_lookups or any(method in ('join', 'push') for method in methods):
                         unresolved = False
             # A join of anything but a literal leaves the destination unknown: the base stays a read.
             if unresolved:

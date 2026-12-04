@@ -2659,6 +2659,15 @@ class RunFromMemberReadTests(unittest.TestCase):
                         self.assertEqual(list(relative_paths('a/src/child.rs', text, 'a',
                                                              cwd_relative=True)), [])
 
+    def test_token_only_value_items_do_not_shadow_standard_readers(self):
+        for item in ('const read: usize = 0;', 'static read: usize = 0;', 'struct read;'):
+            with self.subTest(item=item):
+                text = ('use std::fs::read; fn main() { stringify!(' + item + '); '
+                        'let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'read(root.join("b/data/x.txt")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data/x.txt'])
+
     def test_token_only_crate_aliases_preserve_standard_parent_and_join_reads(self):
         for invocation in ('stringify', 'std::stringify', 'core::stringify',
                            '::std::stringify', '::core::stringify'):
@@ -3979,6 +3988,22 @@ class RunFromMemberReadTests(unittest.TestCase):
                 text = ('fn main() { std::fs::read(Path::new("../").join("b").parent().unwrap()'
                         '.join("' + segment + '")).ok(); }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_unparsed_path_method_chains_keep_the_wider_read(self):
+        for suffix in ('as_str::<()>()', 'to_str::<()>()'):
+            with self.subTest(suffix=suffix):
+                text = ('use std::path::Path; fn main() { '
+                        'std::fs::read(Path::new("../").' + suffix + '); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_zero_ancestor_lookups_preserve_standard_read_destinations(self):
+        for lookup in ('next()', 'nth(0)', 'nth(000_0 ,)'):
+            with self.subTest(lookup=lookup):
+                text = ('use std::path::Path; fn main() { std::fs::read('
+                        'Path::new("../").join("b/data/x.txt").ancestors().'
+                        + lookup + '.unwrap()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data/x.txt'])
 
     def test_climbs_conversions_closures_and_shadowing_keep_the_wider_read(self):
         # On the member's absolute directory, ancestors() and parent() calls past the literal's
