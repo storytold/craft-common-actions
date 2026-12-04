@@ -1436,6 +1436,107 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace),
                          ('all', 'every member depends on a, b', None))
 
+    def test_standard_path_free_calls_keep_unrelated_changes_selective(self):
+        for call in ('String::from("label")', 'std::string::String::from("label")',
+                     '::std::string::String::from("label")',
+                     'String::with_capacity(8)', 'Vec::with_capacity(8)',
+                     'String::from_utf8(vec![65]).unwrap()',
+                     'std::mem::drop(String::from("label"))',
+                     'Some(1)', 'Ok::<_, ()>(1)', 'Err::<(), _>(1)',
+                     'std::option::Option::Some(1)', 'std::result::Result::Ok::<_, ()>(1)',
+                     'std::mem::size_of::<u8>()', 'std::cmp::min(1, 2)'):
+            for body in (call + ';', 'for _ in [0] { ' + call + '; }',
+                         'for _ in 0..2 { ' + call + '; }',
+                         'while false { ' + call + '; }',
+                         'while let Some(_) = Some(0) { ' + call + '; break; }',
+                         'loop { ' + call + '; break; }'):
+                with self.subTest(body=body):
+                    workspace, sources = self.two_members('a/src/lib.rs', 'fn f() { ' + body + ' }')
+                    compiled = workspace.compiled_sources(sources)
+                    self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                    self.assertFalse(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'some')
+                    repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                    self.assertFalse(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_shadowed_path_free_calls_keep_full_selection(self):
+        for prefix in ('use custom::String;', 'use custom::*;',
+                       'struct String; impl String { fn from(s: &str) { unknown(s); } }',
+                       'mod std {} use std::string::String;'):
+            with self.subTest(prefix=prefix):
+                workspace, sources = self.two_members(
+                    'a/src/lib.rs', prefix + ' fn f() { String::from("label"); }')
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_doctest_macro_definitions_detect_platform_conditions(self):
+        for condition in ('cfg!(windows)', 'cfg!(target_os = "windows")',
+                          '{ #[cfg(unix)] fn platform() {} }'):
+            code = 'macro_rules! platform { () => { ' + condition + ' }; } platform!();'
+            for text in ('/// ```\n' + '\n'.join('/// ' + line for line in code.splitlines())
+                         + '\n/// ```\npub fn f() {}',
+                         '#[doc = ' + json.dumps('```\n' + code + '\n```') + '] pub fn f() {}'):
+                with self.subTest(text=text):
+                    self.assertTrue(has_platform_cfg(text))
+                    workspace, sources = self.two_members('a/src/lib.rs', text)
+                    compiled = workspace.compiled_sources(sources)
+                    repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                    self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+        for code in ('macro_rules! platform { ($p:meta) => { cfg!($p) }; } platform!(windows);',
+                     'macro_rules! platform { ($m:ident) => { $m!(windows) }; } platform!(cfg);',
+                     'macro_rules! platform { ($p:meta) => { #[cfg($p)] fn f() {} }; } platform!(windows);',
+                     'macro_rules! platform { () => { #[cfg_attr(windows, inline)] fn f() {} }; } platform!();'):
+            with self.subTest(code=code):
+                self.assertTrue(has_platform_cfg('/// ```\n/// ' + code + '\n/// ```\npub fn f() {}'))
+
+    def test_missing_relative_test_reads_are_filtered_from_resolved_paths(self):
+        for read in ('std::fs::read("../b/does-not-exist")',
+                     'std::fs::read(std::path::Path::new("../b").join("does-not-exist"))'):
+            with self.subTest(read=read):
+                workspace, sources = self.two_members(
+                    'a/tests/missing.rs', '#[test] fn missing() { assert!(' + read + '.is_err()); }',
+                    kind='test')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+                self.assertNotIn('b/does-not-exist', workspace.resolved_reads[('a/tests/missing.rs', 'a')])
+                workspace.reads['a'] = ['b/does-not-exist']
+                self.assertIn(('a/Cargo.toml', 'b/does-not-exist', 'a'), workspace.undeclared_reads(sources))
+
+    def test_standard_stringify_does_not_expand_nested_includes(self):
+        for macro in ('stringify', 'std::stringify', '::std::stringify', 'core::stringify'):
+            for wrapper in ('BODY', 'assert_eq!(BODY, "example")'):
+                with self.subTest(macro=macro, wrapper=wrapper):
+                    invocation = macro + '!(include_str!(concat!("..", "/", "..", "/", "b/data/x.txt")))'
+                    text = 'fn f() { ' + wrapper.replace('BODY', invocation) + '; }'
+                    workspace, sources = self.two_members('a/src/lib.rs', text)
+                    self.assertEqual(workspace.undeclared_reads(sources), [])
+                    self.assertFalse(workspace.uncertainties)
+        workspace, sources = self.two_members('a/src/lib.rs',
+            'macro_rules! stringify { ($e:expr) => { $e }; } '
+            'const X: &str = stringify!(include_str!(concat!("..", "/", "..", "/", "b/data/x.txt")));')
+        self.assertTrue(workspace.undeclared_reads(sources) or workspace.uncertainties)
+
+    def test_missing_parser_rejects_stale_read_declarations(self):
+        import select_platforms
+        for declared in ('b/missing', '../b/data', 'b/./data'):
+            with self.subTest(declared=declared):
+                workspace, sources = self.two_members('a/src/lib.rs', '', {'a': [declared]})
+                repo = SimpleNamespace(workspace=workspace, tracked=list(sources))
+                with patch('select_platforms.IMPORT_ERROR', 'unavailable'), \
+                        patch('select_platforms.Repository', return_value=repo), \
+                        patch('select_platforms.git', side_effect=AssertionError('unexpected git command')), \
+                        self.assertRaisesRegex(SystemExit, 'stale cross-member reads'):
+                    select_platforms.decide('pull_request', (), '', (), (), select_tests=True)
+        workspace.reads['a'] = ['b/data']
+        with patch('select_platforms.IMPORT_ERROR', 'unavailable'), \
+                patch('select_platforms.Repository', return_value=repo):
+            result = select_platforms.decide('pull_request', (), '', (), (), select_tests=True)
+        self.assertTrue(result['platform'])
+        self.assertEqual(result['tests'], 'all')
+
     def test_loop_assignments_preserve_outer_path_reads(self):
         for statement in ('for _ in [0] { BODY }', 'while flag { BODY }',
                           'loop { BODY break; }', 'match flag { _ => { BODY } }'):

@@ -727,6 +727,14 @@ class Workspace:
                     pairs.add((node[0], member))
         return contexts
 
+    def stale_reads(self, files):
+        files = set(files)
+        return [(self.manifest(name), declared, name)
+                for name, reads in self.reads.items() for declared in reads
+                if (not declared or '..' in declared.split('/')
+                    or ('.' in declared.split('/') and declared != '.')
+                    or not any(covers(declared, f) for f in files))]
+
     def undeclared_reads(self, files, compiled=None, docs=()):
         """(file, path, member) for each path into another member's directory that a tracked Rust
         source names and the `reads` of a member that compiles the file does not cover (an
@@ -736,14 +744,7 @@ class Workspace:
         member but the root package, plus (manifest, path, member) for each declared read that
         matches no tracked file."""
         files = set(files)
-        problems = []
-        for name, reads in self.reads.items():
-            for declared in reads:
-                parts = declared.split('/')
-                # `.` alone declares a read of the repository root.
-                if (not declared or '..' in parts or ('.' in parts and declared != '.')
-                        or not any(covers(declared, f) for f in files)):
-                    problems.append((self.manifest(name), declared, name))
+        problems = self.stale_reads(files)
         if compiled is None:
             compiled = self.compiled_sources(files)
         sources, codes, graph = compiled['sources'], compiled['codes'], compiled['graph']
@@ -773,7 +774,7 @@ class Workspace:
                 if self.runs_from_member(path, text, reader, run_sources):
                     analysis = analyze(path, text, self.dirs[reader], cwd_relative=True, crate_root=crate_root)
                     found.update(read for read in analysis.reads if any(covers(read, f) for f in files))
-                    resolved.update(analysis.resolved_reads)
+                    resolved.update(read for read in analysis.resolved_reads if any(covers(read, f) for f in files))
                     self.uncertainties.update(analysis.uncertainties)
             for read in sorted(found | resolved):
                 if read not in owners:
@@ -951,13 +952,25 @@ def test_selection(changed, paths, docs, workspace, compilers=None):
     return 'some', reason, selected
 
 
+def validate_reads(workspace, problems):
+    if problems:
+        for where, read, member in problems:
+            print(f'::error file={where}::{where}: {read} is not declared in {workspace.manifest(member)} '
+                  'under [package.metadata.craft] reads, or a declared read matches no tracked file')
+        raise SystemExit(f'{len(problems)} undeclared or stale cross-member reads; a member that reads another '
+                         "member's files lists them in its Cargo.toml under [package.metadata.craft] reads")
+
+
 def decide(event, labels, label, paths, crates, docs=(), select_tests=False, base='HEAD^1'):
     """A dict with platform, reason, tests, tests_reason, selected and members for the run in the
     current directory. `selected` is None when every test runs."""
     result = {'tests': 'all', 'tests_reason': 'test selection is off', 'selected': None, 'members': []}
     if IMPORT_ERROR is not None:
         if event == 'pull_request':
-            result['members'] = sorted(Repository().workspace.dirs)
+            repo = Repository()
+            if select_tests and any(repo.workspace.reads.values()):
+                validate_reads(repo.workspace, repo.workspace.stale_reads(repo.tracked))
+            result['members'] = sorted(repo.workspace.dirs)
         print('::warning::Rust parser could not be imported; selecting every platform and every test')
         return {**result, 'platform': True, 'reason': 'Rust parser is unavailable',
                 'tests_reason': 'Rust parser is unavailable'}
@@ -970,12 +983,7 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
             problems = [(where, read, member) for where, read, member in problems
                         if where == repo.workspace.manifest(member)
                         or read in repo.workspace.resolved_reads.get((where, member), ())]
-        if problems:
-            for where, read, member in problems:
-                print(f'::error file={where}::{where}: {read} is not declared in {repo.workspace.manifest(member)} '
-                      'under [package.metadata.craft] reads, or a declared read matches no tracked file')
-            raise SystemExit(f'{len(problems)} undeclared or stale cross-member reads; a member that reads another '
-                             "member's files lists them in its Cargo.toml under [package.metadata.craft] reads")
+        validate_reads(repo.workspace, problems)
         result['members'] = sorted(repo.workspace.dirs)
     if label and label in labels:
         return {**result, 'platform': True, 'reason': f'label {label}',

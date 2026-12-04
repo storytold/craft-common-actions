@@ -762,6 +762,15 @@ class RustUnit:
                 result = next(iter(values)) + ('::' + rest if rest else '') if len(values) == 1 else None
             elif name in ('std', 'core', 'alloc'):
                 result = '::' + '::'.join(parts)
+            elif name in ('String', 'Vec', 'Box', 'Option', 'Result', 'Some', 'Ok', 'Err'):
+                result = '::std::' + {
+                    'String': 'string::String', 'Vec': 'vec::Vec', 'Box': 'boxed::Box',
+                    'Option': 'option::Option', 'Result': 'result::Result',
+                    'Some': 'option::Option::Some', 'Ok': 'result::Result::Ok',
+                    'Err': 'result::Result::Err',
+                }[name]
+                if rest:
+                    result += '::' + rest
             elif name in ('crate', 'self', 'super') and rest:
                 parent_path, _, final = path.rpartition('::')
                 module = self.module_scope(parent_path, scope, crate_root, active)
@@ -947,12 +956,15 @@ def macro_calls(parsed):
         body = next((n for n in node.named_children if n.type == 'token_tree'), None)
         if body is None:
             continue
-        yield parsed.expr(node), tokens(body, parsed)
+        invocation = parsed.expr(node)
+        yield invocation, tokens(body, parsed)
+        if invocation.value.split('::')[-1] == 'stringify' and parsed.macro_standard(invocation):
+            continue
         pending = [body]
         while pending:
             group = pending.pop()
             children = [n for n in group.children if n.type not in COMMENTS]
-            pending.extend(n for n in children if n.type == 'token_tree')
+            opaque = set()
             for index in range(len(children) - 2):
                 name, bang, arguments = children[index:index + 3]
                 if (name.type != 'identifier' or parsed.text(bang) != '!'
@@ -968,6 +980,9 @@ def macro_calls(parsed):
                 expression = Expr('macro', value, tuple(parse_tokens(part) for part in split_tokens(parts)),
                                   children[start].start_byte, arguments.end_byte)
                 yield expression, parts
+                if value.split('::')[-1] == 'stringify' and parsed.macro_standard(expression):
+                    opaque.add(arguments.id)
+            pending.extend(n for n in children if n.type == 'token_tree' and n.id not in opaque)
 
 
 def use_bindings(node, parsed, prefix=''):
@@ -1048,6 +1063,29 @@ def predicate_platform(items):
 
 def rust_platform_cfg(text):
     parsed = unit(text)
+    for definition in parsed.by_kind.get('macro_definition', ()):
+        pending = [tokens(definition, parsed)]
+        while pending:
+            parts = pending.pop()
+            for index, token in enumerate(parts):
+                if ident(token.value) in ('cfg', 'cfg_attr') or token.kind == 'metavariable':
+                    following = parts[index + 1:]
+                    if following and following[0].value == '!':
+                        if token.kind == 'metavariable':
+                            return True
+                        following = following[1:]
+                    if following and following[0].kind == 'group':
+                        group = following[0].children
+                        unresolved = [following[0]]
+                        while unresolved:
+                            current = unresolved.pop()
+                            if current.kind == 'metavariable':
+                                return True
+                            unresolved.extend(current.children)
+                        if predicate_platform(group):
+                            return True
+                if token.kind == 'group':
+                    pending.append(token.children)
     for node in parsed.by_kind.get('attribute', ()):
         parts = tokens(node, parsed)
         if parts and ident(parts[0].value) in ('cfg', 'cfg_attr') and predicate_platform(parts[1:]):
@@ -1802,7 +1840,8 @@ class Analysis:
             self.evaluate(self.unit.expr(condition), local, data)
             yes = self.evaluate(self.unit.expr(field(node, 'consequence') or field(node, 'body')), local, data)
             other = dict(env)
-            no = self.evaluate(self.unit.expr(field(node, 'alternative')), other, data)
+            alternative = field(node, 'alternative')
+            no = self.evaluate(self.unit.expr(alternative), other, data) if alternative is not None else UNKNOWN
             condition_names = {name for child in walk(condition) if child.type == 'let_condition'
                                for name in self.unit.pattern_names(field(child, 'pattern'))} if condition else set()
             for key in env:
@@ -2127,6 +2166,14 @@ class Analysis:
             constructor = isinstance(resolved, str) and resolved in (
                 '::std::path::Path::new', '::std::path::PathBuf::from', '::std::path::PathBuf::new')
             expansion = not name.startswith('::') and self.unit.enclosing_expansion(expression.start)
+            string_type, _, string_method = (resolved.rpartition('::') if isinstance(resolved, str)
+                                             else ('', '', ''))
+            if not expansion and string_type in ('::std::string::String', '::alloc::string::String'):
+                if (string_method == 'from' and len(values) == 1 and values[0].text is not None
+                        and not values[0].fields and not values[0].items):
+                    return values[0]
+                if string_method in ('from_utf8', 'from_utf8_lossy', 'from_utf16', 'from_utf16_lossy'):
+                    return replace(merge_values(values), text=None)
             if constructor or name in ('Path::new', 'PathBuf::from', 'PathBuf::new'):
                 value = values[0] if values else Value('')
                 if expansion:
@@ -2183,7 +2230,11 @@ class Analysis:
                     value = replace(value, trusted=False)
                 self.record(value, exact=True)
                 return replace(value, directory=True)
-            if name in ('Some', 'Ok', 'Err', 'Box::new') or name.startswith(('Some::', 'Ok::', 'Err::')):
+            if not expansion and resolved in {
+                    '::' + crate + '::' + constructor
+                    for crate in ('std', 'core', 'alloc')
+                    for constructor in ('option::Option::Some', 'result::Result::Ok',
+                                        'result::Result::Err', 'boxed::Box::new')}:
                 return values[0] if values else UNKNOWN
             if name and name[0].isupper() and '::' not in name:
                 self.uncertain('A constructor has no verified binding')
@@ -2192,7 +2243,7 @@ class Analysis:
                 self.used.update(merge_values(values).origins)
                 return UNKNOWN
             path_free_constructors = {
-                'Vec::new', 'String::new', '::std::vec::Vec::new', '::alloc::vec::Vec::new',
+                '::std::vec::Vec::new', '::alloc::vec::Vec::new',
                 '::std::string::String::new', '::alloc::string::String::new',
                 '::std::collections::HashMap::new', '::std::collections::HashSet::new',
                 '::std::collections::BTreeMap::new', '::std::collections::BTreeSet::new',
@@ -2220,6 +2271,12 @@ class Analysis:
         values = [self.evaluate(arg, env, data) for arg in args]
         value = merge_values(values)
         if kind == 'unknown' and (node is None or node.type.endswith('_expression')):
+            if (node is not None and node.type == 'range_expression' and not value.origins
+                    and all(integer(v.text or '') is not None for v in values)):
+                return replace(value, text=None)
+            if (node is not None and node.type in ('return_expression', 'break_expression', 'continue_expression')
+                    and not value.origins):
+                return value
             self.uncertain('A Rust expression cannot be resolved')
             if value.origins:
                 if node is not None and node.type == 'index_expression':
