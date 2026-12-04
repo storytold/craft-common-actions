@@ -1,0 +1,54 @@
+name: Main CI turn
+description: >-
+  Gives a push to the default branch its turn at main CI. One run per workflow does real work at a
+  time and is never cancelled; when it ends, the run for the newest tip of the default branch
+  starts, at least interval-minutes after the previous start. A run for a commit that is no longer
+  the tip ends with run 'false' (superseded) when a newer run will test the tip. A re-run waits only
+  for the running run. Run it in a job named `main CI turn` on a GitHub-hosted runner, followed by a
+  step named `Start main CI` with `if: steps.<id>.outputs.run == 'true'`: other runs read both names
+  to tell a waiting run from a running one. Give the job the concurrency group gate.yml's turn has,
+  so a newer push cancels a waiting turn and the older run concludes cancelled. Any failure to read GitHub returns run 'true'. Every other event returns run 'true'
+  at once.
+
+inputs:
+  interval-minutes:
+    description: "Least time between the starts of two main CI runs; 0 lets every push run at once"
+    required: false
+    default: "30"
+  wait-minutes:
+    description: "Longest wait for the turn; after it the run starts anyway. Keep it below the job's timeout-minutes"
+    required: false
+    default: "300"
+  poll-seconds:
+    description: "Time between reads of the workflow's runs; at least 60"
+    required: false
+    default: "60"
+  token:
+    description: "Token that reads the repository's workflow runs and jobs; a public repository needs no permission beyond contents: read, a private one actions: read"
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  run:
+    description: "'true' when this run's CI should run, 'false' when a newer commit supersedes it"
+    value: ${{ steps.turn.outputs.run }}
+  decision:
+    description: "`run` or `superseded`"
+    value: ${{ steps.turn.outputs.decision }}
+  reason:
+    description: "One line saying why"
+    value: ${{ steps.turn.outputs.reason }}
+
+runs:
+  using: composite
+  steps:
+    - name: Wait for the turn
+      id: turn
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+        INTERVAL_MINUTES: ${{ inputs.interval-minutes }}
+        WAIT_MINUTES: ${{ inputs.wait-minutes }}
+        POLL_SECONDS: ${{ inputs.poll-seconds }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: python3 "$GITHUB_ACTION_PATH/main_ci_turn.py"
