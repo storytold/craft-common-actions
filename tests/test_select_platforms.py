@@ -1447,6 +1447,147 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertFalse(workspace.uncertainties)
                 self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
 
+    def test_out_of_line_standard_path_constructors_preserve_verified_reads(self):
+        for imports, constructor in (
+                ('', '::std::path::Path::new'),
+                ('use std as standard;', 'standard::path::Path::new'),
+                ('use std::path::Path as Location;', 'Location::new'),
+                ('', '::std::path::PathBuf::from')):
+            with self.subTest(constructor=constructor):
+                sources = {'a/src/lib.rs': 'mod reader;',
+                           'a/src/reader.rs': imports + ' fn read() { ::std::fs::read('
+                           + constructor + '(::std::env!("CARGO_MANIFEST_DIR"))'
+                           '.join("../b/data/x.txt")); }',
+                           'b/src/lib.rs': '', 'b/data/x.txt': ''}
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                self.assertIn(('a/src/reader.rs', 'b/data/x.txt', 'a'),
+                              workspace.undeclared_reads(sources))
+                self.assertFalse(workspace.uncertainties)
+
+    def test_standard_include_aliases_preserve_reads_and_source_edges(self):
+        for macro in ('include_str', 'include_bytes', 'include'):
+            for binding, invocation in (
+                    ('use std as standard;', 'standard::' + macro),
+                    ('use core as standard;', 'standard::' + macro),
+                    ('use std::' + macro + ' as load;', 'load')):
+                with self.subTest(macro=macro, invocation=invocation):
+                    sources = macro == 'include'
+                    target = 'b/src/lib.rs' if sources else 'b/data/x.txt'
+                    text = binding + ' fn f() { ' + invocation + '!("../../' + target + '"); }'
+                    self.assertEqual(list(include_paths('a/src/lib.rs', text, sources=sources)), [target])
+                    workspace, files = self.two_members('a/src/lib.rs', text)
+                    if sources:
+                        compiled = workspace.compiled_sources(files)
+                        self.assertIn('a', compiled['compilers'][target])
+                    else:
+                        self.assertIn(('a/src/lib.rs', target, 'a'), workspace.undeclared_reads(files))
+                        self.assertFalse(workspace.uncertainties)
+        for binding in ('mod custom { macro_rules! include_str { ($p:expr) => { "" }; } } '
+                        'use custom as standard;',
+                        'macro_rules! load { ($p:expr) => { "" }; }'):
+            invocation = 'standard::include_str' if 'standard' in binding else 'load'
+            text = binding + ' fn f() { ' + invocation + '!("../../b/data/x.txt"); }'
+            self.assertEqual(list(include_paths('a/src/lib.rs', text)), [])
+            workspace, files = self.two_members('a/src/lib.rs', text)
+            workspace.undeclared_reads(files)
+            self.assertTrue(workspace.uncertainties)
+            self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_primitive_unary_operations_keep_all_loop_forms_selective(self):
+        for parameters, expression in (
+                ('flag: bool', '!flag'), ('n: i32', '-n'), ('n: u64', '!n'),
+                ('n: f64', '-n'), ('flag: bool', '!!flag'),
+                ('flag: &bool', '!flag'), ('n: i32', '-(n as i64)'),
+                ('n: i32', '!(n > 0)'), ('', '-1.5f64'),
+                ('', '{ let n: i32 = std::cmp::min(1, 2); -n }'),
+                ('flag: bool', '!std::hint::black_box(flag)'),
+                ('n: i32', '-core::hint::black_box(n)'),
+                ('', '{ core::mem::drop(1); !true }'),
+                ('n: i32', '-(n + 1)'), ('', '!std::mem::size_of::<u8>()'),
+                ('', '!core::mem::align_of_val(&1)'), ('', '!std::mem::needs_drop::<String>()'),
+                ('n: i32', '-std::cmp::min(n, 2)')):
+            for body in ('BODY;', 'for _ in 0..2 { BODY; }', 'while false { BODY; }',
+                         'while let Some(_) = Some(0) { BODY; break; }', 'loop { BODY; break; }'):
+                with self.subTest(parameters=parameters, expression=expression, body=body):
+                    workspace, files = self.two_members('a/src/lib.rs',
+                        'fn f(' + parameters + ') { ' + body.replace('BODY', expression) + ' }')
+                    compiled = workspace.compiled_sources(files)
+                    self.assertEqual(workspace.undeclared_reads(files, compiled), [])
+                    self.assertFalse(workspace.uncertainties)
+                    repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(files))
+                    self.assertFalse(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+
+    def test_unresolved_unary_operands_and_scalar_paths_fail_safe(self):
+        for text in ('fn f(value: Custom) { !value; }', 'fn f<T>(value: T) { -value; }',
+                     'fn f(n: i32) { std::fs::read(format!("../b/{}.txt", -n)); }',
+                     'fn f() { !std::path::Path::new("../b/data/x.txt"); }'):
+            with self.subTest(text=text):
+                workspace, files = self.two_members('a/src/lib.rs', text)
+                compiled = workspace.compiled_sources(files)
+                workspace.undeclared_reads(files, compiled)
+                self.assertTrue(workspace.uncertainties)
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(files))
+                self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_sibling_modules_share_parent_parses_and_edge_index(self):
+        import rust_parser
+        import select_platforms
+        for count in (40, 80):
+            with self.subTest(count=count):
+                sources = {'a/src/lib.rs': 'fn helper() { std::mem::size_of::<u8>(); } '
+                           + ''.join('mod child' + str(i) + ';' for i in range(count)),
+                           'b/src/lib.rs': ''}
+                sources.update({'a/src/child' + str(i) + '.rs':
+                                'use super::helper; pub fn f' + str(i) + '() { helper(); }'
+                                for i in range(count)})
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                class Edges(dict):
+                    visits = 0
+
+                    def items(self):
+                        for item in super().items():
+                            self.visits += 1
+                            yield item
+
+                workspace.member_edges = Edges(workspace.member_edges)
+                with patch('rust_parser.RustUnit', wraps=rust_parser.RustUnit) as parses, \
+                        patch('select_platforms.module_paths', wraps=select_platforms.module_paths) as declarations:
+                    self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertFalse(workspace.uncertainties)
+                synthetic = [call for call in parses.call_args_list
+                             if 'fn helper()' in call.args[0] and '{\n' in call.args[0]]
+                self.assertLessEqual(len(synthetic), 1)
+                self.assertLessEqual(declarations.call_count, count + 1)
+                self.assertLessEqual(workspace.member_edges.visits, len(workspace.member_edges))
+                contexts = [context for (path, member, root), context in compiled['scope_contexts'].items()
+                            if member == 'a' and not root]
+                self.assertEqual(len(contexts), count)
+                self.assertTrue(all(context is not None for context in contexts))
+                self.assertTrue(all(context[0] is contexts[0][0] for context in contexts))
+
+    def test_shared_parent_contexts_keep_nested_and_sibling_reads_separate(self):
+        sources = {'a/src/lib.rs': 'use std::mem::size_of; mod left; mod right;',
+                   'a/src/left.rs': 'use super::*; mod nested; fn f() { size_of::<u8>(); }',
+                   'a/src/left/nested.rs': 'use super::*; fn f() { size_of::<u8>(); '
+                   '::std::fs::read(::std::path::Path::new(::std::env!("CARGO_MANIFEST_DIR"))'
+                   '.join("../b/data/x.txt")); }',
+                   'a/src/right.rs': 'use super::*; fn f() { size_of::<u16>(); }',
+                   'b/src/lib.rs': '', 'b/data/x.txt': ''}
+        workspace = self.workspace(sources, {
+            'a': ('a', [('lib', 'a/src/lib.rs')]),
+            'b': ('b', [('lib', 'b/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(workspace.undeclared_reads(sources, compiled),
+                         [('a/src/left/nested.rs', 'b/data/x.txt', 'a')])
+        self.assertFalse(workspace.uncertainties)
+
     def test_cfg_gated_mutations_preserve_executed_and_skipped_paths(self):
         import rust_parser
         for statement in ('path = std::path::PathBuf::from("../c/second");',

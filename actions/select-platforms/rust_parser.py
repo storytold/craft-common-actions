@@ -323,6 +323,49 @@ class Scope:
 
 
 class RustUnit:
+    def source_regions(self, spans):
+        if getattr(self, 'region_spans', None) is spans:
+            return self.regions
+        self.region_spans = spans
+        ordered = sorted((low, high, path) for low, high, path in spans if low < high)
+        events = sorted([(low, 1, -high, path) for low, high, path in ordered]
+                        + [(high, 0, -low, path) for low, high, path in ordered])
+        starts, owners, stack = [], [], []
+        for position, opening, _, path in events:
+            if opening:
+                stack.append(path)
+            else:
+                stack.pop()
+            starts.append(position)
+            owners.append(stack[-1] if stack else None)
+        self.source_starts, self.source_owners = starts, owners
+        self.regions = {path: ([], {}, [], None) for _, _, path in spans}
+        limits = {path: (low, high) for low, high, path in spans}
+        self.external_modules = set()
+        for low, high, path in spans:
+            container = self.root.descendant_for_byte_range(low, max(low, high - 1)) if self.root else None
+            while container is not None and container.type not in ('source_file', 'declaration_list'):
+                container = container.parent
+            if container is not None and container.type == 'declaration_list':
+                self.external_modules.add(container.parent.id)
+            nodes, kinds, scopes, _ = self.regions[path]
+            self.regions[path] = (nodes, kinds, scopes, container)
+        for node in self.nodes:
+            path = self.source_owner(node.start_byte)
+            if path is None or node.end_byte > limits[path][1]:
+                continue
+            nodes, kinds, scopes, _ = self.regions[path]
+            nodes.append(node)
+            kinds.setdefault(node.type, []).append(node)
+            if node.id in self.scope_nodes:
+                scopes.append(self.scopes[self.scope_nodes[node.id]])
+        self.function_nodes = {n.id: n for n in self.by_kind.get('function_item', ())}
+        return self.regions
+
+    def source_owner(self, position):
+        index = bisect.bisect_right(self.source_starts, position) - 1
+        return self.source_owners[index] if index >= 0 else None
+
     def __init__(self, source):
         self.source = source
         self.data = source.encode('utf-8')
@@ -849,6 +892,8 @@ class RustUnit:
     def macro_standard(self, expression, crate_root=True):
         name = expression.value.split('::')[-1]
         resolved = self.resolve(expression.value, expression.start, crate_root, macro=True)
+        if isinstance(resolved, str) and resolved.startswith(('::std::', '::core::')):
+            name = resolved.split('::')[-1]
         if name not in STANDARD_MACROS:
             return False
         if resolved in ('::std::fmt::' + name, '::std::io::' + name) and name in ('write', 'writeln'):
@@ -870,9 +915,7 @@ class RustUnit:
                 return False
         if expression.value == name:
             return resolved == name or resolved in ('::std::' + name, '::core::' + name)
-        return expression.value in ('std::' + name, 'core::' + name,
-                                    '::std::' + name, '::core::' + name) and resolved in (
-                                        '::std::' + name, '::core::' + name)
+        return resolved in ('::std::' + name, '::core::' + name)
 
     def enclosing_expansion(self, position):
         if self.expansion_scopes is None:
@@ -955,7 +998,7 @@ class RustUnit:
                 self.expressions[node.id] = result
                 return result
             kind, value = 'name', self.path(node)
-        elif kind in ('integer_literal', 'boolean_literal'):
+        elif kind in ('integer_literal', 'float_literal', 'boolean_literal'):
             kind, value = 'number', self.text(node)
         elif kind == 'macro_invocation':
             value = self.path(field(node, 'macro'))
@@ -1380,6 +1423,7 @@ class Value:
     binding: int = None
     query: bool = False
     text_kind: str = None
+    narrowable: bool = True
 
 
 UNKNOWN = Value()
@@ -1408,7 +1452,8 @@ def merge_values(values):
                  next(iter({v.binding for v in values if v.origins}), None)
                  if len({v.binding for v in values if v.origins}) <= 1 else None,
                  bool(any(v.origins for v in values)) and all(v.query for v in values if v.origins),
-                 first.text_kind if all(v.text_kind == first.text_kind for v in values) else None)
+                 first.text_kind if all(v.text_kind == first.text_kind for v in values) else None,
+                 all(v.narrowable for v in values))
 
 
 def format_fields(template):
@@ -1468,13 +1513,27 @@ class Analysis:
 
     def __init__(self, path, source, directory, cwd_relative=False, crate_root=None, context=None):
         self.path, self.directory = path, directory
-        self.unit = unit(context[0] if context else source)
+        self.unit = context[0] if context else unit(source)
         self.span = context[1:3] if context else (0, len(self.unit.data))
         self.source_spans = context[3] if context else ((*self.span, path),)
+        if context:
+            self.nodes, self.by_kind, scopes, self.container = self.unit.source_regions(self.source_spans)[path]
+            scope = self.unit.scope_at(self.span[0])
+            ancestor_scopes = []
+            while scope is not None:
+                ancestor_scopes.append(self.unit.scopes[scope])
+                scope = self.unit.scopes[scope].parent
+            self.scopes = list({s.node.id: s for s in (*scopes, *ancestor_scopes)}.values())
+            self.external_modules = self.unit.external_modules
+        else:
+            self.nodes, self.by_kind, self.scopes = self.unit.nodes, self.unit.by_kind, self.unit.scopes
+            self.container = self.unit.root
+            self.external_modules = set()
+        self.context = context
         self.crate_root = is_crate_root(path) if crate_root is None else crate_root
         self.cwd_relative = cwd_relative
         self.manifest_relative = any(self.in_file(n) and self._manifest_macro(n)
-                                     for n in self.unit.by_kind.get('macro_invocation', ()))
+                                     for n in self.by_kind.get('macro_invocation', ()))
         self.reads = set()
         self.events = []
         self.resolved_reads = set()
@@ -1486,7 +1545,8 @@ class Analysis:
         self.env = {}
         self.active_functions = set()
         self.active_bindings = set()
-        self.function_nodes = {n.id: n for n in self.unit.by_kind.get('function_item', ())}
+        self.function_nodes = (self.unit.function_nodes if context else
+                               {n.id: n for n in self.unit.by_kind.get('function_item', ())})
         self.steps = 0
         self.method_receivers = {}
         self.result_events = set()
@@ -1496,6 +1556,8 @@ class Analysis:
         return self.span[0] <= node.start_byte and node.end_byte <= self.span[1]
 
     def source_path(self, position):
+        if self.context:
+            return self.unit.source_owner(position) or self.path
         return next((path for start, end, path in self.source_spans if start <= position < end), self.path)
 
     def _manifest_macro(self, node):
@@ -1638,6 +1700,8 @@ class Analysis:
         resolved = self.unit.resolve(name, position, self.crate_root)
         if isinstance(resolved, tuple) and resolved[0] == 'function':
             return Value(function=self.function_nodes.get(resolved[1]))
+        if isinstance(resolved, str) and resolved.startswith(('::std::', '::core::', '::alloc::')):
+            return UNKNOWN
         if '::' in name:
             terminal = name.split('::')[-1]
             candidates = [n for n in self.function_nodes.values()
@@ -1799,6 +1863,10 @@ class Analysis:
                 owned = parameter_type.type not in ('reference_type', 'abstract_type') and any(
                     p in ('::std::path::PathBuf', 'PathBuf') for p in resolved_types)
                 value = replace(value, verified=standard_path, pathish=standard_path, owned=owned)
+                if container_type.type == 'primitive_type' and self.unit.text(container_type) != 'str':
+                    value = replace(value, text_kind='display')
+                elif value.text_kind == 'display':
+                    value = replace(value, text_kind=None)
                 if value.directory and value.origins and not standard_path:
                     self.record(value)
                 if parameter_type.type == 'reference_type' and any(
@@ -1881,6 +1949,8 @@ class Analysis:
             return value
         if kind == 'number':
             number = integer(name)
+            if number is None and name not in ('true', 'false'):
+                return Value(text_kind='display')
             return Value(str(number) if number is not None else name,
                          text_kind='display' if number is not None or name in ('true', 'false') else None)
         if kind == 'unary' and args:
@@ -1890,10 +1960,15 @@ class Analysis:
                 return replace(value, text=str(-number))
             if name == '!' and value.text_kind == 'display' and value.text in ('true', 'false'):
                 return replace(value, text='false' if value.text == 'true' else 'true')
+            if value.text_kind == 'display' and not value.origins and not value.pathish:
+                return replace(value, text=None)
             self.uncertain('A unary expression cannot be evaluated')
             return replace(value, text=None, text_kind=None)
         if kind == 'cast':
-            return replace(self.evaluate(args[0], env, data), text_kind=None)
+            value = self.evaluate(args[0], env, data)
+            target = field(node, 'type')
+            primitive = target is not None and target.type == 'primitive_type' and self.unit.text(target) != 'str'
+            return replace(value, text=None, text_kind='display' if primitive else None)
         if kind == 'name':
             return self.lookup(name, expression.start, env)
         if kind in ('borrow', 'group', 'statement'):
@@ -1964,6 +2039,10 @@ class Analysis:
             return merge_values(self.evaluate(arg, env, data) for arg in args)
         if kind == 'let_declaration':
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
+            annotation = field(node, 'type')
+            if (annotation is not None and annotation.type == 'primitive_type'
+                    and self.unit.text(annotation) != 'str' and not value.origins and not value.pathish):
+                value = replace(value, text_kind='display')
             if self.unit.conditional(node) and (value.origins or value.pathish or self.relative(value.text) is not None):
                 self.uncertain('A conditional path binding cannot be selected statically')
             if value.origins and value.binding is None:
@@ -2009,6 +2088,8 @@ class Analysis:
             env[ident(self.unit.text(field(node, 'name')))] = Value(function=node)
             return UNKNOWN
         if kind == 'mod_item':
+            if node.id in self.external_modules:
+                return UNKNOWN
             body = field(node, 'body')
             if body:
                 for child in body.named_children:
@@ -2165,7 +2246,8 @@ class Analysis:
                     if operand.pathish and operand.origins and operand.text is not None:
                         self.record(operand, exact=True)
                 self.used.update(value.origins)
-                return Value(origins=value.origins, query=True, binding=value.binding)
+                return Value(origins=value.origins, query=True, binding=value.binding,
+                             text_kind='display' if all(v.text_kind == 'display' for v in values) else None)
             if value.query:
                 return value
             if value.origins and not data:
@@ -2393,7 +2475,7 @@ class Analysis:
                 if receiver.assumed and receiver.text is not None and not any(
                         part not in ('', '.', '..') for part in receiver.text.split('/')):
                     return replace(receiver, text=None, changed=True)
-                if receiver.text is not None and receiver.verified and receiver.pathish:
+                if receiver.text is not None and receiver.verified and receiver.pathish and receiver.narrowable:
                     text = (posixpath.normpath(posixpath.join(receiver.text, '..')) if receiver.rooted
                             else posixpath.dirname(receiver.text.rstrip('/')))
                     return replace(receiver, text=text)
@@ -2545,7 +2627,8 @@ class Analysis:
                     self.uncertain('A path constructor has no verified standard binding')
                 custom = not constructor and bool(self.unit.visible(name.split('::')[0], expression.start, namespace='type'))
                 standard_root = name.startswith('::') or self.unit.resolve('std', expression.start, self.crate_root) == '::std'
-                return replace(value, verified=not expansion and not custom and resolved is not None and self.crate_root and (not constructor or standard_root),
+                return replace(value, verified=not expansion and not custom and resolved is not None and (constructor or self.crate_root),
+                               narrowable=self.crate_root and (not constructor or standard_root),
                                pathish=True,
                                text_kind='pathbuf' if constructor and '::PathBuf::' in resolved else None,
                                assumed=not constructor, changed=value.changed or custom)
@@ -2603,7 +2686,9 @@ class Analysis:
             if name and name[0].isupper() and '::' not in name:
                 self.uncertain('A constructor has no verified binding')
                 return replace(merge_values(values), items=tuple(values))
-            if resolved in ('::std::mem::drop', '::std::hint::black_box', 'str::is_empty', 'drop'):
+            if resolved in ('::std::hint::black_box', '::core::hint::black_box'):
+                return values[0] if values else UNKNOWN
+            if resolved in ('::std::mem::drop', '::core::mem::drop', 'str::is_empty', 'drop'):
                 self.used.update(merge_values(values).origins)
                 return UNKNOWN
             path_free_constructors = {
@@ -2630,6 +2715,10 @@ class Analysis:
                 if collection in ('HashMap', 'HashSet', 'BTreeMap', 'BTreeSet', 'Vec',
                                   'VecDeque', 'BinaryHeap', 'LinkedList'):
                     return Value('', text_kind='collection:' + collection)
+                if collection == 'mem':
+                    return Value(text_kind='display')
+                if collection == 'cmp' and all(v.text_kind == 'display' for v in values):
+                    return replace(merge_values(values), text=None)
                 return UNKNOWN
             if resolved in ('::std::path::Path::parent', '::std::path::Path::join') and values:
                 self.uncertain('An associated path method requires receiver analysis')
@@ -2808,11 +2897,11 @@ class Analysis:
     def run(self):
         if self.unit.root is None:
             return self
-        if any(self.unit.generated(node) for node in self.unit.nodes if self.in_file(node)):
+        if any(self.unit.generated(node) for node in self.nodes if self.in_file(node)):
             self.uncertain('An attribute may generate items or read paths')
         known_globs = {'std::fs', '::std::fs', 'std::path', '::std::path',
                        'std::io::prelude', '::std::io::prelude'}
-        for scope in self.unit.scopes:
+        for scope in self.scopes:
             if not (self.in_file(scope.node) or scope.node.start_byte <= self.span[0] < scope.node.end_byte):
                 continue
             for glob in scope.globs:
@@ -2821,7 +2910,7 @@ class Analysis:
                     if glob_path not in known_globs:
                         self.uncertain('A glob import cannot be resolved')
         referenced = set()
-        for call in self.unit.by_kind.get('call_expression', ()):
+        for call in self.by_kind.get('call_expression', ()):
             if not self.in_file(call):
                 continue
             expression = self.unit.expr(call)
@@ -2830,14 +2919,12 @@ class Analysis:
                 if isinstance(resolved, tuple) and resolved[0] == 'function':
                     referenced.add(resolved[1])
         # Analyze callable bodies with symbolic parameters, then their concrete call sites.
-        for function in self.unit.by_kind.get('function_item', ()):
+        for function in self.by_kind.get('function_item', ()):
             if self.in_file(function) and not self.unit.disabled(function):
                 result = self.invoke(function, (), {})
                 if function.id not in referenced and result.origins and result.text is not None:
                     self.record(result, exact=True)
-        container = min((n for n in self.unit.nodes if n.type in ('source_file', 'declaration_list')
-                         and n.start_byte <= self.span[0] and n.end_byte >= self.span[1]),
-                        key=lambda n: n.end_byte - n.start_byte, default=self.unit.root)
+        container = self.container or self.unit.root
         for node in container.named_children:
             if not self.in_file(node):
                 continue
@@ -2862,11 +2949,9 @@ def analyze(path, text, directory, cwd_relative=False, crate_root=None, context=
 def include_paths(path, text, code=None, sources=False, directory=None, uncertainties=None):
     parsed = unit(text)
     for expression, _ in macro_calls(parsed, definitions=True):
-        name = expression.value.split('::')[-1]
+        resolved = parsed.resolve(expression.value, expression.start, True, macro=True)
+        name = resolved.split('::')[-1] if isinstance(resolved, str) else None
         if name not in (('include',) if sources else ('include_str', 'include_bytes')):
-            continue
-        if expression.value not in (name, 'std::' + name, 'core::' + name,
-                                    '::std::' + name, '::core::' + name):
             continue
         if not parsed.macro_standard(expression):
             continue

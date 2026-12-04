@@ -735,6 +735,88 @@ class Workspace:
                     or ('.' in declared.split('/') and declared != '.')
                     or not any(covers(declared, f) for f in files))]
 
+    def parent_contexts(self, compiled, path, member):
+        if 'parent_edges' not in compiled:
+            parents = {}
+            for (node, owner), children in self.member_edges.items():
+                for child in children:
+                    parents.setdefault((child[0], owner), set()).add((node, child))
+            compiled['parent_edges'] = parents
+        parents = compiled['parent_edges']
+        chain, current = [], path
+        while current == path or member not in self.root_members.get(current, ()):
+            if current in chain or len(chain) >= 128:
+                return {}
+            chain.append(current)
+            candidates = parents.get((current, member), ())
+            if len(candidates) != 1:
+                return {}
+            (current, _), _ = next(iter(candidates))
+        root = current
+        contexts = compiled.setdefault('parent_contexts', {})
+        if (root, member) in contexts:
+            return contexts[root, member]
+        declarations = compiled.setdefault('parent_declarations', {})
+
+        def expand(node, active):
+            source_path, own = node
+            parsed = rust_unit(compiled['sources'][source_path])
+            if len(active) >= 128 or source_path in active:
+                return None
+            if node not in declarations:
+                found = []
+                list(module_paths(source_path, compiled['sources'][source_path], crate_roots=set(),
+                                  sources=compiled['sources'], path_module=own, declarations=found))
+                targets = {}
+                for target, declaration in found:
+                    targets.setdefault(target, {})[declaration.id] = declaration
+                declarations[node] = targets
+            replacements = {}
+            for child in self.member_edges.get((node, member), ()):
+                candidates = parents.get((child[0], member), ())
+                found = declarations[node].get(child[0], {})
+                if len(candidates) != 1 or len(found) != 1:
+                    continue
+                declaration = next(iter(found.values()))
+                if parsed.generated(declaration):
+                    continue
+                replacements.setdefault(declaration.id, []).append((declaration, child))
+            pieces, spans, size, cursor = [], {}, 0, 0
+            for entries in sorted(replacements.values(), key=lambda entries: entries[0][0].start_byte):
+                if len(entries) != 1:
+                    continue
+                declaration, child = entries[0]
+                expanded = expand(child, active | {source_path})
+                if expanded is None:
+                    continue
+                data, child_spans = expanded
+                prefix = parsed.data[cursor:declaration.end_byte - 1] + b'{\n'
+                pieces.extend((prefix, data, b'\n}'))
+                size += len(prefix)
+                for target, (low, high) in child_spans.items():
+                    spans[target] = (low + size, high + size)
+                size += len(data) + 2
+                cursor = declaration.end_byte
+                if size > 32 * 1024 * 1024:
+                    return None
+            pieces.append(parsed.data[cursor:])
+            data = b''.join(pieces)
+            if len(data) > 32 * 1024 * 1024:
+                return None
+            spans[source_path] = (0, len(data))
+            return data, spans
+
+        expanded = expand((root, self.own_directory(root)), set())
+        result = {}
+        if expanded is not None:
+            data, spans = expanded
+            parsed = rust_unit(data.decode('utf-8'))
+            source_spans = tuple((low, high, target) for target, (low, high) in spans.items())
+            for target, (low, high) in spans.items():
+                result[target] = (parsed, low, high, source_spans)
+        contexts[root, member] = result
+        return result
+
     def analyze_source(self, compiled, path, member, crate_root, cwd_relative=False):
         cache = compiled.setdefault('scope_contexts', {})
         key = (path, member, crate_root)
@@ -752,42 +834,7 @@ class Workspace:
                 for kind in ('identifier', 'type_identifier')
                 for node in parsed_child.by_kind.get(kind, ()))
             if not crate_root and needs_parent:
-                data = compiled['sources'][path].encode('utf-8')
-                low, high = 0, len(data)
-                source_spans = [(low, high, path)]
-                current = path
-                visited = set()
-                while current == path or member not in self.root_members.get(current, ()):
-                    if current in visited or len(visited) >= 128:
-                        break
-                    visited.add(current)
-                    parents = {(node, child) for (node, owner), children in self.member_edges.items()
-                               if owner == member for child in children if child[0] == current}
-                    if len(parents) != 1:
-                        break
-                    (parent, own), child = next(iter(parents))
-                    source = compiled['sources'][parent]
-                    declarations = []
-                    list(module_paths(parent, source, crate_roots=set(), sources=compiled['sources'],
-                                      path_module=own, declarations=declarations))
-                    nodes = {node.id: node for target, node in declarations if target == current}
-                    if len(nodes) != 1:
-                        break
-                    node = next(iter(nodes.values()))
-                    parsed = rust_unit(source)
-                    if parsed.generated(node):
-                        break
-                    if len(parsed.data) + len(data) > 32 * 1024 * 1024:
-                        break
-                    offset = node.end_byte - 1
-                    data = parsed.data[:offset] + b'{\n' + data + b'\n}' + parsed.data[node.end_byte:]
-                    low, high = low + offset + 2, high + offset + 2
-                    source_spans = [(start + offset + 2, end + offset + 2, origin)
-                                    for start, end, origin in source_spans]
-                    source_spans.append((0, len(data), parent))
-                    current = parent
-                else:
-                    context = (data.decode('utf-8'), low, high, tuple(source_spans))
+                context = self.parent_contexts(compiled, path, member).get(path)
             cache[key] = context
         analysis = analyze(path, compiled['sources'][path], self.dirs[member],
                            cwd_relative=cwd_relative, crate_root=crate_root, context=cache[key])
