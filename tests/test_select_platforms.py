@@ -1505,6 +1505,100 @@ class RunFromMemberReadTests(unittest.TestCase):
             self.assertIsNot(first_tree, second_tree)
             self.assertEqual(parser.call_count, 2)
 
+    def test_parse_cache_evicts_old_trees_without_changing_analysis(self):
+        import rust_parser
+        rust_parser._unit.cache_clear()
+        source = 'fn f() { println!("{}", cfg!(windows)); }'
+        first = rust_parser.unit(source)
+        limit = rust_parser._unit.cache_info().maxsize
+        self.assertIsNotNone(limit)
+        for index in range(limit + 1):
+            rust_parser.unit(f'fn f{index}() {{}}')
+        self.assertLessEqual(rust_parser._unit.cache_info().currsize, limit)
+        self.assertIsNot(rust_parser.unit(source), first)
+        self.assertTrue(has_platform_cfg(source))
+
+    def test_nested_token_tree_cfg_predicates_select_platforms(self):
+        for predicate in ('windows', 'all(unix, target_os = "linux")',
+                          'target_os = "macos"'):
+            with self.subTest(predicate=predicate):
+                self.assertTrue(has_platform_cfg('fn f() { println!("{}", wrap!({ cfg!('
+                                                 + predicate + ') })); }'))
+        self.assertFalse(has_platform_cfg('fn f() { println!("cfg!(windows)"); }'))
+
+    def test_parse_cache_eviction_preserves_unresolved_include_fallback(self):
+        import rust_parser
+        sources = {'a/src/lib.rs': 'fn f() { assert_eq!(include!(unknown!()), 42); }'}
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+        original = workspace.compilation_contexts
+        def evict_after_contexts(*args):
+            contexts = original(*args)
+            for index in range(rust_parser._unit.cache_info().maxsize + 1):
+                rust_parser.unit(f'fn evict{index}() {{}}')
+            return contexts
+        with patch.object(workspace, 'compilation_contexts', side_effect=evict_after_contexts):
+            compiled = workspace.compiled_sources(sources)
+        self.assertTrue(workspace.uncertainties)
+        self.assertEqual(choose_tests(['a/src/lib.rs'], (), (), workspace)[0], 'all')
+        repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+        self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+
+    def test_nested_includes_track_sources_reads_and_unknown_paths(self):
+        for macro in ('include', 'include_str', 'include_bytes'):
+            with self.subTest(macro=macro):
+                source = 'fn f() { assert_eq!(wrap!(' + macro + '!("../../b/answer.expr")), 42); }'
+                self.assertEqual(list(include_paths('a/src/lib.rs', source,
+                                                   sources=macro == 'include', directory='a')),
+                                 ['b/answer.expr'])
+                workspace, sources = self.two_members('a/src/lib.rs', source)
+                sources['b/answer.expr'] = '42'
+                Path('b/answer.expr').write_text('42')
+                compiled = workspace.compiled_sources(sources)
+                if macro == 'include':
+                    self.assertIn('a', compiled['compilers']['b/answer.expr'])
+                else:
+                    self.assertIn(('a/src/lib.rs', 'b/answer.expr', 'a'),
+                                  workspace.undeclared_reads(sources, compiled))
+                unknown = 'fn f() { assert_eq!(' + macro + '!(unknown!()), 42); }'
+                workspace, sources = self.two_members('a/src/lib.rs', unknown)
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_shared_module_manifest_includes_keep_member_edges_separate(self):
+        sources = {'a/src/lib.rs': 'mod shared;',
+                   'a/src/shared.rs': 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/data/entry.expr"));',
+                   'b/src/lib.rs': '#[path = "../../a/src/shared.rs"] mod shared;',
+                   'b/build.rs': '#[path = "../a/src/shared.rs"] mod shared;',
+                   'a/data/entry.expr': 'mod inner;', 'a/data/inner.rs': '',
+                   'b/data/entry.expr': '#[cfg(windows)] fn f() {}'}
+        members = {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                   'b': ('b', [('lib', 'b/src/lib.rs'), ('custom-build', 'b/build.rs')])}
+        workspace = self.workspace(sources, members, {'b': ['a/src/shared.rs']})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(compiled['compilers']['a/data/entry.expr'], {'a'})
+        self.assertEqual(compiled['compilers']['b/data/entry.expr'], {'b'})
+        self.assertEqual(compiled['compilers']['a/data/inner.rs'], {'a'})
+        self.assertEqual(workspace.platform_crates(sources, compiled), {'b'})
+        self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+        self.assertIn(('a/src/shared.rs', 'b', False), compiled['contexts'])
+        runs = workspace.run_sources(compiled['graph'], compiled['nodes'], compiled['codes'])
+        self.assertIn(('b/data/entry.expr', 'b'), runs)
+        self.assertNotIn(('a/data/entry.expr', 'b'), runs)
+
+    def test_read_analysis_uses_contexts_indexed_by_source_and_member(self):
+        workspace, sources = self.two_members('a/src/lib.rs', 'pub fn f() {}')
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(compiled['context_index'][('a/src/lib.rs', 'a')], {True})
+        class UnscannableContexts(set):
+            def __iter__(self):
+                raise AssertionError('read analysis scanned every compilation context')
+        compiled['contexts'] = UnscannableContexts(compiled['contexts'])
+        self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+
     def test_a_module_named_lib_rs_is_not_a_crate_root_when_the_target_names_another(self):
         # `[lib] path = "src/entry.rs"`: a `crate::*` glob in the module `lib.rs` can bring in the
         # root's items, so its `std::fs::read` keeps the wider read.
@@ -4939,6 +5033,39 @@ class RunFromMemberReadTests(unittest.TestCase):
 
 
 class GateSelectJobTests(unittest.TestCase):
+    def test_failed_parser_install_still_runs_selector(self):
+        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
+        script = action['runs']['steps'][0]['run']
+        import shutil
+        bash = shutil.which('bash')
+        self.assertIsNotNone(bash)
+        stub = '''
+python3() {
+  if [ "$1" = "-m" ]; then return 23; fi
+  printf '%s\\n' 'os=["ubuntu-24.04","windows-latest","macos-latest"]' 'tests=all' 'filter=all()'
+}
+'''
+        result = subprocess.run([bash, '--noprofile', '--norc', '-eo', 'pipefail', '-c', stub + script],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('os=' + EVERY, result.stdout)
+        self.assertIn('tests=all', result.stdout)
+        self.assertIn('filter=all()', result.stdout)
+
+    def test_parser_dependencies_have_root_notices(self):
+        attribution = (ROOT / 'ATTRIBUTION.md').read_text()
+        notice = (ROOT / 'NOTICE').read_text()
+        for package, version, copyright in (
+                ('tree-sitter', '0.25.2', 'Copyright (c) 2019 Max Brunsfeld, GitHub'),
+                ('tree-sitter-rust', '0.24.2', 'Copyright (c) 2017 Maxim Sokolov')):
+            with self.subTest(package=package):
+                self.assertIn(package + ' ' + version, attribution)
+                self.assertIn(package + ' ' + version, notice)
+                self.assertIn(copyright, notice)
+        self.assertIn('MIT', attribution)
+        self.assertIn('Permission is hereby granted, free of charge', notice)
+        self.assertIn('THE SOFTWARE IS PROVIDED "AS IS"', notice)
+
     def test_every_job_reads_its_legs_from_the_select_job_or_os(self):
         # Without test-shards no `result` job reports `gate (<os>)`, so the gate legs still start
         # after a failed select and their `Selection passed` step fails them.

@@ -394,18 +394,22 @@ class Workspace:
         `nodes` and `codes` are compiled_sources'."""
         reached = {(root, member) for root in self.run_roots for member in self.root_members.get(root, ())}
         edges = {}
-        for (path, _), targets in graph.items():
-            edges.setdefault(path, set()).update(target for target, _ in targets)
+        for node, targets in graph.items():
+            for member in (nodes or {}).get(node, ()):
+                edges.setdefault((node[0], member), set()).update(
+                    target for target, _ in self.member_edges.get((node, member), targets))
         for node, members in (nodes or {}).items():
             code = (codes or {}).get(node[0])
             if code is None or 'test' not in code:
                 continue
-            for target in test_module_targets(code, {target for target, _ in graph.get(node, ())}):
-                reached.update((target, member) for member in members)
+            for member in members:
+                targets = self.member_edges.get((node, member), graph.get(node, ()))
+                reached.update((target, member) for target in test_module_targets(
+                    code, {target for target, _ in targets}))
         stack = list(reached)
         while stack:
             path, member = stack.pop()
-            for target in edges.get(path, ()):
+            for target in edges.get((path, member), ()):
                 if (target, member) not in reached:
                     reached.add((target, member))
                     stack.append((target, member))
@@ -508,6 +512,7 @@ class Workspace:
         not in `sources` that those files name."""
         if codes is None:
             codes = {}
+        member_missing = missing
         graph, reached = {}, set()
         # Crate roots first, then .rs files, then other files. Every file after the crate roots
         # starts in its ordinary context only when nothing reached so far names it, so a file loaded
@@ -535,9 +540,37 @@ class Workspace:
                 reached.add(node[0])
                 graph[node] = self.module_edges(node, sources, codes, missing)
                 stack.extend(graph[node])
+        self.member_edges = {}
+        contexts = {}
+        for node in graph:
+            contexts.setdefault(node[0], []).append(node)
+        pending = []
+        for path in sources:
+            if (retained is not None and path not in retained and not path.endswith('.rs')
+                    and path not in self.crate_roots):
+                continue
+            natural = (path, self.own_directory(path))
+            holders = ({self.owner(path)} - {None}) | self.root_members.get(path, set())
+            pending.extend((node, member)
+                           for node in ([natural] if natural in graph else contexts.get(path, ()))
+                           for member in holders)
+        while pending:
+            node, member = pending.pop()
+            if (node, member) in self.member_edges:
+                continue
+            edges = self.module_edges(node, sources, codes, member_missing, member)
+            self.member_edges[(node, member)] = edges
+            for child in edges:
+                if child not in graph:
+                    graph[child] = []
+                if child not in graph[node]:
+                    graph[node].append(child)
+                if retained is not None:
+                    retained.add(child[0])
+                pending.append((child, member))
         return graph
 
-    def module_edges(self, node, sources, codes, missing):
+    def module_edges(self, node, sources, codes, missing, member=None):
         """The (target, own directory) nodes that `node`'s file names in its context (see
         module_graph)."""
         path, own = node
@@ -547,10 +580,12 @@ class Workspace:
         for _ in module_paths(path, text, set(), sources, own, code, edges=named,
                               uncertainties=self.uncertainties):
             pass
-        members = self.root_members.get(path, set()) | ({self.owner(path)} - {None})
+        members = ({member} if member is not None else
+                   self.root_members.get(path, set()) | ({self.owner(path)} - {None}))
         for member in members:
             named.extend((target, False) for target in include_paths(
-                path, text, code, sources=True, directory=self.dirs[member]))
+                path, text, code, sources=True, directory=self.dirs[member],
+                uncertainties=self.uncertainties))
         if not members:
             named.extend((target, False) for target in include_paths(
                 path, text, code, sources=True, uncertainties=self.uncertainties))
@@ -585,10 +620,11 @@ class Workspace:
         stack = list(graph)
         while stack:
             node = stack.pop()
-            for child in graph[node]:
-                if not members[node] <= members[child]:
-                    members[child] |= members[node]
-                    stack.append(child)
+            for member in members[node].copy():
+                for child in self.member_edges.get((node, member), graph[node]):
+                    if member not in members[child]:
+                        members[child].add(member)
+                        stack.append(child)
         return members
 
     def compilers(self, sources, graph=None):
@@ -658,10 +694,13 @@ class Workspace:
         for (path, _), members in nodes.items():
             compilers[path] |= members
         contexts = self.compilation_contexts(sources, graph, nodes)
+        context_index = {}
+        for path, member, root in contexts:
+            context_index.setdefault((path, member), set()).add(root)
         for path, _, _ in contexts:
             self.uncertainties.update(rust_unit(sources[path]).uncertainties)
         return {'sources': sources, 'codes': codes, 'graph': graph, 'nodes': nodes,
-                'compilers': compilers, 'contexts': contexts}
+                'compilers': compilers, 'contexts': contexts, 'context_index': context_index}
 
     def compilation_contexts(self, sources, graph, nodes):
         contexts = set()
@@ -670,6 +709,7 @@ class Workspace:
             if path in sources:
                 pending.extend(((path, self.own_directory(path)), member, True) for member in members)
         visited = set()
+        pairs = set()
         while pending:
             node, member, root = pending.pop()
             key = (node, member, root)
@@ -677,11 +717,14 @@ class Workspace:
                 continue
             visited.add(key)
             contexts.add((node[0], member, root))
-            pending.extend((child, member, False) for child in graph.get(node, ()))
+            pairs.add((node[0], member))
+            pending.extend((child, member, False)
+                           for child in self.member_edges.get((node, member), graph.get(node, ())))
         for node, members in nodes.items():
             for member in members:
-                if not any(path == node[0] and reader == member for path, reader, _ in contexts):
+                if (node[0], member) not in pairs:
                     contexts.add((node[0], member, member in self.legacy_roots and _is_crate_root(node[0])))
+                    pairs.add((node[0], member))
         return contexts
 
     def undeclared_reads(self, files, compiled=None, docs=()):
@@ -708,20 +751,20 @@ class Workspace:
         reads = {}
         for node, readers in compiled['nodes'].items():
             path = node[0]
-            targets = {target for target, _ in graph[node]}
             for reader in readers:
+                targets = {target for target, _ in self.member_edges.get((node, reader), graph[node])}
                 reads.setdefault((path, reader), set()).update(targets)
         owners = {}
         run_sources = self.run_sources(graph, compiled['nodes'], codes)
         for (path, reader) in sorted(reads):
             text = sources[path]
             code = codes.get(path)
-            found = reads[(path, reader)] | set(include_paths(path, text, code, directory=self.dirs[reader]))
+            found = reads[(path, reader)] | set(include_paths(
+                path, text, code, directory=self.dirs[reader], uncertainties=self.uncertainties))
             resolved = self.resolved_reads.setdefault((path, reader), set())
             resolved.update(found)
             # Target metadata names the crate roots; a member without it falls back to file names.
-            contexts = {root for source, member, root in compiled['contexts']
-                        if source == path and member == reader}
+            contexts = compiled['context_index'].get((path, reader), ())
             for crate_root in contexts:
                 analysis = analyze(path, text, self.dirs[reader], crate_root=crate_root)
                 found.update(analysis.reads)

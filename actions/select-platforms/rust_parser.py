@@ -933,9 +933,37 @@ def unit(source):
     return _unit(str(getattr(source, 'original', source)))
 
 
-@functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=32)
 def _unit(source):
     return RustUnit(source)
+
+
+def macro_calls(parsed):
+    for node in parsed.by_kind.get('macro_invocation', ()):
+        body = next((n for n in node.named_children if n.type == 'token_tree'), None)
+        if body is None:
+            continue
+        yield parsed.expr(node), tokens(body, parsed)
+        pending = [body]
+        while pending:
+            group = pending.pop()
+            children = [n for n in group.children if n.type not in COMMENTS]
+            pending.extend(n for n in children if n.type == 'token_tree')
+            for index in range(len(children) - 2):
+                name, bang, arguments = children[index:index + 3]
+                if (name.type != 'identifier' or parsed.text(bang) != '!'
+                        or arguments.type != 'token_tree'):
+                    continue
+                start = index
+                while start >= 2 and parsed.text(children[start - 1]) == '::' and children[start - 2].type == 'identifier':
+                    start -= 2
+                if start and parsed.text(children[start - 1]) == '::':
+                    start -= 1
+                parts = tokens(arguments, parsed)
+                value = ''.join(parsed.text(n) for n in children[start:index + 1])
+                expression = Expr('macro', value, tuple(parse_tokens(part) for part in split_tokens(parts)),
+                                  children[start].start_byte, arguments.end_byte)
+                yield expression, parts
 
 
 def use_bindings(node, parsed, prefix=''):
@@ -1029,11 +1057,9 @@ def rust_platform_cfg(text):
                                      if not line.strip().startswith('```'))
                     if code != parsed.source and rust_platform_cfg(code):
                         return True
-    for node in parsed.by_kind.get('macro_invocation', ()):
-        expression = parsed.expr(node)
+    for expression, parts in macro_calls(parsed):
         if expression.value.split('::')[-1] == 'cfg':
-            body = next((n for n in node.named_children if n.type == 'token_tree'), None)
-            if body and predicate_platform(tokens(body, parsed)):
+            if predicate_platform(parts):
                 return True
     for node in parsed.nodes:
         if node.type in COMMENTS and is_doc_comment(parsed.text(node)):
@@ -2295,8 +2321,7 @@ def analyze(path, text, directory, cwd_relative=False, crate_root=None):
 
 def include_paths(path, text, code=None, sources=False, directory=None, uncertainties=None):
     parsed = unit(text)
-    for node in parsed.by_kind.get('macro_invocation', ()):
-        expression = parsed.expr(node)
+    for expression, _ in macro_calls(parsed):
         name = expression.value.split('::')[-1]
         if name not in (('include',) if sources else ('include_str', 'include_bytes')):
             continue
@@ -2324,6 +2349,8 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
                                      posixpath.join(posixpath.dirname(path), value.text))
         if resolved != '..' and not resolved.startswith('../'):
             yield resolved
+    if uncertainties is not None:
+        uncertainties.update(parsed.uncertainties)
 
 
 def test_module_targets(code, targets):

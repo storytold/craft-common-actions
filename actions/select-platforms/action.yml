@@ -101,6 +101,6 @@ runs:
         LABEL: ${{ inputs.label }}
         SHARD_MEMBERS: ${{ inputs.shard-members }}
       run: |
-        python3 -m pip install --only-binary=:all: --require-hashes -r "$GITHUB_ACTION_PATH/requirements.txt"
+        python3 -m pip install --only-binary=:all: --require-hashes -r "$GITHUB_ACTION_PATH/requirements.txt" || echo '::warning::Parser installation failed; selection will use the available parser or select everything.'
         python3 "$SCRIPT" --os "$OS" --select-os "$SELECT_OS" --paths "$PATHS" --crates "$CRATES" \
         --docs "$DOCS" --select-tests "$SELECT_TESTS" --label "$LABEL" --shard-members "$SHARD_MEMBERS"
