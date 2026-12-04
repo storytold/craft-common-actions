@@ -887,6 +887,52 @@ def _inline_glob_supplies_cached(code, path, origin, name, crate_root):
     return imported((blocks,), name)
 
 
+@functools.lru_cache(maxsize=512)
+def _unrelated_local_glob(code, call_scope, name, path, depth, crate_root):
+    if (not re.fullmatch(r'(?:(?:super::)+|(?:self|crate)::)\*', path)
+            or re.search(r'#\s*!?\s*\[\s*(?!cfg\s*\(|test\b)', code)):
+        return False
+    module_scope = [brace for brace in call_scope[:depth]
+                    if re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])]
+    if path == 'crate::*':
+        if not crate_root:
+            return False
+        module_scope = []
+    for _ in range(path.split('::').count('super')):
+        if not module_scope:
+            return False
+        module_scope.pop()
+    start = module_scope[-1] + 1 if module_scope else 0
+    stop = _closing(code, start, '{', '}') if module_scope else len(code)
+    if stop is None:
+        return False
+    declarations = []
+    while start < stop:
+        opening = code.find('{', start, stop)
+        if opening < 0:
+            declarations.append(code[start:stop])
+            break
+        if re.search(r'\buse\b(?!\s*<)[^;{}]*\Z', code[start:opening]):
+            end = code.find(';', opening, stop)
+            if end < 0:
+                return False
+            declarations.append(code[start:end + 1])
+            start = end + 1
+            continue
+        declarations.append(code[start:opening])
+        end = _closing(code, opening + 1, '{', '}')
+        if end is None:
+            return False
+        start = end
+    declarations = ' '.join(declarations)
+    if any(bound in (name, '*')
+           for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', declarations)
+           for _, bound in _use_bindings(use[1])):
+        return False
+    declarations = re.sub(r'\buse\b(?!\s*<)[^;]*;', '', declarations)
+    return not re.search(r'\b' + re.escape(name) + r'\b|!', declarations)
+
+
 def _shadowed(code, name, standard, position):
     """Whether `code` declares `name` as something other than the standard item `standard`: a
     `mod` of that name, a `use` that binds the name to another path, or, for a reader function
@@ -947,60 +993,15 @@ def _shadowed(code, name, standard, position):
                     and FILESYSTEM_READ_CALL.fullmatch(standard[len('std::fs::'):])
                     and item != 'canonicalize' and FILESYSTEM_READ_CALL.search(item))
 
-    def unrelated_local_glob(path, depth):
-        if (not re.fullmatch(r'(?:(?:super::)+|(?:self|crate)::)\*', path)
-                or re.search(r'#\s*!?\s*\[\s*(?!cfg\s*\(|test\b)', code)):
-            return False
-        module_scope = [brace for brace in call_scope[:depth]
-                        if re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])]
-        if path == 'crate::*':
-            # Outside the crate root, the root's items (a `mod std` among them) are not in `code`.
-            if not _crate_root:
-                return False
-            module_scope = []
-        for _ in range(path.split('::').count('super')):
-            if not module_scope:
-                return False
-            module_scope.pop()
-        start = module_scope[-1] + 1 if module_scope else 0
-        stop = _closing(code, start, '{', '}') if module_scope else len(code)
-        if stop is None:
-            return False
-        declarations = []
-        while start < stop:
-            opening = code.find('{', start, stop)
-            if opening < 0:
-                declarations.append(code[start:stop])
-                break
-            if re.search(r'\buse\b(?!\s*<)[^;{}]*\Z', code[start:opening]):
-                end = code.find(';', opening, stop)
-                if end < 0:
-                    return False
-                declarations.append(code[start:end + 1])
-                start = end + 1
-                continue
-            declarations.append(code[start:opening])
-            end = _closing(code, opening + 1, '{', '}')
-            if end is None:
-                return False
-            start = end
-        declarations = ' '.join(declarations)
-        if any(bound in (name, '*')
-               for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', declarations)
-               for _, bound in _use_bindings(use[1])):
-            return False
-        declarations = re.sub(r'\buse\b(?!\s*<)[^;]*;', '', declarations)
-        return not re.search(r'\b' + re.escape(name) + r'\b|!', declarations)
-
     supplying_globs = (_scope_glob_supplies(
         code, call_scope, tuple((level, path) for level, path, bound, _ in uses if bound == '*'),
         name, _crate_root) if standard == name == 'std' else frozenset())
     if ((standard.startswith('std::fs') or standard == 'std')
             # A glob of std::fs supplies the standard item under its own name.
             # A glob of a standard module binds no other `std`; `std::*` imports `fs`.
-            and any(bound == '*' and not unrelated_local_glob(glob_path, level)
-                    and not (standard == name == 'std'
+            and any(bound == '*' and not (standard == name == 'std'
                              and (level, glob_path) not in supplying_globs)
+                    and not _unrelated_local_glob(code, call_scope, name, glob_path, level, _crate_root)
                     and not (standard in ('std', 'std::fs')
                                           and all(target is not None and target.startswith(('std::', 'core::'))
                                                   for target in resolved(glob_path, level))
@@ -1836,12 +1837,14 @@ def _is_crate_root(path):
 
 
 @functools.lru_cache(maxsize=64)
-def _filesystem_argument_index(code):
+def _filesystem_argument_index(code, imported=False):
+    readers = (r'(?:::)?(?:std::)?fs::(?:read|read_to_string|read_dir|metadata'
+               r'|symlink_metadata|canonicalize|File::open)')
+    if imported:
+        readers += r'|(?:read|read_to_string|metadata|symlink_metadata|File::open)'
     spans = sorted((low, high, re.sub(r'\s+', '', call))
                    for call, macro, low, high in call_arguments(code)
-                   if not macro and re.fullmatch(
-                       r'(?:::)?(?:std::)?fs::(?:read|read_to_string|read_dir|metadata'
-                       r'|symlink_metadata|canonicalize|File::open)', re.sub(r'\s+', '', call)))
+                   if not macro and re.fullmatch(readers, re.sub(r'\s+', '', call)))
     maximums = []
     maximum = 0
     for _, high, _ in spans:
@@ -1850,8 +1853,8 @@ def _filesystem_argument_index(code):
     return tuple(low for low, _, _ in spans), spans, maximums
 
 
-def _filesystem_arguments_at(code, position):
-    starts, spans, maximums = _filesystem_argument_index(code)
+def _filesystem_arguments_at(code, position, imported=False):
+    starts, spans, maximums = _filesystem_argument_index(code, imported)
     index = bisect.bisect_right(starts, position) - 1
     while index >= 0 and maximums[index] > position:
         low, high, reader = spans[index]
@@ -2011,13 +2014,19 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
     manifest_constructors = {}
     token_macro_arguments = {low for low, _ in _token_only_macro_spans(code)}
     for start, call in constructor_calls.items():
-        manifest = re.compile(r'env\s*!\s*\(\s*').match(code, start)
+        manifest = re.compile(r'(?:(?:::)?\s*(?:std|core)\s*::\s*)?env\s*!\s*\(\s*').match(code, start)
         argument = STRING_LITERAL.match(code, manifest.end()) if manifest else None
         if argument is None or path_literal(text[argument.start():argument.end()]) != 'CARGO_MANIFEST_DIR':
             continue
         if (code.index('(', start, manifest.end()) + 1 not in token_macro_arguments
                 or re.search(r'#\s*\[\s*macro_use\b', code)):
             continue
+        macro_path = re.sub(r'\s+', '', code[start:code.index('!', start, manifest.end())])
+        if '::' in macro_path:
+            crate = macro_path.lstrip(':').split('::')[0]
+            if (not _crate_root or _absolute_crate_shadowed(code, crate)
+                    or (not macro_path.startswith('::') and _shadowed(code, crate, crate, start))):
+                continue
         join = re.compile(r'\s*,?\s*\)\s*,?\s*\)\s*\.\s*join\s*\(\s*').match(code, argument.end())
         if join:
             manifest_constructors[join.end()] = call
@@ -2302,6 +2311,24 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                          for _, path, bound, _ in indexed_uses.get(block, ())],
                         any(block in include_scopes for block in visible_scopes))
                 visible_imports, enclosing_include = imports_by_scope[call_scope]
+
+                def standard_reader(call, position):
+                    reader = re.sub(r'\s+', '', call)
+                    if reader.lstrip(':').startswith('std::fs::'):
+                        return (_crate_root and not _absolute_crate_shadowed(code, 'std')
+                                and (reader.startswith('::')
+                                     or (not enclosing_include and not _shadowed(code, 'std', 'std', position))))
+                    bound, _, rest = reader.partition('::')
+                    target = ('std::fs' if bound == 'fs' else 'std::fs::File' if reader == 'File::open'
+                              else 'std::fs::' + bound if not rest else '')
+                    return (bool(target) and not enclosing_include
+                            and not (reader == 'File::open' and bound in nonstandard_types)
+                            and not _shadowed(code, bound, target, position)
+                            and any(name == bound and path.lstrip(':') == target
+                                    and _crate_root and not _absolute_crate_shadowed(code, 'std')
+                                    and (path.startswith('::') or not _shadowed(code, 'std', 'std', position))
+                                    for path, name in visible_imports))
+
                 known_receiver = constructor_calls.get(match.start()) or manifest_constructors.get(match.start())
                 if known_receiver:
                     receiver = re.sub(r'\s+', '', known_receiver['receiver'])
@@ -2337,11 +2364,12 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     destination_known = destination_known and any(
                         low <= known_receiver.start() < high
                         and _plain_path_argument(code, low, high, known_receiver.start(), chain[-1][2] + 1)
-                        and re.fullmatch(r'(?:::)?std::fs::(?:read|read_to_string|metadata'
-                                         r'|symlink_metadata|File::open)', re.sub(r'\s+', '', call))
-                        and (_crate_root and not _absolute_crate_shadowed(code, 'std') if call.strip().startswith('::')
-                             else (not enclosing_include and not _shadowed(code, 'std', 'std', low)))
-                        for call, low, high in _filesystem_arguments_at(code, known_receiver.start()))
+                        and re.fullmatch(r'(?:::)?(?:std::)?fs::(?:read|read_to_string|metadata'
+                                         r'|symlink_metadata|File::open)'
+                                         r'|(?:read|read_to_string|metadata|symlink_metadata|File::open)',
+                                         re.sub(r'\s+', '', call))
+                        and standard_reader(call, low)
+                        for call, low, high in _filesystem_arguments_at(code, known_receiver.start(), imported=True))
                     if destination_known and any(canceled for _, canceled in components):
                         destination_known = False
                     if destination_known:

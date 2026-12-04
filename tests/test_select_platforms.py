@@ -2786,6 +2786,16 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a',
                                                      cwd_relative=True)), ['b/data'])
 
+    def test_bare_standard_readers_in_modules_keep_crate_root_aliases(self):
+        for declaration in ('extern crate custom as std;', 'extern crate self as std;'):
+            with self.subTest(declaration=declaration):
+                text = (declaration + ' mod reader { use std::path::Path; fn run() { '
+                        'std::fs::read(Path::new("../").join("b/file").parent().unwrap()); } }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+        text = ('use std::path::Path; fn run() { '
+                'std::fs::read(Path::new("../").join("b/file").parent().unwrap()); }')
+        self.assertEqual(list(relative_paths('a/src/helper.rs', text, 'a', cwd_relative=True)), ['.'])
+
     def test_resolved_parent_and_join_chains_use_the_final_destination(self):
         for receiver, expected in (
                 ('Path::new("../").join("b").parent().unwrap().join("b/data")', ['b/data']),
@@ -3120,6 +3130,27 @@ class RunFromMemberReadTests(unittest.TestCase):
                     self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
                                      [expected] * count)
                 self.assertLessEqual(inspected, 100 * len(text))
+
+    def test_local_glob_join_checks_inspect_linear_characters(self):
+        import select_platforms
+
+        count = 1600
+        text = ('mod tests { use super::*; fn run() { '
+                + 'std::fs::read(Path::new("../").join("b/file")); ' * count + '} }')
+        inspected = 0
+        original = select_platforms.re.search
+
+        def search(pattern, string, flags=0):
+            nonlocal inspected
+            inspected += len(string)
+            if inspected > 100 * len(text):
+                raise AssertionError('Local glob checks exceeded the character budget')
+            return original(pattern, string, flags)
+
+        with patch('select_platforms.re.search', side_effect=search):
+            self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                             ['b/file'] * count)
+        self.assertLessEqual(inspected, 100 * len(text))
 
     def test_only_enclosing_includes_disable_constructor_narrowing(self):
         call = ('std::fs::read(Path::new("../").parent().unwrap().join("fixture"));')
@@ -4144,6 +4175,31 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
                                  ['b/data/x.txt'])
 
+    def test_imported_readers_preserve_zero_ancestor_destinations(self):
+        for declaration, reader in (('use std::fs;', 'fs::read'),
+                                    ('use std::fs::read;', 'read'),
+                                    ('use std::fs::File;', 'File::open')):
+            for lookup in ('next()', 'nth(0)'):
+                with self.subTest(declaration=declaration, lookup=lookup):
+                    text = ('use std::path::Path; ' + declaration + ' fn main() { ' + reader
+                            + '(Path::new("../").join("b/file").ancestors().'
+                            + lookup + '.unwrap()); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     ['b/file'])
+                    workspace, sources = self.two_members(
+                        'a/build.rs', text.replace('b/file', 'b/data/x.txt'),
+                        {'a': ['b/data/x.txt']}, kind='custom-build')
+                    self.assertEqual(workspace.undeclared_reads(sources), [])
+
+        for declaration, reader in (('use custom::fs;', 'fs::read'),
+                                    ('use custom::read;', 'read'),
+                                    ('use std::fs::File;', 'File::open')):
+            with self.subTest(declaration=declaration, reader=reader):
+                text = ('use std::path::Path; ' + declaration + ' fn main() { '
+                        'struct File; ' + reader + '(Path::new("../").join("b/file")'
+                        '.ancestors().next().unwrap()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
     def test_parent_chain_without_later_join_preserves_standard_read_destination(self):
         for suffix in ('parent().unwrap()', 'parent().expect("parent")'):
             with self.subTest(suffix=suffix):
@@ -4171,6 +4227,22 @@ class RunFromMemberReadTests(unittest.TestCase):
                         'Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join("b/file")'
                         '.ancestors().nth(0).unwrap()); }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_qualified_manifest_macros_preserve_zero_ancestor_destinations(self):
+        for macro in ('::std::env', 'std::env', 'core::env', '::core::env'):
+            with self.subTest(macro=macro):
+                text = ('use std::path::Path; fn main() { std::fs::read('
+                        'Path::new(' + macro + '!("CARGO_MANIFEST_DIR")).join("../")'
+                        '.join("b/file").ancestors().next().unwrap()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/file'])
+                workspace, sources = self.two_members(
+                    'a/build.rs', text.replace('b/file', 'b/data/x.txt'),
+                    {'a': ['b/data/x.txt']}, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+                crate = macro.lstrip(':').split('::')[0]
+                shadowed = 'extern crate custom as ' + crate + '; ' + text
+                self.assertEqual(list(relative_paths('a/build.rs', shadowed, 'a', cwd_relative=True)), ['.'])
 
     def test_imported_manifest_macros_keep_the_wider_read(self):
         for declaration in ('#[macro_use] mod macros;', '#[macro_use] extern crate macros;',
