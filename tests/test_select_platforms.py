@@ -2801,6 +2801,220 @@ class RunFromMemberReadTests(unittest.TestCase):
                 text = 'fn main() { std::fs::read(std::path::Path::new("../")' + chain + '); }'
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
 
+    def test_enclosing_includes_disable_unqualified_standard_reader_narrowing(self):
+        for reader, expected in (('std::fs::read', ['.']), ('::std::fs::read', ['a/fixture'])):
+            with self.subTest(reader=reader):
+                text = ('include!("bindings.rs"); fn main() { ' + reader
+                        + '(::std::path::Path::new("../").parent().unwrap().join("fixture")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
+
+    def test_inline_globs_without_std_preserve_exact_read_declarations(self):
+        import select_platforms
+        for declaration in (
+                'mod prelude { pub use std::io::Read; } use prelude::*;',
+                'mod prelude { pub mod nested { pub use std::io::Read; } } use prelude::*;'):
+            with self.subTest(declaration=declaration):
+                text = declaration + ' fn main() { std::fs::read("../b/data/x.txt"); }'
+                self.assertFalse(select_platforms._shadowed(text, 'std', 'std', text.index('std::fs::read')))
+                workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data/x.txt']},
+                                                     kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_inline_globs_that_can_supply_std_keep_reader_bindings_uncertain(self):
+        import select_platforms
+
+        for declaration in (
+                'mod prelude { pub mod std {} }',
+                'mod prelude { pub use redirect as std; }',
+                'mod prelude { extern crate redirect as std; }',
+                'mod prelude { pub use redirect::std; }',
+                'mod prelude { pub use redirect::*; }',
+                'mod prelude { pub use ::std::io::*; }',
+                'mod prelude { pub mod nested { pub use std::io::Read; } pub use self::nested::*; }',
+                'mod redirect {} mod prelude { pub use ::redirect::*; }',
+                'mod prelude { pub mod nested { pub mod std {} } pub use self::nested::*; }',
+                'mod prelude;',
+                '#[cfg(feature = "inline")] mod prelude {} '
+                '#[cfg(not(feature = "inline"))] mod prelude;'):
+            with self.subTest(declaration=declaration):
+                text = declaration + ' use prelude::*; fn main() { std::fs::read("../b/data/x.txt"); }'
+                self.assertTrue(select_platforms._shadowed(text, 'std', 'std', text.index('std::fs::read')))
+
+    def test_inline_glob_paths_distinguish_module_and_block_scopes(self):
+        import select_platforms
+
+        for outer in ('', 'mod outer {'):
+            for qualifier, expected in (('self::', True), ('', False)):
+                with self.subTest(outer=outer, qualifier=qualifier):
+                    text = (outer + 'mod prelude { pub mod std {} } '
+                            'fn main() { { mod prelude {} use ' + qualifier + 'prelude::*; '
+                            'std::fs::read("../b/data/x.txt"); } }' + ('}' if outer else ''))
+                    self.assertEqual(select_platforms._shadowed(
+                        text, 'std', 'std', text.index('std::fs::read')), expected)
+            text = (outer + 'mod prelude { pub mod std {} } '
+                    'fn main() { { use prelude::*; std::fs::read("../b/data/x.txt"); } }'
+                    + ('}' if outer else ''))
+            self.assertTrue(select_platforms._shadowed(
+                text, 'std', 'std', text.index('std::fs::read')))
+
+    def test_conditional_inner_module_keeps_outer_glob_uncertain(self):
+        import select_platforms
+
+        for attribute in ('#[cfg(feature = "inline")]', '#[cfg(any())]',
+                          '#[cfg_attr(feature = "inline", cfg(any()))]', '#[decorate]'):
+            with self.subTest(attribute=attribute):
+                text = ('mod prelude { pub mod std {} } fn main() { '
+                        + attribute + ' mod prelude {} use prelude::*; '
+                        'std::fs::read("../b/data/x.txt"); }')
+                self.assertTrue(select_platforms._shadowed(
+                    text, 'std', 'std', text.index('std::fs::read')))
+
+    def test_absolute_standard_globs_with_extern_aliases_are_uncertain(self):
+        import select_platforms
+
+        for crate in ('alloc', 'core', 'std'):
+            for target in ('self', 'redirect', crate):
+                with self.subTest(crate=crate, target=target):
+                    text = ('extern crate ' + target + ' as ' + crate + '; '
+                            'pub mod std {} mod reader { use ::' + crate + '::*; '
+                            'fn run() { std::fs::read("../b/data/x.txt"); } }')
+                    self.assertTrue(select_platforms._shadowed(
+                        text, 'std', 'std', text.index('std::fs::read')))
+
+    def test_more_than_512_globs_share_analysis_between_readers(self):
+        import select_platforms
+
+        text = ''.join(f'mod prelude{index} {{}} use prelude{index}::*; '
+                       for index in range(520))
+        text += ('fn main() { std::fs::read("../b/data/x.txt"); '
+                 'std::fs::read("../b/data/y.txt"); }')
+        select_platforms._shadow_index(text)
+        select_platforms._inline_modules(text)
+        misses = select_platforms._inline_glob_supplies_cached.cache_info().misses
+        with patch('select_platforms.re.finditer', wraps=select_platforms.re.finditer) as scans:
+            for position in (text.index('std::fs::read'), text.rindex('std::fs::read')):
+                self.assertFalse(select_platforms._shadowed(text, 'std', 'std', position))
+        extern_scans = [call for call in scans.call_args_list
+                        if r'\bextern\s+crate' in call.args[0]]
+        self.assertLessEqual(len(extern_scans), 1)
+        self.assertLessEqual(select_platforms._inline_glob_supplies_cached.cache_info().misses - misses, 520)
+
+    def test_generic_parameters_after_commas_disable_constructor_narrowing(self):
+        for parameters in ('T, Path: Make', 'T, U, Path: Make', 'T, r#Path: Make',
+                           'PathBuf, Path: Make'):
+            with self.subTest(parameters=parameters):
+                text = ('use std::path::Path; fn check<' + parameters + '>() { '
+                        'std::fs::read(Path::new("../").parent().unwrap().join("fixture")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_shared_inline_glob_reexports_require_linear_work(self):
+        import select_platforms
+
+        levels = 12
+        text = 'mod a0 {} mod b0 {} '
+        for level in range(1, levels + 1):
+            for prefix in ('a', 'b'):
+                text += (f'mod {prefix}{level} {{ pub use super::a{level - 1}::*; '
+                         f'pub use super::b{level - 1}::*; }} ')
+        select_platforms._inline_modules(text)
+        with patch('select_platforms._closing', wraps=select_platforms._closing) as closing:
+            self.assertTrue(select_platforms._inline_glob_supplies(text, f'a{levels}::*', (), 'std'))
+        self.assertLessEqual(closing.call_count, 4 * (levels + 1))
+
+    def test_inline_glob_aliases_keep_reader_bindings_uncertain(self):
+        import select_platforms
+
+        for binding in ('use crate::redirect as prelude;',
+                        'use crate::{redirect as prelude};',
+                        'extern crate redirect as prelude;', 'extern crate prelude;'):
+            with self.subTest(binding=binding):
+                text = ('mod prelude {} mod redirect { pub mod std {} } fn main() { '
+                        + binding + ' use prelude::*; std::fs::read("../b/data/x.txt"); }')
+                self.assertTrue(select_platforms._shadowed(
+                    text, 'std', 'std', text.index('std::fs::read')))
+
+    def test_inline_glob_item_attributes_keep_reader_bindings_uncertain(self):
+        import select_platforms
+
+        for body in ('#[decorate] pub struct Item;', '#[allow(unused)] pub struct Item;',
+                     '#[cfg_attr(feature = "generate", decorate)] pub struct Item;'):
+            with self.subTest(body=body):
+                text = ('mod prelude { ' + body + ' } use prelude::*; '
+                        'fn main() { std::fs::read("../b/data/x.txt"); }')
+                self.assertTrue(select_platforms._shadowed(
+                    text, 'std', 'std', text.index('std::fs::read')))
+
+    def test_long_inline_glob_chain_keeps_reader_bindings_uncertain(self):
+        import select_platforms
+
+        text = 'mod a0 {} ' + ''.join(
+            f'mod a{level} {{ pub use super::a{level - 1}::*; }} ' for level in range(1, 1100))
+        text += 'use a1099::*; fn main() { std::fs::read("../b/data/x.txt"); }'
+        self.assertTrue(select_platforms._shadowed(
+            text, 'std', 'std', text.index('std::fs::read')))
+
+    def test_many_readers_share_inline_glob_analysis(self):
+        import select_platforms
+
+        reader = 'std::fs::read("../b/data/x.txt"); '
+        text = ('mod prelude {} use prelude::*; fn main() { '
+                + reader * 600 + '}')
+        with patch('select_platforms._inline_modules', wraps=select_platforms._inline_modules) as modules:
+            for offset in range(600):
+                self.assertFalse(select_platforms._shadowed(
+                    text, 'std', 'std', text.index('std::fs::read') + offset * len(reader)))
+        self.assertLessEqual(modules.call_count, 4)
+
+    def test_inline_module_attributes_keep_generated_glob_exports_uncertain(self):
+        import select_platforms
+
+        for attribute, expected in (
+                ('decorate', True), ('vendor::decorate', True), ('derive(Generate)', True),
+                ('cfg::decorate', True), ('rustfmt', True),
+                ('cfg(feature = "inline")', True), ('cfg_attr(feature = "inline", allow(unused))', True),
+                ('cfg_attr(feature = "inline", decorate)', True),
+                ('doc = "prelude"', False), ('allow(unused)', False), ('warn(unused)', False),
+                ('deny(unused)', False), ('forbid(unused)', False), ('expect(unused)', False),
+                ('path = "prelude.rs"', False), ('rustfmt::skip', False),
+                ('clippy::has_significant_drop', False)):
+            with self.subTest(attribute=attribute):
+                text = ('#[' + attribute + '] mod prelude {} use prelude::*; '
+                        'fn main() { std::fs::read("../b/data/x.txt"); }')
+                self.assertEqual(select_platforms._shadowed(
+                    text, 'std', 'std', text.index('std::fs::read')), expected)
+
+    def test_disabled_use_declarations_preserve_standard_reader_narrowing(self):
+        for declaration in ('#[cfg(any())] use local as std;',
+                            '#[cfg(any())] use local::*;'):
+            with self.subTest(declaration=declaration):
+                text = (declaration + ' fn main() { std::fs::read(::std::path::Path::new("../")'
+                        '.parent().unwrap().join("fixture")); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['a/fixture'])
+
+    def test_parent_and_join_constructor_checks_inspect_linear_characters(self):
+        import select_platforms
+
+        inspected = 0
+        count = 4000
+        text = ('use ::std::path::Path as DiskPath; fn main() { '
+                + '::std::fs::read(DiskPath::new("../").parent().unwrap().join("fixture")); ' * count
+                + '}')
+
+        original = select_platforms._block_scopes
+
+        def scopes(code, position):
+            nonlocal inspected
+            inspected += position
+            if inspected > 20 * len(text):
+                raise AssertionError('Constructor checks exceeded the character budget')
+            return original(code, position)
+
+        with patch('select_platforms._block_scopes', side_effect=scopes):
+            self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                             ['a/fixture'] * count)
+        self.assertLessEqual(inspected, 20 * len(text))
+
     def test_only_enclosing_includes_disable_constructor_narrowing(self):
         call = ('std::fs::read(Path::new("../").parent().unwrap().join("fixture"));')
         for source, expected in (

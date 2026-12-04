@@ -730,7 +730,7 @@ def _shadow_index(code):
 
     uses, modules, value_items = {}, {}, {}
     for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code):
-        if use.start() not in prefixes:
+        if use.start() not in prefixes or disabled_cfg(use.start()):
             continue
         use_scope = scope(use.start())
         uses.setdefault(use_scope, []).extend(
@@ -761,6 +761,107 @@ def _shadow_index(code):
     module_blocks = {module.end() - 1 for module in
                      re.finditer(r'\bmod\s+(?:r#)?\w+\s*\{', code)}
     return scope, uses, modules, value_items, module_blocks
+
+
+@functools.lru_cache(maxsize=64)
+def _inline_modules(code):
+    scope, _, modules, _, _ = _shadow_index(code)
+    bodies = {}
+    for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\s*([;{])', code):
+        outer = scope(module.start())
+        attributes = _prefix_attributes(code, module.start())
+        if (any(bound == module[1] for _, _, bound, _ in modules.get(outer, ()))
+                or attributes):
+            uncertain = any(not re.match(
+                r'#\s*\[\s*(?:(?:doc|allow|warn|deny|forbid|expect|path)\s*(?:\(|=|\])'
+                r'|(?:rustfmt|clippy)\s*::)', attribute) for attribute in attributes)
+            bodies.setdefault((outer, module[1]), []).append(
+                module.end() - 1 if module[2] == '{' and not uncertain else None)
+    return bodies
+
+
+@functools.lru_cache(maxsize=64)
+def _extern_crate_bindings(code):
+    scope = _shadow_index(code)[0]
+    return tuple((scope(crate.start()), crate[1], crate[2]) for crate in re.finditer(
+        r'\bextern\s+crate\s+(?:r#)?(\w+)(?:\s+as\s+(?:r#)?(\w+))?\s*;', code))
+
+
+@functools.lru_cache(maxsize=512)
+def _scope_glob_supplies(code, scope, globs, name, crate_root):
+    return frozenset((level, path) for level, path in globs
+                     if _inline_glob_supplies_cached(code, path, scope[:level], name, crate_root))
+
+
+def _inline_glob_supplies(code, path, origin, name):
+    return _inline_glob_supplies_cached(code, path, origin, name, _crate_root)
+
+
+@functools.lru_cache(maxsize=512)
+def _inline_glob_supplies_cached(code, path, origin, name, crate_root):
+    _, uses, modules, _, module_blocks = _shadow_index(code)
+    externs = _extern_crate_bindings(code)
+
+    def imported(blocks, part):
+        return (any(bound == part for block in blocks for _, _, bound, _ in uses.get(block, ()))
+                or any(block in blocks and (alias or crate) == part
+                       for block, crate, alias in externs))
+
+    parts = path.removesuffix('::*').split('::')
+    blocks = origin
+    if parts[0] == '':
+        return (len(parts) < 2 or parts[1] not in ('std', 'core', 'alloc')
+                or any(alias == parts[1] for _, _, alias in externs))
+    if parts[0] == 'crate':
+        if not crate_root:
+            return True
+        blocks = ()
+        parts.pop(0)
+    elif parts[0] == 'self':
+        blocks = blocks[:next((index + 1 for index in range(len(blocks) - 1, -1, -1)
+                              if blocks[index] in module_blocks), 0)]
+        parts.pop(0)
+    elif parts[0] not in ('super',):
+        visible = []
+        for depth in range(len(blocks), -1, -1):
+            visible.append(blocks[:depth])
+            if depth and blocks[depth - 1] in module_blocks:
+                break
+        if imported(visible, parts[0]):
+            return True
+        if parts[0] in ('std', 'core', 'alloc') and not any(
+                bound == parts[0] for block in visible
+                for _, _, bound, _ in list(uses.get(block, ())) + list(modules.get(block, ()))):
+            return False
+        blocks = next((block for block in visible
+                       if (block, parts[0]) in _inline_modules(code)), None)
+        if blocks is None:
+            return True
+    while parts and parts[0] == 'super':
+        parents = [brace for brace in blocks if brace in module_blocks]
+        if not parents:
+            return True
+        blocks = blocks[:blocks.index(parents[-1])]
+        parts.pop(0)
+    for part in parts:
+        if imported((blocks,), part):
+            return True
+        bodies = _inline_modules(code).get((blocks, part), ())
+        if len(bodies) != 1 or bodies[0] is None:
+            return True
+        blocks = blocks + (bodies[0],)
+    start = blocks[-1] + 1 if blocks else 0
+    stop = _closing(code, start, '{', '}') if blocks else len(code)
+    if stop is None:
+        return True
+    body = code[start:stop]
+    if ('!' in body or re.search(r'#\s*\[', body)
+            or any(bound == '*' for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', body)
+                   for _, bound in _use_bindings(use[1]))):
+        return True
+    if any(bound == name for _, _, bound, _ in modules.get(blocks, ())):
+        return True
+    return imported((blocks,), name)
 
 
 def _shadowed(code, name, standard, position):
@@ -868,10 +969,15 @@ def _shadowed(code, name, standard, position):
         declarations = re.sub(r'\buse\b(?!\s*<)[^;]*;', '', declarations)
         return not re.search(r'\b' + re.escape(name) + r'\b|!', declarations)
 
+    supplying_globs = (_scope_glob_supplies(
+        code, call_scope, tuple((level, path) for level, path, bound, _ in uses if bound == '*'),
+        name, _crate_root) if standard == name == 'std' else frozenset())
     if ((standard.startswith('std::fs') or standard == 'std')
             # A glob of std::fs supplies the standard item under its own name.
             # A glob of a standard module binds no other `std`; `std::*` imports `fs`.
             and any(bound == '*' and not unrelated_local_glob(glob_path, level)
+                    and not (standard == name == 'std'
+                             and (level, glob_path) not in supplying_globs)
                     and not (standard in ('std', 'std::fs')
                                           and all(target is not None and target.startswith(('std::', 'core::'))
                                                   for target in resolved(glob_path, level))
@@ -1815,7 +1921,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False, crate_r
     if root != _crate_root:
         # The cached scope checks depend on the crate-root setting.
         for cached in (_let_shadowed, _local_function_binds, _closure_flags, _readers_at,
-                       _function_calls, _file_readers, _format_bindings, _function_result_use_index):
+                       _function_calls, _file_readers, _format_bindings, _function_result_use_index,
+                       _inline_glob_supplies_cached, _scope_glob_supplies, _extern_crate_bindings):
             cached.cache_clear()
         _crate_root = root
     yield from list(_relative_paths(path, text, directory, code, cwd_relative))
@@ -1834,6 +1941,14 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
     manifest_relative = cwd_relative or 'CARGO_MANIFEST_DIR' in text
     if code is None:
         code = blank_literals(text)
+    scope_at, indexed_uses, _, _, module_blocks = _shadow_index(code)
+    imports_by_scope = {}
+    include_scopes = {scope_at(include.start()) for include in re.finditer(r'\binclude\s*!', code)}
+    constructor_calls = {call.end(): call for call in re.finditer(
+        r'(?<![\w:.])(?P<receiver>(?:(?:::\s*)?std\s*::\s*path\s*::\s*)?(?:r#)?\w+)'
+        r'\s*::\s*(?P<constructor>new|from)(?:\s*::\s*<[^;{}()]*?>)?\s*\(\s*', code)}
+    nonstandard_types = set(re.findall(r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?(\w+)\b', code))
+    nonstandard_types.update(re.findall(r'(?=[<,]\s*(?:r#)?(\w+)\s*[:,>=])', code))
     # The literals of include_str!/include_bytes! calls and of `#[path]` attributes, found in the
     # blanked source so that comments between the macro or attribute and its literal do not hide them.
     includes = {m.start('literal') for m in INCLUDE_CALL.finditer(code)} if 'include_' in text else set()
@@ -2076,20 +2191,19 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 # Only a literal passed straight to a standard path constructor, or joined onto a
                 # path, starts the walk: another call, such as `locate("../")`, may return any path.
                 # An import may rename Path or PathBuf.
-                call_scope = _block_scopes(code, match.start())
-                visible_imports = [(re.sub(r'\s+', '', path), bound)
-                                   for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
-                                   if (scope := _block_scopes(code, use.start())) == call_scope[:len(scope)]
-                                   and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
-                                               for brace in call_scope[len(scope):])
-                                   for path, bound in _use_bindings(use[1])]
-                constructors = ['Path', 'PathBuf'] + [bound for path, bound in visible_imports
-                                                    if path.lstrip(':') in
-                                                    ('std::path::Path', 'std::path::PathBuf')]
-                known_receiver = re.search(r'(?<![\w:.])(?P<receiver>(?:(?:::\s*)?std\s*::\s*path\s*::\s*)?(?:'
-                                      + '|'.join(re.escape(name) for name in constructors)
-                                      + r'))\s*::\s*(?P<constructor>new|from)(?:\s*::\s*<[^;{}()]*?>)?'
-                                      r'\s*\(\s*\Z', code[:match.start()])
+                call_scope = scope_at(match.start())
+                if call_scope not in imports_by_scope:
+                    visible_scopes = []
+                    for depth in range(len(call_scope), -1, -1):
+                        visible_scopes.append(call_scope[:depth])
+                        if depth and call_scope[depth - 1] in module_blocks:
+                            break
+                    imports_by_scope[call_scope] = (
+                        [(path, bound) for block in reversed(visible_scopes)
+                         for _, path, bound, _ in indexed_uses.get(block, ())],
+                        any(block in include_scopes for block in visible_scopes))
+                visible_imports, enclosing_include = imports_by_scope[call_scope]
+                known_receiver = constructor_calls.get(match.start())
                 if known_receiver:
                     receiver = re.sub(r'\s+', '', known_receiver['receiver'])
                     if '::' in receiver:
@@ -2106,16 +2220,9 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                                               and receiver in ('Path', 'PathBuf')), ''))
                         standard_receiver = (
                             bool(standard)
-                            and not any(
-                                (scope := _block_scopes(code, include.start())) == call_scope[:len(scope)]
-                                and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
-                                            for brace in call_scope[len(scope):])
-                                for include in re.finditer(r'\binclude\s*!', code))
+                            and not enclosing_include
                             and not _shadowed(code, receiver, standard.lstrip(':'), match.start())
-                            and not re.search(r'\b(?:type|struct|enum|trait|union|mod)\s+(?:r#)?'
-                                              + re.escape(receiver) + r'\b', code)
-                            and not re.search(r'[<,]\s*(?:r#)?' + re.escape(receiver)
-                                              + r'\s*[:,>=]', code))
+                            and receiver not in nonstandard_types)
                     destination_known = (
                         destination_known and standard_receiver and (not token_absolute or rooted_join)
                         and (standard.lstrip(':'), known_receiver['constructor']) in (
@@ -2133,7 +2240,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                         and re.fullmatch(r'(?:::)?std::fs::(?:read|read_to_string|metadata'
                                          r'|symlink_metadata|File::open)', re.sub(r'\s+', '', call))
                         and (call.strip().startswith('::')
-                             or not _shadowed(code, 'std', 'std', low))
+                             or (not enclosing_include and not _shadowed(code, 'std', 'std', low)))
                         for call, low, high in _filesystem_arguments_at(code, known_receiver.start()))
                     if destination_known and any(canceled for _, canceled in components):
                         destination_known = False
