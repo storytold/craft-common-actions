@@ -1992,6 +1992,22 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
     constructor_calls = {call.end(): call for call in re.finditer(
         r'(?<![\w:.])(?P<receiver>(?:(?:::\s*)?std\s*::\s*path\s*::\s*)?(?:r#)?\w+)'
         r'\s*::\s*(?P<constructor>new|from)(?:\s*::\s*<[^;{}()]*?>)?\s*\(\s*', code)}
+    join_arguments = {join.end() for join in re.finditer(r'\.\s*(?:join|push)\s*\(\s*', code)}
+    relative_join_arguments = set()
+    relative_segment = re.compile(r'"(?![^"]*\.\.)[^"/\\][^"\\]*"\s*,?\s*\)')
+    join_call = re.compile(r'\s*\.\s*(?:join|push)\s*\(\s*')
+    for constructor in re.finditer(
+            r'(?<![\w:])(?:PathBuf\s*::\s*new\s*\(\s*\)|(?:Path\s*::\s*new|PathBuf\s*::\s*from)'
+            r'\s*\(\s*"(?![^"]*\.\.)[^"/\\][^"\\]*"\s*\))', text):
+        end = constructor.end()
+        while (join := join_call.match(text, end)) is not None:
+            relative_join_arguments.add(join.end())
+            segment = relative_segment.match(text, join.end())
+            if segment is None:
+                break
+            end = segment.end()
+    function_headers = {function.end() - 1: function[1] for function in re.finditer(
+        r'\bfn\s+(?:r#)?(\w+)[^{};]*\{', code)}
     manifest_constructors = {}
     token_macro_arguments = {low for low, _ in _token_only_macro_spans(code)}
     for start, call in constructor_calls.items():
@@ -2132,11 +2148,10 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     edited = not queried and re.compile(r'[),;]').match(code, following_start) is None
                     if edited and tail['braces']:
                         scopes = _block_scopes(code, tail_start)
-                        functions = [function for brace in scopes[-tail['braces'].count('}'):]
-                                     if (function := re.search(r'\bfn\s+(?:r#)?(\w+)[^{};]*\Z',
-                                                               code[:brace]))]
+                        functions = [function_headers[brace] for brace in scopes[-tail['braces'].count('}'):]
+                                     if brace in function_headers]
                         edited = not functions or not all(
-                            _function_result_read_unchanged(code, text, function[1])
+                            _function_result_read_unchanged(code, text, function)
                             for function in functions)
                 if edited:
                     yield '.'
@@ -2154,7 +2169,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 destination_known = (
                     bool(chain) and not unresolved
                     and (match.start() in manifest_constructors
-                         or not re.search(r'\.\s*(?:join|push)\s*\(\s*\Z', code[:match.start()]))
+                         or match.start() not in join_arguments)
                     and all(index in original_path_lookups
                             or method in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
                                        'as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned')
@@ -2167,11 +2182,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 # A path built from the literal alone is relative: its walk ends at the empty path.
                 # So is one joined onto `PathBuf::new()`, or onto a relative literal path.
                 relative = not token_absolute and (
-                    not re.search(r'\.\s*(?:join|push)\s*\(\s*\Z', code[:match.start()])
-                    or re.search(r'(?<![\w:])(?:PathBuf\s*::\s*new\s*\(\s*\)|(?:Path\s*::\s*new|PathBuf\s*::\s*from)'
-                                 r'\s*\(\s*"(?![^"]*\.\.)[^"/\\][^"\\]*"\s*\))'
-                                 r'(?:\s*\.\s*(?:join|push)\s*\(\s*"(?![^"]*\.\.)[^"/\\][^"\\]*"\s*,?\s*\))*'
-                                 r'\s*\.\s*(?:join|push)\s*\(\s*\Z', text[:match.start()]))
+                    match.start() not in join_arguments or match.start() in relative_join_arguments)
                 index, stop = 0, len(chain) if conversion is None else conversion
                 dynamic_join = False
                 chain_joined_literals = set()
@@ -2319,8 +2330,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 if destination_known and known_receiver:
                     if climbed == '..' or climbed.startswith(('../', '/')):
                         continue
-                    if original_path_lookups or any(method in ('join', 'push') for method in methods):
-                        unresolved = False
+                    unresolved = False
             # A join of anything but a literal leaves the destination unknown: the base stays a read.
             if unresolved:
                 destinations = [resolved for segment in (parent, literal)

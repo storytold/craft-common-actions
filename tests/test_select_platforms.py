@@ -3059,6 +3059,32 @@ class RunFromMemberReadTests(unittest.TestCase):
                              ['a/fixture'] * count)
         self.assertLessEqual(inspected, 20 * len(text))
 
+    def test_parent_chain_prefix_checks_inspect_linear_characters(self):
+        import select_platforms
+
+        count = 4000
+        original = select_platforms.re.search
+
+        def search(pattern, string, flags=0):
+            nonlocal inspected
+            inspected += len(string)
+            if inspected > 100 * len(text):
+                raise AssertionError('Prefix checks exceeded the character budget')
+            return original(pattern, string, flags)
+
+        for receiver, expected in (('Path::new("../")', 'a/fixture'),
+                                   ('PathBuf::new().join("../")', '.'),
+                                   ('Path::new("seed").join("child").join("../")', '.')):
+            with self.subTest(receiver=receiver):
+                inspected = 0
+                text = ('use std::path::{Path, PathBuf}; fn main() { '
+                        + ('std::fs::read(' + receiver
+                           + '.parent().unwrap().join("fixture")); ') * count + '}')
+                with patch('select_platforms.re.search', side_effect=search):
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     [expected] * count)
+                self.assertLessEqual(inspected, 100 * len(text))
+
     def test_only_enclosing_includes_disable_constructor_narrowing(self):
         call = ('std::fs::read(Path::new("../").parent().unwrap().join("fixture"));')
         for source, expected in (
@@ -4071,6 +4097,17 @@ class RunFromMemberReadTests(unittest.TestCase):
                         + lookup + '.unwrap()); }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
                                  ['b/data/x.txt'])
+
+    def test_parent_chain_without_later_join_preserves_standard_read_destination(self):
+        for suffix in ('parent().unwrap()', 'parent().expect("parent")'):
+            with self.subTest(suffix=suffix):
+                text = ('use std::path::Path; fn main() { std::fs::metadata('
+                        'Path::new("../").join("b/data/x.txt").' + suffix + '); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data'])
+                workspace, sources = self.two_members('a/build.rs', text, {'a': ['b']},
+                                                      kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
 
     def test_zero_ancestor_lookups_preserve_manifest_constructor_destinations(self):
         for constructor in ('Path::new', 'PathBuf::from', '::std::path::Path::new'):
