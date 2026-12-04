@@ -7,6 +7,7 @@ import base64
 import copy
 import datetime as dt
 import hashlib
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -231,6 +232,33 @@ class CandidateTests(unittest.TestCase):
         self.f.issues.pop(1); self.resolved('issue-2', '2' * 32, '2026-11-22T12:01:00+0000')
         result = self.admit()['sonar']
         self.assertEqual(([i['key'] for i in result['remaining']], [i['key'] for i in result['closed_since']]), (['issue-1'], ['issue-2']))
+
+    def test_resolved_history_fits_transport_and_checks_later_pages(self):
+        self.later(M)
+        # Sonar issue rows can be large even though the fingerprint is small.
+        # Put a reviewed post-C issue on a later page and the cutoff beyond it.
+        for i in range(70):
+            when = '2026-11-22T12:01:00+0000' if i < 26 else ANALYZED
+            issue = self.resolved(f'history-{i:02}', f'{i:032x}', when, message='x' * 5000)
+            if i < 26:
+                self.f.policy['sonar']['debt'].append({key: issue[key] for key in c.FINGERPRINT})
+
+        original = self.f.reply
+
+        def bounded_reply(provider, suffix):
+            reply = original(provider, suffix)
+            if provider == 'sonar' and 'resolved=true' in suffix:
+                c.n.require(len(json.dumps(reply).encode()) <= c.n.MAX_JSON_BYTES,
+                            'bounded JSON required')
+            return reply
+
+        with patch.object(self.f, 'reply', side_effect=bounded_reply):
+            receipt = self.admit()
+            self.assertEqual([i['key'] for i in receipt['sonar']['closed_since']],
+                             [f'history-{i:02}' for i in range(26)])
+            self.f.policy['sonar']['debt'].pop()  # Remove only the finding on the later page.
+            with self.assertRaisesRegex(ValueError, 'issue open at candidate C is not reviewed debt'):
+                self.admit()
 
     def test_unreviewed_issue_marked_false_positive_after_C_refuses(self):
         # Manual resolutions carry no closeDate (live data); updateDate still dates them after C.
