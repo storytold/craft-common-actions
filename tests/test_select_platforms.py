@@ -1447,6 +1447,102 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertFalse(workspace.uncertainties)
                 self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
 
+    def test_cfg_gated_mutations_preserve_executed_and_skipped_paths(self):
+        import rust_parser
+        for statement in ('path = std::path::PathBuf::from("../c/second");',
+                          '{ path = std::path::PathBuf::from("../c/second"); }',
+                          'for _ in [0] { path = std::path::PathBuf::from("../c/second"); }',
+                          'while flag { path = std::path::PathBuf::from("../c/second"); break; }',
+                          'loop { path = std::path::PathBuf::from("../c/second"); break; }',
+                          'path.push("extra");'):
+            with self.subTest(statement=statement):
+                text = ('fn main() { let mut path = std::path::PathBuf::from("../b/first"); '
+                        '#[cfg(unix)] ' + statement + ' std::fs::read(path).ok(); }')
+                analysis = rust_parser.analyze('a/build.rs', text, 'a', cwd_relative=True)
+                self.assertIn('b/first', analysis.reads)
+                if 'c/second' in statement:
+                    self.assertIn('c/second', analysis.reads)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_argument_test_attributes_validate_member_relative_reads(self):
+        for attribute in ('tokio::test(flavor = "current_thread")',
+                          'some::nested::test(timeout = 10)', 'test'):
+            with self.subTest(attribute=attribute):
+                text = '#[' + attribute + '] async fn reads() { std::fs::read("../b/data/x.txt"); }'
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                self.assertIn(('a/src/lib.rs', 'b/data/x.txt', 'a'),
+                              workspace.undeclared_reads(sources))
+
+    def test_path_free_formatting_keeps_platform_and_test_selection(self):
+        for body in ('format!("{:02}", 1)', 'format_args!("{:?}", 1)',
+                     'std::fmt::format(format_args!("{:02}", 1))',
+                     'std::any::type_name::<u32>()',
+                     'core::any::type_name_of_val(&1)',
+                     '{ let mut label = String::new(); std::write!(&mut label, "{:02}", 1); label }',
+                     '{ let mut label = String::new(); std::writeln!(&mut label, "{:?}", 1); label }'):
+            with self.subTest(body=body):
+                workspace, sources = self.two_members('a/src/lib.rs', 'fn label() { ' + body + '; }')
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertFalse(workspace.uncertainties)
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertFalse(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+
+    def test_unsupported_formatting_still_analyzes_argument_reads(self):
+        text = ('fn main() { let _ = format!("{:?}", '
+                'std::fs::read("../b/data/x.txt")); }')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertIn(('a/build.rs', 'b/data/x.txt', 'a'), workspace.undeclared_reads(sources))
+
+    def test_standard_format_function_defers_unresolved_path_fallback(self):
+        text = 'fn main() { std::fs::read(std::fmt::format(format_args!("../b/{:02}", 1))); }'
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        compiled = workspace.compiled_sources(sources)
+        workspace.undeclared_reads(sources, compiled)
+        self.assertTrue(workspace.uncertainties)
+        self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+        repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+        self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_complementary_module_paths_exclude_missing_default(self):
+        for predicate in ('unix', 'all(unix, feature = "special")', 'not(windows)'):
+            with self.subTest(predicate=predicate):
+                sources = {'a/src/lib.rs': '#[cfg_attr(' + predicate + ', path = "u.rs")] '
+                           '#[cfg_attr(not(' + predicate + '), path = "w.rs")] mod platform;',
+                           'a/src/u.rs': 'pub fn f() {}', 'a/src/w.rs': 'pub fn f() {}',
+                           'b/src/lib.rs': '', 'b/data/x.txt': ''}
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(set(module_paths('a/src/lib.rs', sources['a/src/lib.rs'],
+                                                 sources=sources)), {'a/src/u.rs', 'a/src/w.rs'})
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertFalse(workspace.uncertainties)
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertFalse(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+
+    def test_trivial_sibling_modules_do_not_reparse_parent_contexts(self):
+        import rust_parser
+        count = 220
+        sources = {'a/src/lib.rs': ''.join('mod child' + str(i) + ';' for i in range(count)),
+                   'b/src/lib.rs': ''}
+        sources.update({'a/src/child' + str(i) + '.rs': 'pub fn f' + str(i) + '() { '
+                        + ('let value = 1; let other = value;' if i % 2 else '') + ' }'
+                        for i in range(count)})
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                             'b': ('b', [('lib', 'b/src/lib.rs')])})
+        with patch('rust_parser.RustUnit', wraps=rust_parser.RustUnit) as parses:
+            compiled = workspace.compiled_sources(sources)
+            self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+            self.assertFalse(workspace.uncertainties)
+            self.assertEqual(choose_tests(['b/src/lib.rs'], (), (), workspace)[2], {'b'})
+        synthetic = [call for call in parses.call_args_list if 'mod child0;' in call.args[0]
+                     and '{\n' in call.args[0]]
+        self.assertEqual(len(synthetic), 0)
+
     def test_out_of_line_parent_imports_preserve_reads_and_shadowing(self):
         for parent in ('use std::fs::read;', 'fn read(p: &str) { std::fs::read(p); }',
                        'fn read(_: &str) { include_str!("../../b/data/x.txt"); }', 'use external::*;',

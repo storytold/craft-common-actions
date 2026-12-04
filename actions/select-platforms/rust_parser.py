@@ -1225,10 +1225,16 @@ def attribute_paths(items, predicates=()):
         parts = split_tokens(items[1].children)
         if not parts:
             return
-        key = token_key(parts[0])
-        if key == 'any()':
+        predicate, positive = parts[0], True
+        while (len(predicate) == 2 and ident(predicate[0].value) == 'not'
+               and predicate[1].kind == 'group'
+               and len(split_tokens(predicate[1].children)) == 1):
+            predicate = split_tokens(predicate[1].children)[0]
+            positive = not positive
+        key = token_key(predicate)
+        if key == ('any()' if positive else 'all()'):
             return
-        predicates += (() if key == 'all()' else (key,))
+        predicates += (() if key == ('all()' if positive else 'any()') else ((key, positive),))
         for part in parts[1:]:
             yield from attribute_paths(part, predicates)
 
@@ -1336,17 +1342,21 @@ def module_choices(levels, index=0, active=None, inactive=(), choice=()):
     active = {} if active is None else active
     default, options = levels[index]
     for offset, (keys, value) in enumerate([*options, ((), default)]):
-        if value is False or any(active.get(key) is False for key in keys):
+        if value is False or any(key in active and active[key] != positive for key, positive in keys):
             continue
         assigned = dict(active)
-        assigned.update((key, True) for key in keys)
+        assigned.update(keys)
         excluded = inactive + tuple(earlier for earlier, _ in options[:offset])
-        if any(all(assigned.get(key) is True for key in earlier) for earlier in excluded):
+        if any(all(assigned.get(key) == positive for key, positive in earlier) for earlier in excluded):
             continue
         for earlier in excluded:
             if len(earlier) == 1:
-                assigned[earlier[0]] = False
-        yield from module_choices(levels, index + 1, assigned, excluded, choice + (value,))
+                key, positive = earlier[0]
+                if assigned.get(key) == positive:
+                    break
+                assigned[key] = not positive
+        else:
+            yield from module_choices(levels, index + 1, assigned, excluded, choice + (value,))
 
 
 @dataclass(frozen=True)
@@ -1814,6 +1824,17 @@ class Analysis:
         return replace(result, result_from=node.id) if result.text is not None and result.origins and not result.directory else result
 
     def evaluate(self, expression, env=None, data=False):
+        env = self.env if env is None else env
+        conditional = expression.node is not None and self.unit.conditional(expression.node)
+        previous = dict(env) if conditional else None
+        result = self._evaluate(expression, env, data)
+        if conditional:
+            for key, value in previous.items():
+                if env.get(key, UNKNOWN) != value:
+                    env[key] = merge_values((value, env.get(key, UNKNOWN)))
+        return result
+
+    def _evaluate(self, expression, env=None, data=False):
         env = self.env if env is None else env
         self.steps += 1
         if self.steps > 200000:
@@ -2469,6 +2490,8 @@ class Analysis:
                     return replace(values[0], text_kind='string')
                 if string_method in ('from_utf8', 'from_utf8_lossy', 'from_utf16', 'from_utf16_lossy'):
                     return replace(merge_values(values), text=None)
+            if not expansion and resolved in ('::std::fmt::format', '::alloc::fmt::format'):
+                return replace(merge_values(values), text=None, text_kind='string')
             if constructor or name in ('Path::new', 'PathBuf::from', 'PathBuf::new'):
                 value = values[0] if values else Value('')
                 if expansion:
@@ -2550,7 +2573,8 @@ class Analysis:
                 '::' + crate + '::' + function
                 for crate in ('std', 'core')
                 for function in ('mem::size_of', 'mem::align_of', 'mem::size_of_val',
-                                 'mem::align_of_val', 'mem::needs_drop', 'cmp::min', 'cmp::max')
+                                 'mem::align_of_val', 'mem::needs_drop', 'cmp::min', 'cmp::max',
+                                 'any::type_name', 'any::type_name_of_val')
             }
             path_free_calls.update(constructor.removesuffix('new') + 'with_capacity'
                                    for constructor in path_free_constructors
@@ -2685,8 +2709,6 @@ class Analysis:
                                  changed=result.changed or bool(result.origins),
                                  pathish=False, verified=False,
                                  text_kind='string' if name == 'format' else None)
-                if not evaluable:
-                    self.uncertain('Rust formatting cannot be evaluated faithfully')
                 if writer:
                     receiver = self.evaluate(writer, env)
                     while writer.args and (writer.kind == 'borrow' or writer.kind == 'method' and writer.value == 'by_ref'):
@@ -2698,7 +2720,8 @@ class Analysis:
                             self.uncertain('Rust path analysis exceeded its work budget')
                             text = None
                     else:
-                        self.uncertain('A format writer has unresolved behavior or contents')
+                        if receiver.text_kind != 'string':
+                            self.uncertain('A format writer has unresolved behavior or contents')
                         text = None
                     result = replace(combined, text=text, text_kind=receiver.text_kind,
                                      rooted=receiver.rooted)
@@ -2841,7 +2864,8 @@ def has_test_attribute(text):
     parsed = unit(text)
     for node in parsed.nodes:
         for attribute in parsed.attrs(node):
-            if attribute and (token_key(attribute).split('::')[-1] == 'test'
+            path = tuple(token for token in attribute if token.kind != 'group')
+            if attribute and (token_key(path).split('::')[-1] == 'test'
                               or token_key(attribute) == 'cfg(test)'):
                 return True
     return False

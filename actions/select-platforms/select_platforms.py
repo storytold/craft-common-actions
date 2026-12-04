@@ -740,7 +740,18 @@ class Workspace:
         key = (path, member, crate_root)
         if key not in cache:
             context = None
-            if not crate_root:
+            parsed_child = rust_unit(compiled['sources'][path])
+            declaration_kinds = {'function_item', 'mod_item', 'let_declaration', 'parameter',
+                                 'const_item', 'static_item', 'type_item', 'struct_item', 'enum_item',
+                                 'trait_item', 'type_parameter'}
+            needs_parent = any(parsed_child.by_kind.get(kind)
+                               for kind in ('use_declaration', 'crate', 'super', 'self')) or any(
+                not (node.parent is not None and node.parent.type in declaration_kinds and (
+                    field(node.parent, 'name') == node or field(node.parent, 'pattern') == node))
+                and not parsed_child.visible(parsed_child.text(node), node.start_byte)
+                for kind in ('identifier', 'type_identifier')
+                for node in parsed_child.by_kind.get(kind, ()))
+            if not crate_root and needs_parent:
                 data = compiled['sources'][path].encode('utf-8')
                 low, high = 0, len(data)
                 source_spans = [(low, high, path)]
