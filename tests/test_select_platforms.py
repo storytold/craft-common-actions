@@ -3167,6 +3167,17 @@ class RunFromMemberReadTests(unittest.TestCase):
                 text = 'use std::path::Path; ' + source
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), expected)
 
+    def test_enclosing_includes_disable_bare_std_constructor_narrowing(self):
+        for constructor in ('std::path::Path::new', 'std::path::PathBuf::from'):
+            for include in ('include!("paths.rs");', '{ include!("paths.rs"); }'):
+                with self.subTest(constructor=constructor, include=include):
+                    text = ('fn main() { ' + include + ' ::std::fs::read('
+                            + constructor + '("../").join("b/data/x.txt")'
+                            '.ancestors().next().unwrap()); }')
+                    expected = ['.'] if include.startswith('include') else ['b/data/x.txt']
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     expected)
+
     def test_helper_path_conversions_require_a_standard_path_parameter_type(self):
         for declaration, expected in (
                 ('path: impl Redirect', ['.']), ('path: T', ['.']),
@@ -3717,6 +3728,60 @@ class RunFromMemberReadTests(unittest.TestCase):
             for call in re.finditer(r'read\(root', code):
                 self.assertFalse(select_platforms._let_shadowed(code, 'read', call.start()))
 
+    def test_reader_binding_spans_are_indexed_once_per_source(self):
+        import re
+        import select_platforms
+
+        code = ('use std::fs::read; fn main() { '
+                + 'let other = (); ' * 200
+                + 'for other in items {} ' * 100
+                + 'read(path); ' * 40 + '}')
+        inspected = 0
+        original = re.finditer
+
+        def finditer(pattern, source, *args, **kwargs):
+            nonlocal inspected
+            if pattern.startswith((r'\bfor\s+', r'\blet\s+')):
+                inspected += len(source)
+            return original(pattern, source, *args, **kwargs)
+
+        select_platforms._let_shadowed.cache_clear()
+        with patch('select_platforms.re.finditer', side_effect=finditer):
+            for call in original(r'read\(path', code):
+                self.assertFalse(select_platforms._let_shadowed(code, 'read', call.start()))
+        self.assertLessEqual(inspected, 3 * len(code))
+
+    def test_reader_shadow_checks_use_the_scope_index(self):
+        import select_platforms
+
+        code = ('use std::fs::read; fn helper(read: Reader) { read(inner); } fn main() { '
+                + '{ let other = (); } ' * 50 + 'read(path); }')
+        select_platforms._let_shadowed.cache_clear()
+        with patch('select_platforms._block_scopes', side_effect=AssertionError('unindexed scope walk')):
+            self.assertTrue(select_platforms._let_shadowed(code, 'read', code.index('read(inner')))
+            self.assertFalse(select_platforms._let_shadowed(code, 'read', code.index('read(path')))
+
+    def test_for_reader_binding_covers_control_expression_iterator_body(self):
+        import select_platforms
+
+        for iterator in ('if flag { [callback] } else { [callback] }',
+                         'if flag { [callback] } else if other { [callback] } else { [callback] }',
+                         'match flag { true => [callback], false => [callback] }',
+                         '(if flag { [callback] } else { [callback] }).into_iter()',
+                         'if flag { [callback] } else { [callback] }.into_iter()'):
+            with self.subTest(iterator=iterator):
+                text = ('use std::fs::read; fn main() { '
+                        'let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); '
+                        'for read in ' + iterator + ' { read(root.join("b/data")); } read(after); }')
+                self.assertTrue(select_platforms._let_shadowed(text, 'read', text.index('read(root')))
+                self.assertFalse(select_platforms._let_shadowed(text, 'read', text.index('read(after')))
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+        text = ('use std::fs::read; fn main() { for read in '
+                'if if flag { true } else { false } { [callback] } else { [callback] } '
+                '{ read(path); } }')
+        self.assertTrue(select_platforms._let_shadowed(text, 'read', text.index('read(path)')))
+
     def test_token_only_macros_do_not_declare_local_reader_functions(self):
         import select_platforms
 
@@ -4166,6 +4231,25 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
                                  ['b/data'])
 
+    def test_suffixed_integer_ancestor_lookups_preserve_read_destinations(self):
+        for suffix in ('u8', 'u16', 'u32', 'u64', 'u128', 'usize',
+                       'i8', 'i16', 'i32', 'i64', 'i128', 'isize'):
+            for count, expected in (('0', 'b/data/x.txt'), ('0_1', 'b/data')):
+                with self.subTest(suffix=suffix, count=count):
+                    text = ('use std::path::Path; fn main() { std::fs::read('
+                            'Path::new("../").join("b/data/x.txt").ancestors().nth('
+                            + count + suffix + ',).unwrap()); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     [expected])
+
+    def test_method_readers_keep_the_wider_ancestor_dependency(self):
+        for spacing in ('', ' ', '\n'):
+            with self.subTest(spacing=spacing):
+                text = ('use std::path::Path; use std::fs::read; fn main() { loader.'
+                        + spacing + 'read(Path::new("../").join("b/data/x.txt")'
+                        '.ancestors().next().unwrap()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
     def test_zero_ancestor_lookups_preserve_standard_read_destinations(self):
         for lookup in ('next()', 'nth(0)', 'nth(000_0 ,)'):
             with self.subTest(lookup=lookup):
@@ -4199,6 +4283,17 @@ class RunFromMemberReadTests(unittest.TestCase):
                         'struct File; ' + reader + '(Path::new("../").join("b/file")'
                         '.ancestors().next().unwrap()); }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_renamed_readers_preserve_ancestor_destinations(self):
+        for declaration, reader in (('use std::fs::read as read_fixture;', 'read_fixture'),
+                                    ('use std::fs::File as Fixture;', 'Fixture::open')):
+            for lookup in ('next()', 'nth(1)'):
+                with self.subTest(reader=reader, lookup=lookup):
+                    text = ('use std::path::Path; fn main() { ' + declaration + reader
+                            + '(Path::new("../").join("b/data/x.txt").ancestors().'
+                            + lookup + '.unwrap()); }')
+                    self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                     ['b/data/x.txt' if lookup == 'next()' else 'b/data'])
 
     def test_parent_chain_without_later_join_preserves_standard_read_destination(self):
         for suffix in ('parent().unwrap()', 'parent().expect("parent")'):

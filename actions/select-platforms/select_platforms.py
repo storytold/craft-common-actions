@@ -536,50 +536,45 @@ def _shadowing_macro_spans(code):
 
 
 @functools.lru_cache(maxsize=256)
-def _let_shadowed(code, name, position):
-    """Whether a local binding or function parameter shadows the imported `name` at `position`.
-    Inner explicit imports take precedence over outer bindings. Bindings outside the enclosing
-    function are not counted."""
+def _binding_index(code):
     scope_at = _shadow_index(code)[0]
-    call_scope = list(scope_at(position))
-
-    def visible(declaration_scope):
-        return (call_scope[:len(declaration_scope)] == declaration_scope
-                and not any(re.search(r'\b(?:fn|mod)\s+(?:r#)?\w+[^{}]*\Z', code[:brace])
-                            for brace in call_scope[len(declaration_scope):]))
-
-    imports = [len(scope) for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code)
-               if (scope := list(scope_at(use.start()))) == call_scope[:len(scope)]
-               and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
-                           for brace in call_scope[len(scope):])
-               and not _prefix_attributes(code, use.start())
-               and any(bound == name for _, bound in _use_bindings(use[1]))]
-    import_depth = max(imports, default=-1)
-    word = r'\b(?:r#)?' + re.escape(name) + r'\b'
-    pattern_word = r'(?<![\w:])(?:r#)?' + re.escape(name) + r'\b(?!\s*(?::[^:]|::|[({]))'
-    # The standard assertions evaluate their arguments as expressions, also when named by path.
     macro_spans = _shadowing_macro_spans(code)
-
+    scoped, local = [], []
     for binding in re.finditer(r'\bfor\s+([^;{}]*?)\s+in\b'
                                r'|\b(?:if|while)\s+let\s+([^;{}]*?)=(?!=)'
                                r'|\|([^|;{}]*)\|'
                                r'|[{,]\s*([^;{}]*?)=>'
-                               r'|&&\s*let\s+([^;{}]*?)=(?!=)', code[:position]):
+                               r'|&&\s*let\s+([^;{}]*?)=(?!=)', code):
         pattern_group = next(index for index, group in enumerate(binding.groups(), 1) if group is not None)
         if any(first <= binding.start(pattern_group) < last for first, last in macro_spans):
             continue
         pattern = next(group for group in binding.groups() if group is not None)
         # Closure parameters can have type annotations.
         pattern = re.sub(r'(?<!:):(?!:)[^,]*', '', pattern) if binding[3] is not None else pattern
-        if not re.search(pattern_word, pattern):
-            continue
         start, chain = binding.end(), None
         if binding[1] is not None or binding[2] is not None or binding[5] is not None:
             segment_start = start
+            iterator_value, iterator_control = False, False
+            uncertain, previous_control = False, None
+            control_word = re.compile(r'\b(?:if|else|match)\b')
             while start < len(code):
                 character = code[start]
-                if character == '{' and code[segment_start:start].strip():
-                    break
+                control = control_word.match(code, start) if binding[1] is not None else None
+                if control:
+                    uncertain = uncertain or (iterator_control and previous_control != 'else')
+                    iterator_control = True
+                    previous_control = control[0]
+                if character == '{' and (iterator_value if binding[1] is not None
+                                         else code[segment_start:start].strip()):
+                    if binding[1] is None or not iterator_control:
+                        break
+                    end = _closing(code, start + 1, '{', '}')
+                    if end is None:
+                        start = None
+                        break
+                    start = segment_start = end
+                    iterator_value, iterator_control = True, False
+                    continue
                 # In a let chain, each `let` operand binds from the condition after its own
                 # initializer.
                 if (binding[1] is None and chain is None and code.startswith('&&', start)
@@ -591,11 +586,17 @@ def _let_shadowed(code, name, position):
                     start = _closing(code, start + 1, character, {'(': ')', '[': ']', '{': '}'}[character])
                     if start is None:
                         break
+                    iterator_value = True
                 elif character in ';}':
                     break
                 else:
+                    iterator_value = iterator_value or not character.isspace()
                     start += 1
-            if start is None or code[start:start + 1] != '{':
+            if uncertain or start is None or code[start:start + 1] != '{':
+                if binding[1] is not None:
+                    scope = scope_at(binding.start())
+                    end = _closing(code, scope[-1] + 1, '{', '}') if scope else len(code)
+                    scoped.append((pattern, binding.end(), end or len(code)))
                 continue
         else:
             while start < len(code) and code[start].isspace():
@@ -614,30 +615,15 @@ def _let_shadowed(code, name, position):
                     end += 1
         if chain is not None:
             start = chain
-        if end is None or not start <= position < end:
-            continue
-        declaration_scope = list(scope_at(start))
-        if visible(declaration_scope) and len(declaration_scope) >= import_depth:
-            return True
-    parameters = _function_parameter_spans(code)
-    for brace in call_scope:
-        if brace not in parameters:
-            continue
-        start, end = parameters[brace]
-        declaration_scope = list(scope_at(brace + 1))
-        if (visible(declaration_scope) and len(declaration_scope) >= import_depth
-                and re.search(r'(?:\A|,)\s*(?:mut\s+)?' + word + r'\s*:(?!:)',
-                              code[start:end - 1])):
-            return True
-
-    for binding in reversed(list(re.finditer(r'\blet\s+', code[:position]))):
+        scoped.append((pattern, start, end if end is not None else len(code)))
+    for binding in re.finditer(r'\blet\s+', code):
         if any(first <= binding.start() < last for first, last in macro_spans):
             continue
         if any(re.fullmatch(r'#\s*\[\s*cfg\s*\(\s*any\s*\(\s*\)\s*\)\s*\]', attribute)
                for attribute in _prefix_attributes(code, binding.start())):
             continue
         depth, pattern_end = 0, binding.end()
-        for index in range(binding.end(), position):
+        for index in range(binding.end(), len(code)):
             character = code[index]
             if depth == 0 and (character in '=;'
                                or (character == ':' and code[index - 1] != ':'
@@ -645,22 +631,17 @@ def _let_shadowed(code, name, position):
                 pattern_end = index
                 break
             depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
-        pattern = code[binding.end():pattern_end]
-        if not re.search(pattern_word, pattern):
-            continue
         before = code[:binding.start()]
         if re.search(r'(?:\b(?:if|while)|&&)\s*\Z', before):
             continue
         declaration_scope = list(scope_at(binding.start()))
-        if not visible(declaration_scope) or len(declaration_scope) < import_depth:
-            continue
         # Tokens inside a macro's or a call's parentheses, as in `stringify!(let x = 0;)`, bind nothing.
         statement = code[declaration_scope[-1] + 1 if declaration_scope else 0:binding.start()]
         if statement.count('(') - statement.count(')') > 0 or statement.count('[') - statement.count(']') > 0:
             continue
         # The binding takes effect after its statement, not inside its own initializer.
         depth, end = 0, None
-        for index in range(binding.end(), position):
+        for index in range(binding.end(), len(code)):
             character = code[index]
             if character in '([{':
                 depth += 1
@@ -672,6 +653,63 @@ def _let_shadowed(code, name, position):
                 end = index
                 break
         if end is None:
+            continue
+        local.append((binding, pattern_end, end))
+    pattern_names = re.compile(r'(?<![\w:])(?:r#)?(\w+)\b(?!\s*(?::[^:]|::|[({]))')
+    scoped_by_name, local_by_name, imports_by_name = {}, {}, {}
+    for pattern, start, end in scoped:
+        for name in {item[1] for item in pattern_names.finditer(pattern)}:
+            scoped_by_name.setdefault(name, []).append((start, end))
+    for binding, pattern_end, end in local:
+        for name in {item[1] for item in pattern_names.finditer(code[binding.end():pattern_end])}:
+            local_by_name.setdefault(name, []).append((binding, pattern_end, end))
+    for use in re.finditer(r'\buse\b(?!\s*<)([^;]*);', code):
+        if not _prefix_attributes(code, use.start()):
+            for _, name in _use_bindings(use[1]):
+                imports_by_name.setdefault(name, []).append(use)
+    return scoped_by_name, local_by_name, imports_by_name
+
+
+@functools.lru_cache(maxsize=256)
+def _let_shadowed(code, name, position):
+    """Whether a local binding or function parameter shadows the imported `name` at `position`.
+    Inner explicit imports take precedence over outer bindings. Bindings outside the enclosing
+    function are not counted."""
+    scope_at = _shadow_index(code)[0]
+    call_scope = list(scope_at(position))
+
+    def visible(declaration_scope):
+        return (call_scope[:len(declaration_scope)] == declaration_scope
+                and not any(re.search(r'\b(?:fn|mod)\s+(?:r#)?\w+[^{}]*\Z', code[:brace])
+                            for brace in call_scope[len(declaration_scope):]))
+
+    scoped, local, uses = _binding_index(code)
+    imports = [len(scope) for use in uses.get(name, ())
+               if (scope := list(scope_at(use.start()))) == call_scope[:len(scope)]
+               and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+                           for brace in call_scope[len(scope):])]
+    import_depth = max(imports, default=-1)
+    word = r'\b(?:r#)?' + re.escape(name) + r'\b'
+    for start, end in scoped.get(name, ()):
+        if start <= position < end:
+            declaration_scope = list(scope_at(start))
+            if visible(declaration_scope) and len(declaration_scope) >= import_depth:
+                return True
+    parameters = _function_parameter_spans(code)
+    for brace in call_scope:
+        if brace not in parameters:
+            continue
+        start, end = parameters[brace]
+        declaration_scope = list(scope_at(brace + 1))
+        if (visible(declaration_scope) and len(declaration_scope) >= import_depth
+                and re.search(r'(?:\A|,)\s*(?:mut\s+)?' + word + r'\s*:(?!:)',
+                              code[start:end - 1])):
+            return True
+    for binding, pattern_end, end in reversed(local.get(name, ())):
+        if end >= position:
+            continue
+        declaration_scope = list(scope_at(binding.start()))
+        if not visible(declaration_scope) or len(declaration_scope) < import_depth:
             continue
         if (re.fullmatch(r'\s*=\s*(?:::)?std\s*::\s*fs\s*::\s*'
                                  r'(?:read|read_to_string|metadata)\s*', code[pattern_end:end])
@@ -1840,11 +1878,19 @@ def _is_crate_root(path):
 def _filesystem_argument_index(code, imported=False):
     readers = (r'(?:::)?(?:std::)?fs::(?:read|read_to_string|read_dir|metadata'
                r'|symlink_metadata|canonicalize|File::open)')
-    if imported:
-        readers += r'|(?:read|read_to_string|metadata|symlink_metadata|File::open)'
-    spans = sorted((low, high, re.sub(r'\s+', '', call))
-                   for call, macro, low, high in call_arguments(code)
-                   if not macro and re.fullmatch(readers, re.sub(r'\s+', '', call)))
+    spans = []
+    for call, macro, low, high, site in call_arguments(code, with_call=True):
+        if macro:
+            continue
+        before = site.start() - 1
+        while before >= 0 and code[before].isspace():
+            before -= 1
+        if before >= 0 and code[before] == '.':
+            continue
+        reader = re.sub(r'\s+', '', call)
+        if imported or re.fullmatch(readers, reader):
+            spans.append((low, high, reader))
+    spans.sort()
     maximums = []
     maximum = 0
     for _, high, _ in spans:
@@ -1959,6 +2005,14 @@ def _function_result_read_unchanged(code, text, name):
         if any(captured == alias for captured, _ in format_captures(code[end:stop], text[end:stop])):
             return False
     return True
+
+
+def _ancestor_count(argument):
+    literal = re.fullmatch(r'\s*([0-9][0-9_]*)(?:[ui](?:8|16|32|64|128|size))?\s*,?\s*', argument)
+    if literal is None:
+        return None
+    digits = literal[1].replace('_', '').lstrip('0') or '0'
+    return 10 ** 6 if len(digits) > 6 else int(digits)
 
 
 def relative_paths(path, text, directory, code=None, cwd_relative=False, crate_root=None):
@@ -2192,7 +2246,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     lookup, low, high = chain[index + 1]
                     count = code[low:high]
                     if ((lookup == 'next' and not count.strip())
-                            or (lookup == 'nth' and re.fullmatch(r'\s*[0-9][0-9_]*\s*,?\s*', count))):
+                            or (lookup == 'nth' and _ancestor_count(count) is not None)):
                         ancestor_lookups.update((index, index + 1))
                 destination_known = (
                     bool(chain) and not unresolved
@@ -2226,10 +2280,9 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                         count = code[chain[index][1]:chain[index][2]] if index < stop else ''
                         if index < stop and chain[index][0] == 'next' and not count.strip():
                             index += 1
-                        elif index < stop and chain[index][0] == 'nth' and re.fullmatch(r'\s*[0-9][0-9_]*\s*,?\s*', count):
-                            # Rust allows `_` between digits; only ASCII digits form an integer literal.
-                            digits = count.strip().rstrip(',').strip().replace('_', '').lstrip('0') or '0'
-                            climbs = 10 ** 6 if len(digits) > 6 else int(digits)
+                        elif (index < stop and chain[index][0] == 'nth'
+                              and (climbs_count := _ancestor_count(count)) is not None):
+                            climbs = climbs_count
                             index += 1
                         elif relative:
                             climbs = len(components)
@@ -2315,14 +2368,19 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                 def standard_reader(call, position):
                     reader = re.sub(r'\s+', '', call)
                     if reader.lstrip(':').startswith('std::fs::'):
-                        return (_crate_root and not _absolute_crate_shadowed(code, 'std')
+                        return (re.fullmatch(r'std::fs::(?:read|read_to_string|metadata|symlink_metadata|File::open)',
+                                             reader.lstrip(':')) is not None
+                                and _crate_root and not _absolute_crate_shadowed(code, 'std')
                                 and (reader.startswith('::')
                                      or (not enclosing_include and not _shadowed(code, 'std', 'std', position))))
                     bound, _, rest = reader.partition('::')
-                    target = ('std::fs' if bound == 'fs' else 'std::fs::File' if reader == 'File::open'
-                              else 'std::fs::' + bound if not rest else '')
+                    target = next((path.lstrip(':') for path, name in reversed(visible_imports)
+                                   if name == bound), '')
+                    resolved = target + ('::' + rest if rest else '')
                     return (bool(target) and not enclosing_include
-                            and not (reader == 'File::open' and bound in nonstandard_types)
+                            and re.fullmatch(r'std::fs::(?:read|read_to_string|metadata|symlink_metadata|File::open)',
+                                             resolved) is not None
+                            and not (target == 'std::fs::File' and bound in nonstandard_types)
                             and not _shadowed(code, bound, target, position)
                             and any(name == bound and path.lstrip(':') == target
                                     and _crate_root and not _absolute_crate_shadowed(code, 'std')
@@ -2336,7 +2394,8 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                         standard = receiver.lstrip(':')
                         standard_receiver = (_crate_root and not _absolute_crate_shadowed(code, 'std')
                                              if receiver.startswith('::std::')
-                                             else not _shadowed(code, 'std', 'std', match.start()))
+                                             else not enclosing_include
+                                             and not _shadowed(code, 'std', 'std', match.start()))
                     else:
                         standard = next((path for path, bound in visible_imports
                                          if bound == receiver and path.lstrip(':') in
@@ -2364,10 +2423,6 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     destination_known = destination_known and any(
                         low <= known_receiver.start() < high
                         and _plain_path_argument(code, low, high, known_receiver.start(), chain[-1][2] + 1)
-                        and re.fullmatch(r'(?:::)?(?:std::)?fs::(?:read|read_to_string|metadata'
-                                         r'|symlink_metadata|File::open)'
-                                         r'|(?:read|read_to_string|metadata|symlink_metadata|File::open)',
-                                         re.sub(r'\s+', '', call))
                         and standard_reader(call, low)
                         for call, low, high in _filesystem_arguments_at(code, known_receiver.start(), imported=True))
                     if destination_known and any(canceled for _, canceled in components):
