@@ -13,6 +13,7 @@ callers then run (they fail open).
 """
 import datetime as dt
 import json
+import math
 import os
 import subprocess
 import sys
@@ -28,6 +29,9 @@ START_STEP = 'Start main CI'
 # shows as cancelled.
 SETTLE_SECONDS = 20
 RETRIES = 3
+PAGE_SIZE = 100
+RUN_SEARCH_LIMIT = 1000  # GitHub caps filtered workflow-run searches.
+ACTIVE_STATUSES = ('in_progress', 'queued', 'waiting', 'pending', 'requested')
 
 
 class ApiError(Exception):
@@ -50,6 +54,10 @@ def hhmm(when):
 
 def is_turn_job(name):
     return name == TURN_JOB or name.endswith(' / ' + TURN_JOB)
+
+
+def attempt_key(run):
+    return run['id'], run.get('run_attempt', 1)
 
 
 def classify(run, jobs):
@@ -121,7 +129,7 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
             last = start
     if last and now < last + dt.timedelta(minutes=interval):
         return 'wait', (f'the last main CI run started at {hhmm(last)}; the next may start at '
-                        f'{hhmm(last + dt.timedelta(minutes=interval))} ({interval} min apart)')
+                        f'{hhmm(last + dt.timedelta(minutes=interval))} ({interval:g} min apart)')
     return 'run', 'no other main CI run is running' + (f'; the last started at {hhmm(last)}' if last else '') + behind
 
 
@@ -162,24 +170,43 @@ class GitHub:
     def workflow_id(self, run_id):
         return self.get(f'actions/runs/{run_id}')['workflow_id']
 
-    def runs(self, workflow_id, branch):
-        query = urllib.parse.urlencode({'branch': branch, 'event': 'push', 'per_page': 100, 'exclude_pull_requests': 'true'})
-        return self.get(f'actions/workflows/{workflow_id}/runs?{query}')['workflow_runs']
+    def page(self, path, page, **filters):
+        query = urllib.parse.urlencode(dict(filters, per_page=PAGE_SIZE, page=page))
+        return self.get(f'{path}?{query}')
+
+    def pages(self, path, key, page=1, limit=None, **filters):
+        while True:
+            data = self.page(path, page, **filters)
+            items = data[key]
+            yield from items
+            total = min(limit, data['total_count']) if limit is not None else data['total_count']
+            if len(items) < PAGE_SIZE or page * PAGE_SIZE >= total:
+                return
+            page += 1
+
+    def runs(self, workflow_id, branch, *, history=False):
+        path = f'actions/workflows/{workflow_id}/runs'
+        filters = {'branch': branch, 'event': 'push', 'exclude_pull_requests': 'true'}
+        data = self.page(path, 1, **filters)
+        runs = {run['id']: run for run in data['workflow_runs']}
+        if data['total_count'] > PAGE_SIZE:
+            if history:
+                for run in self.pages(path, 'workflow_runs', page=2, limit=RUN_SEARCH_LIMIT, **filters):
+                    runs.setdefault(run['id'], run)
+            # Filter separately so even a long-running job beyond the search window is visible.
+            for status in ACTIVE_STATUSES:
+                for run in self.pages(path, 'workflow_runs', limit=RUN_SEARCH_LIMIT, status=status, **filters):
+                    runs[run['id']] = run
+        return list(runs.values()), data['total_count'] > PAGE_SIZE
 
     def jobs(self, run):
-        """A run's latest jobs. A run that has ended, or whose work started, keeps its answer, so it
-        is read once."""
-        if run['id'] in self.final:
-            return self.final[run['id']]
-        jobs, page = [], 1
-        while True:
-            data = self.get(f'actions/runs/{run["id"]}/jobs?filter=latest&per_page=100&page={page}')
-            jobs += data['jobs']
-            if len(jobs) >= data.get('total_count', 0) or not data['jobs']:
-                break
-            page += 1
-        if run.get('status') == 'completed' or classify(run, jobs)[1]:
-            self.final[run['id']] = jobs
+        """Read the specified attempt and cache its jobs once it completes."""
+        run_id, attempt = key = attempt_key(run)
+        if key in self.final:
+            return self.final[key]
+        jobs = list(self.pages(f'actions/runs/{run_id}/attempts/{attempt}/jobs', 'jobs'))
+        if run.get('status') == 'completed':
+            self.final[key] = jobs
         return jobs
 
 
@@ -208,7 +235,10 @@ def finish(decision, reason, sha):
 
 def number(name, default, lowest=0):
     try:
-        return max(lowest, int(float(os.environ.get(name) or default)))
+        value = float(os.environ.get(name) or default)
+        if not math.isfinite(value):
+            raise ValueError
+        return max(lowest, value)
     except ValueError:
         print(f'::warning::{name}={os.environ.get(name)!r} is not a number; using {default}')
         return max(lowest, default)
@@ -234,14 +264,19 @@ def main():
         read = {}
 
         def jobs_of(run):
-            if run['id'] not in read:
-                read[run['id']] = github.jobs(run)
-            return read[run['id']]
+            key = attempt_key(run)
+            if key not in read:
+                read[key] = github.jobs(run)
+            return read[key]
 
         try:
             tip = github.tip(branch)
             workflow = workflow or github.workflow_id(own['id'])
-            decision, reason = decide(own, tip, github.runs(workflow, branch), jobs_of, now, interval, rerun, branch)
+            runs, more = github.runs(workflow, branch)
+            decision, reason = decide(own, tip, runs, jobs_of, now, interval, rerun, branch)
+            if decision == 'run' and more and not rerun:
+                runs, _ = github.runs(workflow, branch, history=True)
+                decision, reason = decide(own, tip, runs, jobs_of, now, interval, rerun, branch)
             failures = 0
         except ApiError as error:
             if error.status in (403, 404):

@@ -65,6 +65,11 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(Decide()(ended), 'wait')
         self.assertEqual(Decide(interval=15)(ended), 'run')
 
+    def test_fractional_minute_interval_is_enforced(self):
+        ended = (run(90, 'a', status='completed'), [turn_job(minutes_ago=1 / 3)])
+        with mock.patch.dict(os.environ, {'INTERVAL_MINUTES': '0.5'}):
+            self.assertEqual(Decide(interval=turn.number('INTERVAL_MINUTES', 30))(ended), 'wait')
+
     def test_a_superseded_run_sets_no_start(self):
         skipped = (run(90, 'a', status='completed', conclusion='success', minutes_ago=5), [turn_job(started=False, minutes_ago=5)])
         self.assertEqual(Decide()(skipped), 'run')
@@ -87,6 +92,48 @@ class DecideTests(unittest.TestCase):
         ended = (run(90, 'a', status='completed', conclusion='failure', minutes_ago=1), [turn_job(minutes_ago=10)])
         self.assertEqual(Decide(tip='d', rerun=True)(working), 'wait')
         self.assertEqual(Decide(tip='d', rerun=True)(ended), 'run')
+
+
+class GitHubTests(unittest.TestCase):
+    def setUp(self):
+        self.github = turn.GitHub('https://api.github.com', 'https://github.com', 'o/r', '')
+
+    def test_active_runs_outside_the_recent_page_are_seen(self):
+        recent = [run(id_, str(id_), 'completed') for id_ in range(101, 201)]
+        first_active = [run(id_, str(id_), 'in_progress') for id_ in range(300, 400)]
+        older = run(90, 'a', 'in_progress')
+
+        def page(_path, page, status=None, **_filters):
+            if status == 'in_progress':
+                return {'total_count': 101, 'workflow_runs': first_active if page == 1 else [older]}
+            if status is None:
+                return {'total_count': 1001, 'workflow_runs': recent}
+            return {'total_count': 0, 'workflow_runs': []}
+
+        with mock.patch.object(self.github, 'page', side_effect=page):
+            runs, more = self.github.runs(1, 'main')
+        self.assertTrue(more)
+        self.assertIn(older, runs)
+        runs_and_jobs = [(item, [turn_job()] if item is older else []) for item in runs]
+        self.assertEqual(Decide()(*runs_and_jobs), 'wait')
+
+    def test_attempt_jobs_are_refreshed_until_the_attempt_finishes(self):
+        first = dict(run(90, 'a', 'completed'), run_attempt=1)
+        second = dict(run(90, 'a'), run_attempt=2)
+        original_jobs = [turn_job()]
+        rerun_jobs = [turn_job(status='in_progress')]
+        finished_jobs = [turn_job(minutes_ago=1)]
+        with mock.patch.object(self.github, 'pages', side_effect=[original_jobs, rerun_jobs, finished_jobs]) as pages:
+            self.assertEqual(self.github.jobs(first), original_jobs)
+            self.assertEqual(self.github.jobs(first), original_jobs)
+            self.assertEqual(self.github.jobs(second), rerun_jobs)
+            self.assertEqual(self.github.jobs(dict(second, status='completed')), finished_jobs)
+            self.assertEqual(self.github.jobs(dict(second, status='completed')), finished_jobs)
+        self.assertEqual(pages.call_args_list, [
+            mock.call('actions/runs/90/attempts/1/jobs', 'jobs'),
+            mock.call('actions/runs/90/attempts/2/jobs', 'jobs'),
+            mock.call('actions/runs/90/attempts/2/jobs', 'jobs'),
+        ])
 
 
 class FailOpenTests(unittest.TestCase):

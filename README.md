@@ -963,8 +963,10 @@ own spacing, or turns the turn off with 0:
 ```
 
 The turn reads the workflow's runs and jobs with the run's `GITHUB_TOKEN`. In a public repository
-`contents: read` is enough; a private repository's caller must also grant `actions: read`, or every
-push runs at once (the summary says so). Each poll costs one or two API requests, once a minute.
+`contents: read` is enough for public repositories. The turn job inherits the caller's permissions,
+so a private repository's caller can grant `actions: read`. If the run or job API is unreadable,
+the summary explains why CI proceeds without waiting. The turn polls about once a minute. API
+usage varies with the run history, active runs, and job pages it needs to inspect.
 
 An app's own jobs outside the gate do not wait for the gate's turn. To have them wait and skip
 with it, call `main-ci-turn.yml` with the same interval and gate each job on it; the wait happens

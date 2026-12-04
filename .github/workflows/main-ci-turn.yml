@@ -30,8 +30,7 @@ on:
         description: "'false' when a newer commit supersedes this run; otherwise 'true', or empty when the turn did not run"
         value: ${{ jobs.turn.outputs.run }}
 
-permissions:
-  contents: read
+# Inherit the caller's permissions: a reusable workflow cannot elevate them.
 
 jobs:
   turn:
