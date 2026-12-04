@@ -1626,6 +1626,24 @@ class RunFromMemberReadTests(unittest.TestCase):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', 'b/data/x.txt', 'a')])
 
+    def test_let_else_string_conversion_preserves_an_unchanged_read_destination(self):
+        for conversion in ('into_os_string().into_string()', 'into_os_string().into_string().ok()'):
+            with self.subTest(conversion=conversion):
+                pattern = 'Some(path)' if conversion.endswith('.ok()') else 'Ok(path)'
+                text = ('use std::path::Path; fn main() { let ' + pattern + ' = '
+                        'Path::new("../").join("b/data/x.txt").' + conversion
+                        + ' else { return }; std::fs::read(path); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data/x.txt'])
+                workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']},
+                                                      kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+                for read in ('std::fs::read(path.replace("b", "../other"));',
+                             'std::fs::read(path + suffix);', 'consume(path);'):
+                    with self.subTest(read=read):
+                        edited = text.replace('std::fs::read(path);', read)
+                        self.assertIn('.', relative_paths('a/build.rs', edited, 'a', cwd_relative=True))
+
     def test_a_bound_parent_path_reads_only_the_directories_it_is_joined_with(self):
         loop = ('fn sources(path: &Path, files: &mut Vec<PathBuf>) { '
                 'for entry in read_dir(path).unwrap() { let path = entry.unwrap().path(); '
@@ -2749,6 +2767,24 @@ class RunFromMemberReadTests(unittest.TestCase):
                 with self.subTest(source=source, declaration=declaration):
                     self.assertEqual(list(relative_paths('a/build.rs', declaration + source, 'a',
                                                          cwd_relative=True)), expected)
+
+    def test_absolute_standard_reads_in_modules_keep_unknown_crate_root_aliases(self):
+        for constructor, reader in (('Path::new', '::std::fs::read'),
+                                    ('::std::path::Path::new', 'std::fs::read'),
+                                    ('::std::path::Path::new', '::std::fs::read')):
+            with self.subTest(constructor=constructor, reader=reader):
+                text = ('use std::path::Path; #[test] fn t() { ' + reader + '('
+                        + constructor + '("../").join("b/data/x.txt").parent().unwrap()); }')
+                sources = {'a/src/entry.rs': 'extern crate custom as std; mod lib;',
+                           'a/src/lib.rs': text, 'b/src/lib.rs': ''}
+                members = {'a': ('a', [('lib', 'a/src/entry.rs')]),
+                           'b': ('b', [('lib', 'b/src/lib.rs')])}
+                workspace = self.workspace(sources, members)
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/src/lib.rs', '.', 'a')])
+                self.assertEqual(list(relative_paths('a/src/helper.rs', text, 'a',
+                                                     cwd_relative=True)), ['.'])
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a',
+                                                     cwd_relative=True)), ['b/data'])
 
     def test_resolved_parent_and_join_chains_use_the_final_destination(self):
         for receiver, expected in (
@@ -4089,6 +4125,16 @@ class RunFromMemberReadTests(unittest.TestCase):
                         'std::fs::read(Path::new("../").' + suffix + '); }')
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
 
+    def test_literal_ancestor_climbs_preserve_standard_read_destinations(self):
+        for lookup in ('nth(1).unwrap()', 'nth(000_1 ,).unwrap()',
+                       'nth(2).unwrap().join("data")'):
+            with self.subTest(lookup=lookup):
+                text = ('use std::path::Path; fn main() { std::fs::read('
+                        'Path::new("../").join("b/data/x.txt").ancestors().'
+                        + lookup + '); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data'])
+
     def test_zero_ancestor_lookups_preserve_standard_read_destinations(self):
         for lookup in ('next()', 'nth(0)', 'nth(000_0 ,)'):
             with self.subTest(lookup=lookup):
@@ -4120,6 +4166,15 @@ class RunFromMemberReadTests(unittest.TestCase):
                                      ['b/file'])
         for declaration in ('macro_rules! env { ($name:literal) => { "elsewhere" }; }',
                             'use custom::env;'):
+            with self.subTest(declaration=declaration):
+                text = ('use std::path::Path; ' + declaration + ' fn main() { std::fs::read('
+                        'Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join("b/file")'
+                        '.ancestors().nth(0).unwrap()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+
+    def test_imported_manifest_macros_keep_the_wider_read(self):
+        for declaration in ('#[macro_use] mod macros;', '#[macro_use] extern crate macros;',
+                            'use custom::env;', 'use custom::*;'):
             with self.subTest(declaration=declaration):
                 text = ('use std::path::Path; ' + declaration + ' fn main() { std::fs::read('
                         'Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join("b/file")'

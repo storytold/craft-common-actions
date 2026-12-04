@@ -2015,7 +2015,8 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
         argument = STRING_LITERAL.match(code, manifest.end()) if manifest else None
         if argument is None or path_literal(text[argument.start():argument.end()]) != 'CARGO_MANIFEST_DIR':
             continue
-        if code.index('(', start, manifest.end()) + 1 not in token_macro_arguments:
+        if (code.index('(', start, manifest.end()) + 1 not in token_macro_arguments
+                or re.search(r'#\s*\[\s*macro_use\b', code)):
             continue
         join = re.compile(r'\s*,?\s*\)\s*,?\s*\)\s*\.\s*join\s*\(\s*').match(code, argument.end())
         if join:
@@ -2146,6 +2147,24 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                                and re.compile(r'(?:==|!=|<=|>=|<(?![<=])|>(?![>=]))').match(
                                    code, following_start) is not None)
                     edited = not queried and re.compile(r'[),;]').match(code, following_start) is None
+                    if edited and re.match(r'else\s*\{', code[following_start:]):
+                        constructor = constructor_calls.get(match.start()) or manifest_constructors.get(match.start())
+                        binding = (re.search(r'\blet\s+(?:Ok|Some)\s*\(\s*(?P<name>\w+)\s*\)\s*=\s*\Z',
+                                             code[:constructor.start()]) if constructor else None)
+                        if binding is not None:
+                            opening = code.index('{', following_start)
+                            closing = _closing(code, opening + 1, '{', '}')
+                            scopes = _block_scopes(code, binding.start())
+                            stop = _closing(code, scopes[-1] + 1, '{', '}') if scopes else len(code)
+                            if closing is not None and stop is not None and re.match(r'\s*;', code[closing:]):
+                                name = binding['name']
+                                uses = list(re.finditer(r'\b' + re.escape(name) + r'\b', code[closing:stop]))
+                                edited = not uses or any(not any(
+                                    _plain_path_argument(code, low, high, closing + use.start(), closing + use.end())
+                                    for _, low, high in _filesystem_arguments_at(code, closing + use.start()))
+                                    for use in uses)
+                                edited = edited or any(captured == name for captured, _ in
+                                                       format_captures(code[closing:stop], text[closing:stop]))
                     if edited and tail['braces']:
                         scopes = _block_scopes(code, tail_start)
                         functions = [function_headers[brace] for brace in scopes[-tail['braces'].count('}'):]
@@ -2157,20 +2176,20 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     yield '.'
                     continue
                 # A conversion that keeps the text keeps the destination.
-                original_path_lookups = set()
+                ancestor_lookups = set()
                 for index, (method, low, high) in enumerate(chain[:-1]):
                     if method != 'ancestors' or code[low:high].strip():
                         continue
                     lookup, low, high = chain[index + 1]
                     count = code[low:high]
                     if ((lookup == 'next' and not count.strip())
-                            or (lookup == 'nth' and re.fullmatch(r'\s*0[0_]*\s*,?\s*', count))):
-                        original_path_lookups.update((index, index + 1))
+                            or (lookup == 'nth' and re.fullmatch(r'\s*[0-9][0-9_]*\s*,?\s*', count))):
+                        ancestor_lookups.update((index, index + 1))
                 destination_known = (
                     bool(chain) and not unresolved
                     and (match.start() in manifest_constructors
                          or match.start() not in join_arguments)
-                    and all(index in original_path_lookups
+                    and all(index in ancestor_lookups
                             or method in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
                                        'as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned')
                             for index, method in enumerate(methods)))
@@ -2253,7 +2272,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     continue
                 if rooted_join and (
                         dynamic_join
-                        or any(index not in original_path_lookups
+                        or any(index not in ancestor_lookups
                                and method not in ('parent', 'pop', 'join', 'push', 'unwrap', 'expect',
                                               'as_path', 'as_ref', 'to_path_buf', 'clone', 'to_owned')
                                for index, method in enumerate(methods[:stop]))
@@ -2288,7 +2307,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                     receiver = re.sub(r'\s+', '', known_receiver['receiver'])
                     if '::' in receiver:
                         standard = receiver.lstrip(':')
-                        standard_receiver = (not _absolute_crate_shadowed(code, 'std')
+                        standard_receiver = (_crate_root and not _absolute_crate_shadowed(code, 'std')
                                              if receiver.startswith('::std::')
                                              else not _shadowed(code, 'std', 'std', match.start()))
                     else:
@@ -2320,7 +2339,7 @@ def _relative_paths(path, text, directory, code=None, cwd_relative=False):
                         and _plain_path_argument(code, low, high, known_receiver.start(), chain[-1][2] + 1)
                         and re.fullmatch(r'(?:::)?std::fs::(?:read|read_to_string|metadata'
                                          r'|symlink_metadata|File::open)', re.sub(r'\s+', '', call))
-                        and (not _absolute_crate_shadowed(code, 'std') if call.strip().startswith('::')
+                        and (_crate_root and not _absolute_crate_shadowed(code, 'std') if call.strip().startswith('::')
                              else (not enclosing_include and not _shadowed(code, 'std', 'std', low)))
                         for call, low, high in _filesystem_arguments_at(code, known_receiver.start()))
                     if destination_known and any(canceled for _, canceled in components):
