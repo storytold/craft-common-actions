@@ -11,6 +11,16 @@ on:
         description: "Application display name (e.g. PhotoCraft, CADCraft)"
         type: string
         required: true
+      macos-runner:
+        description: "Runner for the macOS universal build. The default needs a paid plan's larger runners; a public repository in a free organisation can pass macos-15."
+        type: string
+        required: false
+        default: "macos-15-xlarge"
+      macos-split-build:
+        description: "Compile each macOS architecture on a separate runner before universal packaging; requires package.sh --skip-build and app/app-cli Cargo packages"
+        type: boolean
+        required: false
+        default: false
       craft-fonts-ref:
         # The suite's craft-fonts pin. Bump it here, in freebsd.yml and in gate.yml together.
         description: "Git ref for storytold/craft-fonts embedded font assets. Defaults to the suite's pin; override it only for an app that needs another commit. Desktop builds run with CRAFT_FONTS_DIR and CRAFT_FONTS_REQUIRED=1 either way"
@@ -101,11 +111,13 @@ on:
         type: boolean
         required: false
         default: false
-      nightly:
+      save-cargo-cache:
         description: >-
-          Nightly prerelease build: resolves version as <base>-nightly.YYYYMMDD when `version` is
-          empty, runs without the `release` environment when triggered off the release branch,
-          publishes the prerelease, and pushes both dated and non-dated Flatpak OCI nightly tags.
+          Save each Rust build job's Cargo cache entry (1.2 to 1.7 GB each). Off by default: one
+          release writes more than the repository's 10 GB cache budget, so GitHub evicts the entries
+          before the next release can restore them, together with the pull request gate's entries.
+          The jobs still restore an entry when one exists. A dry run never saves. The FreeBSD jobs
+          keep their own cache.
         type: boolean
         required: false
         default: false
@@ -164,6 +176,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   # Fails fast before any build: git dependencies must come from github.com/storytold, and the
   # lock file must not declare source replacement, patches or path overrides that could silently
@@ -177,7 +196,7 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -226,9 +245,22 @@ jobs:
       prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+      # The `release` environment holds the signing keys and also trusts refs/heads/nightly-signer (the
+      # nightly signer's branch). A stable build binds it only on refs/heads/release (see each job's
+      # `environment:`), and a real (non-dry) stable run anywhere else stops here, before any build.
+      - name: Stable releases run only on refs/heads/release
+        # Expression `==` ignores case, so the exact ref check is done in the shell, for every real run.
+        if: ${{ !inputs.dry-run }}
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/heads/release" ]; then
+            echo "::error::stable releases run only on refs/heads/release, not $REF; use dry-run elsewhere"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -238,14 +270,88 @@ jobs:
         with:
           input-version: ${{ inputs.version }}
           app-title: ${{ inputs.app-title }}
-          nightly: ${{ inputs.nightly }}
+
+  macos-build:
+    name: macOS compile (${{ matrix.target }})
+    if: ${{ !inputs.dry-run && inputs.macos-split-build }}
+    needs: [version]
+    runs-on: ${{ inputs.macos-runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load refreshed contributor credits
+        if: inputs.contributors-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.contributors-artifact }}
+          path: contributors
+      - name: Export the app's build variables
+        id: app-env
+        uses: storytold/craft-common-actions/actions/export-app-build-env@main
+        with:
+          app-name: ${{ inputs.app-name }}
+          version: ${{ needs.version.outputs.version }}
+          date: ${{ needs.version.outputs.date }}
+      - name: Check out craft-fonts
+        if: inputs.craft-fonts-ref != ''
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ inputs.craft-fonts-ref }}
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: ${{ matrix.target }}
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-macos-${{ matrix.target }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
+      - name: Apply version override
+        if: inputs.version != ''
+        run: cargo xtask version set "$VERSION"
+      - name: Build architecture
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          BUILD_TARGET: ${{ matrix.target }}
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME" -p "$APP_NAME-cli"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-binaries-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/${{ inputs.app-name }}
+            target/${{ matrix.target }}/release/${{ inputs.app-name }}-cli
+          if-no-files-found: error
 
   macos:
-    timeout-minutes: 90
+    # Universal builds compile both architectures on standard runners before notarization.
+    timeout-minutes: 300
     name: macOS universal
-    if: ${{ !inputs.dry-run }}
-    needs: [version]
-    runs-on: macos-15-xlarge
+    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') }}
+    needs: [version, macos-build]
+    runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     env:
       CARGO_TERM_COLOR: always
@@ -254,10 +360,10 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
-      INPUT_VERSION: ${{ inputs.version || (inputs.nightly && needs.version.outputs.version) || '' }}
+      INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       # A signed job reads only the secrets the caller lists in its `secrets:` block; values come
@@ -321,16 +427,43 @@ jobs:
           key: release-macos-universal
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
-        if: inputs.version != '' || inputs.nightly
+        if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
       - name: Import signing certificate
+        # Keep the signing key confined to this final packaging job.
+        # The shared import, not the app's packaging/macos/import-cert.sh: it exports the same
+        # MACOS_SIGN_IDENTITY and MACOS_KEYCHAIN that package.sh reads, from a private directory.
+        # $/ is this workflow's own repository and commit, so a release pinned to a commit signs
+        # with that commit's helpers; the same holds for setup-windows-signing below.
+        uses: $/actions/import-macos-certificate
+        with:
+          certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          keychain-password: ${{ secrets.KEYCHAIN_PASSWORD }}
+      - name: Download Apple Silicon binaries
+        if: inputs.macos-split-build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-binaries-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release
+      - name: Download Intel binaries
+        if: inputs.macos-split-build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-binaries-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release
+      - name: Verify architecture inputs
+        if: inputs.macos-split-build
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: packaging/macos/import-cert.sh
+          APP_NAME: ${{ inputs.app-name }}
+        run: |
+          for binary in "$APP_NAME" "$APP_NAME-cli"; do
+            lipo "target/aarch64-apple-darwin/release/$binary" -verify_arch arm64
+            lipo "target/x86_64-apple-darwin/release/$binary" -verify_arch x86_64
+            chmod +x "target/aarch64-apple-darwin/release/$binary" "target/x86_64-apple-darwin/release/$binary"
+          done
       - name: Build, sign, notarize
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -338,7 +471,11 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: packaging/macos/package.sh --arch universal
+          SPLIT_BUILD: ${{ inputs.macos-split-build }}
+        run: |
+          args=(--arch universal)
+          if [ "$SPLIT_BUILD" = true ]; then args+=(--skip-build); fi
+          packaging/macos/package.sh "${args[@]}"
       - name: Verify signatures and notarization
         if: hashFiles('packaging/macos/verify.sh') != ''
         env:
@@ -370,7 +507,8 @@ jobs:
           if [ -n "${MACOS_KEYCHAIN:-}" ]; then security delete-keychain "$MACOS_KEYCHAIN" || true; fi
 
   windows:
-    timeout-minutes: 90
+    # VectorCraft 0.25.1 took 81 minutes; 0.25.2 hit the previous 90-minute cap twice.
+    timeout-minutes: 180
     name: Windows ${{ matrix.arch }}
     needs: [version]
     # arm64 builds natively on GitHub's Arm runner (free for public repositories). Cross-compiled
@@ -390,10 +528,10 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
-      INPUT_VERSION: ${{ inputs.version || (inputs.nightly && needs.version.outputs.version) || '' }}
+      INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       # See the macOS job: unlisted secrets are empty, and the build would ship unsigned.
@@ -459,15 +597,21 @@ jobs:
           key: release-windows-${{ matrix.arch }}
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
-        if: inputs.version != '' || inputs.nightly
+        if: inputs.version != ''
         shell: bash
         run: cargo xtask version set "$VERSION"
       - name: Install WiX
         uses: storytold/craft-common-actions/actions/install-wix@main
         with:
           wix-version: ${{ inputs.wix-version }}
+      - name: Set up the shared signing script
+        # Exports CRAFT_SIGN_SCRIPT, CRAFT_SIGN_PRODUCT and CRAFT_SIGN_URL. An app's package.ps1
+        # signs with `& $env:CRAFT_SIGN_SCRIPT <files>` instead of its own sign.ps1.
+        uses: $/actions/setup-windows-signing
+        with:
+          product-name: ${{ inputs.app-title }}
       - name: Build, sign, package
         shell: pwsh
         env:
@@ -509,10 +653,10 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
-      INPUT_VERSION: ${{ inputs.version || (inputs.nightly && needs.version.outputs.version) || '' }}
+      INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -556,9 +700,9 @@ jobs:
           key: release-linux-${{ matrix.arch }}
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
-        if: inputs.version != '' || inputs.nightly
+        if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
       - name: Build and package (AppImage, deb, rpm, tar.gz)
         env:
@@ -618,7 +762,7 @@ jobs:
       BUILD_SHA: ${{ github.sha }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -752,7 +896,7 @@ jobs:
         arch: [x86_64, aarch64]
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -808,16 +952,21 @@ jobs:
       CARGO_HOME: /var/tmp/craft-cargo
       CARGO_TARGET_DIR: /var/tmp/craft-target
       CARGO_BUILD_JOBS: 4
+      # FreeBSD only: the 12 GB guest OOM-kills the final ThinLTO link of large apps at the
+      # apps' codegen-units=1 (photocraft: ARC 0.4 GB, "failed to reclaim memory"). 16 codegen
+      # units keeps LTO thin and cuts peak link memory; it overrides [profile.release] for
+      # every crate unless an app sets a per-package release override.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
       VERSION: ${{ needs.version.outputs.version }}
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
-      INPUT_VERSION: ${{ inputs.version || (inputs.nightly && needs.version.outputs.version) || '' }}
+      INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - name: Check the FreeBSD architecture
@@ -858,6 +1007,45 @@ jobs:
           ref: ${{ inputs.craft-fonts-ref }}
       - name: Check out craft-i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      # The swap file, the VM disk and the Cargo cache share the hosted Linux filesystem.
+      # Reclaim only unused image toolchains, as freebsd.yml does, before any of them grows.
+      # Wait for cleanup: background deletion can race VM/cache allocation (#266).
+      - name: Reclaim unused hosted toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::group::Host capacity before cleanup"
+          df -B1 / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          df -i / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          echo "::endgroup::"
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          echo "::group::Host capacity after cleanup"
+          df -B1 / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          df -i / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          echo "::endgroup::"
+      # The runner has about 16 GB of RAM, so the 20 GB guest's cold memory goes to a host
+      # swap file on ext4, as in freebsd.yml. FreeBSD itself keeps no swap on ZFS.
+      - name: Add host swap for the VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 16G /craft-vm-swap
+          sudo chmod 600 /craft-vm-swap
+          sudo mkswap /craft-vm-swap >/dev/null
+          sudo swapon /craft-vm-swap
+          swapon --show
+          free -b
+      # The VM action runs every ssh command with UserKnownHostsFile=/dev/null, so ssh prints
+      # "Permanently added '[127.0.0.1]:10022'" on each connection. The action appends its own
+      # entries to ~/.ssh/config after this one, and ssh keeps the first value it reads.
+      - name: Quiet ssh host key notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf 'Host *\n  LogLevel ERROR\n' >> ~/.ssh/config
+          chmod 600 ~/.ssh/config
       - name: Start the FreeBSD VM
         uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # v1.5.9
         with:
@@ -866,12 +1054,31 @@ jobs:
           # because an emulated aarch64 guest takes over 5 hours for most apps (#39).
           usesh: true
           cpu: 4
-          mem: 12288
+          mem: 20480
           copyback: false
-          envs: "APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION ARCH ${{ steps.app-env.outputs.names }}"
+          # A pull request run neither restores nor saves the VM image and apt caches, so it adds
+          # no entry scoped to its merge ref.
+          disable-cache: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          envs: "APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_PROFILE_RELEASE_CODEGEN_UNITS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION ARCH ${{ steps.app-env.outputs.names }}"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR
+            # The final ThinLTO link of a large app (photocraft's bin, lto=thin, codegen-units=1) was
+            # SIGKILLed when the 12 GB guest ran out of memory: the image's root is ZFS with no ARC
+            # limit, so the ARC kept the target dir's pages. Cap it as freebsd.yml does. (No swap
+            # file: swap on a ZFS-backed file can hang FreeBSD under memory pressure; the image has a
+            # 1 GB swap partition.) Print disk, swap and memory so the next OOM is easy to diagnose.
+            # vm.pageout_oom_seq is raised from 12 to 120 as in freebsd.yml, so the kernel keeps
+            # reclaiming the host-swapped guest memory instead of killing rustc.
+            if [ "$(uname -s)" = FreeBSD ]; then
+              if sysctl -n vfs.zfs.arc_max >/dev/null 2>&1; then
+                sysctl vfs.zfs.arc_max=1073741824 || echo "::warning::could not cap the ZFS ARC"
+              fi
+              sysctl vm.pageout_oom_seq=120 || echo "::warning::could not set vm.pageout_oom_seq"
+              df -h / /var/tmp || true
+              swapctl -l || true
+              sysctl -n hw.physmem || true
+            fi
             if [ "${{ matrix.arch }}" = aarch64 ]; then
               # The host compiler and the aarch64 standard library come from the amd64 and
               # aarch64 lang/rust packages, which must be the same build. "latest" can build
@@ -880,7 +1087,7 @@ jobs:
               printf 'FreeBSD-ports: { url: "https://pkg.FreeBSD.org/${ABI}/quarterly" }\n' > /usr/local/etc/pkg/repos/FreeBSD.conf
               pkg update -f -q
             fi
-            pkg install -y bash git curl pkgconf cmake python3 libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib
+            pkg install -y bash git curl pkgconf cmake-core python3 libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib
             # aarch64-unknown-freebsd is a tier-3 Rust target: rustup publishes no toolchain
             # or standard library for it ("installer for platform not found"), so use
             # FreeBSD's lang/rust package.
@@ -907,7 +1114,19 @@ jobs:
           pkg $P update -q
           host=$(pkg query %v rust)
           cross=$(pkg $P rquery %v rust)
+          # FreeBSD pkg versions are upstream[_PORTREVISION][,epoch]. The amd64
+          # and aarch64 lang/rust packages can land days apart with only a
+          # rebuild suffix different (for example 1.98.1_1 vs 1.98.1). rustc
+          # itself rejects an incompatible std (E0514), so a same-release
+          # rebuild is safe.
+          pkg_rust_upstream() {
+            v=${1%,*}
+            printf '%s\n' "$v" | sed 's/_[0-9][0-9]*$//'
+          }
           if [ "$host" != "$cross" ]; then
+            echo "::notice::lang/rust is $host for amd64 but $cross for aarch64"
+          fi
+          if [ "$(pkg_rust_upstream "$host")" != "$(pkg_rust_upstream "$cross")" ]; then
             echo "error: lang/rust is $host for amd64 but $cross for aarch64; the standard library must match the compiler" >&2
             exit 1
           fi
@@ -1002,7 +1221,11 @@ jobs:
           configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release)) }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
+      # Ends 40 minutes before the job's 300, which leaves time to stop the guest build and
+      # save the Cargo cache when the build runs out of time.
       - name: Build and package
+        id: build
+        timeout-minutes: 260
         shell: freebsd {0}
         env:
           ARCH: ${{ matrix.arch }}
@@ -1083,8 +1306,34 @@ jobs:
           name: release-freebsd-${{ matrix.arch }}
           path: dist/release/*
           if-no-files-found: error
+      # A timed-out step ends only the host's ssh session, and cargo, rustc, linkers and build
+      # scripts can keep writing the target directory in the guest while the save copies it.
+      # The step kills the process group of every cargo and rustc and waits until each is empty.
+      - name: Stop the guest build
+        if: failure()
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          ssh freebsd sh <<'GUEST' || true
+          groups=$(ps -ax -o pgid= -o comm= | awk '$2 == "cargo" || $2 == "rustc" { print $1 }' | sort -u)
+          [ -n "$groups" ] || exit 0
+          for g in $groups; do kill -KILL -- "-$g" 2>/dev/null; done
+          i=0
+          while [ "$i" -lt 30 ]; do
+            left=0
+            for g in $groups; do pgrep -g "$g" >/dev/null && left=1; done
+            [ "$left" = 0 ] && exit 0
+            i=$((i + 1))
+            sleep 1
+          done
+          echo "::warning::build processes are still running in the guest"
+          GUEST
+      # Saves after a failed or timed-out build too, so the next run continues from the units
+      # this one compiled. A build that failed after its restore failed started from an empty
+      # target and is not saved.
       - name: Save FreeBSD release Cargo cache
-        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !inputs.dry-run && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && !inputs.dry-run && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 10
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
@@ -1099,6 +1348,33 @@ jobs:
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
           key: ${{ steps.cargo-cache.outputs.key }}
 
+      # Exit 137 alone does not distinguish host pressure from a guest OOM.
+      # Keep diagnostics bounded and separate so they cannot turn a failed build green.
+      - name: Report final host and guest resources
+        if: always() && !cancelled()
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          echo "::group::Final host resources"
+          df -B1 / "$RUNNER_TEMP" "$GITHUB_WORKSPACE" || true
+          df -i / "$RUNNER_TEMP" "$GITHUB_WORKSPACE" || true
+          free -b || true
+          sudo -n dmesg --color=never | grep -Ei 'out of memory|oom-kill|killed process' | tail -n 30 || true
+          echo "::endgroup::"
+          # Only fixed read-only commands enter the guest, never caller-provided shell text.
+          diagnostics=$(mktemp "$RUNNER_TEMP/freebsd-resources.XXXXXX")
+          cat > "$diagnostics" <<'FREEBSD_RESOURCES'
+          df -k / /var/tmp
+          swapinfo -k
+          sysctl hw.physmem vm.stats.vm.v_free_count vm.stats.vm.v_inactive_count vm.stats.vm.v_wire_count
+          sysctl kstat.zfs.misc.arcstats.size
+          dmesg | grep -Ei 'out of swap|out of memory|killed|swap_pager' | tail -n 30 || true
+          FREEBSD_RESOURCES
+          # Use the established SSH alias directly: the freebsd wrapper would resync the worktree.
+          echo "::group::Final guest resources"
+          timeout --kill-after=5s 30s ssh -o BatchMode=yes -o ConnectTimeout=5 freebsd sh < "$diagnostics" || echo "::warning::Guest resource diagnostics unavailable or timed out"
+          echo "::endgroup::"
 
   web:
     timeout-minutes: 90
@@ -1113,10 +1389,10 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
-      INPUT_VERSION: ${{ inputs.version || (inputs.nightly && needs.version.outputs.version) || '' }}
+      INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1151,7 +1427,7 @@ jobs:
           key: release-web
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - uses: storytold/craft-common-actions/actions/install-trunk@main
         with:
           trunk-version: ${{ inputs.trunk-version }}
@@ -1163,7 +1439,7 @@ jobs:
       - name: Check out craft-i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - name: Apply version override
-        if: inputs.version != '' || inputs.nightly
+        if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
       - name: Build and zip
         if: ${{ !(inputs.web-craft-fonts && inputs.craft-fonts-ref != '') }}
@@ -1199,10 +1475,10 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
-      INPUT_VERSION: ${{ inputs.version || (inputs.nightly && needs.version.outputs.version) || '' }}
+      INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1244,9 +1520,9 @@ jobs:
           key: release-linux-riscv64
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
-        if: inputs.version != '' || inputs.nightly
+        if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
       - uses: storytold/craft-common-actions/actions/install-riscv64-cross@main
       - name: Install nfpm (SHA256-verified)
@@ -1310,7 +1586,7 @@ jobs:
       BUILD_SHA: ${{ github.sha }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1345,9 +1621,9 @@ jobs:
           key: release-server-${{ matrix.arch }}
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
-          save-if: ${{ !inputs.dry-run }}
+          save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
-        if: inputs.version != '' || inputs.nightly
+        if: inputs.version != ''
         run: cargo xtask version set "$VERSION" || cargo run --locked -q -p xtask -- version set "$VERSION" || true
       - name: Build and package (tar.gz)
         run: packaging/server/package.sh
@@ -1367,14 +1643,14 @@ jobs:
     timeout-minutes: 10
     name: Draft GitHub Release
     if: "!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')"
-    needs: [version, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, server]
+    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     permissions:
       contents: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
       - uses: storytold/craft-common-actions/actions/draft-release@main
@@ -1385,12 +1661,11 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           signing-key: ${{ github.ref == 'refs/heads/release' && secrets.LINUX_SIGNING_KEY || '' }}
       - name: Publish the release
-        if: (inputs.publish || inputs.nightly) && !inputs.dry-run && (github.ref == 'refs/heads/release' || (inputs.nightly && github.ref == 'refs/heads/main'))
+        if: inputs.publish && !inputs.dry-run && github.ref == 'refs/heads/release'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: v${{ needs.version.outputs.version }}
-          PRERELEASE: ${{ needs.version.outputs.prerelease }}
           CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
         run: |
           set -euo pipefail
@@ -1404,21 +1679,17 @@ jobs:
           fi
           now="$(gh release view "$TAG" --json assets --jq '.assets | length')"
           # The most recently published release; gh lists by creation, not publication.
-          # Only enforce asset count parity against stable releases on the release branch;
-          # unsigned nightly builds on main omit .sig/.asc signature assets.
-          if [ "${PRERELEASE:-false}" != "true" ]; then
-            last="$(gh release list --exclude-drafts --exclude-pre-releases --limit 50 --json tagName,publishedAt --jq 'sort_by(.publishedAt) | last | .tagName // ""')"
-            if [ -n "$last" ] && [ "$last" != "$TAG" ]; then
-              before="$(gh release view "$last" --json assets --jq '.assets | length')"
-              if [ "$now" -lt "$before" ]; then
-                refuse "$TAG has $now assets where $last had $before: it stays a draft"
-              fi
+          last="$(gh release list --exclude-drafts --exclude-pre-releases --limit 50 --json tagName,publishedAt --jq 'sort_by(.publishedAt) | last | .tagName // ""')"
+          if [ -n "$last" ] && [ "$last" != "$TAG" ]; then
+            before="$(gh release view "$last" --json assets --jq '.assets | length')"
+            if [ "$now" -lt "$before" ]; then
+              refuse "$TAG has $now assets where $last had $before: it stays a draft"
             fi
           fi
           gh release edit "$TAG" --draft=false
           echo "Published $TAG ($now assets)." >> "$GITHUB_STEP_SUMMARY"
       - name: Trigger website repo version bump
-        if: (inputs.publish || inputs.nightly) && !inputs.dry-run && (github.ref == 'refs/heads/release' || (inputs.nightly && github.ref == 'refs/heads/main'))
+        if: inputs.publish && !inputs.dry-run && github.ref == 'refs/heads/release'
         env:
           GH_TOKEN: ${{ secrets.ARTCRAFT_SERVICES_DISPATCH_TOKEN }}
         run: |

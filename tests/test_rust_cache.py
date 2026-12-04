@@ -1,6 +1,10 @@
 """The shared dependency cache: one key for every job that builds the same workspace."""
 from pathlib import Path
+from unittest import mock
+import contextlib
+import errno
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -22,6 +26,8 @@ CACHES = [s for s in STEPS if 'rust-cache' in s.get('uses', '')]
 # The fixed-key entry (plain and aligned), and cache-workspace-crates' rolling entry: the newest
 # entry's restore (plain and aligned) and the run's own save (plain and on the runner's cargo home).
 PLAIN, ALIGNED, NEWEST, NEWEST_ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER = CACHES
+# The saving steps' save-if, which the runner evaluates again when the post step runs.
+APPROVED = "(inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true')"
 
 
 def step(name):
@@ -39,6 +45,207 @@ def environment(directory, extra):
 
 
 class DefinitionTests(unittest.TestCase):
+    def restore_digest(self, target):
+        script = step('Record the dependency cache restore')['run'].split("<<'PYTHON'\n", 1)[1].split('\nPYTHON', 1)[0]
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {'CARGO_TARGET_DIR': str(target)}), contextlib.redirect_stdout(output):
+            exec(compile(script, '<restore-digest>', 'exec'), {})
+        return output.getvalue().strip()
+
+    def test_dependency_digest_treats_a_missing_target_as_empty(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp, 'target')
+            missing = self.restore_digest(target)
+            target.mkdir()
+            self.assertEqual(missing, self.restore_digest(target))
+
+    def test_dependency_digest_propagates_scan_errors(self):
+        scandir = os.scandir
+        for code in (errno.EACCES, errno.EIO, errno.ENOENT):
+            for nested in (False, True):
+                if code == errno.ENOENT and not nested:
+                    continue
+                with self.subTest(code=code, nested=nested), tempfile.TemporaryDirectory() as temp:
+                    target = Path(temp, 'target')
+                    child = target / 'debug'
+                    child.mkdir(parents=True)
+                    blocked = child if nested else target
+                    error = OSError(code, os.strerror(code), str(blocked))
+
+                    def scan(path):
+                        if Path(path) == blocked:
+                            raise error
+                        return scandir(path)
+
+                    with mock.patch('os.scandir', side_effect=scan), self.assertRaises(OSError) as raised:
+                        self.restore_digest(target)
+                    self.assertIs(raised.exception, error)
+
+    def test_dependency_digest_ignores_link_mtimes_but_records_link_targets(self):
+        digests, mtimes = [], []
+        with tempfile.TemporaryDirectory() as temp:
+            for name, timestamp in (('first', 1), ('second', 2)):
+                target = Path(temp, name)
+                target.mkdir()
+                link = target / 'link'
+                try:
+                    link.symlink_to('a')
+                    os.utime(link, ns=(timestamp * 10**9, timestamp * 10**9), follow_symlinks=False)
+                except (OSError, NotImplementedError) as error:
+                    self.skipTest(f'Symlink mtimes are unsupported: {error}')
+                mtimes.append(link.lstat().st_mtime_ns)
+                digests.append(self.restore_digest(target))
+            self.assertNotEqual(mtimes[0], mtimes[1])
+            self.assertEqual(digests[0], digests[1])
+            link.unlink()
+            link.symlink_to('z')
+            os.utime(link, ns=(2 * 10**9, 2 * 10**9), follow_symlinks=False)
+            self.assertNotEqual(digests[1], self.restore_digest(target))
+
+    def test_dependency_digest_records_hard_link_groups_without_inode_numbers(self):
+        digests = []
+        with tempfile.TemporaryDirectory() as temp:
+            for kind in ('copies', 'linked', 'recreated', 'external'):
+                target = Path(temp, kind)
+                target.mkdir()
+                first, second = target / 'a', target / 'z'
+                if kind == 'recreated':
+                    first, second = second, first
+                first.write_bytes(b'unit')
+                if kind == 'copies':
+                    second.write_bytes(b'unit')
+                else:
+                    os.link(first, second)
+                if kind == 'external':
+                    os.link(first, Path(temp, 'outside'))
+                for path in (first, second):
+                    os.chmod(path, 0o644)
+                    os.utime(path, ns=(7, 7))
+                digests.append(self.restore_digest(target))
+        self.assertNotEqual(digests[0], digests[1])
+        self.assertEqual(digests[1], digests[2])
+        self.assertEqual(digests[1], digests[3])
+
+    def test_dependency_cache_restore_identity_distinguishes_hits_and_misses(self):
+        record = step('Record the dependency cache restore')
+        self.assertIn("inputs.cache-workspace-crates != 'true'", record['if'])
+        self.assertEqual(record['env']['KEY'], '${{ steps.entry.outputs.key }}')
+        for cache in (PLAIN, ALIGNED):
+            self.assertIn(f"steps.{cache['id']}.outputs.cache-hit", record['env']['HIT'])
+        values = {}
+        for hit in ('true', 'false', ''):
+            with self.subTest(hit=hit), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                env = environment(temp, {'HIT': hit, 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env')})
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+                values[hit] = (root / 'env').read_text().strip()
+                self.assertIn('deps-true-' if hit == 'true' else 'deps-false-', values[hit])
+                self.assertFalse((root / '.ci-cache-meta').exists())
+        self.assertNotEqual(values['true'], values['false'])
+        self.assertEqual(values['false'], values[''])
+        fallbacks = []
+        cases = ((b'one', 7, 0o644, 'true'), (b'three', 7, 0o644, 'true'), (b'three', 7, 0o644, 'true'),
+                 (b'thrEE', 7, 0o644, 'true'), (b'three', 8, 0o644, 'true'), (b'three', 7, 0o755, 'true'),
+                 (b'three', 7, 0o644, ''))
+        for contents, mtime, mode, flag in cases:
+            with self.subTest(contents=contents, mtime=mtime, mode=mode, flag=flag), \
+                    tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'target/debug').mkdir(parents=True)
+                (root / 'target/debug/unit').write_bytes(contents)
+                os.chmod(root / 'target/debug/unit', mode)
+                os.utime(root / 'target/debug/unit', (mtime, mtime))
+                env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                         'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': flag})
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+                fallbacks.append((root / 'env').read_text().strip())
+        # Where the digest is on, fallback restores of different entries, and a fallback and a miss, differ.
+        self.assertNotEqual(fallbacks[0], fallbacks[1])
+        self.assertNotEqual(fallbacks[1], values['false'])
+        self.assertEqual(fallbacks[1], fallbacks[2])
+        self.assertNotEqual(fallbacks[1], fallbacks[3])
+        self.assertNotEqual(fallbacks[1], fallbacks[4])
+        if os.name != 'nt':
+            self.assertNotEqual(fallbacks[1], fallbacks[5])
+        # Without it, a fallback restore keeps the miss's identity.
+        self.assertEqual(fallbacks[6], values['false'])
+        extras = {}
+        for extra in ('empty-dir', 'fifo', 'dir-mode'):
+            if extra == 'dir-mode' and os.name == 'nt':
+                continue
+            if extra == 'fifo' and not hasattr(os, 'mkfifo'):
+                continue
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'target/debug').mkdir(parents=True)
+                (root / 'target/debug/unit').write_bytes(b'three')
+                os.chmod(root / 'target/debug/unit', 0o644)
+                os.utime(root / 'target/debug/unit', (7, 7))
+                if extra == 'empty-dir':
+                    (root / 'target/debug/out').mkdir()
+                elif extra == 'dir-mode':
+                    os.chmod(root / 'target/debug', 0o555)
+                else:
+                    os.mkfifo(root / 'target/debug/pipe')
+                env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                         'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': 'true'})
+                # A pipe is recorded without being opened, so the step does not wait for a writer.
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True,
+                               timeout=60)
+                extras[extra] = (root / 'env').read_text().strip()
+                os.chmod(root / 'target/debug', 0o755)
+                self.assertNotEqual(extras[extra], fallbacks[1])
+        # A miss leaves only the files git checked out, whose mtimes differ between legs.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'target').mkdir()
+            env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                     'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': 'true'})
+            subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+            empty = (root / 'env').read_text().strip()
+        checkouts = {}
+        cases = ('tracked-7', 'tracked-8', 'restored', 'edited') + (('linked',) if os.name != 'nt' else ())
+        if hasattr(os, 'link'):
+            cases += ('hard-linked',)
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'target').mkdir()
+                (root / 'target/.gitkeep').write_bytes(b'')
+                if case == 'linked':
+                    (root / 'target/link').symlink_to('.', target_is_directory=True)
+                git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false']
+                subprocess.run(git + ['init', '-q'], cwd=root, check=True)
+                subprocess.run(git + ['add', 'target'], cwd=root, check=True)
+                subprocess.run(git + ['commit', '-qm', 'keep'], cwd=root, check=True)
+                stamp = 8 if case == 'tracked-8' else 7
+                os.utime(root / 'target/.gitkeep', (stamp, stamp))
+                if case == 'restored':
+                    (root / 'target/debug').mkdir()
+                    (root / 'target/debug/unit').write_bytes(b'three')
+                elif case == 'edited':
+                    (root / 'target/.gitkeep').write_bytes(b'unit')
+                elif case == 'hard-linked':
+                    (root / 'outside').write_bytes(b'')
+                    (root / 'target/.gitkeep').unlink()
+                    os.link(root / 'outside', root / 'target/.gitkeep')
+                env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                         'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': 'true'})
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+                checkouts[case] = (root / 'env').read_text().strip()
+        self.assertEqual(checkouts['tracked-7'], empty)
+        self.assertEqual(checkouts['tracked-8'], empty)
+        if 'linked' in checkouts:
+            self.assertEqual(checkouts['linked'], empty)
+        self.assertNotEqual(checkouts['restored'], empty)
+        self.assertNotEqual(checkouts['edited'], empty)
+        if 'hard-linked' in checkouts:
+            self.assertNotEqual(checkouts['hard-linked'], empty)
+
+    def test_dependency_caches_keep_the_existing_cached_path_list(self):
+        for cache in (PLAIN, ALIGNED):
+            self.assertNotIn('cache-directories', cache['with'])
+
     def test_third_party_actions_are_pinned_to_a_commit(self):
         for s in STEPS:
             if 'uses' in s:
@@ -68,14 +275,14 @@ class DefinitionTests(unittest.TestCase):
         # must pass one canonical word rather than whatever the caller sent.
         self.assertEqual(INPUTS['save-if']['default'], 'false')
         for s in (PLAIN, ALIGNED):
-            self.assertEqual(s['with']['save-if'], '${{ steps.save.outputs.save }}')
+            self.assertEqual(s['with']['save-if'], '${{ ' + APPROVED + " && steps.save.outputs.save || 'false' }}")
         for s in (NEWEST, NEWEST_ALIGNED):
             self.assertEqual(s['with']['save-if'], 'false')
         for s in (RUN_ENTRY, RUN_ENTRY_RUNNER):
-            self.assertEqual(s['with']['save-if'], 'true')
+            self.assertEqual(s['with']['save-if'], '${{ ' + APPROVED + " && 'true' || 'false' }}")
             self.assertIn("steps.save.outputs.save == 'true'", s['if'])
         policy = step('Cache save policy')
-        self.assertEqual(policy['env'], {'SAVE': '${{ inputs.save-if }}'})
+        self.assertEqual(policy['env'], {'SAVE': '${{ inputs.save-if }}', 'SAVE_MODE': '${{ inputs.save-mode }}'})
         self.assertEqual(policy['shell'], 'bash')
         self.assertNotIn('${{', policy['run'])
 
@@ -109,6 +316,12 @@ class DefinitionTests(unittest.TestCase):
                 self.assertEqual(plain['with'], aligned['with'])
                 self.assertEqual(plain.get('env'), None)
                 self.assertEqual(aligned['env'], {'CARGO_HOME': '${{ steps.cargo-home.outputs.cargo-home }}'})
+
+    def test_save_mode_is_post_or_approved(self):
+        # tests/test_gate.py evaluates the save-if expressions for both modes.
+        self.assertEqual(INPUTS['save-mode']['default'], 'post')
+        policy = step('Cache save policy')['run']
+        self.assertIn('post|approved) ;;', policy)
 
     def test_workspace_crates_switch_from_the_fixed_entry_to_the_rolling_one(self):
         self.assertEqual(INPUTS['cache-workspace-crates']['default'], 'false')
@@ -186,6 +399,10 @@ class RunEntryTests(unittest.TestCase):
                 env={**os.environ, 'PREFIX': 'p-gate-crates-Linux-x64', 'RESTORE': restore, 'RUN_ID': '900',
                      'RUN': '900-2', 'GITHUB_OUTPUT': str(output)})
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            record = step('Record the restored cache entry')
+            subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=directory, check=True,
+                           env={**os.environ, 'SAVE': 'true', 'RUN_ID': '900', 'RUN': '900-2',
+                                'GITHUB_ENV': str(Path(directory, 'env'))})
             return output.read_text(), Path(directory, '.ci-cache-meta', 'entry').read_text()
 
     def test_a_child_is_named_after_the_run_that_saved_its_parent(self):
@@ -203,6 +420,35 @@ class RunEntryTests(unittest.TestCase):
         # Attempts start at 1. The `<digits>-<digits>-` shape is what callers' prune jobs parse.
         child = self.run_step({'commit': 'abc', 'entry': '812'})[0].split('=', 1)[1].strip()
         self.assertRegex(child + '-Linux-x64-d843ffbc-3e8a8849', r'-crates-[A-Za-z_]+-[a-z0-9]+-[0-9]+-0-')
+
+
+class RestoredRecordTests(unittest.TestCase):
+    """A restore-only leg exports the restored identity and leaves the checkout's metadata alone."""
+    STEP = step('Record the restored cache entry')
+
+    def run_step(self, save, meta):
+        with tempfile.TemporaryDirectory() as directory:
+            meta_dir = Path(directory, '.ci-cache-meta')
+            for name, text in meta.items():
+                meta_dir.mkdir(exist_ok=True)
+                Path(meta_dir, name).write_text(text)
+            subprocess.run(['bash', '-euo', 'pipefail', '-c', self.STEP['run']], cwd=directory, check=True,
+                           env={**os.environ, 'SAVE': save, 'RUN_ID': '900', 'RUN': '900-2',
+                                'GITHUB_ENV': str(Path(directory, 'env'))})
+            files = sorted(p.name for p in meta_dir.glob('*')) if meta_dir.exists() else None
+            contents = {p.name: p.read_text() for p in meta_dir.glob('*')} if meta_dir.exists() else None
+            return Path(directory, 'env').read_text(), files, contents
+
+    def test_a_restore_only_leg_on_a_cold_cache_creates_no_metadata(self):
+        self.assertEqual(self.run_step('false', {})[:2], ('CRAFT_CACHE_RESTORED_ENTRY=\n', None))
+
+    def test_a_restore_only_leg_exports_the_restored_identity_unchanged(self):
+        env, files, contents = self.run_step('false', {'entry': '812\n', 'identity': '812-1\n'})
+        self.assertEqual(env, 'CRAFT_CACHE_RESTORED_ENTRY=812-1\n')
+        self.assertEqual(contents, {'entry': '812\n', 'identity': '812-1\n'})
+
+    def test_a_saving_leg_records_this_run(self):
+        self.assertEqual(self.run_step('true', {})[2], {'entry': '900\n', 'identity': '900-2\n'})
 
 
 class UnitRecordTests(unittest.TestCase):
@@ -273,11 +519,12 @@ class SavePolicyTests(unittest.TestCase):
     left as `true` when empty, so anything it does not recognize must arrive as `false`."""
     STEP = step('Cache save policy')
 
-    def run_step(self, directory, save):
+    def run_step(self, directory, save, mode='post'):
         output = Path(directory, 'output')
         if output.exists():
             output.unlink()
-        extra = {'GITHUB_OUTPUT': str(output)}
+        extra = {'GITHUB_OUTPUT': str(output), 'SAVE_MODE': mode,
+                 'GITHUB_ENV': str(Path(directory, 'env')), 'CRAFT_CACHE_SAVE_APPROVED': 'true'}
         env = environment(directory, extra)
         if save is not None:
             env['SAVE'] = save
@@ -301,6 +548,20 @@ class SavePolicyTests(unittest.TestCase):
 
     def test_an_unset_input_never_saves(self):
         self.assertEqual(self.resolve(None), (0, 'save=false\n', ''))
+
+    def test_approved_mode_clears_inherited_save_approval(self):
+        for mode in ('approved', 'post'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                self.assertEqual(self.run_step(directory, 'true', mode), (0, 'save=true\n', ''))
+                env = Path(directory, 'env')
+                self.assertEqual(env.read_text() if env.exists() else '',
+                                 'CRAFT_CACHE_SAVE_APPROVED=\n' if mode == 'approved' else '')
+
+    def test_an_empty_save_mode_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status, written, output = self.run_step(directory, 'true', '')
+            self.assertEqual((status, written), (1, ''))
+            self.assertIn('::error::save-mode must be post or approved', output)
 
     def test_true_and_false_remain_decisions(self):
         for save in ('true', 'TRUE', 'True', ' true ', '\ttrue\r\n'):

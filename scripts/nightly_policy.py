@@ -90,6 +90,23 @@ def full_sha(value):
     return isinstance(value,str) and n.HEX40.fullmatch(value) and value!=ZERO
 
 
+def compare_path(base,head):
+    """Bounded ancestry compare: page 2 at one commit per page.
+
+    GitHub sends the changed-file list (with patches) only on page 1 of a
+    compare. Later pages keep status, ahead_by, behind_by and the base and
+    merge-base commits, so this page stays small however far head has moved.
+    """
+    n.require(full_sha(base) and full_sha(head),'compare needs full commit SHAs')
+    return f'/compare/{base}...{head}?per_page=1&page=2'
+
+
+def compare_page(data):
+    """Refuse anything but the bounded file-free page; callers check the lineage fields."""
+    n.require(isinstance(data,dict) and 'files' not in data and isinstance(data.get('commits'),list) and len(data['commits'])<=1 and all(key in data for key in ('status','ahead_by','behind_by','base_commit','merge_base_commit')),'compare reply is not the bounded lineage page')
+    return data
+
+
 
 
 
@@ -159,8 +176,9 @@ def external_contract(row,policy):
         n.fields(item,{'provider','name','app_id','details_url','baseline_check_id','baseline_conclusion','green_required'},'external check policy')
         n.require(item['provider']=='sonarcloud-code-analysis' and item['name']=='SonarCloud Code Analysis' and
                   type(item['app_id']) is int and item['app_id']==12526 and
-                  item['details_url']=='https://sonarcloud.io/dashboard?id=storytold_photocraft&branch=main' and
-                  policy['run']['repository']=='storytold/photocraft','external provider/app/project identity not reviewed')
+                  isinstance(policy['run']['repository'],str) and re.fullmatch(r'storytold/[a-z0-9][a-z0-9-]*',policy['run']['repository']) and
+                  item['details_url']=='https://sonarcloud.io/dashboard?id='+policy['run']['repository'].replace('/','_')+'&branch=main',
+                  'external provider/app/project identity not reviewed')
         n.positive(item['baseline_check_id'],'external baseline check ID')
         n.require(item['name'] not in names and item['baseline_check_id'] not in ids,'duplicate external policy')
         names.add(item['name']);ids.add(item['baseline_check_id'])

@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+import re
 import sys
 import types
 import unittest
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 spec = importlib.util.spec_from_file_location("nightly_feed", ROOT / "scripts/nightly_feed.py")
 n = importlib.util.module_from_spec(spec); spec.loader.exec_module(n)
 sys.modules["nightly_feed"] = n
+sys.modules.pop("nightly_app", None)  # it imported the replaced nightly_feed
 p = types.ModuleType("publisher_v4_effective")
 exec(compile((ROOT / "scripts/publish_nightly.py").read_text(), "publish_nightly.py", "exec"), p.__dict__)
 
@@ -93,6 +95,15 @@ class PublisherTests(unittest.TestCase):
         self.assertFalse(self.api.reserved)
         self.assertFalse(self.api.published)
 
+    def test_release_asset_at_github_limit_refuses_before_tag_or_draft(self):
+        asset = "synthetic-nightly.AppImage"
+        self.metadata[asset] = (2 * 1024**3, "c" * 64)
+        with self.assertRaisesRegex(ValueError, "release asset must be smaller than 2 GiB"):
+            self.publish()
+        self.assertEqual(self.api.calls, [])
+        self.metadata[asset] = (2 * 1024**3 - 1, "c" * 64)
+        self.assertEqual(self.publish()["id"], 7)
+
     def test_bounded_release_body_preserves_the_existing_exclusive_publication_flow(self):
         result = p.publish_packet(self.api, self.ident, self.metadata, "UNUSED_FAKE_PATH",
             guard=lambda: True, policy={"synthetic": "source-only fixture"})
@@ -127,9 +138,10 @@ class PublisherTests(unittest.TestCase):
         with patch.object(n, "build_feed", side_effect=AssertionError("asset I/O forbidden")):
             for app, record in self.registry["apps"].items():
                 if app == "photocraft": continue
-                self.assertEqual(record["targets"], [])
                 env = {**self.env, "GITHUB_REPOSITORY": record["repository"]}
-                with self.subTest(app=app), self.assertRaises(n.Unavailable):
+                # No targets: no adapter at all. Linux-tar-only rows (release-ref route) still refuse here.
+                refusal = n.Unavailable if not record["targets"] else n.InvalidNightly
+                with self.subTest(app=app), self.assertRaises(refusal):
                     p.prepare_packet(self.registry, {**self.prepared, "app": app}, "DO_NOT_READ", env)
         self.assertEqual(self.api.calls, [])
 
@@ -258,6 +270,23 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(result["id"], 7)
         posted = next(data for method, target, data in self.api.calls if (method, target) == ("POST", "/releases"))
         self.assertEqual(len(posted["body"]), LIMIT)
+
+    def test_publication_record_is_hidden_in_a_comment_that_no_value_can_close(self):
+        marker = "craft-nightly-release-publication/v2:"
+        record = {"schema": marker[:-1], "x": "1 --> after-close", "y": "2 --!> after-bang-close"}
+        p.publish_packet(self.api, self.ident, self.metadata, "UNUSED_FAKE_PATH", guard=lambda: True,
+            policy=record, policy_marker=marker)
+        body = next(data for method, target, data in self.api.calls if (method, target) == ("POST", "/releases"))["body"]
+        # What GitHub renders: everything outside HTML comments.
+        visible = re.sub(r"<!--.*?--!?>", "", body, flags=re.S)
+        self.assertIn(self.ident["source_commit"], visible)
+        for hidden in (marker, "after-close", "after-bang-close"):
+            self.assertNotIn(hidden, visible)
+        self.assertEqual(json.loads(p.publication_text(body, marker)), record)
+        # Records published before the comment still read.
+        self.assertEqual(json.loads(p.publication_text("Notes\n" + marker + json.dumps(record), marker)), record)
+        with self.assertRaisesRegex(ValueError, "unclosed"):
+            p.publication_text(body[:-len(p.COMMENT_CLOSE)], marker)
 
 class V4ReservationCases(unittest.TestCase):
     def setUp(self):

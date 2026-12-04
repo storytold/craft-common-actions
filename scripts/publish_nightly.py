@@ -16,6 +16,26 @@ import nightly_feed as n
 
 # GitHub rejects longer release bodies with 422 ("maximum is 125000 characters").
 MAX_RELEASE_BODY_CHARACTERS = 125000
+# The publication record stays in the release body for the next nightly to authenticate,
+# inside an HTML comment so the release page does not show it.
+COMMENT_OPEN, COMMENT_CLOSE = "<!-- ", " -->"
+
+
+def hidden_publication(marker, policy):
+    """`>` only occurs inside JSON strings, so escaping it keeps `-->` out of the comment."""
+    text = json.dumps(policy, sort_keys=True, separators=(',', ':')).replace(">", "\\u003e")
+    return COMMENT_OPEN + marker + text + COMMENT_CLOSE
+
+
+def publication_text(body, marker):
+    """The record after the one `marker` in a release body, with or without the comment around it."""
+    n.require(isinstance(body, str) and body.count(marker) == 1, "missing or ambiguous release publication marker")
+    head, tail = body.split(marker, 1)
+    if head.endswith(COMMENT_OPEN):
+        n.require(tail.endswith(COMMENT_CLOSE), "unclosed release publication comment")
+        tail = tail[:-len(COMMENT_CLOSE)]
+    return tail
+
 
 class APIError(Exception):
     def __init__(self, status):
@@ -55,7 +75,7 @@ class HTTPTransport:
                 n.require(file.read(1) == b"", "upload source grew")
             response = connection.getresponse()
             # Full release-list pages include unused asset inventories.
-            reply_limit=8*1024*1024 if method=='GET' and path.startswith(self.prefix+'/releases?') else n.MAX_JSON_BYTES
+            reply_limit=8*1024*1024 if method=='GET' and (path.startswith(self.prefix+'/releases?') or path.startswith(self.prefix+'/actions/') or path.startswith(self.prefix+'/commits/')) else n.MAX_JSON_BYTES
             raw = response.read(reply_limit + 1)
             n.require(len(raw) <= reply_limit, "API reply exceeds bound")
             if not 200 <= response.status < 300:
@@ -86,7 +106,7 @@ def absent(api, suffix):
     except APIError as error:
         if error.status == 404: return
         raise
-    raise n.InvalidNightly("immutable tag or release already exists; no clobber")
+    raise n.InvalidNightly("nightly tag or release already exists; no clobber")
 
 
 def prepare_packet(registry, prepared, directory, environment, *, signed=False):
@@ -140,8 +160,8 @@ def verify_ref(ref, ident):
 def publish_packet(api, ident, metadata, directory, guard=None, policy=None, *, on_published=None, policy_marker=None):
     """Only mutates the draft returned from OUR create call in this invocation."""
     if policy_marker is not None:
-        n.require(policy_marker=="craft-nightly-release-publication/v1:" and isinstance(policy,dict) and
-            policy.get("schema")=="craft-nightly-release-publication/v1","unreviewed publication marker/schema")
+        n.require(policy_marker in ("craft-nightly-release-publication/v1:","craft-nightly-release-publication/v2:") and
+            isinstance(policy,dict) and policy.get("schema")==policy_marker[:-1],"unreviewed publication marker/schema")
     # Legacy no-policy calls exist only for frozen offline fixture generation.
     # The sole CLI always supplies the v6 live guard and bound policy below.
     n.require(guard is not None or not isinstance(api,HTTPTransport),"live transport requires a reviewed v6 publication guard")
@@ -150,10 +170,15 @@ def publish_packet(api, ident, metadata, directory, guard=None, policy=None, *, 
     body="Nightly build identity (not stable). Source: " + ident["source_commit"] + "\nNIGHTLY.json SHA256: " + metadata["NIGHTLY.json"][1]
     if policy is not None:
         import nightly_policy as v6
-        body+='\n'+(v6.MARKER if policy_marker is None else policy_marker)+json.dumps(policy,sort_keys=True,separators=(',',':'))
+        if policy_marker is None:
+            body+='\n'+v6.MARKER+json.dumps(policy,sort_keys=True,separators=(',',':'))  # Read line by line by body_policy.
+        else:
+            body+='\n'+hidden_publication(policy_marker,policy)
     # Check the complete body before the exclusive tag reservation: a draft
     # refused after the tag exists cannot be retried by this flow.
     n.require(len(body)<=MAX_RELEASE_BODY_CHARACTERS and len(body.encode())<=n.MAX_JSON_BYTES,"publication policy body exceeds bound")
+    for name, (size, _) in metadata.items():
+        n.require(0 < size < 2 * 1024**3, f"release asset must be smaller than 2 GiB: {name}")
     tag = quote(ident["tag"], safe="")
     absent(api, "/releases/tags/" + tag)
     absent(api, "/git/ref/tags/" + tag)
