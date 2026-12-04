@@ -88,7 +88,7 @@ def decode_literal(token):
                     if value[index:index + 1] != '\n':
                         return None
                     index += 1
-                while index < len(value) and value[index].isspace():
+                while index < len(value) and value[index] in ' \t\r\n':
                     index += 1
             elif escape == 'x':
                 digits = value[index:index + 2]
@@ -128,19 +128,22 @@ class Token:
     children: tuple = ()
 
 
-def tokens(node, unit):
+def tokens(node, unit, depth=0):
     """Keep the parser's token-tree groups and literal boundaries."""
+    if depth >= 64:
+        unit.uncertainties.add('Rust macro tokens exceeded their nesting budget')
+        return []
     result = []
     for child in node.children:
         if child.type in COMMENTS:
             continue
         if child.type == 'token_tree':
             result.append(Token(unit.text(child)[:1], child.start_byte, child.end_byte,
-                                'group', tuple(tokens(child, unit))))
+                                'group', tuple(tokens(child, unit, depth + 1))))
         elif child.type in LITERALS:
             result.append(Token(unit.text(child), child.start_byte, child.end_byte, 'literal'))
         elif child.children:
-            result.extend(tokens(child, unit))
+            result.extend(tokens(child, unit, depth + 1))
         elif child.type not in ('(', ')', '[', ']', '{', '}'):
             result.append(Token(unit.text(child), child.start_byte, child.end_byte, child.type))
     recovered, index = [], 0
@@ -581,6 +584,8 @@ class RustUnit:
                               and field(b.node, 'body').type == 'ordered_field_declaration_list')]
                 if self.scopes[scope].node.type == 'declaration_list' and self.scopes[scope].node.parent.type in ('impl_item', 'trait_item'):
                     candidates = [b for b in candidates if b.kind not in ('value', 'function')]
+            if namespace == 'macro':
+                candidates = [b for b in candidates if b.kind in ('macro', 'use', 'extern')]
             if candidates:
                 lets = [b for b in candidates if b.kind == 'let']
                 if lets:
@@ -644,8 +649,8 @@ class RustUnit:
             current = modules[0].target
         return current
 
-    def glob_supplies(self, binding, name, crate_root=True, active=None):
-        key = (binding.scope, binding.target, name, crate_root)
+    def glob_supplies(self, binding, name, crate_root=True, active=None, macro=False):
+        key = (binding.scope, binding.target, name, crate_root, macro)
         if key in self.glob_cache:
             return self.glob_cache[key]
         active = set() if active is None else active
@@ -691,11 +696,12 @@ class RustUnit:
             module = self.module_scope(path, binding.scope, crate_root, active)
             if module is None:
                 result = None
-            elif self.scopes[module].bindings.get(name):
+            elif self.visible(name, self.scopes[module].node.start_byte + 1, module,
+                              'macro' if macro else None):
                 result = self.resolve(name, self.scopes[module].node.start_byte + 1,
-                                      crate_root, module)
+                                      crate_root, module, macro=macro)
             else:
-                results = [self.glob_supplies(b, name, crate_root, active)
+                results = [self.glob_supplies(b, name, crate_root, active, macro=macro)
                            for b in self.scopes[module].globs if (b.scope, b.target) != (binding.scope, binding.target)]
                 module_node = self.scopes[module].node.parent
                 generated = (self.conditional(module_node) or self.generated(module_node)
@@ -713,10 +719,10 @@ class RustUnit:
         self.glob_cache[key] = result
         return result
 
-    def resolve(self, path, position, crate_root=True, scope=None, active=None):
+    def resolve(self, path, position, crate_root=True, scope=None, active=None, macro=False):
         """Return a canonical item path, or None when bindings are uncertain."""
         scope = self.scope_at(position) if scope is None else scope
-        key = (path, scope, position, crate_root)
+        key = (path, scope, position, crate_root, macro)
         if key in self.resolve_cache:
             return self.resolve_cache[key]
         if key in self.resolving:
@@ -733,7 +739,7 @@ class RustUnit:
         self.resolving.add(key)
         name = parts[0]
         rest = '::'.join(parts[1:])
-        namespace = 'type' if rest or name in ('std', 'core', 'alloc') else 'value'
+        namespace = 'type' if rest or name in ('std', 'core', 'alloc') else 'macro' if macro else 'value'
         found = self.visible(name, position, 0 if absolute else scope, namespace)
         if absolute:
             found = [b for b in found if b.kind == 'extern']
@@ -751,17 +757,17 @@ class RustUnit:
                         value = '::' + name
                     elif rest:
                         value = self.resolve(binding.target + '::' + rest, binding.node.start_byte,
-                                             crate_root, binding.scope, active)
+                                             crate_root, binding.scope, active, macro=macro)
                         results.append(value)
                         continue
                     else:
-                        value = self.resolve(binding.target, binding.node.start_byte, crate_root, binding.scope, active)
+                        value = self.resolve(binding.target, binding.node.start_byte, crate_root, binding.scope, active, macro=macro)
                 elif binding.kind == 'module' and rest and isinstance(binding.target, int):
                     module_position = self.scopes[binding.target].node.start_byte + 1
                     if not self.scopes[binding.target].bindings.get(rest.split('::')[0]) and not self.scopes[binding.target].globs:
                         value = None
                     else:
-                        value = self.resolve(rest, module_position, crate_root, binding.target, active)
+                        value = self.resolve(rest, module_position, crate_root, binding.target, active, macro=macro)
                     results.append(value)
                     continue
                 elif binding.kind == 'let' and binding.target and binding.target.type in (
@@ -776,7 +782,7 @@ class RustUnit:
             result = results[0] if results and all(v == results[0] for v in results) else None
             check = scope
             while not absolute and check is not None and check not in {b.scope for b in found}:
-                if any(self.glob_supplies(b, name, crate_root) is None for b in self.scopes[check].globs
+                if any(self.glob_supplies(b, name, crate_root, macro=macro and not rest) is None for b in self.scopes[check].globs
                        if b.node is None or b.node.start_byte != position):
                     result = None
                     break
@@ -790,7 +796,7 @@ class RustUnit:
                     break
                 check = self.scopes[check].parent
             import_root = name in ('std', 'core', 'alloc') and position in self.use_positions
-            supplies = [] if absolute or import_root else [self.glob_supplies(b, name, crate_root) for b in globs]
+            supplies = [] if absolute or import_root else [self.glob_supplies(b, name, crate_root, macro=macro and not rest) for b in globs]
             if any(value is None for value in supplies):
                 result = None
             elif any(supplies):
@@ -811,7 +817,7 @@ class RustUnit:
                 parent_path, _, final = path.rpartition('::')
                 module = self.module_scope(parent_path, scope, crate_root, active)
                 result = self.resolve(final, self.scopes[module].node.start_byte + 1,
-                                      crate_root, module, active) if module is not None else None
+                                      crate_root, module, active, macro=macro) if module is not None else None
             else:
                 result = path
         active.remove(cycle)
@@ -821,7 +827,7 @@ class RustUnit:
 
     def macro_standard(self, expression, crate_root=True):
         name = expression.value.split('::')[-1]
-        resolved = self.resolve(expression.value, expression.start, crate_root)
+        resolved = self.resolve(expression.value, expression.start, crate_root, macro=True)
         if name not in STANDARD_MACROS:
             return False
         if resolved in ('::std::fmt::' + name, '::std::io::' + name) and name in ('write', 'writeln'):
@@ -1133,10 +1139,14 @@ def rust_platform_cfg(text):
         parts = tokens(node, parsed)
         if parts and ident(parts[0].value) in ('cfg', 'cfg_attr') and predicate_platform(parts[1:]):
             return True
-        if parts and parts[0].value == 'doc':
-            value = field(node, 'value')
-            if value is not None and value.type in LITERALS:
-                documentation = decode_literal(parsed.text(value))
+        pending = [parts]
+        while pending:
+            attribute = pending.pop()
+            if attribute and ident(attribute[0].value) == 'cfg_attr' and len(attribute) == 2 and attribute[1].kind == 'group':
+                pending.extend(split_tokens(attribute[1].children)[1:])
+            if (len(attribute) == 3 and ident(attribute[0].value) == 'doc'
+                    and attribute[1].value == '=' and attribute[2].kind == 'literal'):
+                documentation = decode_literal(attribute[2].value)
                 if documentation:
                     code = '\n'.join(line for line in documentation.splitlines()
                                      if not line.strip().startswith('```'))
@@ -1576,23 +1586,23 @@ class Analysis:
                 self.uncertain('A qualified function reference has no verified binding')
                 return Value(function=candidates[0], trusted=False)
         visible = self.unit.visible(name, position)
-        if visible and visible[0].kind == 'value' and visible[0].node is not None:
-            binding = visible[0].node
-            if binding.id in self.active_bindings:
-                self.uncertain('A constant binding cannot be resolved')
-                return UNKNOWN
-            self.active_bindings.add(binding.id)
-            value = self.evaluate(self.unit.expr(field(binding, 'value')), env)
-            self.active_bindings.remove(binding.id)
-            return value
-        if visible and visible[0].kind == 'let' and visible[0].target:
-            target = self.unit.expr(visible[0].target)
-            if target.start < position and visible[0].node.id not in self.active_bindings:
-                self.active_bindings.add(visible[0].node.id)
-                value = self.evaluate(target, env)
-                self.active_bindings.remove(visible[0].node.id)
-                return value
-        return UNKNOWN
+        values = []
+        for binding in visible:
+            if binding.node is None or binding.kind not in ('value', 'let'):
+                values.append(UNKNOWN)
+                continue
+            target = field(binding.node, 'value') if binding.kind == 'value' else binding.target
+            if target is None or binding.kind == 'let' and target.start_byte >= position:
+                values.append(UNKNOWN)
+                continue
+            if binding.node.id in self.active_bindings:
+                self.uncertain('A binding cannot be resolved')
+                values.append(UNKNOWN)
+                continue
+            self.active_bindings.add(binding.node.id)
+            values.append(self.evaluate(self.unit.expr(target), env))
+            self.active_bindings.remove(binding.node.id)
+        return merge_values(values)
 
     def bind(self, pattern, value, env):
         if pattern is not None and sum(1 for _ in walk(pattern)) > 512:
@@ -1849,6 +1859,8 @@ class Analysis:
             return merge_values(self.evaluate(arg, env, data) for arg in args)
         if kind == 'let_declaration':
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
+            if self.unit.conditional(node) and (value.origins or value.pathish or self.relative(value.text) is not None):
+                self.uncertain('A conditional path binding cannot be selected statically')
             if value.origins and value.binding is None:
                 value = replace(value, binding=node.id)
             self.origin_bindings.update(value.origins)
@@ -1860,7 +1872,11 @@ class Analysis:
                                               or value.pathish and value.text is None and not value.items and
                                               (not value.directory or value.changed)):
                 self.record(value)
+            previous = dict(env)
             self.bind(field(node, 'pattern'), value, env)
+            if self.unit.conditional(node):
+                for bound_name in self.unit.pattern_names(field(node, 'pattern')):
+                    env[bound_name] = merge_values((previous.get(bound_name, env[bound_name]), env[bound_name]))
             alternative = field(node, 'alternative')
             if alternative:
                 self.evaluate(self.unit.expr(alternative), dict(env), data)
@@ -1878,7 +1894,10 @@ class Analysis:
                            fields=tuple(self.unit.text(field(n, 'field')) for n in entries))
         if kind in ('const_item', 'static_item'):
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
-            env[ident(self.unit.text(field(node, 'name')))] = value
+            if self.unit.conditional(node) and (value.origins or value.pathish or self.relative(value.text) is not None):
+                self.uncertain('A conditional path binding cannot be selected statically')
+            bound_name = ident(self.unit.text(field(node, 'name')))
+            env[bound_name] = merge_values((env.get(bound_name, value), value)) if self.unit.conditional(node) else value
             return value
         if kind == 'function_item':
             env[ident(self.unit.text(field(node, 'name')))] = Value(function=node)
@@ -2110,7 +2129,7 @@ class Analysis:
                         base = receiver.text
                         offset = 0
                         while offset < len(components) and components[offset] == '..':
-                            base = posixpath.dirname(base)
+                            base = posixpath.normpath(posixpath.join(base, '..'))
                             offset += 1
                         if offset:
                             text = posixpath.join(base, *components[offset:])
@@ -2283,7 +2302,7 @@ class Analysis:
             if not expansion and string_type in ('::std::string::String', '::alloc::string::String'):
                 if (string_method == 'new' and not values) or string_method == 'with_capacity':
                     return Value('', text_kind='string')
-                if (string_method == 'from' and len(values) == 1 and values[0].text is not None
+                if (string_method == 'from' and len(values) == 1
                         and values[0].text_kind in ('str', 'string')):
                     return replace(values[0], text_kind='string')
                 if string_method in ('from_utf8', 'from_utf8_lossy', 'from_utf16', 'from_utf16_lossy'):
@@ -2403,7 +2422,7 @@ class Analysis:
 
     def macro(self, expression, env, data):
         name = expression.value.split('::')[-1]
-        resolved = self.unit.resolve(expression.value, expression.start, self.crate_root)
+        resolved = self.unit.resolve(expression.value, expression.start, self.crate_root, macro=True)
         if isinstance(resolved, str) and resolved.startswith(('::std::', '::core::')):
             name = resolved.split('::')[-1]
         standard = self.unit.macro_standard(expression, self.crate_root)
@@ -2443,7 +2462,7 @@ class Analysis:
                     if suffix.startswith('/'):
                         components, base, offset = suffix[1:].split('/'), self.directory, 0
                         while offset < len(components) and components[offset] == '..':
-                            base = posixpath.dirname(base)
+                            base = posixpath.normpath(posixpath.join(base, '..'))
                             offset += 1
                         text = posixpath.join(base, *components[offset:])
                 origin = self.relative(text)
@@ -2597,8 +2616,7 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
         if expression.value not in (name, 'std::' + name, 'core::' + name,
                                     '::std::' + name, '::core::' + name):
             continue
-        if parsed.resolve(expression.value, expression.start) not in (
-                name, '::std::' + name, '::core::' + name):
+        if not parsed.macro_standard(expression):
             continue
         analysis = Analysis(path, text, directory or '', True, True)
         if not expression.args:
@@ -2627,7 +2645,7 @@ def test_module_targets(code, targets):
     names = set()
     for node in parsed.by_kind.get('mod_item', ()):
         if field(node, 'body') is None and any(token_key(a) == 'cfg(test)' for a in parsed.attrs(node)):
-            names.add(parsed.text(field(node, 'name')))
+            names.add(ident(parsed.text(field(node, 'name'))))
     return {target for target in targets if posixpath.splitext(posixpath.basename(target))[0] in names
             or posixpath.basename(target) == 'mod.rs' and posixpath.basename(posixpath.dirname(target)) in names}
 

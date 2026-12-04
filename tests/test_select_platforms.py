@@ -1408,7 +1408,7 @@ class RunFromMemberReadTests(unittest.TestCase):
         for path, text in sources.items():
             target = Path(path)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text)
+            target.write_text(text, encoding='utf-8')
         reads = reads or {}
         packages = [{'name': name, 'id': name, 'manifest_path': str(self.root / directory / 'Cargo.toml'),
                      'dependencies': [],
@@ -1435,6 +1435,142 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertFalse(workspace.uncertainties)
         self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace),
                          ('all', 'every member depends on a, b', None))
+
+    def test_cfg_gated_path_bindings_preserve_all_alternatives(self):
+        from rust_parser import analyze
+        for declaration in ('let p = VALUE;', 'const p: &str = VALUE;',
+                            'static p: &str = VALUE;', 'let (p,) = (VALUE,);'):
+            for paths in (('../b/data/x.txt', 'local.txt'), ('local.txt', '../b/data/x.txt')):
+                with self.subTest(declaration=declaration, paths=paths):
+                    body = ' '.join('#[cfg(' + condition + ')] '
+                                    + declaration.replace('VALUE', json.dumps(path))
+                                    for condition, path in zip(('windows', 'not(windows)'), paths))
+                    workspace, sources = self.two_members('a/tests/read.rs',
+                        '#[test] fn f() { ' + body + ' std::fs::read(p); }',
+                        {'a': ['b/data']}, kind='test')
+                    workspace.undeclared_reads(sources)
+                    analysis = analyze('a/tests/read.rs', sources['a/tests/read.rs'], 'a', cwd_relative=True)
+                    self.assertTrue('b/data/x.txt' in analysis.reads or analysis.uncertainties)
+                    self.assertIn(choose_tests(['b/data/x.txt'], (), (), workspace)[0], ('some', 'all'))
+                    selected = choose_tests(['b/data/x.txt'], (), (), workspace)[2]
+                    self.assertTrue(selected is None or 'a' in selected)
+        for paths in (('b/data/x.txt', 'local.txt'), ('local.txt', 'b/data/x.txt')):
+            for declaration in ('let p = VALUE;', 'const p: &str = VALUE;'):
+                with self.subTest(paths=paths, declaration=declaration):
+                    body = ' '.join('#[cfg(' + condition + ')] '
+                                    + declaration.replace('VALUE', json.dumps(path))
+                                    for condition, path in zip(('windows', 'not(windows)'), paths))
+                    text = ('#[test] fn f() { ' + body + ' std::fs::read('
+                            'std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(p)); }')
+                    analysis = analyze('a/tests/read.rs', text, 'a', cwd_relative=True)
+                    self.assertTrue('b/data/x.txt' in analysis.reads or analysis.uncertainties)
+        for first, second in (('../b/data/x.txt', 'local.txt'), ('local.txt', '../b/data/x.txt')):
+            with self.subTest(first=first, second=second):
+                text = ('#[cfg(windows)] const P: &str = ' + json.dumps(first) + '; '
+                        '#[cfg(not(windows))] const P: &str = ' + json.dumps(second)
+                        + '; #[test] fn f() { std::fs::read(P); }')
+                analysis = analyze('a/tests/read.rs', text, 'a', cwd_relative=True)
+                self.assertTrue('b/data/x.txt' in analysis.reads or analysis.uncertainties)
+
+    def test_cfg_attr_doctests_detect_platform_conditions(self):
+        for attribute in ('cfg_attr(doc, doc = DOC)',
+                          'cfg_attr(doc, inline, cfg_attr(feature = "guide", doc = DOC))'):
+            for condition in ('windows', 'unix', 'target_os = "macos"'):
+                with self.subTest(attribute=attribute, condition=condition):
+                    documentation = json.dumps('```rust\nassert!(cfg!(' + condition + '));\n```')
+                    text = '#![' + attribute.replace('DOC', documentation) + ']\npub fn f() {}'
+                    self.assertTrue(has_platform_cfg(text))
+                    workspace, sources = self.two_members('a/src/lib.rs', text)
+                    compiled = workspace.compiled_sources(sources)
+                    repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                    self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+
+    def test_deep_macro_tokens_fall_back_to_full_selection(self):
+        for macro in ('stringify', 'unknown'):
+            with self.subTest(macro=macro):
+                text = 'fn f() { ' + macro + '!(' + '(' * 1100 + 'x' + ')' * 1100 + '); }'
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_manifest_parent_components_preserve_checkout_escape(self):
+        for parents in ('../../', '../../../'):
+            for expression in ('std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("PATH")',
+                               'concat!(env!("CARGO_MANIFEST_DIR"), "/PATH")'):
+                with self.subTest(parents=parents, expression=expression):
+                    workspace, sources = self.two_members('a/tests/read.rs',
+                        '#[test] fn f() { std::fs::read('
+                        + expression.replace('PATH', parents + 'b/data/x.txt') + '); }', kind='test')
+                    self.assertEqual(workspace.undeclared_reads(sources), [])
+                    self.assertFalse(workspace.uncertainties)
+
+    def test_raw_identifier_test_modules_check_helper_reads(self):
+        for target in ('a/src/type.rs', 'a/src/type/mod.rs'):
+            with self.subTest(target=target):
+                workspace, sources = self.two_members('a/src/lib.rs', '#[cfg(test)] mod r#type;')
+                sources[target] = 'fn helper() { std::fs::read("../b/data/x.txt"); }'
+                Path(target).parent.mkdir(parents=True, exist_ok=True)
+                Path(target).write_text(sources[target])
+                self.assertIn((target, 'b/data/x.txt', 'a'), workspace.undeclared_reads(sources))
+
+    def test_include_macros_ignore_value_namespace_bindings(self):
+        for macro in ('include_str', 'include_bytes'):
+            for binding in ('let NAME = 1;', 'fn NAME() {}', 'struct NAME;',
+                            'mod helpers { pub fn NAME() {} } use helpers::*;'):
+                with self.subTest(macro=macro, binding=binding):
+                    text = ('fn f() { ' + binding.replace('NAME', macro) + ' '
+                            + macro + '!("../../b/data/x.txt"); }')
+                    self.assertEqual(list(include_paths('a/src/lib.rs', text)), ['b/data/x.txt'])
+                    workspace, sources = self.two_members('a/src/lib.rs', text)
+                    self.assertIn(('a/src/lib.rs', 'b/data/x.txt', 'a'), workspace.undeclared_reads(sources))
+        text = 'fn f() { let include = 0; include!("../../b/src/lib.rs"); }'
+        self.assertEqual(list(include_paths('a/src/lib.rs', text, sources=True)), ['b/src/lib.rs'])
+
+    def test_macro_namespace_path_free_calls_keep_loops_selective(self):
+        for binding, call in (('let stringify = 0;', 'stringify!(example)'),
+                              ('fn cfg() {}', 'cfg!(feature = "example")'),
+                              ('let concat = 0;', 'concat!("la", "bel")'),
+                              ('#[cfg(feature = "x")] let s = "one"; '
+                               '#[cfg(not(feature = "x"))] let s = "two";', 'String::from(s)')):
+            for body in ('BODY;', 'for _ in 0..2 { BODY; }', 'while false { BODY; }',
+                         'while let Some(_) = Some(0) { BODY; break; }', 'loop { BODY; break; }'):
+                with self.subTest(binding=binding, call=call, body=body):
+                    workspace, sources = self.two_members('a/src/lib.rs',
+                        'fn f() { ' + binding + ' ' + body.replace('BODY', call) + ' }')
+                    compiled = workspace.compiled_sources(sources)
+                    self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                    self.assertFalse(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'some')
+
+    def test_string_continuations_preserve_non_ascii_whitespace(self):
+        for space in ('\u00a0', '\u2003'):
+            with self.subTest(space=space):
+                target = 'b/data/' + space + 'x.txt'
+                text = 'const DATA: &str = include_str!("../../b/data/\\\n \t\r\n' + space + 'x.txt");'
+                workspace, sources = self.two_members('a/src/lib.rs', text, {'a': [target]})
+                sources[target] = 'data'
+                Path(target).write_text('data')
+                self.assertEqual(list(include_paths('a/src/lib.rs', text)), [target])
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_missing_parser_rejects_unknown_explicit_crates(self):
+        import select_platforms
+        workspace, sources = self.two_members('a/src/lib.rs', '')
+        repo = SimpleNamespace(workspace=workspace, tracked=list(sources))
+        for select_tests in (False, True):
+            with self.subTest(select_tests=select_tests), \
+                    patch('select_platforms.IMPORT_ERROR', 'unavailable'), \
+                    patch('select_platforms.Repository', return_value=repo), \
+                    patch('select_platforms.git', side_effect=AssertionError('unexpected git command')):
+                with self.assertRaisesRegex(SystemExit, 'not workspace members: typo'):
+                    select_platforms.decide('pull_request', (), '', (), ('typo',), select_tests=select_tests)
+                result = select_platforms.decide('pull_request', (), '', (), ('a',), select_tests=select_tests)
+                self.assertTrue(result['platform'])
+                self.assertEqual(result['tests'], 'all')
 
     def test_standard_path_free_calls_keep_unrelated_changes_selective(self):
         for call in ('String::from("label")', 'std::string::String::from("label")',

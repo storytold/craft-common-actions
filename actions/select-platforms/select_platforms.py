@@ -966,11 +966,15 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
     current directory. `selected` is None when every test runs."""
     result = {'tests': 'all', 'tests_reason': 'test selection is off', 'selected': None, 'members': []}
     if IMPORT_ERROR is not None:
-        if event == 'pull_request' and select_tests:
+        if event == 'pull_request' and (select_tests or crates):
             repo = Repository()
-            if any(repo.workspace.reads.values()):
-                validate_reads(repo.workspace, repo.workspace.stale_reads(repo.tracked))
-            result['members'] = sorted(repo.workspace.dirs)
+            unknown = sorted(set(crates) - set(repo.workspace.dirs))
+            if unknown:
+                raise SystemExit(f'select-crates names crates that are not workspace members: {", ".join(unknown)}')
+            if select_tests:
+                if any(repo.workspace.reads.values()):
+                    validate_reads(repo.workspace, repo.workspace.stale_reads(repo.tracked))
+                result['members'] = sorted(repo.workspace.dirs)
         print('::warning::Rust parser could not be imported; selecting every platform and every test')
         return {**result, 'platform': True, 'reason': 'Rust parser is unavailable',
                 'tests_reason': 'Rust parser is unavailable'}
