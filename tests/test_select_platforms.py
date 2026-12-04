@@ -1537,6 +1537,174 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertTrue(result['platform'])
         self.assertEqual(result['tests'], 'all')
 
+    def test_builtin_derives_keep_unrelated_changes_selective(self):
+        for derive in ('Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash',
+                       'std::clone::Clone, core::fmt::Debug', '::std::fmt::Debug'):
+            with self.subTest(derive=derive):
+                workspace, sources = self.two_members(
+                    'a/src/lib.rs', '#[derive(' + derive + ')] struct Item;')
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertFalse(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'some')
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertFalse(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+        for prefix, derive in (('', 'Generate'), ('', 'Clone, Generate'),
+                               ('use vendor::Clone;', 'Clone'),
+                               ('use vendor::*;', 'Debug'),
+                               ('mod std {}', 'std::fmt::Debug')):
+            with self.subTest(prefix=prefix, derive=derive):
+                workspace, sources = self.two_members(
+                    'a/src/lib.rs', prefix + ' #[derive(' + derive + ')] struct Item;')
+                workspace.undeclared_reads(sources)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+        for text, uncertain in (
+                ('#[derive(Default)] enum Item { #[default] Empty }', False),
+                ('#[cfg_attr(feature = "debug", derive(Debug))] struct Item;', False),
+                ('#[cfg_attr(feature = "custom", derive(Generate))] struct Item;', True)):
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                workspace.undeclared_reads(sources)
+                self.assertEqual(bool(workspace.uncertainties), uncertain)
+
+    def test_write_macros_append_to_verified_string_buffers(self):
+        for initial in ('format!("../b/data/")', 'String::from("../b/data/")',
+                        '"../b/data/".to_owned()', '"../b/data/".to_string()'):
+            for writer in ('p', '&mut p'):
+                with self.subTest(initial=initial, writer=writer):
+                    text = ('#[test] fn f() { let mut p = ' + initial + '; '
+                            'write!(' + writer + ', "{}", "x.txt").unwrap(); std::fs::read(p); }')
+                    workspace, sources = self.two_members('a/tests/read.rs', text, kind='test')
+                    self.assertEqual(workspace.undeclared_reads(sources),
+                                     [('a/tests/read.rs', 'b/data/x.txt', 'a')])
+                    self.assertFalse(workspace.uncertainties)
+        for macro, suffix in (('write', ''), ('writeln', '\n')):
+            from rust_parser import analyze
+            analysis = analyze('a/tests/read.rs', '#[test] fn f() { '
+                               'let mut p = String::from("../b/"); ' + macro + '!(p, "data/x.txt"); '
+                               'std::fs::read(p); }', 'a', cwd_relative=True)
+            self.assertIn('b/data/x.txt' + suffix, analysis.resolved_reads)
+        workspace, sources = self.two_members('a/tests/read.rs',
+            'struct Writer; impl Writer { fn write_fmt(&mut self, a: std::fmt::Arguments) {} } '
+            '#[test] fn f() { let mut p = Writer; write!(p, "x.txt"); }', kind='test')
+        workspace.undeclared_reads(sources)
+        self.assertTrue(workspace.uncertainties)
+        self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_push_distinguishes_string_append_from_path_join(self):
+        for initial, mutation in (
+                ('String::from("../b/data/x.tx")', "p.push('t')"),
+                ('format!("../b/data/x.tx")', "p.push('t')"),
+                ('String::from("../b/data/")', 'p.push_str("x.txt")'),
+                ('std::path::PathBuf::from("../b/data")', 'p.push("x.txt")'),
+                ('std::path::Path::new("../b/data").to_path_buf()', 'p.push("x.txt")')):
+            with self.subTest(initial=initial, mutation=mutation):
+                workspace, sources = self.two_members('a/tests/read.rs',
+                    '#[test] fn f() { let mut p = ' + initial + '; ' + mutation
+                    + '; std::fs::read(p); }', kind='test')
+                self.assertEqual(workspace.undeclared_reads(sources),
+                                 [('a/tests/read.rs', 'b/data/x.txt', 'a')])
+                self.assertFalse(workspace.uncertainties)
+        workspace, sources = self.two_members('a/tests/read.rs',
+            'fn f(mut p: Custom) { p.push("x.txt"); std::fs::read(p); }', kind='test')
+        workspace.undeclared_reads(sources)
+        self.assertTrue(workspace.uncertainties)
+
+    def test_format_paths_use_rust_display_and_escaped_braces(self):
+        from rust_parser import analyze
+        for expression, expected in (
+                ('format!("../b/{{fixture}}-{}.txt", 0x10u32)', 'b/{fixture}-16.txt'),
+                ('format!("../b/{}-{}-{}.txt", 0o20u8, 0b10, true)', 'b/16-2-true.txt'),
+                ('format!("../b/{n}.txt", n = 1_000usize)', 'b/1000.txt'),
+                ('format!("../b/{}.txt", -16i32)', 'b/-16.txt'),
+                ('format!("../b/{{}}.txt")', 'b/{}.txt'),
+                ('format!("../b/{}.txt", \'x\')', 'b/x.txt')):
+            with self.subTest(expression=expression):
+                analysis = analyze('a/tests/read.rs', '#[test] fn f() { std::fs::read('
+                                   + expression + '); }', 'a', cwd_relative=True)
+                self.assertIn(expected, analysis.resolved_reads)
+                self.assertFalse(analysis.uncertainties)
+        for expression in ('format!("../b/{:x}.txt", 16)',
+                           'format!("../b/{}.txt", 1.25f32)',
+                           'format!("../b/{}.txt", unknown())'):
+            with self.subTest(expression=expression):
+                workspace, sources = self.two_members('a/tests/read.rs',
+                    '#[test] fn f() { std::fs::read(' + expression + '); }', kind='test')
+                workspace.undeclared_reads(sources)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_missing_parser_platform_only_does_not_load_repository(self):
+        import select_platforms
+        for labels in ((), ('full-ci',)):
+            with self.subTest(labels=labels), \
+                    patch('select_platforms.IMPORT_ERROR', 'unavailable'), \
+                    patch('select_platforms.Repository', side_effect=AssertionError('metadata requested')):
+                result = select_platforms.decide('pull_request', labels, 'full-ci', (), (), select_tests=False)
+                self.assertTrue(result['platform'])
+                self.assertEqual(result['tests'], 'all')
+                self.assertEqual(result['members'], [])
+
+    def test_repeated_loops_with_formatted_string_mutations_fail_safe(self):
+        for loop in ('for _ in 0..2 { BODY }', 'while flag { BODY }',
+                     'while let Some(_) = next() { BODY }', 'loop { BODY }'):
+            for mutation in ("p.push('t');", 'write!(p, "t");'):
+                with self.subTest(loop=loop, mutation=mutation):
+                    text = ('#[test] fn f() { let mut p = format!("../b/data/x.tx"); '
+                            + loop.replace('BODY', 'std::fs::read(&p); ' + mutation) + ' }')
+                    workspace, sources = self.two_members('a/tests/read.rs', text, kind='test')
+                    workspace.undeclared_reads(sources)
+                    self.assertTrue(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_standard_path_free_size_calls_keep_loops_selective(self):
+        for call in ('std::mem::size_of_val(&1)', 'core::mem::align_of_val(&1)',
+                     'std::mem::needs_drop::<String>()'):
+            for loop in ('BODY;', 'for _ in 0..2 { BODY; }', 'while false { BODY; }',
+                         'while let Some(_) = Some(0) { BODY; break; }', 'loop { BODY; break; }'):
+                with self.subTest(call=call, loop=loop):
+                    workspace, sources = self.two_members('a/src/lib.rs',
+                        'fn f() { ' + loop.replace('BODY', call) + ' }')
+                    workspace.undeclared_reads(sources)
+                    self.assertFalse(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'some')
+
+    def test_format_captures_preserve_unary_display_semantics(self):
+        from rust_parser import analyze
+        for binding, expected in (('let n = -0x10i32;', 'b/-16.txt'),
+                                  ('let n = !false;', 'b/true.txt')):
+            with self.subTest(binding=binding):
+                analysis = analyze('a/tests/read.rs', '#[test] fn f() { ' + binding
+                    + ' std::fs::read(format!("../b/{n}.txt")); }', 'a', cwd_relative=True)
+                self.assertIn(expected, analysis.resolved_reads)
+                self.assertFalse(analysis.uncertainties)
+        for value in ('256u16 as u8', '("name",)', 'Wrapper { name: "name" }', '!0u8'):
+            with self.subTest(value=value):
+                analysis = analyze('a/tests/read.rs', '#[test] fn f() { let n = ' + value
+                    + '; std::fs::read(format!("../b/{n}.txt")); }', 'a', cwd_relative=True)
+                self.assertTrue(analysis.uncertainties)
+        analysis = analyze('a/tests/read.rs', '#[test] fn f() { '
+            'let p: Vec<u8> = format!("../b/data/x.txt").into_bytes(); '
+            'std::fs::read(format!("{p}")); }', 'a', cwd_relative=True)
+        self.assertTrue(analysis.uncertainties)
+
+    def test_push_after_unresolved_conversion_keeps_full_selection(self):
+        workspace, sources = self.two_members('a/tests/read.rs',
+            '#[test] fn f() { let mut p: Custom = format!("../b/data/x.tx").into(); '
+            'p.push(\'t\'); std::fs::read(p); }', kind='test')
+        workspace.undeclared_reads(sources)
+        self.assertTrue(workspace.uncertainties)
+        self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_string_compound_assignment_appends_paths(self):
+        workspace, sources = self.two_members('a/tests/read.rs',
+            '#[test] fn f() { let mut p = String::from("../b/data/"); '
+            'p += "x.txt"; std::fs::read(p); }', kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources),
+                         [('a/tests/read.rs', 'b/data/x.txt', 'a')])
+        self.assertFalse(workspace.uncertainties)
+
     def test_loop_assignments_preserve_outer_path_reads(self):
         for statement in ('for _ in [0] { BODY }', 'while flag { BODY }',
                           'loop { BODY break; }', 'match flag { _ => { BODY } }'):
