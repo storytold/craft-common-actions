@@ -234,11 +234,15 @@ runs:
         mode: restore
 
     # After rust-cache, so its key does not depend on RUSTC_WRAPPER.
+    # Tool source and integrity: the action itself is pinned to a full commit SHA (v0.0.11);
+    # its `version` input selects a release tag published on mozilla/sccache GitHub releases,
+    # which the action downloads together with that release's .sha256 sidecar and verifies
+    # (a mismatch fails this step), so a changed or tampered binary never runs.
     - name: Install sccache
       if: inputs.sccache == 'true'
       uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       with:
-        version: v0.18.0
+        version: v0.20.1
 
     - name: Use sccache
       if: inputs.sccache == 'true'
@@ -253,22 +257,23 @@ runs:
         CACHE_VERSION: ${{ inputs.cache-version }}
       run: |
         echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-        if [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
-          # Runner pod provides WebDAV sccache (read-write on trusted runners with writer
-          # credentials, anonymous read-only on untrusted runners). The prefix is cache-version
-          # alone, not the Cargo.toml hash, so every repository shares one store and dependency
-          # compiles hit across apps: dependencies build with --cap-lints allow and replay no
-          # warnings, and a stale workspace warning after a lints change is fixed by bumping
-          # cache-version.
+        echo "SCCACHE_BASEDIRS=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+        echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH" >> "$GITHUB_ENV"
+        if [ -n "${SCCACHE_BUCKET:-}" ]; then
+          if [ -z "${SCCACHE_S3_KEY_PREFIX:-}" ]; then
+            echo "SCCACHE_S3_KEY_PREFIX=sccache/$CACHE_VERSION" >> "$GITHUB_ENV"
+          fi
+          echo "SCCACHE_GHA_VERSION=" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [ -z "${SCCACHE_S3_RW_MODE:-}" ] && [ "$WRITES" != true ]; then
+            echo "SCCACHE_S3_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
+          fi
+        elif [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
           if [ -z "${SCCACHE_WEBDAV_KEY_PREFIX:-}" ]; then
             echo "SCCACHE_WEBDAV_KEY_PREFIX=sccache/$CACHE_VERSION" >> "$GITHUB_ENV"
           fi
-          # sccache picks the GitHub Actions backend before WebDAV whenever SCCACHE_GHA_VERSION
-          # is set, so a caller's value would win; an empty version and `false` turn it off.
           echo "SCCACHE_GHA_VERSION=" >> "$GITHUB_ENV"
           echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
-          # A run that doesn't save caches only reads, on any runner: the server refuses writes
-          # without the writer credential, and sccache doesn't attempt them.
           if [ -z "${SCCACHE_WEBDAV_RW_MODE:-}" ] && [ "$WRITES" != true ]; then
             echo "SCCACHE_WEBDAV_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
           fi
