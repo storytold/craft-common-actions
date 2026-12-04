@@ -735,6 +735,60 @@ class Workspace:
                     or ('.' in declared.split('/') and declared != '.')
                     or not any(covers(declared, f) for f in files))]
 
+    def analyze_source(self, compiled, path, member, crate_root, cwd_relative=False):
+        cache = compiled.setdefault('scope_contexts', {})
+        key = (path, member, crate_root)
+        if key not in cache:
+            context = None
+            if not crate_root:
+                data = compiled['sources'][path].encode('utf-8')
+                low, high = 0, len(data)
+                source_spans = [(low, high, path)]
+                current = path
+                visited = set()
+                while current == path or member not in self.root_members.get(current, ()):
+                    if current in visited or len(visited) >= 128:
+                        break
+                    visited.add(current)
+                    parents = {(node, child) for (node, owner), children in self.member_edges.items()
+                               if owner == member for child in children if child[0] == current}
+                    if len(parents) != 1:
+                        break
+                    (parent, own), child = next(iter(parents))
+                    source = compiled['sources'][parent]
+                    declarations = []
+                    list(module_paths(parent, source, crate_roots=set(), sources=compiled['sources'],
+                                      path_module=own, declarations=declarations))
+                    nodes = {node.id: node for target, node in declarations if target == current}
+                    if len(nodes) != 1:
+                        break
+                    node = next(iter(nodes.values()))
+                    parsed = rust_unit(source)
+                    if parsed.generated(node):
+                        break
+                    if len(parsed.data) + len(data) > 32 * 1024 * 1024:
+                        break
+                    offset = node.end_byte - 1
+                    data = parsed.data[:offset] + b'{\n' + data + b'\n}' + parsed.data[node.end_byte:]
+                    low, high = low + offset + 2, high + offset + 2
+                    source_spans = [(start + offset + 2, end + offset + 2, origin)
+                                    for start, end, origin in source_spans]
+                    source_spans.append((0, len(data), parent))
+                    current = parent
+                else:
+                    context = (data.decode('utf-8'), low, high, tuple(source_spans))
+            cache[key] = context
+        analysis = analyze(path, compiled['sources'][path], self.dirs[member],
+                           cwd_relative=cwd_relative, crate_root=crate_root, context=cache[key])
+        if cache[key] is not None and analysis.uncertainties:
+            fallback = analyze(path, compiled['sources'][path], self.dirs[member],
+                               cwd_relative=cwd_relative, crate_root=crate_root)
+            fallback.reads.update(analysis.resolved_reads)
+            fallback.resolved_reads.update(analysis.resolved_reads)
+            fallback.uncertainties.update(analysis.uncertainties)
+            return fallback
+        return analysis
+
     def undeclared_reads(self, files, compiled=None, docs=()):
         """(file, path, member) for each path into another member's directory that a tracked Rust
         source names and the `reads` of a member that compiles the file does not cover (an
@@ -767,12 +821,12 @@ class Workspace:
             # Target metadata names the crate roots; a member without it falls back to file names.
             contexts = compiled['context_index'].get((path, reader), ())
             for crate_root in contexts:
-                analysis = analyze(path, text, self.dirs[reader], crate_root=crate_root)
+                analysis = self.analyze_source(compiled, path, reader, crate_root)
                 found.update(analysis.reads)
                 resolved.update(analysis.resolved_reads)
                 self.uncertainties.update(analysis.uncertainties)
                 if self.runs_from_member(path, text, reader, run_sources):
-                    analysis = analyze(path, text, self.dirs[reader], cwd_relative=True, crate_root=crate_root)
+                    analysis = self.analyze_source(compiled, path, reader, crate_root, cwd_relative=True)
                     found.update(read for read in analysis.reads if any(covers(read, f) for f in files))
                     resolved.update(read for read in analysis.resolved_reads if any(covers(read, f) for f in files))
                     self.uncertainties.update(analysis.uncertainties)
@@ -877,9 +931,8 @@ def platform_change(changed, paths, crates, docs, repo):
         raise SystemExit(f'select-crates names crates that are not workspace members: {", ".join(unknown)}')
     compiled = repo.compiled
     for source, member, root in compiled['contexts']:
-        analysis = analyze(source, compiled['sources'][source], workspace.dirs[member],
-                           cwd_relative=workspace.runs_from_member(source, compiled['sources'][source], member),
-                           crate_root=root)
+        analysis = workspace.analyze_source(compiled, source, member, root,
+                           cwd_relative=workspace.runs_from_member(source, compiled['sources'][source], member))
         workspace.uncertainties.update(analysis.uncertainties)
     if workspace.uncertainties:
         return True, 'Rust analysis is uncertain; every platform is selected'

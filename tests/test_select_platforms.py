@@ -1424,6 +1424,118 @@ class RunFromMemberReadTests(unittest.TestCase):
         members = {'a': ('a', targets), 'b': ('b', [('lib', 'b/src/lib.rs')])}
         return self.workspace(sources, members, reads), sources
 
+    def test_out_of_line_parent_imports_keep_selective_runs(self):
+        for declaration, child, prefix in (
+                ('mod tests;', 'a/src/tests.rs', ''),
+                ('#[cfg(test)] mod tests;', 'a/src/tests.rs', ''),
+                ('mod outer { use super::*; mod tests; }', 'a/src/outer/tests.rs', ''),
+                ('#[path = "checks.inc"] mod tests;', 'a/src/checks.inc', ''),
+                ('mod outer;', 'a/src/outer/tests.rs', 'mod tests;')):
+            with self.subTest(declaration=declaration, child=child):
+                sources = {'a/src/lib.rs': 'use std::mem::size_of; fn helper() { std::cmp::min(1, 2); } ' + declaration,
+                           child: 'use super::*; #[test] fn f() { size_of::<u8>(); helper(); }',
+                           'b/src/lib.rs': '', 'b/data/x.txt': ''}
+                if prefix:
+                    sources['a/src/outer.rs'] = 'use super::*; ' + prefix
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertFalse(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+                self.assertFalse(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+
+    def test_out_of_line_parent_imports_preserve_reads_and_shadowing(self):
+        for parent in ('use std::fs::read;', 'fn read(p: &str) { std::fs::read(p); }',
+                       'fn read(_: &str) { include_str!("../../b/data/x.txt"); }', 'use external::*;',
+                       'fn read(p: &str) { external(p); }'):
+            with self.subTest(parent=parent):
+                sources = {'a/src/lib.rs': parent + ' mod tests;',
+                           'a/src/tests.rs': 'use super::*; #[test] fn f() { read("../b/data/x.txt"); }',
+                           'b/src/lib.rs': '', 'b/data/x.txt': ''}
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                problems = workspace.undeclared_reads(sources)
+                if parent in ('use std::fs::read;', 'fn read(p: &str) { std::fs::read(p); }',
+                               'fn read(_: &str) { include_str!("../../b/data/x.txt"); }'):
+                    self.assertIn(('a/src/tests.rs', 'b/data/x.txt', 'a'), problems)
+                    if parent == 'fn read(p: &str) { std::fs::read(p); }':
+                        self.assertTrue(workspace.uncertainties)
+                    else:
+                        self.assertFalse(workspace.uncertainties)
+                else:
+                    self.assertTrue(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_string_path_transformations_preserve_reads(self):
+        for expression in ('"../b/data/x.txt".strip_prefix("").unwrap()',
+                           '"../b/data/x.txt!".strip_suffix("!").unwrap()',
+                           '"!../b/data/x.txt".trim_start_matches(\'!\')',
+                           '"../b/data/x.txt!".trim_end_matches(\'!\')',
+                           '" ../b/data/x.txt ".trim()',
+                           '" ../b/data/x.txt".trim_start()',
+                           '"../b/data/x.txt ".trim_end()'):
+            for loop in ('BODY', 'for _ in 0..2 { BODY }', 'while false { BODY }',
+                         'while let Some(_) = Some(0) { BODY break; }', 'loop { BODY break; }'):
+                with self.subTest(expression=expression, loop=loop):
+                    workspace, sources = self.two_members('a/tests/read.rs',
+                        '#[test] fn f() { ' + loop.replace('BODY', 'std::fs::read(' + expression + ');')
+                        + ' }', kind='test')
+                    self.assertIn(('a/tests/read.rs', 'b/data/x.txt', 'a'),
+                                  workspace.undeclared_reads(sources))
+                    self.assertFalse(workspace.uncertainties)
+                    workspace, sources = self.two_members('a/src/lib.rs',
+                        'fn f() { ' + loop.replace('BODY', expression + '; std::cmp::max(1, 2);') + ' }')
+                    compiled = workspace.compiled_sources(sources)
+                    self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                    self.assertFalse(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+
+    def test_unresolved_string_path_transformations_fail_safe(self):
+        for expression in ('"../b/data/x.txt".strip_prefix(prefix).unwrap()',
+                           '"../b/data/x.txt".trim_end_matches(pattern)',
+                           'custom.strip_suffix("").unwrap()',
+                           'custom.file_name().unwrap()', 'custom.file_stem().unwrap()',
+                           'custom.extension().unwrap()'):
+            with self.subTest(expression=expression):
+                workspace, sources = self.two_members('a/tests/read.rs',
+                    '#[test] fn f() { std::fs::read(' + expression + '); }', kind='test')
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_macro_definitions_track_literal_includes(self):
+        for macro in ('include_str', 'include_bytes', 'include'):
+            with self.subTest(macro=macro):
+                text = ('macro_rules! fixture { () => { ' + macro
+                        + '!("../../b/data/x.txt") }; } fn f() { fixture!(); }')
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                compiled = workspace.compiled_sources(sources)
+                self.assertIn(('a/src/lib.rs', 'b/data/x.txt', 'a'),
+                              workspace.undeclared_reads(sources, compiled))
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_untrusted_include_values_do_not_create_resolved_reads(self):
+        for macro in ('include', 'include_str', 'include_bytes'):
+            with self.subTest(macro=macro):
+                text = ('macro_rules! env { ($name:literal) => { "fixtures" }; } '
+                        'const DATA: &str = ' + macro + '!(concat!(env!("CARGO_MANIFEST_DIR"), '
+                        '"/", "..", "/b/data/x.txt"));')
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertNotIn('b/data/x.txt', workspace.resolved_reads[('a/src/lib.rs', 'a')])
+                self.assertNotIn('a', compiled['compilers'].get('b/data/x.txt', set()))
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
     def test_nested_manifest_concat_preserves_include_paths(self):
         text = ('const DATA: &str = include_str!(concat!('
                 'concat!(env!("CARGO_MANIFEST_DIR"), "/../b"), "/data/x.txt"));')

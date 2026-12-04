@@ -25,12 +25,12 @@ PRESERVING = frozenset(('as_os_str', 'as_path', 'to_path_buf', 'as_ref', 'to_own
                         'unwrap_or_default', 'into_owned', 'into_os_string',
                         'into_string', 'as_str', 'to_str', 'to_string_lossy',
                         'to_string', 'as_bytes', 'as_encoded_bytes', 'into_bytes', 'into_boxed_path'))
-QUERIES = frozenset(('len', 'is_empty', 'starts_with', 'ends_with', 'strip_prefix',
-                    'strip_suffix', 'trim_start_matches', 'trim_end_matches',
+TRANSFORMATIONS = frozenset(('strip_prefix', 'strip_suffix', 'trim_start_matches',
+                             'trim_end_matches', 'trim_matches', 'trim', 'trim_start', 'trim_end'))
+QUERIES = frozenset(('len', 'is_empty', 'starts_with', 'ends_with',
                     'contains', 'contains_key', 'eq', 'ne', 'cmp', 'is_ascii',
                     'eq_ignore_ascii_case', 'is_some', 'is_none', 'is_ok', 'is_err',
-                    'is_absolute', 'is_relative', 'has_root', 'file_name',
-                    'file_stem', 'extension', 'capacity', 'count'))
+                    'is_absolute', 'is_relative', 'has_root', 'capacity', 'count'))
 PATH_QUERIES = frozenset(('exists', 'try_exists', 'is_dir', 'is_file', 'is_symlink'))
 STANDARD_MACROS = frozenset(('env', 'option_env', 'concat', 'stringify', 'line',
                             'column', 'file', 'module_path', 'cfg', 'include',
@@ -820,7 +820,9 @@ class RustUnit:
                 result = None
             elif any(supplies):
                 values = {v for v in supplies if v}
-                result = next(iter(values)) + ('::' + rest if rest else '') if len(values) == 1 else None
+                result = next(iter(values)) if len(values) == 1 else None
+                if rest:
+                    result = result + '::' + rest if isinstance(result, str) else None
             elif name in ('std', 'core', 'alloc'):
                 result = '::' + '::'.join(parts)
             elif name in ('String', 'Vec', 'Box', 'Option', 'Result', 'Some', 'Ok', 'Err'):
@@ -1019,10 +1021,17 @@ def _unit(source):
     return RustUnit(source)
 
 
-def macro_calls(parsed):
+def macro_calls(parsed, definitions=False):
     roots = [(node, False) for node in parsed.by_kind.get('macro_invocation', ())]
     roots.extend((node, True) for node in parsed.by_kind.get('attribute', ()))
+    if definitions:
+        roots.extend((field(rule, 'right'), True)
+                     for definition in parsed.by_kind.get('macro_definition', ())
+                     if not parsed.disabled(definition)
+                     for rule in definition.named_children if rule.type == 'macro_rule')
     for node, attribute in roots:
+        if node is None:
+            continue
         if parsed.disabled(node):
             continue
         body = node if attribute else next((n for n in node.named_children if n.type == 'token_tree'), None)
@@ -1248,7 +1257,7 @@ def is_crate_root(path):
 
 
 def module_paths(path, text, crate_roots=None, sources=None, path_module=False, code=None,
-                 ordinary_modules=None, edges=None, uncertainties=None):
+                 ordinary_modules=None, edges=None, uncertainties=None, declarations=None):
     parsed = unit(text)
     own = path_module or (is_crate_root(path) if crate_roots is None else
                           path in crate_roots or posixpath.basename(path) == 'mod.rs')
@@ -1305,6 +1314,8 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
                     ordinary_modules.add(target)
                 if edges is not None:
                     edges.append((target, kind == 'module'))
+                if declarations is not None:
+                    declarations.append((target, node))
                 yield target
 
 
@@ -1445,12 +1456,14 @@ def traverses_named_parent(text):
 class Analysis:
     """Evaluate finite paths and retain ancestor reads for unresolved uses."""
 
-    def __init__(self, path, source, directory, cwd_relative=False, crate_root=None):
+    def __init__(self, path, source, directory, cwd_relative=False, crate_root=None, context=None):
         self.path, self.directory = path, directory
-        self.unit = unit(source)
+        self.unit = unit(context[0] if context else source)
+        self.span = context[1:3] if context else (0, len(self.unit.data))
+        self.source_spans = context[3] if context else ((*self.span, path),)
         self.crate_root = is_crate_root(path) if crate_root is None else crate_root
         self.cwd_relative = cwd_relative
-        self.manifest_relative = any(self._manifest_macro(n)
+        self.manifest_relative = any(self.in_file(n) and self._manifest_macro(n)
                                      for n in self.unit.by_kind.get('macro_invocation', ()))
         self.reads = set()
         self.events = []
@@ -1468,6 +1481,12 @@ class Analysis:
         self.method_receivers = {}
         self.result_events = set()
         self.origin_bindings = set()
+
+    def in_file(self, node):
+        return self.span[0] <= node.start_byte and node.end_byte <= self.span[1]
+
+    def source_path(self, position):
+        return next((path for start, end, path in self.source_spans if start <= position < end), self.path)
 
     def _manifest_macro(self, node):
         expression = self.unit.expr(node)
@@ -2147,12 +2166,63 @@ class Analysis:
             if name == 'display':
                 self.uncertain('A display adapter is not an unchanged path conversion')
                 return replace(receiver, changed=receiver.bound is not None, trusted=False)
+            if name in ('file_name', 'file_stem', 'extension'):
+                self.used.update(receiver.origins)
+                if receiver.directory:
+                    return UNKNOWN
+                if (receiver.verified and receiver.pathish and receiver.bound is None and receiver.text is not None
+                        and '\\' not in receiver.text and not values):
+                    parts = [part for part in receiver.text.split('/') if part not in ('', '.')]
+                    if parts and parts[-1] != '..':
+                        filename = parts[-1]
+                        stem, dot, extension = filename.rpartition('.')
+                        if name == 'file_name':
+                            return Value(filename, trusted=receiver.trusted)
+                        if name == 'file_stem':
+                            return Value(stem if dot and stem else filename, trusted=receiver.trusted)
+                        if dot and stem:
+                            return Value(extension, trusted=receiver.trusted)
+                return replace(receiver, text=None, pathish=False, query=receiver.bound is not None,
+                               changed=receiver.bound is not None, text_kind=None)
+            if name in TRANSFORMATIONS:
+                text = None
+                if (receiver.text is not None and receiver.text_kind in ('str', 'string')
+                        and not receiver.pathish):
+                    if name in ('trim', 'trim_start', 'trim_end') and not values:
+                        whitespace = ''.join(chr(c) for c in (*range(9, 14), 32, 133, 160, 5760,
+                                                             *range(8192, 8203), 8232, 8233, 8239, 8287, 12288))
+                        operation = {'trim': str.strip, 'trim_start': str.lstrip, 'trim_end': str.rstrip}[name]
+                        text = operation(receiver.text, whitespace)
+                    elif (len(values) == 1 and values[0].text is not None
+                          and values[0].text_kind in ('str', 'string', 'char')):
+                        pattern = values[0].text
+                        if name == 'strip_prefix' and receiver.text.startswith(pattern):
+                            text = receiver.text[len(pattern):]
+                        elif name == 'strip_suffix' and receiver.text.endswith(pattern):
+                            text = receiver.text[:-len(pattern)] if pattern else receiver.text
+                        elif name in ('trim_start_matches', 'trim_end_matches', 'trim_matches'):
+                            start, end = 0, len(receiver.text)
+                            if pattern and name in ('trim_start_matches', 'trim_matches'):
+                                while receiver.text.startswith(pattern, start, end):
+                                    start += len(pattern)
+                            if pattern and name in ('trim_end_matches', 'trim_matches'):
+                                while receiver.text.endswith(pattern, start, end):
+                                    end -= len(pattern)
+                            text = receiver.text[start:end]
+                value = merge_values((receiver, *values))
+                if text is not None:
+                    self.used.update(value.origins)
+                    origin = self.relative(text)
+                    origins = frozenset((origin,)) if origin is not None and (
+                        self.cwd_relative or self.manifest_relative or text.startswith('/../')) else frozenset()
+                    return Value(text, origins, trusted=value.trusted, text_kind='str')
+                self.used.update(value.origins)
+                return replace(receiver, text=None, changed=receiver.bound is not None,
+                               pathish=False, query=False, text_kind=None)
             if name in QUERIES:
                 self.used.update(merge_values((receiver, *values)).origins)
                 if receiver.pathish and receiver.text is not None and receiver.origins:
                     self.record(receiver, exact=True)
-                if receiver.directory and name in ('file_name', 'file_stem', 'extension'):
-                    return UNKNOWN
                 return replace(receiver, text=None, changed=receiver.bound is not None, pathish=False, query=True)
             if name in READERS | PATH_QUERIES:
                 if not receiver.pathish and any(v.origins and v.pathish for v in values):
@@ -2533,7 +2603,7 @@ class Analysis:
         if name in ('include', 'include_str', 'include_bytes') and standard:
             values = [self.evaluate(arg, env) for arg in expression.args]
             value = values[0] if values else UNKNOWN
-            if value.text is None:
+            if value.text is None or not value.trusted:
                 self.uncertain('An include path cannot be evaluated')
                 return UNKNOWN
             if '\\' in value.text or len(value.text) > 1 and value.text[1] == ':':
@@ -2541,7 +2611,8 @@ class Analysis:
                 return UNKNOWN
             self.used.update(value.origins)
             if not value.text.startswith('/'):
-                resolved_path = value.text if value.rooted else posixpath.join(posixpath.dirname(self.path), value.text)
+                resolved_path = value.text if value.rooted else posixpath.join(
+                    posixpath.dirname(self.source_path(expression.start)), value.text)
                 if name != 'include':
                     self.reads.add(posixpath.normpath(resolved_path))
                     self.events.append(posixpath.normpath(resolved_path))
@@ -2567,7 +2638,8 @@ class Analysis:
                 origin = self.relative(text)
                 if values[0].rooted:
                     origin = posixpath.normpath(text)
-                if origin is not None and (not values[0].rooted or suffix.startswith('/')):
+                if (origin is not None and all(v.trusted for v in values)
+                        and (not values[0].rooted or suffix.startswith('/'))):
                     self.candidates.add(origin)
                 return Value(text,
                              frozenset().union(*(v.origins for v in values)),
@@ -2664,11 +2736,13 @@ class Analysis:
     def run(self):
         if self.unit.root is None:
             return self
-        if any(self.unit.generated(node) for node in self.unit.nodes):
+        if any(self.unit.generated(node) for node in self.unit.nodes if self.in_file(node)):
             self.uncertain('An attribute may generate items or read paths')
         known_globs = {'std::fs', '::std::fs', 'std::path', '::std::path',
                        'std::io::prelude', '::std::io::prelude'}
         for scope in self.unit.scopes:
+            if not (self.in_file(scope.node) or scope.node.start_byte <= self.span[0] < scope.node.end_byte):
+                continue
             for glob in scope.globs:
                 glob_path = glob.target.removesuffix('::*')
                 if self.unit.module_scope(glob_path, glob.scope, self.crate_root, set()) is None:
@@ -2676,6 +2750,8 @@ class Analysis:
                         self.uncertain('A glob import cannot be resolved')
         referenced = set()
         for call in self.unit.by_kind.get('call_expression', ()):
+            if not self.in_file(call):
+                continue
             expression = self.unit.expr(call)
             if expression.kind == 'call':
                 resolved = self.unit.resolve(expression.value, expression.start, self.crate_root)
@@ -2683,11 +2759,16 @@ class Analysis:
                     referenced.add(resolved[1])
         # Analyze callable bodies with symbolic parameters, then their concrete call sites.
         for function in self.unit.by_kind.get('function_item', ()):
-            if not self.unit.disabled(function):
+            if self.in_file(function) and not self.unit.disabled(function):
                 result = self.invoke(function, (), {})
                 if function.id not in referenced and result.origins and result.text is not None:
                     self.record(result, exact=True)
-        for node in self.unit.root.named_children:
+        container = min((n for n in self.unit.nodes if n.type in ('source_file', 'declaration_list')
+                         and n.start_byte <= self.span[0] and n.end_byte >= self.span[1]),
+                        key=lambda n: n.end_byte - n.start_byte, default=self.unit.root)
+        for node in container.named_children:
+            if not self.in_file(node):
+                continue
             if node.type not in COMMENTS | {'attribute_item', 'inner_attribute_item', 'function_item'}:
                 self.evaluate(self.unit.expr(node))
         self.reads.update(self.candidates - self.used)
@@ -2697,8 +2778,8 @@ class Analysis:
         return self
 
 
-def analyze(path, text, directory, cwd_relative=False, crate_root=None):
-    analysis = Analysis(path, text, directory, cwd_relative, crate_root)
+def analyze(path, text, directory, cwd_relative=False, crate_root=None, context=None):
+    analysis = Analysis(path, text, directory, cwd_relative, crate_root, context)
     try:
         return analysis.run()
     except RecursionError:
@@ -2708,7 +2789,7 @@ def analyze(path, text, directory, cwd_relative=False, crate_root=None):
 
 def include_paths(path, text, code=None, sources=False, directory=None, uncertainties=None):
     parsed = unit(text)
-    for expression, _ in macro_calls(parsed):
+    for expression, _ in macro_calls(parsed, definitions=True):
         name = expression.value.split('::')[-1]
         if name not in (('include',) if sources else ('include_str', 'include_bytes')):
             continue
@@ -2717,12 +2798,17 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
             continue
         if not parsed.macro_standard(expression):
             continue
+        ancestor = expression.node
+        while ancestor is not None and ancestor.type != 'macro_definition':
+            ancestor = ancestor.parent
+        if ancestor is not None:
+            parsed.uncertainties.add('An include in a macro definition has an unresolved expansion context')
         analysis = Analysis(path, text, directory or '', True, True)
         if not expression.args:
             parsed.uncertainties.add('An include path has no argument')
             continue
         value = analysis.evaluate(expression.args[0])
-        if value.text is None:
+        if value.text is None or not value.trusted:
             parsed.uncertainties.add('An include path cannot be evaluated')
             continue
         if '\\' in value.text or len(value.text) > 1 and value.text[1] == ':':
