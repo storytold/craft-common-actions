@@ -10,7 +10,7 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Install trunk
+    - name: Validate the Trunk version
       shell: bash
       env:
         TRUNK_VERSION: ${{ inputs.trunk-version }}
@@ -25,17 +25,32 @@ runs:
           echo "::error::invalid trunk-version '$version'"
           exit 1
         fi
-        tar_url="https://github.com/trunk-rs/trunk/releases/download/v${version}/trunk-x86_64-unknown-linux-gnu.tar.gz"
-        curl --proto '=https' --proto-redir =https -fsSL -o "$RUNNER_TEMP/trunk.tar.gz" "$tar_url"
-        case "$version" in
-          "0.21.14")
-            expected="f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b"
-            ;;
-          *)
-            curl --proto '=https' --proto-redir =https -fsSL -o "$RUNNER_TEMP/trunk.sha256" "$tar_url.sha256"
-            expected=$(awk '{print $1}' "$RUNNER_TEMP/trunk.sha256")
-            ;;
-        esac
-        echo "$expected  $RUNNER_TEMP/trunk.tar.gz" | sha256sum -c -
-        tar -xz -C "$HOME/.cargo/bin" -f "$RUNNER_TEMP/trunk.tar.gz" trunk
+
+    - name: Fetch the pinned Trunk archive
+      id: archive
+      if: inputs.trunk-version == '0.21.14'
+      uses: $/actions/verified-tool-download
+      with:
+        tool: trunk
+        version: ${{ inputs.trunk-version }}
+        asset: trunk-x86_64-unknown-linux-gnu.tar.gz
+        url: https://github.com/trunk-rs/trunk/releases/download/v${{ inputs.trunk-version }}/trunk-x86_64-unknown-linux-gnu.tar.gz
+        sha256: f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b
+
+    - name: Install trunk
+      shell: bash
+      env:
+        TRUNK_VERSION: ${{ inputs.trunk-version }}
+        ARCHIVE: ${{ steps.archive.outputs.archive }}
+      run: |
+        if [[ "$TRUNK_VERSION" != "0.21.14" ]]; then
+          source "$GITHUB_ACTION_PATH/../verified-tool-download/download.sh"
+          tar_url="https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          ARCHIVE="$RUNNER_TEMP/trunk.tar.gz"
+          download_tool_file -o "$ARCHIVE" "$tar_url"
+          download_tool_file -o "$RUNNER_TEMP/trunk.sha256" "$tar_url.sha256"
+          expected=$(awk '{print $1}' "$RUNNER_TEMP/trunk.sha256")
+          check_tool_archive "$expected" "$ARCHIVE"
+        fi
+        tar -xz -C "$HOME/.cargo/bin" -f "$ARCHIVE" trunk
         trunk --version
