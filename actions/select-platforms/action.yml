@@ -35,7 +35,8 @@ inputs:
       directory declares it in its
       Cargo.toml under `[package.metadata.craft] reads` (repository paths, files or directories);
       the step fails on an undeclared or stale read. A member whose tests read the files of every
-      member sets `reads-every-member = true` there instead
+      member sets `reads-every-member = true` there instead. If Rust syntax or a path cannot be
+      resolved, every leg and every test runs
     required: false
     default: "false"
   label:
@@ -99,6 +100,7 @@ runs:
         SELECT_TESTS: ${{ inputs.select-tests }}
         LABEL: ${{ inputs.label }}
         SHARD_MEMBERS: ${{ inputs.shard-members }}
-      run: >-
-        python3 "$SCRIPT" --os "$OS" --select-os "$SELECT_OS" --paths "$PATHS" --crates "$CRATES"
+      run: |
+        python3 -m pip install --only-binary=:all: --require-hashes -r "$GITHUB_ACTION_PATH/requirements.txt"
+        python3 "$SCRIPT" --os "$OS" --select-os "$SELECT_OS" --paths "$PATHS" --crates "$CRATES" \
         --docs "$DOCS" --select-tests "$SELECT_TESTS" --label "$LABEL" --shard-members "$SHARD_MEMBERS"

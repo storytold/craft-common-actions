@@ -64,13 +64,7 @@ class SelectPlatformsTests(unittest.TestCase):
         for name, (source, _, _) in CRATES.items():
             self.write(f'crates/{name}/Cargo.toml', f'[package]\nname = "{name}"\n')
             self.write(f'crates/{name}/src/lib.rs', source)
-        bin_dir = Path(self.temp.name, 'bin')
-        bin_dir.mkdir()
         self.write_metadata()
-        cargo = bin_dir / 'cargo'
-        cargo.write_text(f'#!/bin/sh\ncat "{self.temp.name}/metadata.json"\n')
-        cargo.chmod(0o755)
-        self.path = f'{bin_dir}:{os.environ["PATH"]}'
         self.git('add', '-A')
         self.git('commit', '-q', '-m', 'base')
 
@@ -101,7 +95,8 @@ class SelectPlatformsTests(unittest.TestCase):
         target.write_text(text)
 
     def change(self, path):
-        self.write(path, (self.repo / path).read_text() + '// changed\n' if (self.repo / path).exists() else 'new\n')
+        initial = '' if path.endswith('.rs') else 'new\n'
+        self.write(path, (self.repo / path).read_text() + '// changed\n' if (self.repo / path).exists() else initial)
         self.git('add', '-A')
         self.git('commit', '-q', '-m', 'change')
 
@@ -109,12 +104,29 @@ class SelectPlatformsTests(unittest.TestCase):
                select_tests='true', shard_members=''):
         output = Path(self.temp.name, 'output')
         output.write_text('')
+        launcher = '''
+import pathlib
+import subprocess
+import sys
+sys.path.insert(0, sys.argv[1])
+import select_platforms
+metadata = pathlib.Path(sys.argv[2])
+original_run = subprocess.run
+def run(command, **kwargs):
+    if command[0] == 'cargo':
+        assert command == ['cargo', 'metadata', '--no-deps', '--format-version', '1', '--offline']
+        return subprocess.CompletedProcess(command, 0, stdout=metadata.read_bytes())
+    return original_run(command, **kwargs)
+subprocess.run = run
+raise SystemExit(select_platforms.main(sys.argv[3:]))
+'''
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), '--os', EVERY, '--select-os', select, '--label', 'full-ci',
+            [sys.executable, '-c', launcher, str(ACTION_DIR), str(Path(self.temp.name, 'metadata.json')),
+             '--os', EVERY, '--select-os', select, '--label', 'full-ci',
              '--crates', crates, '--paths', paths, '--docs', docs, '--select-tests', select_tests,
              '--shard-members', shard_members],
             cwd=self.repo, capture_output=True, text=True,
-            env={**os.environ, 'PATH': self.path, 'EVENT': event, 'LABELS': json.dumps(list(labels)),
+            env={**os.environ, 'EVENT': event, 'LABELS': json.dumps(list(labels)),
                  'GITHUB_OUTPUT': str(output)})
         return result, output
 
@@ -1411,6 +1423,87 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', 'b/data/x.txt', 'a')])
         workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']}, kind='custom-build')
         self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_target_roots_also_use_their_module_compilation_context(self):
+        text = ('#[test] fn reads() { use crate::*; '
+                'let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                'std::fs::read(&root.join("crates/b")); }')
+        sources = {
+            'crates/a/src/lib.rs': ('mod std { pub mod fs { '
+                                    'pub fn read(p: &::std::path::Path) { '
+                                    '::std::fs::read(p.parent().unwrap().join("c/data/x.txt")); } } } '
+                                    '#[path = "../tests/x.rs"] mod x;'),
+            'crates/a/tests/x.rs': text,
+            'crates/b/src/lib.rs': '',
+            'crates/c/data/x.txt': 'x',
+        }
+        members = {
+            'a': ('crates/a', [('lib', 'crates/a/src/lib.rs'), ('test', 'crates/a/tests/x.rs')]),
+            'b': ('crates/b', [('lib', 'crates/b/src/lib.rs')]),
+            'c': ('crates/c', []),
+        }
+        workspace = self.workspace(sources, members, {'a': ['crates/b']})
+        compiled = workspace.compiled_sources(sources)
+        self.assertIn(('crates/a/tests/x.rs', 'a', True), compiled['contexts'])
+        self.assertIn(('crates/a/tests/x.rs', 'a', False), compiled['contexts'])
+        problems = workspace.undeclared_reads(sources, compiled)
+        self.assertTrue(problems or workspace.uncertainties)
+        self.assertEqual(choose_tests(['crates/c/data/x.txt'], (), (), workspace),
+                         ('all', 'Rust analysis is uncertain; every test is selected', None))
+        self.assertIn(('crates/a/tests/x.rs', '.', 'a'), problems)
+
+    def test_parent_join_read_preserves_path_conversions(self):
+        for conversion in ('as_os_str', 'as_path', 'to_path_buf', 'as_ref', 'to_owned', 'clone', 'into'):
+            with self.subTest(conversion=conversion):
+                text = ('use std::path::Path; fn main() { '
+                        'std::fs::read(Path::new("../").join("b/data/x.txt")'
+                        '.parent().unwrap().join("x.txt").' + conversion + '()); }')
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data/x.txt'])
+                workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']},
+                                                      kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+
+    def test_unresolved_reads_select_every_test(self):
+        cases = (
+            'fn main() { std::fs::read(destination()); }',
+            'fn main() { custom_reader!("../b/data/x.txt"); }',
+            'use external::*; fn main() { std::fs::read(path); }',
+            'fn main() { std::fs::read("../b/data/x.txt";',
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_missing_parser_selects_everything_without_reading_the_repository(self):
+        import select_platforms
+        with patch('select_platforms.IMPORT_ERROR', 'parser is unavailable'), \
+                patch('select_platforms.git', side_effect=AssertionError('unexpected git command')), \
+                patch('builtins.print') as warning:
+            result = select_platforms.decide('pull_request', (), '', (), (), select_tests=True)
+        self.assertTrue(result['platform'])
+        self.assertEqual(result['tests'], 'all')
+        self.assertIsNone(result['selected'])
+        self.assertTrue(any('::warning::' in str(call) for call in warning.call_args_list))
+
+    def test_syntax_trees_are_cached_by_original_content(self):
+        import rust_parser
+        rust_parser._unit.cache_clear()
+        first = 'fn f() { let p = "../b/data/x.txt"; }'
+        second = 'fn f() { let p = "../c/data/x.txt"; }'
+        with patch('rust_parser.Parser', wraps=rust_parser.Parser) as parser:
+            first_tree = rust_parser.unit(first).tree
+            self.assertIs(rust_parser.unit(blank_literals(first)).tree, first_tree)
+            second_tree = rust_parser.unit(second).tree
+            self.assertIs(rust_parser.unit(blank_literals(second)).tree, second_tree)
+            self.assertIsNot(first_tree, second_tree)
+            self.assertEqual(parser.call_count, 2)
 
     def test_a_module_named_lib_rs_is_not_a_crate_root_when_the_target_names_another(self):
         # `[lib] path = "src/entry.rs"`: a `crate::*` glob in the module `lib.rs` can bring in the
@@ -3270,26 +3363,26 @@ class RunFromMemberReadTests(unittest.TestCase):
                                  ['b/data/x.txt', 'b/data/x.txt'])
 
     def test_converted_path_comparison_lookahead_inspects_linear_characters(self):
-        import select_platforms
+        import rust_parser
 
         inspected = 0
 
-        class CountedSource(str):
-            def __getitem__(self, key):
+        original = rust_parser.Parser
+
+        class CountedParser:
+            def __init__(self, language):
+                self.parser = original(language)
+
+            def parse(self, source):
                 nonlocal inspected
-                result = super().__getitem__(key)
-                inspected += len(result) if isinstance(key, slice) else 1
-                return result
-
-        original = select_platforms._closing_type_path
-
-        def closing(code, start):
-            return original(CountedSource(code), start)
+                inspected += len(source)
+                return self.parser.parse(source)
 
         count = 1000
         text = ('fn main() { ' + 'std::path::Path::new("../").join("b/data/x.txt")'
                 '.to_str().unwrap() < limit; ' * count + ' }')
-        with patch('select_platforms._closing_type_path', side_effect=closing):
+        rust_parser._unit.cache_clear()
+        with patch('rust_parser.Parser', CountedParser):
             self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
                              ['b/data/x.txt'] * count)
         self.assertGreater(inspected, 0)
