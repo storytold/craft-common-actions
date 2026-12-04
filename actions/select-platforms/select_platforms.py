@@ -775,7 +775,7 @@ class Workspace:
                     found.update(read for read in analysis.reads if any(covers(read, f) for f in files))
                     resolved.update(analysis.resolved_reads)
                     self.uncertainties.update(analysis.uncertainties)
-            for read in sorted(found):
+            for read in sorted(found | resolved):
                 if read not in owners:
                     owners[read] = self.owner(read + '/')
                 owner = owners[read]
@@ -956,6 +956,8 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
     current directory. `selected` is None when every test runs."""
     result = {'tests': 'all', 'tests_reason': 'test selection is off', 'selected': None, 'members': []}
     if IMPORT_ERROR is not None:
+        if event == 'pull_request':
+            result['members'] = sorted(Repository().workspace.dirs)
         print('::warning::Rust parser could not be imported; selecting every platform and every test')
         return {**result, 'platform': True, 'reason': 'Rust parser is unavailable',
                 'tests_reason': 'Rust parser is unavailable'}

@@ -1588,6 +1588,16 @@ class Analysis:
                 resolved_types = [p.removesuffix('::__type') if isinstance(p, str) else p for p in resolved_types]
                 standard_path = any(p in ('::std::path::Path', '::std::path::PathBuf', 'Path', 'PathBuf')
                                     for p in resolved_types)
+                container_type = parameter_type
+                while container_type.type == 'reference_type':
+                    container_type = field(container_type, 'type')
+                if container_type.type == 'generic_type':
+                    container_type = field(container_type, 'type')
+                vector = self.unit.resolve(self.unit.path(container_type), parameter_type.start_byte,
+                                           self.crate_root) in ('Vec', '::std::vec::Vec', '::alloc::vec::Vec')
+                if vector:
+                    standard_path = False
+                    value = Value(items=value.items or ((value,) if value.origins else ()))
                 if parameter_type.type == 'abstract_type':
                     standard_path = standard_path and any(p in ('AsRef', '::std::convert::AsRef')
                                                          for p in resolved_types)
@@ -1773,10 +1783,18 @@ class Analysis:
                 self.record(value)
                 value = replace(value, text=None, changed=True)
             values = value.items or (value,)
+            pattern_names = set(self.unit.pattern_names(field(node, 'pattern')))
             for item in values:
                 local = dict(env)
                 self.bind(field(node, 'pattern'), item, local)
                 self.evaluate(self.unit.expr(field(node, 'body')), local, data)
+                for key in env:
+                    if key not in pattern_names and local.get(key) != env[key]:
+                        if not value.items and (env[key].origins or local.get(key, UNKNOWN).origins):
+                            self.uncertain('A loop may change an outer path binding across iterations')
+                        env[key] = (local.get(key, UNKNOWN) if value.items or (
+                                    local.get(key, UNKNOWN).items and not env[key].origins) else
+                                    merge_values((env[key], local.get(key, UNKNOWN))))
             return UNKNOWN
         if kind in ('if_expression', 'while_expression'):
             local = dict(env)
@@ -1790,11 +1808,14 @@ class Analysis:
             for key in env:
                 if key not in condition_names and (local.get(key) != env[key] or other.get(key) != env[key]):
                     env[key] = merge_values((local.get(key, UNKNOWN), other.get(key, UNKNOWN)))
+                    if kind == 'while_expression' and env[key].origins:
+                        self.uncertain('A loop may change an outer path binding across iterations')
             return merge_values((yes, no))
         if kind == 'match_expression':
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
             body = field(node, 'body')
             results = []
+            branches = []
             for arm in body.named_children if body else ():
                 if arm.type != 'match_arm':
                     continue
@@ -1805,6 +1826,10 @@ class Analysis:
                 if condition:
                     self.evaluate(self.unit.expr(condition), local, data)
                 results.append(self.evaluate(self.unit.expr(field(arm, 'value')), local, data))
+                pattern_names = set(self.unit.pattern_names(pattern))
+                branches.append({key: local.get(key, UNKNOWN) for key in env if key not in pattern_names})
+            for key in env:
+                env[key] = merge_values(branch.get(key, env[key]) for branch in branches)
             return merge_values(results)
         if kind == 'loop_expression':
             values = []
@@ -1812,6 +1837,12 @@ class Analysis:
             for _ in range(2):
                 for child in node.named_children:
                     values.append(self.evaluate(self.unit.expr(child), local, data))
+                for key in env:
+                    if local.get(key) != env[key]:
+                        env[key] = merge_values((env[key], local.get(key, UNKNOWN)))
+                        if env[key].origins:
+                            self.uncertain('A loop may change an outer path binding across iterations')
+                local = dict(env)
             return merge_values(values)
         if kind == 'assign':
             value = self.evaluate(args[1], env, data)
@@ -2160,6 +2191,25 @@ class Analysis:
             if resolved in ('::std::mem::drop', '::std::hint::black_box', 'str::is_empty', 'drop'):
                 self.used.update(merge_values(values).origins)
                 return UNKNOWN
+            path_free_constructors = {
+                'Vec::new', 'String::new', '::std::vec::Vec::new', '::alloc::vec::Vec::new',
+                '::std::string::String::new', '::alloc::string::String::new',
+                '::std::collections::HashMap::new', '::std::collections::HashSet::new',
+                '::std::collections::BTreeMap::new', '::std::collections::BTreeSet::new',
+                '::std::collections::VecDeque::new', '::std::collections::BinaryHeap::new',
+                '::std::collections::LinkedList::new',
+            }
+            path_free_calls = {
+                '::' + crate + '::' + function
+                for crate in ('std', 'core')
+                for function in ('mem::size_of', 'mem::align_of', 'cmp::min', 'cmp::max')
+            }
+            path_free_calls.update(constructor.removesuffix('new') + 'with_capacity'
+                                   for constructor in path_free_constructors
+                                   if not any(name in constructor for name in ('BTree', 'LinkedList')))
+            if not expansion and (resolved in path_free_constructors and not values
+                                  or resolved in path_free_calls and not any(v.origins for v in values)):
+                return UNKNOWN
             if resolved in ('::std::path::Path::parent', '::std::path::Path::join') and values:
                 self.uncertain('An associated path method requires receiver analysis')
             value = merge_values(values)
@@ -2222,8 +2272,7 @@ class Analysis:
                         while offset < len(components) and components[offset] == '..':
                             base = posixpath.dirname(base)
                             offset += 1
-                        if offset:
-                            text = posixpath.join(base, *components[offset:])
+                        text = posixpath.join(base, *components[offset:])
                 origin = self.relative(text)
                 if values[0].rooted:
                     origin = posixpath.normpath(text)

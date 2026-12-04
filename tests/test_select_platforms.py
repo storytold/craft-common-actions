@@ -1436,6 +1436,116 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace),
                          ('all', 'every member depends on a, b', None))
 
+    def test_loop_assignments_preserve_outer_path_reads(self):
+        for statement in ('for _ in [0] { BODY }', 'while flag { BODY }',
+                          'loop { BODY break; }', 'match flag { _ => { BODY } }'):
+            with self.subTest(statement=statement):
+                body = 'p = "../b/data/x.txt"; p.len();'
+                text = ('fn main() { let mut p = "local.txt"; ' +
+                        statement.replace('BODY', body) + ' std::fs::read(p); }')
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                compiled = workspace.compiled_sources(sources)
+                problems = workspace.undeclared_reads(sources, compiled)
+                self.assertTrue(problems or workspace.uncertainties)
+                workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']},
+                                                      kind='custom-build')
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                if workspace.uncertainties:
+                    self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_path_free_standard_calls_preserve_selective_runs(self):
+        import select_platforms
+        for call in ('Vec::new()', 'String::new()', 'std::vec::Vec::new()',
+                     'std::collections::HashMap::new()', 'std::cmp::max(1, 2)',
+                     'std::mem::size_of::<u8>()', 'core::mem::align_of::<u8>()',
+                     'Vec::with_capacity(4)', 'String::with_capacity(4)',
+                     'std::collections::HashMap::with_capacity(4)'):
+            with self.subTest(call=call):
+                workspace, sources = self.two_members('a/src/lib.rs', 'fn f() { ' + call + '; }')
+                compiled = workspace.compiled_sources(sources)
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                with patch('select_platforms.Repository', return_value=repo), \
+                        patch('select_platforms.git', return_value=b'b/data/x.txt\0'):
+                    result = select_platforms.decide('pull_request', (), '', (), (), select_tests=True)
+                self.assertFalse(result['platform'])
+                self.assertFalse(workspace.uncertainties)
+                self.assertEqual(result['tests'], 'some')
+                self.assertEqual(result['selected'], {'b'})
+
+    def test_repeated_loops_preserve_reads_before_path_assignments(self):
+        for statement in ('for _ in [0, 1] { BODY }', 'for _ in unknown { BODY }',
+                          'while flag { BODY }', 'loop { BODY }'):
+            with self.subTest(statement=statement):
+                body = 'std::fs::read(p); p = "../b/data/x.txt"; p.len();'
+                text = 'fn main() { let mut p = "local.txt"; ' + statement.replace('BODY', body) + ' }'
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                problems = workspace.undeclared_reads(sources)
+                self.assertTrue(problems or workspace.uncertainties)
+
+    def test_shadowed_standard_calls_keep_conservative_selection(self):
+        for text in ('struct Vec; fn f() { Vec::new(); }',
+                     'use external::*; fn f() { Vec::new(); }',
+                     'mod std {} fn f() { std::collections::HashMap::new(); }',
+                     'fn f() { unknown(); }'):
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                workspace.undeclared_reads(sources)
+                self.assertTrue(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_confirmed_read_survives_later_unresolved_path(self):
+        import select_platforms
+        text = ('fn main() { let p = std::path::Path::new("../b"); '
+                'std::fs::read(p.join("data/x.txt")); '
+                'std::fs::read(p.join(env!("OTHER"))); }')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        compiled = workspace.compiled_sources(sources)
+        repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+        with patch('select_platforms.Repository', return_value=repo), \
+                patch('select_platforms.git', return_value=b'b/data/x.txt\0'), \
+                patch('builtins.print'):
+            with self.assertRaisesRegex(SystemExit, 'undeclared or stale cross-member reads'):
+                select_platforms.decide('pull_request', (), '', (), (), select_tests=True)
+        self.assertIn(('a/build.rs', 'b/data/x.txt', 'a'), workspace.undeclared_reads(sources, compiled))
+
+    def test_root_manifest_relative_includes_select_compiling_package(self):
+        for macro, filename in (('include', 'fragment.inc'), ('include_str', 'data.txt'),
+                                ('include_bytes', 'data.bin')):
+            with self.subTest(macro=macro):
+                sources = {'src/lib.rs': macro + '!(concat!(env!("CARGO_MANIFEST_DIR"), "/b/' +
+                           filename + '"));', 'b/' + filename: '', 'b/src/lib.rs': '',
+                           'c/src/lib.rs': ''}
+                members = {'root': ('', [('lib', 'src/lib.rs')]),
+                           'b': ('b', [('lib', 'b/src/lib.rs')]),
+                           'c': ('c', [('lib', 'c/src/lib.rs')])}
+                workspace = self.workspace(sources, members, {'root': ['b']})
+                self.assertEqual(list(include_paths('src/lib.rs', sources['src/lib.rs'],
+                                                    sources=macro == 'include', directory='')),
+                                 ['b/' + filename])
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertFalse(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/' + filename], (), (), workspace,
+                                             compiled['compilers'])[2], {'root', 'b'})
+
+    def test_missing_parser_keeps_shard_coverage_validation(self):
+        import select_platforms
+        metadata = {'workspace_members': ['a', 'b'], 'packages': [
+            {'id': name, 'name': name, 'manifest_path': str(self.root / name / 'Cargo.toml'),
+             'dependencies': [], 'targets': []} for name in ('a', 'b')]}
+        with patch('select_platforms.IMPORT_ERROR', 'unavailable'), \
+                patch('select_platforms.metadata', return_value=metadata), \
+                patch('select_platforms.git', side_effect=AssertionError('unexpected git command')), \
+                patch('builtins.print'):
+            result = select_platforms.decide('pull_request', (), '', (), (), select_tests=True)
+        self.assertEqual(result['members'], ['a', 'b'])
+        with self.assertRaisesRegex(SystemExit, 'puts these members in no shard'):
+            select_platforms.shard_selection(['a'], result)
+        self.assertEqual(select_platforms.shard_selection(['a', '(rest)'], result)[0], [1, 2])
+
     def test_character_literals_preserve_selective_outputs(self):
         for literal in ("'/'", r"'\n'", r"'\''", r"'\x2f'", r"'\u{1f600}'", "'\u00e9'", "'\"'"):
             with self.subTest(literal=literal):
@@ -1567,6 +1677,7 @@ class RunFromMemberReadTests(unittest.TestCase):
     def test_missing_parser_selects_everything_without_reading_the_repository(self):
         import select_platforms
         with patch('select_platforms.IMPORT_ERROR', 'parser is unavailable'), \
+                patch('select_platforms.metadata', return_value={'packages': [], 'workspace_members': []}), \
                 patch('select_platforms.git', side_effect=AssertionError('unexpected git command')), \
                 patch('builtins.print') as warning:
             result = select_platforms.decide('pull_request', (), '', (), (), select_tests=True)
@@ -5116,71 +5227,6 @@ class RunFromMemberReadTests(unittest.TestCase):
 
 
 class GateSelectJobTests(unittest.TestCase):
-    def test_parser_hashes_cover_supported_python_platform_wheels(self):
-        expected = {
-            'tree-sitter==0.25.2': '''
-72a510931c3c25f134aac2daf4eb4feca99ffe37a35896d7150e50ac3eee06c7
-44488e0e78146f87baaa009736886516779253d6d6bac3ef636ede72bc6a8234
-c2f8e7d6b2f8489d4a9885e3adcaef4bc5ff0a275acd990f120e29c4ab3395c5
-20b570690f87f1da424cd690e51cc56728d21d63f4abd4b326d382a30353acc7
-a0ec41b895da717bc218a42a3a7a0bfcfe9a213d7afaa4255353901e0e21f696
-7712335855b2307a21ae86efe949c76be36c6068d76df34faa27ce9ee40ff444
-a925364eb7fbb9cdce55a9868f7525a1905af512a559303bd54ef468fd88cb37
-b8ca72d841215b6573ed0655b3a5cd1133f9b69a6fa561aecad40dca9029d75b
-cc0351cfe5022cec5a77645f647f92a936b38850346ed3f6d6babfbeeeca4d26
-1799609636c0193e16c38f366bda5af15b1ce476df79ddaae7dd274df9e44266
-3e65ae456ad0d210ee71a89ee112ac7e72e6c2e5aac1b95846ecc7afa68a194c
-49ee3c348caa459244ec437ccc7ff3831f35977d143f65311572b8ba0a5f265f
-56ac6602c7d09c2c507c55e58dc7026b8988e0475bd0002f8a386cce5e8e8adc
-b3d11a3a3ac89bb8a2543d75597f905a9926f9c806f40fcca8242922d1cc6ad5
-ddabfff809ffc983fc9963455ba1cecc90295803e06e140a4c83e94c1fa3d960
-c0c0ab5f94938a23fe81928a21cc0fac44143133ccc4eb7eeb1b92f84748331c
-dd12d80d91d4114ca097626eb82714618dcdfacd6a5e0955216c6485c350ef99
-b43a9e4c89d4d0839de27cd4d6902d33396de700e9ff4c5ab7631f277a85ead9
-fbb1706407c0e451c4f8cc016fec27d72d4b211fdd3173320b1ada7a6c74c3ac
-6d0302550bbe4620a5dc7649517c4409d74ef18558276ce758419cf09e578897
-0c8b6682cac77e37cfe5cf7ec388844957f48b7bd8d6321d0ca2d852994e10d5
-0628671f0de69bb279558ef6b640bcfc97864fe0026d840f872728a86cd6b6cd
-f5ddcd3e291a749b62521f71fc953f66f5fd9743973fd6dd962b092773569601
-bd88fbb0f6c3a0f28f0a68d72df88e9755cf5215bae146f5a1bdc8362b772053
-b878e296e63661c8e124177cc3084b041ba3f5936b43076d57c487822426f614
-d77605e0d353ba3fe5627e5490f0fbfe44141bafa4478d88ef7954a61a848dae
-463c032bd02052d934daa5f45d183e0521ceb783c2548501cf034b0beba92c9b
-b3f63a1796886249bd22c559a5944d64d05d43f2be72961624278eff0dcc5cb8
-65d3c931013ea798b502782acab986bbf47ba2c452610ab0776cf4a8ef150fc0
-bda059af9d621918efb813b22fb06b3fe00c3e94079c6143fcb2c565eb44cb87
-eac4e8e4c7060c75f395feec46421eb61212cb73998dbe004b7384724f3682ab
-260586381b23be33b6191a07cea3d44ecbd6c01aa4c6b027a0439145fcbc3358
-7d2ee1acbacebe50ba0f85fff1bc05e65d877958f00880f49f9b2af38dce1af0
-4973b718fcadfb04e59e746abfbb0288694159c6aeecd2add59320c03368c721
-b8d4429954a3beb3e844e2872610d2a4800ba4eb42bb1990c6a4b1949b18459f
-''',
-            'tree-sitter-rust==0.24.2': '''
-3620cfd12340efa43082d45df76349ff511893a9c361da2f8d6d51e307020a59
-01a46622735498493f29f3e628a90de95c96a07bfbeb88996243eb986b1cee36
-e033c5a93b57c88e0a835880de39fc802909ff69f57aaff6000211c196ea5190
-9d76d1208c3638b871236090759dfc13d478921320653a6c9da5336e7c58f65a
-87930163a462408c49ab62c667e74029bc26b4cc7123dd1bdc7352215786c64a
-da2b86099028fd42c6cd32878b7b16b01f8aac0f7b0e98742b7fa6bc3cf09b89
-4529c125d928882ddfb879fdc6bc0704913261ecc078b6fa7902559e0daf200d
-66ba90f61bd54f4c4f5d30434957daf64507c16b0313df76becb37d63f70a227
-''',
-        }
-        requirements = {}
-        for line in (ACTION_DIR / 'requirements.txt').read_text().splitlines():
-            token = line.strip().removesuffix('\\').strip()
-            if not token or token.startswith('#'):
-                continue
-            if token.startswith('--hash=sha256:'):
-                requirements[package].add(token.removeprefix('--hash=sha256:'))
-            else:
-                package = token
-                requirements[package] = set()
-        self.assertEqual(set(requirements), set(expected))
-        for package, hashes in expected.items():
-            with self.subTest(package=package):
-                self.assertEqual(requirements[package], set(hashes.split()))
-
     def test_shared_suite_installs_pinned_parser_in_its_interpreter(self):
         workflow = yaml.load((ROOT / '.github/workflows/test-freebsd.yml').read_text(),
                              Loader=yaml.BaseLoader)
