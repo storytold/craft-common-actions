@@ -346,7 +346,7 @@ def toml_top_level_code(code):
     return code
 
 
-def patch_tables_possible(path):
+def patch_tables_possible(path, uncertainties=None):
     """Return whether the TOML file at `path` may define a `[patch]` table.
 
     Files over MANIFEST_SCAN_LIMIT, undecodable files, and files containing Unicode escapes
@@ -366,13 +366,18 @@ def patch_tables_possible(path):
     except UnicodeDecodeError:
         return True
     config_include = False
+    config_paths = False
     if path.name in ('config.toml', 'config'):
         code = TOML_LEXEMES.sub(
-            lambda match: 'include' if match[0] in ('"include"', "'include'")
+            lambda match: match[0][1:-1] if match[0] in (
+                '"include"', "'include'", '"paths"', "'paths'")
             else re.sub(r'[^\r\n]', ' ', match[0]), toml_code(text))
         top_level = toml_top_level_code(code)
         config_include = (re.search(r'(?m)^[ \t]*include[ \t]*=', top_level) is not None
                           or re.search(r'(?m)^[ \t]*\[\[[ \t]*include[ \t]*\]\]', code) is not None)
+        config_paths = re.search(r'(?m)^[ \t]*paths[ \t]*=', top_level) is not None
+        if (config_paths or re.search(r'\\[uU]', text) is not None) and uncertainties is not None:
+            uncertainties.add('Cargo paths overrides may redirect workspace dependencies')
     replace_code = TOML_LEXEMES.sub(
         lambda match: 'replace' if match[0] in ('"replace"', "'replace'")
         else re.sub(r'[^\r\n]', ' ', match[0]), toml_code(text))
@@ -382,7 +387,7 @@ def patch_tables_possible(path):
                    or re.search(r'(?m)^[ \t]*replace[ \t]*(?:\.|=)',
                                 replace_top_level) is not None)
     return ('patch' in text or replace_key
-            or config_include
+            or config_include or config_paths
             or re.search(r'\\[uU]', text) is not None)
 
 
@@ -395,6 +400,7 @@ class Workspace:
     def __init__(self, root, metadata):
         root = Path(root).resolve()
         self.uncertainties = set()
+        self.configuration_uncertainties = set()
         self.invocation_paths = {}
         self.invocation_targets = {}
         self.merged_invocation_paths = {}
@@ -447,7 +453,10 @@ class Workspace:
         # `cargo metadata --no-deps` reports a dependency's declared source even when a `[patch]`
         # table redirects it to a workspace member, so any patch table keeps registry and git
         # dependency edges on members of the same name.
-        patched = any(patch_tables_possible(manifest) for manifest in cargo_patch_sources(root))
+        patch_sources = [patch_tables_possible(manifest, self.configuration_uncertainties)
+                         for manifest in cargo_patch_sources(root)]
+        patched = any(patch_sources)
+        self.uncertainties.update(self.configuration_uncertainties)
         for p in packages:
             for dep in p['dependencies']:
                 if dep['name'] in self.dirs and dep['name'] != p['name']:
@@ -774,7 +783,7 @@ class Workspace:
         text}: every .rs file, every crate root and every file a module declaration names, followed
         to any depth, in every context), `codes` (blanked sources), `graph` (see module_graph),
         `nodes` (see node_compilers) and `compilers` ({file: the members that compile it})."""
-        self.uncertainties = set()
+        self.uncertainties = set(self.configuration_uncertainties)
         self.invocation_paths = {}
         self.invocation_targets = {}
         self.merged_invocation_paths = {}

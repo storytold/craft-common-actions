@@ -13618,5 +13618,210 @@ class FailClosedSelectionTests(unittest.TestCase):
                     self.assertFalse(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
 
 
+class RustOutstandingReviewTests(unittest.TestCase):
+    def test_memory_reference_arguments_without_file_access_are_not_reads(self):
+        for crate in ('std', 'core'):
+            for operation in ('replace(&mut path, "../b/data/x.txt")',
+                              'swap(&mut path, &mut other)', 'take(&mut path)'):
+                with self.subTest(crate=crate, operation=operation):
+                    source = ('fn example() { let mut path = "../b/data/old.txt"; '
+                              'let mut other = "local.txt"; ' + crate + '::mem::'
+                              + operation + '; }')
+                    analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                    self.assertIn('A memory operation may write through a mutable reference',
+                                  analysis.uncertainties)
+                    self.assertFalse(analysis.reads)
+                    self.assertFalse(analysis.resolved_reads)
+
+    def test_escaped_cargo_paths_keys_make_configuration_uncertain(self):
+        from select_platforms import patch_tables_possible
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ('config', 'config.toml'):
+                for key in (r'"\u0070aths"', r'"\U00000070aths"'):
+                    with self.subTest(name=name, key=key):
+                        config = root / name
+                        config.write_text(key + ' = ["../replacement"]\n', encoding='utf-8')
+                        uncertainties = set()
+                        self.assertTrue(patch_tables_possible(config, uncertainties))
+                        self.assertIn('Cargo paths overrides may redirect workspace dependencies',
+                                      uncertainties)
+
+    def test_indented_literal_text_fence_does_not_consume_later_rust_fence(self):
+        from rust_parser import rust_doc_blocks
+
+        code = '#[cfg(windows)]\nfn example() {}'
+        for container, continuation in (('', ''), ('> ', '> '), ('- item\n', '  '),
+                                        ('> - item\n', '>   ')):
+            for indent in ('    ', '        ', '\t\t'):
+                for fence in ('```', '~~~'):
+                    with self.subTest(container=container, indent=indent, fence=fence):
+                        prefix = container if container.endswith('\n') else ''
+                        documentation = (prefix + continuation + indent + fence + 'text\n'
+                                         + continuation + indent + 'A literal fence\n'
+                                         + continuation + '\n' + continuation + fence + 'rust\n'
+                                         + '\n'.join(continuation + line for line in code.splitlines())
+                                         + '\n' + continuation + fence)
+                        self.assertIn(code, list(rust_doc_blocks(documentation)))
+                        source = '\n'.join('/// ' + line for line in documentation.splitlines())
+                        self.assertTrue(has_platform_cfg(source + '\npub fn documented() {}'))
+
+    def test_inactive_cfg_attr_range_lookups_have_bounded_comparisons(self):
+        from dataclasses import replace
+        import rust_parser
+
+        comparisons = 0
+
+        class Offset(int):
+            def __le__(self, other):
+                nonlocal comparisons
+                comparisons += 1
+                return int(self) <= int(other)
+
+            def __lt__(self, other):
+                nonlocal comparisons
+                comparisons += 1
+                return int(self) < int(other)
+
+            def __gt__(self, other):
+                nonlocal comparisons
+                comparisons += 1
+                return int(self) > int(other)
+
+        count = 200
+        source = ''.join(
+            f'#[cfg_attr(any(), doc = include_str!("hidden{index}.txt"))] '
+            f'fn item{index}() {{ include_str!("visible{index}.txt"); }}\n'
+            for index in range(count))
+        parsed = rust_parser.RustUnit(source)
+        original_tokens = rust_parser.tokens
+
+        def counted_tokens(*args, **kwargs):
+            return [replace(token, start=Offset(token.start), end=Offset(token.end))
+                    for token in original_tokens(*args, **kwargs)]
+
+        with patch.object(rust_parser, 'tokens', side_effect=counted_tokens):
+            calls = list(rust_parser.macro_calls(parsed))
+        self.assertEqual(len(calls), count)
+        self.assertTrue(all(call.value == 'include_str' for call, _ in calls))
+        self.assertTrue(all('visible' in arguments[0].value for _, arguments in calls))
+        self.assertLess(comparisons, 80 * count)
+        with patch.object(rust_parser, 'tokens', side_effect=AssertionError('index was rebuilt')):
+            starts, ranges = rust_parser.inactive_cfg_attr_index(parsed)
+        self.assertEqual(len(starts), count)
+        self.assertEqual(len(ranges), count)
+
+    def test_nested_inactive_cfg_attr_ranges_keep_live_macros(self):
+        import rust_parser
+
+        source = ('#[cfg_attr(any(), cfg_attr(any(), doc = include_str!("hidden.txt")))] '
+                  'fn example() { include_str!("visible.txt"); }')
+        calls = list(rust_parser.macro_calls(rust_parser.RustUnit(source)))
+        self.assertEqual([arguments[0].value for _, arguments in calls], ['"visible.txt"'])
+
+    def test_cargo_paths_overrides_make_platform_selection_uncertain(self):
+        from select_platforms import patch_tables_possible
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ('config', 'config.toml'):
+                for key in ('paths', '"paths"', "'paths'"):
+                    with self.subTest(name=name, key=key):
+                        config = root / name
+                        config.write_text(key + ' = ["../replacement"]\n', encoding='utf-8')
+                        self.assertTrue(patch_tables_possible(config))
+                        with patch('select_platforms.cargo_patch_sources', return_value=[config]):
+                            workspace = Workspace(root, {'packages': [], 'workspace_members': []})
+                        self.assertTrue(workspace.uncertainties)
+                        workspace.compiled_sources(())
+                        compiled = workspace.compiled_sources(())
+                        repo = SimpleNamespace(workspace=workspace, compiled=compiled)
+                        self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+
+    def test_move_closure_copy_writes_do_not_overwrite_outer_paths(self):
+        for body in ('(move || { path = "local.txt"; })();',
+                     'let mut change = move || { path = "local.txt"; }; change();',
+                     'let mut alias = &mut path; (move || { *alias = "local.txt"; })();'):
+            with self.subTest(body=body):
+                source = ('fn example() { let mut path = "../b/fixture.txt"; '
+                          + body + ' std::fs::read(path); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertTrue('b/fixture.txt' in analysis.resolved_reads or analysis.uncertainties)
+
+    def test_stored_mutable_scalar_alias_writes_make_analysis_uncertain(self):
+        for initial, assignment, use in (
+                ('"local.txt"', '"../b/fixture.txt"', 'std::fs::read(path)'),
+                ('0', '1', 'std::fs::read(format!("../b/{path}.txt"))')):
+            with self.subTest(initial=initial):
+                source = ('fn example() { let mut path = ' + initial
+                          + '; let alias = &mut path; *alias = ' + assignment + '; ' + use + '; }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertTrue(analysis.uncertainties)
+
+    def test_outer_write_before_shadowing_let_reaches_later_read(self):
+        for block in ('{ path = "../b/fixture.txt"; let path = "local.txt"; }',
+                      '{ let path = { path = "../b/fixture.txt"; "local.txt" }; }',
+                      '{ path = "../b/fixture.txt"; let (path, _) = ("local.txt", 0); }'):
+            with self.subTest(block=block):
+                source = ('fn example() { let mut path = "local.txt"; ' + block
+                          + ' std::fs::read(path); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertTrue('b/fixture.txt' in analysis.resolved_reads or analysis.uncertainties)
+
+    def test_memory_reference_writes_make_analysis_uncertain(self):
+        for crate in ('std', 'core'):
+            for operation in ('replace(&mut path, "../b/fixture.txt")',
+                              'swap(&mut path, &mut other)', 'take(&mut path)'):
+                with self.subTest(crate=crate, operation=operation):
+                    source = ('fn example() { let mut path = "local.txt"; '
+                              'let mut other = "../b/fixture.txt"; ' + crate + '::mem::'
+                              + operation + '; std::fs::read(path); }')
+                    analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                    self.assertTrue(analysis.uncertainties)
+
+    def test_set_current_dir_already_keeps_platform_selection_uncertain(self):
+        for call in ('std::env::set_current_dir("../b")',
+                     '{ use std::env::set_current_dir as change; change("../b") }'):
+            with self.subTest(call=call):
+                source = 'fn example() { ' + call + '; std::fs::read("fixture.txt"); }'
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertTrue(analysis.uncertainties)
+
+    def test_process_id_reads_do_not_make_analysis_uncertain(self):
+        for call in ('std::process::id()', '::std::process::id()',
+                     '{ use std::process::id as pid; pid() }'):
+            with self.subTest(call=call):
+                source = 'fn example() { let value = ' + call + '; }'
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertFalse(analysis.uncertainties)
+                self.assertFalse(analysis.reads)
+        source = 'mod std {} fn example() { std::process::id(); }'
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertTrue(analysis.uncertainties)
+
+    def test_closure_invocation_without_captured_bindings_is_uncertain(self):
+        for body in ('std::fs::read(path)', 'std::fs::read(format!("{path}"))',
+                     '{ path = "../b/fixture.txt"; }'):
+            with self.subTest(body=body):
+                source = ('fn example() { let mut path = "local.txt"; '
+                          'let mut read = || ' + body + '; path = "../b/fixture.txt"; read(); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True)
+                closure, = analysis.unit.by_kind['closure_expression']
+                call = next(node for node in analysis.unit.by_kind['call_expression']
+                            if analysis.unit.text(field(node, 'function')) == 'read')
+                analysis.evaluate(analysis.unit.expr(call), {'read': Value(function=closure)})
+                self.assertTrue(analysis.uncertainties)
+
+    def test_closure_writes_without_captured_parameters_are_uncertain(self):
+        source = ('fn example(mut path: &str) { '
+                  'let mut change = || { path = "../b/fixture.txt"; }; change(); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True)
+        closure, = analysis.unit.by_kind['closure_expression']
+        call, = analysis.unit.by_kind['call_expression']
+        analysis.evaluate(analysis.unit.expr(call), {'change': Value(function=closure)})
+        self.assertTrue(analysis.uncertainties)
+
+
 if __name__ == '__main__':
     unittest.main()

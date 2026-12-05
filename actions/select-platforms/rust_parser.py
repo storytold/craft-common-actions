@@ -1607,7 +1607,10 @@ def macro_argument_tokens(parsed, expression, arguments):
     return None
 
 
-def macro_calls(parsed, definitions=False, attributes=False):
+def inactive_cfg_attr_index(parsed):
+    cached = getattr(parsed, '_inactive_cfg_attr_index', None)
+    if cached is not None:
+        return cached
     inactive = []
     for attribute in parsed.by_kind.get('attribute', ()):
         pending = [tokens(attribute, parsed)]
@@ -1621,8 +1624,23 @@ def macro_calls(parsed, definitions=False, attributes=False):
                 else:
                     pending.extend(branches[1:])
 
+    merged = []
+    for low, high in sorted(inactive):
+        if merged and low <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(high, merged[-1][1]))
+        else:
+            merged.append((low, high))
+    starts = [low for low, _ in merged]
+    parsed._inactive_cfg_attr_index = starts, merged
+    return starts, merged
+
+
+def macro_calls(parsed, definitions=False, attributes=False):
+    starts, merged = inactive_cfg_attr_index(parsed)
+
     def disabled(node):
-        return any(low <= node.start_byte < high for low, high in inactive)
+        index = bisect.bisect_right(starts, node.start_byte) - 1
+        return index >= 0 and node.start_byte < merged[index][1]
 
     roots = [(node, False) for node in parsed.by_kind.get('macro_invocation', ())]
     roots.extend((node, True) for node in parsed.by_kind.get('attribute', ()))
@@ -1824,6 +1842,18 @@ def rust_doc_blocks(documentation, budget=None):
             end += 1
         return end
 
+    def indented_code(lines):
+        nonempty = [line for line in lines if line.strip()]
+        margin = min((len(line) - len(line.lstrip(' ')) for line in nonempty), default=0)
+        code = [line[margin:] for line in lines]
+        first = opening(code[0]) if code else None
+        last = opening(code[-1]) if code else None
+        if (first and last and len(code) > 1 and first[2] == last[2] == 0
+                and first[0][0] == last[0][0] and len(last[0]) >= len(first[0])
+                and not last[1].strip() and first[1].strip() == 'rust'):
+            return '\n'.join(code[1:-1])
+        return '\n'.join(lines)
+
     if budget is not None:
         budget['scanned'] += len(documentation.encode('utf-8'))
         if budget['scanned'] > MAX_DOC_BYTES:
@@ -1893,8 +1923,13 @@ def rust_doc_blocks(documentation, budget=None):
                 elif html_comment:
                     yield DOC_FENCE_AMBIGUOUS
         match = opening(line)
+        container_indent = list_indents[-1] if list_indents else 0
+        indented_literal = (block is None and match is not None
+                            and len(line[:match[2]].expandtabs(4)) > container_indent + 3)
+        if indented_literal:
+            match = None
         looks_like_fence = '```' in line or '~~~' in line
-        if looks_like_fence and (match is None or
+        if looks_like_fence and not indented_literal and (match is None or
                                  block is None and match[0][0] == '`' and '`' in match[1]):
             fallback = True
         if not looks_like_fence:
@@ -1906,10 +1941,10 @@ def rust_doc_blocks(documentation, budget=None):
             elif not line.strip() and indented:
                 indented.append('')
             elif indented:
-                yield '\n'.join(indented)
+                yield indented_code(indented)
                 indented = []
         elif indented:
-            yield '\n'.join(indented)
+            yield indented_code(indented)
             indented = []
         if block is not None:
             closer = (match and match[0][0] == fence[0] and len(match[0]) >= len(fence)
@@ -1940,7 +1975,7 @@ def rust_doc_blocks(documentation, budget=None):
     if block is not None and rust:
         yield '\n'.join(block)
     if indented:
-        yield '\n'.join(indented)
+        yield indented_code(indented)
     if fallback:
         yield '\n'.join(unfenced)
 
@@ -3362,6 +3397,11 @@ class Analysis:
         visible = self.unit.visible(name, position)
         values = []
         for binding in visible:
+            closure = getattr(self, 'invoking_closure', None)
+            if (binding.kind in ('let', 'parameter') and binding.node is not None
+                    and closure is not None
+                    and not (closure.start_byte <= binding.node.start_byte < closure.end_byte)):
+                self.uncertain('A closure capture is unavailable in the calling environment')
             if binding.node is None or binding.kind not in ('value', 'let'):
                 values.append(UNKNOWN)
                 continue
@@ -3486,6 +3526,20 @@ class Analysis:
             return UNKNOWN
         self.active_functions.add(node.id)
         local = dict(env) if node.type == 'closure_expression' else {}
+        body = field(node, 'body')
+        if node.type == 'closure_expression':
+            for child in (() if body is None else walk(body)):
+                if not self.charge_work(1):
+                    break
+                if child.type != 'identifier':
+                    continue
+                name = ident(self.unit.text(child))
+                if name in env:
+                    continue
+                if any(binding.kind in ('let', 'parameter') and binding.node is not None
+                       and not (node.start_byte <= binding.node.start_byte < node.end_byte)
+                       for binding in self.unit.visible(name, child.start_byte)):
+                    self.uncertain('A closure capture is unavailable in the calling environment')
         parameters = field(node, 'parameters')
         parameter_nodes = ([n for n in parameters.children if (n.is_named or n.type == '_')
                             and n.type not in COMMENTS] if parameters else [])
@@ -3547,7 +3601,6 @@ class Analysis:
                             value = replace(value, changed=True)
                             break
             self.bind(pattern, value, local)
-        body = field(node, 'body')
         before_reads = set(self.reads)
         previous_returns = getattr(self, 'invocation_returns', None)
         returns = {}
@@ -3557,11 +3610,14 @@ class Analysis:
         capture_exits = (node.type == 'closure_expression'
                          and getattr(self, 'capture_closure_exits', False))
         self.exit_states = [('closure_expression', None, states, local)] if capture_exits else []
+        previous_closure = getattr(self, 'invoking_closure', None)
+        self.invoking_closure = node if node.type == 'closure_expression' else None
         try:
             result = self.evaluate(self.unit.expr(body), local, data)
         finally:
             self.invocation_returns = previous_returns
             self.exit_states = previous_exits
+            self.invoking_closure = previous_closure
         for name, original in tuple(local.items()):
             local[name] = self.merge_binding(original, (original, *(state.get(name, original)
                                                                    for state in states)))
@@ -3757,8 +3813,7 @@ class Analysis:
                 receiver = self.evaluate(target, env, data)
                 if (receiver.text_kind in ('array', 'slice')
                         or (receiver.text_kind or '').startswith('collection:')
-                        or ((receiver.pathish or receiver.text_kind in ('string', 'pathbuf', 'osstring'))
-                            and (node is None or self.borrow_is_stored(node)))):
+                        or node is None or self.borrow_is_stored(node)):
                     result = self.mutable_elements(target, receiver, env)
                     return replace(result, text_kind=receiver.text_kind)
                 return receiver
@@ -4942,6 +4997,15 @@ class Analysis:
                                text_kind=None, exact_items=False)
             if resolved in ('::std::hint::black_box', '::core::hint::black_box'):
                 return values[0] if values else UNKNOWN
+            if not expansion and resolved == '::std::process::id' and not values:
+                return Value(text_kind='display')
+            if resolved in {'::' + crate + '::mem::' + operation
+                            for crate in ('std', 'core')
+                            for operation in ('replace', 'swap', 'take')}:
+                self.uncertain('A memory operation may write through a mutable reference')
+                value = self.merge_values(values)
+                self.used.update(value.origins)
+                return replace(value, text=None, changed=True)
             if resolved in ('::std::mem::drop', '::core::mem::drop', 'str::is_empty', 'drop'):
                 self.used.update(self.merge_values(values, merge_items=False).origins)
                 return UNKNOWN
