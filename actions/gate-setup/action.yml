@@ -230,7 +230,9 @@ runs:
     # Tool source and integrity: the action itself is pinned to a full commit SHA (v0.0.11);
     # its `version` input selects a release tag published on mozilla/sccache GitHub releases,
     # which the action downloads together with that release's .sha256 sidecar and verifies
-    # (a mismatch fails this step), so a changed or tampered binary never runs.
+    # (a mismatch fails this step). This verifies the downloaded archive; existing tool-cache
+    # entries are not verified, and the sidecar does not protect against a binary and sidecar
+    # changed together.
     - name: Install sccache
       if: inputs.sccache == 'true'
       uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -254,7 +256,7 @@ runs:
         echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH" >> "$GITHUB_ENV"
         if [ -n "${SCCACHE_BUCKET:-}" ]; then
           if [ -z "${SCCACHE_S3_KEY_PREFIX:-}" ]; then
-            echo "SCCACHE_S3_KEY_PREFIX=sccache/$CACHE_VERSION" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=sccache/$VERSION" >> "$GITHUB_ENV"
           fi
           echo "SCCACHE_GHA_VERSION=" >> "$GITHUB_ENV"
           echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"

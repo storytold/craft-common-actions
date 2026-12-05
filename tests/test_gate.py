@@ -553,7 +553,7 @@ class UseSccacheTests(unittest.TestCase):
     def test_s3_bucket_disables_gha_and_defaults_readonly_on_pr(self):
         rc, lines = self.run_step(writes='false', SCCACHE_BUCKET='my-r2-bucket', AWS_ACCESS_KEY_ID='test')
         self.assertEqual(rc, 0)
-        self.assertIn('SCCACHE_S3_KEY_PREFIX=sccache/v2', lines)
+        self.assertIn('SCCACHE_S3_KEY_PREFIX=sccache/v2-abc', lines)
         self.assertIn('SCCACHE_GHA_ENABLED=false', lines)
         self.assertIn('SCCACHE_S3_RW_MODE=READ_ONLY', lines)
         self.assertNotIn('SCCACHE_S3_NO_CREDENTIALS=true', lines)
@@ -561,8 +561,16 @@ class UseSccacheTests(unittest.TestCase):
     def test_s3_bucket_allows_writes_when_enabled(self):
         rc, lines = self.run_step(writes='true', SCCACHE_BUCKET='my-r2-bucket')
         self.assertEqual(rc, 0)
-        self.assertIn('SCCACHE_S3_KEY_PREFIX=sccache/v2', lines)
+        self.assertIn('SCCACHE_S3_KEY_PREFIX=sccache/v2-abc', lines)
         self.assertNotIn('SCCACHE_S3_RW_MODE=READ_ONLY', lines)
+
+    def test_s3_bucket_preserves_explicit_key_prefix(self):
+        rc, lines = self.run_step(
+            writes='false', SCCACHE_BUCKET='my-r2-bucket',
+            SCCACHE_S3_KEY_PREFIX='custom/prefix')
+        self.assertEqual(rc, 0)
+        self.assertNotIn('SCCACHE_S3_KEY_PREFIX=custom/prefix', lines)
+        self.assertNotIn('SCCACHE_S3_KEY_PREFIX=sccache/v2-abc', lines)
 
     def test_webdav_and_gha_fallback_stay_unchanged(self):
         rc_wd, lines_wd = self.run_step(writes='false', SCCACHE_WEBDAV_ENDPOINT='https://cache.local')
