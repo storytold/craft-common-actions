@@ -12022,6 +12022,143 @@ class RustSelectionReachabilityTests(unittest.TestCase):
         self.assertTrue(workspace.uncertainties)
 
 
+class RustReviewRegressionTests(unittest.TestCase):
+    setUp = RunFromMemberReadTests.setUp
+    workspace = RunFromMemberReadTests.workspace
+
+    def test_selected_macro_arm_reports_literal_cross_crate_include(self):
+        for matcher, argument in (('()', ''), ('(data)', 'data'), ('((data))', '(data)')):
+            with self.subTest(matcher=matcher):
+                sources = {
+                    'a/src/lib.rs': ('macro_rules! fixture { ' + matcher
+                                     + ' => { include_str!("../../b/fixture.txt") }; '
+                                     '(other) => { "" }; } fixture!(' + argument + ');'),
+                    'b/src/lib.rs': '',
+                    'b/fixture.txt': 'fixture',
+                }
+                workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                                     'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertIn(('a/src/lib.rs', 'b/fixture.txt', 'a'),
+                              workspace.undeclared_reads(sources, compiled))
+
+        for name in ('include', 'include_str', 'include_bytes'):
+            for prefix, argument, expected in (
+                    ('(other) => { "" };', '', ['b/fixture.txt']),
+                    ('() => { "" };', '', []),
+                    ('($value:expr) => { "" };', 'data', []),
+                    ('($($value:tt)*) => { "" };', '', []),
+                    ('([data]) => { "" };', '(data)', ['b/fixture.txt'])):
+                with self.subTest(name=name, prefix=prefix, argument=argument):
+                    source = ('macro_rules! fixture { ' + prefix + ' (' + argument
+                              + ') => { ' + name + '!("../../b/fixture.txt") }; } fixture!('
+                              + argument + ');')
+                    problems = set()
+                    self.assertEqual(list(include_paths('a/src/lib.rs', source, directory='a',
+                                                        sources=name == 'include', uncertainties=problems)),
+                                     expected)
+                    self.assertTrue(problems)
+
+    def test_qualified_export_call_survives_unrelated_same_name_macro(self):
+        for caller in ('a::fixture!();', '::a::fixture!();',
+                       'use a::fixture as load; load!();'):
+            with self.subTest(caller=caller):
+                sources = {
+                    'a/src/lib.rs': ('#[macro_export] macro_rules! fixture { () => { '
+                                     'include_str!("../../b/fixture.txt") }; } mod other;'),
+                    'a/src/other.rs': 'macro_rules! fixture { () => { "" }; }',
+                    'a/src/main.rs': caller,
+                    'b/src/lib.rs': '',
+                    'b/fixture.txt': 'fixture',
+                }
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs'), ('bin', 'a/src/main.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertIn(('a/src/lib.rs', 'b/fixture.txt', 'a'),
+                              workspace.undeclared_reads(sources, compiled))
+
+    def test_qualified_export_call_does_not_invoke_private_same_name_macro(self):
+        sources = {
+            'a/src/lib.rs': ('#[macro_export] macro_rules! fixture { () => { '
+                             'include_str!("../../b/fixture.txt") }; } mod other;'),
+            'a/src/other.rs': ('macro_rules! fixture { () => { '
+                               'include_str!("../../b/other.txt") }; }'),
+            'a/src/main.rs': 'a::fixture!();',
+            'b/src/lib.rs': '',
+            'b/fixture.txt': 'fixture',
+            'b/other.txt': 'other',
+        }
+        workspace = self.workspace(sources, {
+            'a': ('a', [('lib', 'a/src/lib.rs'), ('bin', 'a/src/main.rs')]),
+            'b': ('b', [('lib', 'b/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(workspace.undeclared_reads(sources, compiled),
+                         [('a/src/lib.rs', 'b/fixture.txt', 'a')])
+
+    def test_indented_doctest_is_scanned_beside_fenced_examples(self):
+        for fence in ('```text\nordinary example\n```', '~~~rust\nfn example() {}\n~~~'):
+            for indent in ('    ', '\t'):
+                with self.subTest(fence=fence, indent=indent):
+                    documentation = fence + '\n\n' + indent + '#[cfg(windows)]\n' + indent + 'fn f() {}'
+                    self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_include_in_unmatched_macro_arm_stays_uncertain(self):
+        for name in ('include', 'include_str', 'include_bytes'):
+            with self.subTest(name=name):
+                source = ('macro_rules! fixture { () => { "" }; (data) => { '
+                          + name + '!(concat!("../../b/", "fixture.txt")) }; } fixture!();')
+                problems = set()
+                self.assertEqual(list(include_paths('a/src/lib.rs', source, directory='a',
+                                                    sources=name == 'include', uncertainties=problems)), [])
+                self.assertTrue(problems)
+
+    def test_sibling_macro_definitions_do_not_share_confirmed_call_sites(self):
+        sources = {
+            'a/src/lib.rs': 'mod left; mod right;',
+            'a/src/left.rs': 'macro_rules! fixture { () => { include_str!("../../b/first.txt") }; } mod child;',
+            'a/src/right.rs': 'macro_rules! fixture { () => { include_str!("../../b/second.txt") }; }',
+            'a/src/left/child.rs': 'fixture!();',
+            'b/src/lib.rs': '',
+            'b/first.txt': 'first',
+            'b/second.txt': 'second',
+        }
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                             'b': ('b', [('lib', 'b/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        workspace.undeclared_reads(sources, compiled)
+        self.assertNotIn('a/b/second.txt', workspace.resolved_reads['a/src/right.rs', 'a'])
+        self.assertTrue(workspace.uncertainties)
+
+    def test_foreign_path_source_uses_only_reachable_manifest_contexts(self):
+        sources = {
+            'a/src/lib.rs': '#[path = "../../b/src/shared.rs"] mod shared;',
+            'a/src/leaf.rs': 'fn leaf() {}',
+            'b/src/lib.rs': 'fn ordinary() {}',
+            'b/src/shared.rs': 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/leaf.rs"));',
+        }
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                             'b': ('b', [('lib', 'b/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        self.assertIn('a', compiled['compilers']['b/src/shared.rs'])
+        self.assertNotIn('b/src/leaf.rs', compiled['sources'])
+        self.assertFalse(workspace.uncertainties)
+        sources['b/src/lib.rs'] = 'mod shared;'
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                             'b': ('b', [('lib', 'b/src/lib.rs')])})
+        workspace.compiled_sources(sources)
+        self.assertIn('A compiled source is unavailable for analysis', workspace.uncertainties)
+
+    def test_disabled_generated_attributes_do_not_add_uncertainty(self):
+        for attribute in ('derive(serde::Serialize)', 'custom::decorate'):
+            with self.subTest(attribute=attribute):
+                source = '#[cfg(any())] #[' + attribute + '] struct Hidden;'
+                analysis = Analysis('a/src/lib.rs', source, 'a').run()
+                self.assertFalse(analysis.uncertainties)
+                active = Analysis('a/src/lib.rs', '#[' + attribute + '] struct Visible;', 'a').run()
+                self.assertTrue(active.uncertainties)
+
+
 class SelectPlatformsInstallEventTests(unittest.TestCase):
     def test_parser_install_and_selector_use_a_temporary_virtual_environment(self):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)

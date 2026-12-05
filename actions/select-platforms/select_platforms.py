@@ -568,12 +568,20 @@ class Workspace:
             pending.extend((node, member)
                            for node in ([natural] if natural in graph else contexts.get(path, ()))
                            for member in holders)
+        reachable = {((path, self.own_directory(path)), member)
+                     for path, members in self.root_members.items() if path in sources
+                     for member in members}
+        pending.extend(reachable)
         while pending:
             node, member = pending.pop()
             if (node, member) in self.member_edges:
                 continue
-            edges = self.module_edges(node, sources, codes, member_missing, member,
+            compiled = (node, member) in reachable or member not in self.target_members
+            previous_uncertainties = set(self.uncertainties)
+            edges = self.module_edges(node, sources, codes, member_missing if compiled else None, member,
                                       include_contexts=include_contexts)
+            if not compiled:
+                self.uncertainties = previous_uncertainties
             self.member_edges[(node, member)] = edges
             for child in edges:
                 if child not in graph:
@@ -583,6 +591,8 @@ class Workspace:
                 if retained is not None:
                     retained.add(child[0])
                 pending.append((child, member))
+                if compiled:
+                    reachable.add((child, member))
         placed = {node for node, member in self.member_edges}
         if deferred_includes - placed:
             self.uncertainties.add('An include path depends on an unknown compilation member')
@@ -600,7 +610,8 @@ class Workspace:
                               uncertainties=self.uncertainties):
             pass
         members = ({member} if member is not None else
-                   self.root_members.get(path, set()) | ({self.owner(path)} - {None}))
+                   self.root_members.get(path, set())
+                   | ({self.owner(path)} - {None} - self.target_members))
         for member in members:
             named.extend((target, False) for target in include_paths(
                 path, text, code, sources=True, directory=self.dirs[member],
@@ -720,15 +731,20 @@ class Workspace:
             targets_changed = invocation_targets != self.invocation_targets
             self.invocation_targets = invocation_targets
             exported_macros = {}
+            macro_definitions = {}
             for source_path, members in compilers.items():
                 parsed = rust_unit(sources[source_path])
                 for definition in parsed.by_kind.get('macro_definition', ()):
-                    if parsed.disabled(definition) or not parsed.macro_exported(definition):
+                    if parsed.disabled(definition):
                         continue
                     name = parsed.path(field(definition, 'name'))
                     for member in members:
                         for root in invocation_targets.get((source_path, member), ()):
-                            exported_macros.setdefault((member, root), set()).add(name)
+                            macro_definitions.setdefault((member, root, name), set()).add(
+                                (source_path, definition.start_byte))
+                            if parsed.macro_exported(definition):
+                                exported_macros.setdefault((member, root), {}).setdefault(name, set()).add(
+                                    (source_path, definition.start_byte))
             invocation_paths = {}
             for source_path, _ in graph:
                 invoking = rust_unit(sources[source_path])
@@ -745,8 +761,14 @@ class Workspace:
                             for root in invocation_targets.get((source_path, member), ()):
                                 if separator and name not in exported_macros.get((member, root), ()):
                                     continue
+                                definitions = (exported_macros.get((member, root), {}).get(name, ())
+                                               if separator else macro_definitions.get((member, root, name), ()))
+                                if len(definitions) > 1:
+                                    continue
+                                key = (('export', name) if separator and
+                                       len(macro_definitions.get((member, root, name), ())) > 1 else name)
                                 invocation_paths.setdefault((member, root), {}).setdefault(
-                                    name, set()).add(source_path)
+                                    key, set()).add(source_path)
                         if separator and qualifier in ('crate', '$crate'):
                             continue
                         for crate_name, root in self.library_roots.get(member, {}).items():
@@ -758,8 +780,16 @@ class Workspace:
                                 continue
                             if exported_name not in exported_macros.get((member, root), ()):
                                 continue
+                            definitions = (exported_macros.get((member, root), {}).get(exported_name, ())
+                                           if library_separator else
+                                           macro_definitions.get((member, root, exported_name), ()))
+                            if len(definitions) > 1:
+                                continue
+                            key = (('export', exported_name) if library_separator and
+                                   len(macro_definitions.get((member, root, exported_name), ())) > 1
+                                   else exported_name)
                             invocation_paths.setdefault((member, root), {}).setdefault(
-                                exported_name, set()).add(source_path)
+                                key, set()).add(source_path)
             invocations_changed = invocation_paths != self.invocation_paths
             self.invocation_paths = invocation_paths
             if invocations_changed or targets_changed:

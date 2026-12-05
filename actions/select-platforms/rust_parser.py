@@ -177,7 +177,7 @@ def tokens(node, unit, depth=0):
     for child in node.children:
         if child.type in COMMENTS:
             continue
-        if child.type == 'token_tree':
+        if child.type in ('token_tree', 'token_tree_pattern'):
             result.append(Token(unit.text(child)[:1], child.start_byte, child.end_byte,
                                 'group', tuple(tokens(child, unit, depth + 1))))
         elif child.type in LITERALS:
@@ -1466,6 +1466,7 @@ def rust_doc_blocks(documentation, budget=None):
     rust = False
     fallback = False
     unfenced = []
+    indented = []
     for line in lines:
         match = opening(line)
         looks_like_fence = '```' in line or '~~~' in line
@@ -1474,6 +1475,18 @@ def rust_doc_blocks(documentation, budget=None):
             fallback = True
         if not looks_like_fence:
             unfenced.append(line)
+        if block is None and match is None:
+            expanded = line.expandtabs(4)
+            if expanded.startswith('    '):
+                indented.append(expanded[4:])
+            elif not line.strip() and indented:
+                indented.append('')
+            elif indented:
+                yield '\n'.join(indented)
+                indented = []
+        elif indented:
+            yield '\n'.join(indented)
+            indented = []
         if block is not None:
             closer = (match and match[0][0] == fence[0] and len(match[0]) >= len(fence)
                       and not match[1].strip())
@@ -1500,6 +1513,8 @@ def rust_doc_blocks(documentation, budget=None):
             block = []
     if block is not None and rust:
         yield '\n'.join(block)
+    if indented:
+        yield '\n'.join(indented)
     if fallback:
         yield '\n'.join(unfenced)
 
@@ -4538,7 +4553,8 @@ class Analysis:
     def run(self):
         if self.unit.root is None:
             return self
-        if any(self.unit.generated(node) for node in self.nodes if self.in_file(node)):
+        if any(self.unit.generated(node) for node in self.nodes
+               if self.in_file(node) and not self.unit.disabled(node)):
             self.uncertain('An attribute may generate items or read paths')
         known_globs = {'std::fs', '::std::fs', 'std::path', '::std::path',
                        'std::io::prelude', '::std::io::prelude'}
@@ -4587,6 +4603,39 @@ def analyze(path, text, directory, cwd_relative=False, crate_root=None, context=
         return analysis
 
 
+def macro_matching_rule(parsed, definition, arguments):
+    def matches(pattern, actual, depth=0):
+        if depth >= 64:
+            return None
+        if any(token.value.startswith('$') for token in pattern):
+            return None
+        if len(pattern) != len(actual):
+            return False
+        uncertain = False
+        for expected, received in zip(pattern, actual):
+            if expected.value != received.value or (expected.kind == 'group') != (received.kind == 'group'):
+                return False
+            if expected.kind == 'group':
+                result = matches(expected.children, received.children, depth + 1)
+                if result is False:
+                    return False
+                uncertain |= result is None
+        return None if uncertain else True
+
+    for rule in definition.named_children:
+        if rule.type != 'macro_rule':
+            continue
+        matcher = field(rule, 'left')
+        if matcher is None or matcher.has_error:
+            return None
+        result = matches(tokens(matcher, parsed), arguments)
+        if result is None:
+            return None
+        if result:
+            return rule
+    return None
+
+
 def include_paths(path, text, code=None, sources=False, directory=None, uncertainties=None,
                   context=None, invocation_paths=None):
     analysis = Analysis(path, text, directory or '', True, True, context=context)
@@ -4608,11 +4657,19 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
             ancestor = ancestor.parent
         if ancestor is not None:
             problems.add('An include in a macro definition has an unresolved expansion context')
+            rules = [child for child in ancestor.named_children if child.type == 'macro_rule']
             macro_name = ident(parsed.text(field(ancestor, 'name')))
-            sites = {site for site in (invocation_paths or {}).get(macro_name, ()) if site != path}
-            for invocation, _ in macro_calls(parsed):
+            external_sites = set((invocation_paths or {}).get(macro_name, ()))
+            if parsed.macro_exported(ancestor):
+                external_sites.update((invocation_paths or {}).get(('export', macro_name), ()))
+            sites = ({site for site in external_sites if site != path}
+                     if len(rules) == 1 else set())
+            for invocation, arguments in macro_calls(parsed):
                 if parsed.macro_definition_at(invocation) == ancestor:
-                    sites.add(analysis.source_path(invocation.start))
+                    selected = macro_matching_rule(parsed, ancestor, arguments)
+                    if len(rules) == 1 or (selected is not None
+                            and selected.start_byte <= expression.start < selected.end_byte):
+                        sites.add(analysis.source_path(invocation.start))
         else:
             sites = {analysis.source_path(expression.start)}
         if not expression.args:
