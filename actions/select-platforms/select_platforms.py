@@ -801,10 +801,15 @@ class Workspace:
                                     dependency_calls.setdefault((source_path, member), set()).add(
                                         (definition_path, library_name, tuple(arguments)))
                         for crate_name, root in self.library_roots.get(member, {}).items():
-                            if library_separator and library_qualifier == crate_name:
+                            verified = True
+                            if not separator:
+                                binding = self.library_macro_binding(
+                                    source_path, member, invocation, crate_name, visibility_context)
+                                if binding is None:
+                                    continue
+                                exported_name, verified = binding
+                            elif library_separator and library_qualifier == crate_name:
                                 exported_name = library_name
-                            elif not separator and not library_separator:
-                                exported_name = name
                             else:
                                 continue
                             if exported_name not in exported_macros.get((member, root), ()):
@@ -814,9 +819,12 @@ class Workspace:
                                            macro_definitions.get((member, root, exported_name), ()))
                             if len(definitions) > 1:
                                 continue
-                            key = (('export', exported_name) if library_separator and
+                            key = (('uncertain', exported_name) if not verified else
+                                   ('export', exported_name) if library_separator and
                                    len(macro_definitions.get((member, root, exported_name), ())) > 1
                                    else exported_name)
+                            if not verified:
+                                self.uncertainties.add('An unknown macro may read paths or generate bindings')
                             invocation_paths.setdefault((member, root), {}).setdefault(
                                 key, set()).add(source_path)
             invocations_changed = (invocation_paths != self.invocation_paths
@@ -878,6 +886,56 @@ class Workspace:
             self.uncertainties.update(rust_unit(sources[path]).uncertainties)
         return {'sources': sources, 'codes': codes, 'graph': graph, 'nodes': nodes,
                 'compilers': compilers, 'contexts': contexts, 'context_index': context_index}
+
+    def library_macro_binding(self, path, member, invocation, crate_name, compiled):
+        parsed = rust_unit(compiled['sources'][path])
+        context = self.parent_contexts(compiled, path, member).get(path)
+        if context is not None:
+            original = [call for call, _ in macro_calls(parsed) if call.value == invocation.value]
+            index = next((i for i, call in enumerate(original) if call.start == invocation.start), None)
+            parsed, low, high, spans = context
+            parsed.source_regions(spans)
+            expanded = [call for call, _ in macro_calls(parsed)
+                        if low <= call.start < high and parsed.source_owner(call.start) == path
+                        and call.value == invocation.value]
+            if index is None or index >= len(expanded):
+                return None
+            invocation = expanded[index]
+        if parsed.macro_definition_at(invocation) is not None:
+            return None
+        scope = parsed.scope_at(invocation.start)
+        imports = []
+        globs = False
+        while scope is not None:
+            current = parsed.scopes[scope]
+            globs |= bool(current.globs)
+            if any(binding.kind == 'macro' and binding.start <= invocation.start < binding.end
+                   for binding in current.bindings.get(invocation.value, ())):
+                return None
+            for bindings in current.bindings.values():
+                for binding in bindings:
+                    if (binding.kind == 'extern' and binding.node is not None
+                            and binding.node.start_byte < invocation.start
+                            and any(attribute and attribute[0].value.removeprefix('r#') == 'macro_use'
+                                    and (len(attribute) == 1 or len(attribute) == 2
+                                         and attribute[1].kind == 'group'
+                                         and any(token.value.removeprefix('r#') == invocation.value
+                                                 for token in attribute[1].children))
+                                    for attribute in parsed.attrs(binding.node))):
+                        imports.append(binding)
+            scope = current.parent
+        resolved = parsed.resolve(invocation.value, invocation.start, True, macro=True)
+        if isinstance(resolved, str):
+            qualifier, separator, name = resolved.lstrip(':').rpartition('::')
+            if separator and qualifier == crate_name:
+                return name, True
+            if separator:
+                return None
+        if (len(imports) == 1 and imports[0].target == crate_name
+                and not globs and not parsed.visible(invocation.value, invocation.start, namespace='macro')
+                and not imports[0].conditional and not parsed.generated(imports[0].node)):
+            return invocation.value, True
+        return invocation.value, False
 
     def macro_visible(self, path, member, invocation, definition, compiled):
         definition_path, offset = definition

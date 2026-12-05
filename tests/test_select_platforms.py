@@ -12577,5 +12577,109 @@ python3() {
                                  event == 'pull_request')
 
 
+class RustSelectorReviewRegressionTests(unittest.TestCase):
+    setUp = RunFromMemberReadTests.setUp
+    workspace = RunFromMemberReadTests.workspace
+
+    def test_item_documentation_joins_attributes_and_comments_in_source_order(self):
+        for fragments in (
+                ('#[doc = "```rust"]', '#[doc = "#[cfg("]',
+                 '#[doc = "windows)]"]', '#[doc = "fn example() {}"]', '#[doc = "```"]'),
+                ('/// ```rust', '#[doc = "#[cfg("]', '/// windows)]',
+                 '#[doc = "fn example() {}"]', '/// ```'),
+                ('//! ```rust', '#![doc = "#[cfg("]', '//! windows)]',
+                 '#![doc = "fn example() {}"]', '//! ```'),
+                ('#[doc = "```rust"]', 'mod documented {', '//! #[cfg(',
+                 '#![doc = "windows)]"]', '//! fn example() {}', '//! ```', '}'),
+                ('#[cfg_attr(all(), doc = "```rust", doc = "#[cfg(",',
+                 'doc = "windows)]", doc = "fn example() {}", doc = "```")]')):
+            with self.subTest(fragments=fragments):
+                self.assertTrue(has_platform_cfg('\n'.join((*fragments, 'fn documented() {}'))))
+        self.assertFalse(has_platform_cfg(
+            '#[doc = "```text"]\n#[doc = "#[cfg(windows)]"]\n#[doc = "```"]\nfn first() {}'))
+        self.assertTrue(has_platform_cfg(
+            '#[doc = "```text"] fn first() {}\n'
+            '#[doc = "```rust\\n#[cfg(windows)]\\nfn example() {}\\n```"] fn second() {}'))
+
+    def test_out_of_line_local_macro_does_not_invoke_library_export(self):
+        for imports in ('', '#[macro_use] extern crate a;', 'use a::load;'):
+            with self.subTest(imports=imports):
+                sources = {
+                    'a/src/lib.rs': '#[macro_export] macro_rules! load { () => { '
+                                    'include_str!("../../b/data.txt") }; } '
+                                    '#[macro_export] macro_rules! other { () => { "" }; }',
+                    'a/tests/check.rs': imports + ' macro_rules! load { () => { "local" }; } mod child;',
+                    'a/tests/child.rs': 'fn check() { load!(); }',
+                    'b/src/lib.rs': '', 'b/data.txt': 'fixture',
+                }
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs'), ('test', 'a/tests/check.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertNotIn('a/tests/child.rs', workspace.invocation_paths.get(
+                    ('a', 'a/src/lib.rs'), {}).get('load', ()))
+        for imports in ('', '#[macro_use(other)] extern crate a;'):
+            with self.subTest(imports=imports):
+                sources['a/tests/check.rs'] = imports + ' mod child;'
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs'), ('test', 'a/tests/check.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                paths = workspace.invocation_paths['a', 'a/src/lib.rs']
+                self.assertNotIn('a/tests/child.rs', paths.get('load', ()))
+                self.assertIn('a/tests/child.rs', paths['uncertain', 'load'])
+                self.assertTrue(workspace.uncertainties)
+                self.assertIn(('a/src/lib.rs', 'b/data.txt', 'a'),
+                              workspace.undeclared_reads(sources, compiled))
+        for imports, child in (
+                ('#[macro_use] extern crate a;', 'fn check() { load!(); }'),
+                ('#[macro_use(load)] extern crate a;', 'fn check() { load!(); }'),
+                ('', 'use a::load; fn check() { load!(); }'),
+                ('', 'use a::load as chosen; fn check() { chosen!(); }')):
+            with self.subTest(imports=imports, child=child):
+                sources['a/tests/check.rs'] = imports + ' mod child;'
+                sources['a/tests/child.rs'] = child
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs'), ('test', 'a/tests/check.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertIn('a/tests/child.rs', workspace.invocation_paths[
+                    'a', 'a/src/lib.rs']['load'])
+                self.assertIn(('a/src/lib.rs', 'b/data.txt', 'a'),
+                              workspace.undeclared_reads(sources, compiled))
+
+    def test_private_helper_shared_context_indexes_have_linear_operation_count(self):
+        from rust_parser import RustUnit
+
+        pieces, spans, size = [], [], 0
+        for index in range(24):
+            prefix = 'mod child' + str(index) + ' { '
+            body = 'fn helper' + str(index) + '() {} fn caller() { helper' + str(index) + '(); }'
+            pieces.extend((prefix, body, ' }\n'))
+            spans.append((size + len(prefix), size + len(prefix) + len(body),
+                          'a/src/child' + str(index) + '.rs'))
+            size += len(prefix) + len(body) + 3
+        parsed = RustUnit(''.join(pieces))
+        spans = tuple(spans)
+        analyses = [Analysis(path, '', 'a', context=(parsed, low, high, spans))
+                    for low, high, path in spans]
+        visits = []
+
+        class CountingNodes(list):
+            def __iter__(self):
+                for node in super().__iter__():
+                    visits.append(node.id)
+                    yield node
+
+        parsed.nodes = CountingNodes(parsed.nodes)
+        parsed.by_kind['call_expression'] = CountingNodes(parsed.by_kind['call_expression'])
+        with patch.object(Analysis, 'in_file', autospec=True,
+                          side_effect=Analysis.in_file) as in_file:
+            for analysis in analyses:
+                self.assertEqual(len(analysis.private_helper_calls()), 1)
+        self.assertLessEqual(len(visits) + in_file.call_count, 4 * len(parsed.nodes))
+
+
 if __name__ == '__main__':
     unittest.main()

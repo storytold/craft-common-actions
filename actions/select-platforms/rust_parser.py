@@ -500,6 +500,7 @@ class RustUnit:
         self.expressions = {}
         self.glob_cache = {}
         self.resolve_cache = {}
+        self.helper_reference_indexes = {}
         self.resolving = set()
         self.expansion_scopes = None
         self.active_attributes = set()
@@ -543,6 +544,50 @@ class RustUnit:
                     name = self.text(field(member, 'name'))
                     methods.setdefault(name, []).append((declaring_scope, imported))
         return methods
+
+    def helper_reference_index(self, crate_root):
+        if crate_root in self.helper_reference_indexes:
+            return self.helper_reference_indexes[crate_root]
+        references, calls, owners = {}, {}, {}
+        escaped, token_names = set(), set()
+        function_names = {self.text(field(node, 'name'))
+                          for node in self.by_kind.get('function_item', ())}
+        for node in self.nodes:
+            if self.disabled(node):
+                continue
+            if node.type in ('identifier', 'scoped_identifier', 'generic_function'):
+                if node.parent is not None and node.parent.type in ('scoped_identifier', 'generic_function'):
+                    continue
+                if node.parent is not None and field(node.parent, 'name') == node:
+                    continue
+                path = self.path(node)
+                if path.split('::')[-1] not in function_names:
+                    continue
+                resolved = self.resolve(path, node.start_byte, crate_root)
+                function_id = resolved[1] if isinstance(resolved, tuple) and resolved[0] == 'function' else None
+                references.setdefault(path.split('::')[-1], set()).add(function_id)
+                if function_id is None:
+                    continue
+                parent = node.parent
+                if (parent is not None and parent.type == 'call_expression'
+                        and field(parent, 'function') == node):
+                    calls.setdefault(function_id, []).append(parent)
+                    owner = parent.parent
+                    while owner is not None and owner.type != 'function_item':
+                        owner = owner.parent
+                    owners[parent.id] = owner.id if owner is not None else None
+                else:
+                    escaped.add(function_id)
+            elif node.type == 'token_tree':
+                pending = [tokens(node, self)]
+                while pending:
+                    for token in pending.pop():
+                        token_names.add(ident(token.value))
+                        if token.kind == 'group':
+                            pending.append(token.children)
+        result = references, calls, owners, escaped, token_names
+        self.helper_reference_indexes[crate_root] = result
+        return result
 
     def text(self, node):
         return self.data[node.start_byte:node.end_byte].decode('utf-8') if node else ''
@@ -1727,6 +1772,19 @@ def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0, b
 
 def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory):
     parsed = unit(text)
+    documentation_groups = {}
+
+    def add_documentation(node, content):
+        inner = (node.type == 'inner_attribute_item'
+                 or node.type in COMMENTS and parsed.text(node).startswith(('//!', '/*!')))
+        owner = node.parent if inner else node.next_named_sibling
+        if inner and owner is not None and owner.type in ('declaration_list', 'block'):
+            owner = owner.parent
+        while owner is not None and owner.type in COMMENTS | {'attribute_item', 'inner_attribute_item'}:
+            owner = owner.next_named_sibling
+        key = owner.id if owner is not None else (node.parent.id, 'trailing')
+        documentation_groups.setdefault(key, []).append((node.start_byte, content))
+
     for definition in parsed.by_kind.get('macro_definition', ()):
         if parsed.disabled(definition):
             continue
@@ -1766,7 +1824,7 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
                 if branches and cfg_predicate_value(branches[0]) is not False:
                     if predicate_platform(branches[0]):
                         return True
-                    pending.extend(branches[1:])
+                    pending.extend(reversed(branches[1:]))
             if (len(attribute) >= 3 and ident(attribute[0].value) == 'doc'
                     and attribute[1].value == '='):
                 documentation = doc_expression_text(attribute[2:], parsed, path, read, budget=budget,
@@ -1777,15 +1835,11 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
                                           if budget['exceeded'] else
                                           'A Rust expression cannot be resolved')
                     return True
-                if documentation and doc_blocks_platform(
-                        documentation, parsed, path, read, uncertainties, depth, budget, directory):
-                    return True
+                add_documentation(node.parent, documentation)
     for expression, parts in macro_calls(parsed):
         if expression.value.split('::')[-1] == 'cfg':
             if predicate_platform(parts):
                 return True
-    documentation_groups = []
-    previous = None
     for node in parsed.nodes:
         if parsed.disabled(node):
             continue
@@ -1795,26 +1849,17 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
                 content = comment[3:]
             else:
                 content = comment[3:-2]
-            consecutive = (previous is not None and node.type == previous.type == 'line_comment'
-                           and parsed.text(previous)[:3] == comment[:3]
-                           and node.start_point.row <= previous.end_point.row + 1
-                           and not parsed.data[previous.end_byte:node.start_byte].strip())
-            if consecutive:
-                documentation_groups[-1].append(content)
-            else:
-                documentation_groups.append([content])
-            previous = node
-    for group in documentation_groups:
-        lines = []
-        for line in '\n'.join(group).splitlines():
-            if line.lstrip().startswith('*'):
-                stripped = line.lstrip(' \t')
-                if stripped.startswith('*'):
-                    line = stripped[1:].removeprefix(' ')
-            else:
-                line = line.removeprefix(' ')
-            lines.append(line)
-        if doc_blocks_platform('\n'.join(lines), parsed, path, read, uncertainties, depth, budget,
+            lines = []
+            for line in content.splitlines():
+                if line.lstrip().startswith('*'):
+                    line = line.lstrip(' \t')[1:].removeprefix(' ')
+                else:
+                    line = line.removeprefix(' ')
+                lines.append(line)
+            add_documentation(node, '\n'.join(lines))
+    for group in documentation_groups.values():
+        documentation = '\n'.join(content for _, content in sorted(group, key=lambda entry: entry[0]))
+        if doc_blocks_platform(documentation, parsed, path, read, uncertainties, depth, budget,
                                directory):
             return True
     return False
@@ -4699,7 +4744,7 @@ class Analysis:
 
     def private_helper_calls(self):
         candidates = {}
-        for function in self.function_nodes.values():
+        for function in self.by_kind.get('function_item', ()):
             if not self.in_file(function) or self.unit.disabled(function):
                 continue
             if any(child.type == 'visibility_modifier' for child in function.named_children):
@@ -4723,47 +4768,22 @@ class Analysis:
         for function_id in candidates:
             name = self.unit.text(field(self.function_nodes[function_id], 'name'))
             names.setdefault(name, set()).add(function_id)
+        if not candidates:
+            return {}
+        references, calls, call_owners, escaped, token_names = self.unit.helper_reference_index(self.crate_root)
         rejected = set()
-        for node in self.unit.nodes:
-            if self.unit.disabled(node):
-                continue
-            if node.type in ('identifier', 'scoped_identifier', 'generic_function'):
-                if node.parent is not None and node.parent.type in ('scoped_identifier', 'generic_function'):
-                    continue
-                path = self.unit.path(node)
-                possible = names.get(path.split('::')[-1], set())
-                if not possible:
-                    continue
-                if node.parent is not None and field(node.parent, 'name') == node:
-                    continue
-                resolved = self.unit.resolve(path, node.start_byte, self.crate_root)
-                function_id = resolved[1] if isinstance(resolved, tuple) and resolved[0] == 'function' else None
-                if function_id not in possible:
-                    rejected.update(possible)
-                    continue
-                parent = node.parent
-                if (parent is not None and parent.type == 'call_expression'
-                        and field(parent, 'function') == node and self.in_file(parent)):
-                    candidates[function_id].add(parent.id)
+        for name, possible in names.items():
+            if name in token_names or references.get(name, set()) - possible:
+                rejected.update(possible)
+        for function_id, sites in candidates.items():
+            if function_id in escaped:
+                rejected.add(function_id)
+            for call in calls.get(function_id, ()):
+                if self.in_file(call):
+                    sites.add(call.id)
                 else:
                     rejected.add(function_id)
-            elif node.type == 'token_tree':
-                pending = [tokens(node, self.unit)]
-                while pending:
-                    for token in pending.pop():
-                        rejected.update(names.get(ident(token.value), ()))
-                        if token.kind == 'group':
-                            pending.append(token.children)
         callers = {function_id: set() for function_id in candidates}
-        call_owners = {}
-        relevant_calls = set().union(*candidates.values()) if candidates else set()
-        for call in self.unit.by_kind.get('call_expression', ()):
-            if call.id not in relevant_calls:
-                continue
-            parent = call.parent
-            while parent is not None and parent.type != 'function_item':
-                parent = parent.parent
-            call_owners[call.id] = parent.id if parent is not None else None
         for function_id, sites in candidates.items():
             callers[function_id].update(call_owners[site] for site in sites)
         for function_id in candidates:
@@ -4904,6 +4924,7 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
             external_sites = set((invocation_paths or {}).get(macro_name, ()))
             if parsed.macro_exported(ancestor):
                 external_sites.update((invocation_paths or {}).get(('export', macro_name), ()))
+                external_sites.update((invocation_paths or {}).get(('uncertain', macro_name), ()))
             selected = (macro_matching_rule(parsed, ancestor, exported_arguments)
                         if exported_arguments is not None else None)
             sites = ({site for site in external_sites if site != path}
