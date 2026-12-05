@@ -371,7 +371,7 @@ jobs:
     # Universal builds compile both architectures on standard runners before notarization.
     timeout-minutes: 300
     name: macOS universal
-    if: ${{ inputs.photocraft-024-draft-id == '' && (!cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped')) }}
+    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && inputs.photocraft-024-draft-id == '' }}
     needs: [version, macos-build]
     runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
@@ -792,6 +792,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Export the app's build variables
+        if: inputs.photocraft-024-draft-id == ''
+        id: app-env
+        # <PREFIX>_VERSION, _BUILD_DATE and _BUILD_SHA, with the prefix the app's packaging/env.sh
+        # reads, so this workflow lists no apps and a new app needs no change here.
+        uses: storytold/craft-common-actions/actions/export-app-build-env@main
+        with:
+          app-name: ${{ inputs.app-name }}
+          version: ${{ needs.version.outputs.version }}
+          date: ${{ needs.version.outputs.date }}
       - name: Install tools for frozen OCI promotion
         if: inputs.photocraft-024-draft-id != ''
         run: |
@@ -804,16 +814,6 @@ jobs:
           DRAFT_ID: ${{ inputs.photocraft-024-draft-id }}
           PUBLISH: ${{ !inputs.dry-run }}
         run: python3 packaging/linux/promote-024-oci.py
-      - name: Export the app's build variables
-        if: inputs.photocraft-024-draft-id == ''
-        id: app-env
-        # <PREFIX>_VERSION, _BUILD_DATE and _BUILD_SHA, with the prefix the app's packaging/env.sh
-        # reads, so this workflow lists no apps and a new app needs no change here.
-        uses: storytold/craft-common-actions/actions/export-app-build-env@main
-        with:
-          app-name: ${{ inputs.app-name }}
-          version: ${{ needs.version.outputs.version }}
-          date: ${{ needs.version.outputs.date }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.photocraft-024-draft-id == ''
         with:
