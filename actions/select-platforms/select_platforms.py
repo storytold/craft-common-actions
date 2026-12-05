@@ -359,7 +359,8 @@ def patch_tables_possible(path):
             lambda match: 'include' if match[0] in ('"include"', "'include'")
             else re.sub(r'[^\r\n]', ' ', match[0]), toml_code(text))
         top_level = re.split(r'(?m)^[ \t]*\[', code, maxsplit=1)[0]
-        config_include = re.search(r'(?m)^[ \t]*include[ \t]*=', top_level) is not None
+        config_include = (re.search(r'(?m)^[ \t]*include[ \t]*=', top_level) is not None
+                          or re.search(r'(?m)^[ \t]*\[\[[ \t]*include[ \t]*\]\]', code) is not None)
     return ('patch' in text
             or config_include
             or re.search(r'\\[uU]', text) is not None)

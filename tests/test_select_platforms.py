@@ -12891,6 +12891,26 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                     self.assertIn('b/fixture.txt', analysis.reads)
                     self.assertTrue(analysis.uncertainties)
 
+    def test_computed_callee_mutable_arguments_invalidate_paths(self):
+        for path_type, initializer in (
+                ('&str', '"../b/fixture.txt"'),
+                ('String', 'String::from("../b/fixture.txt")'),
+                ('std::path::PathBuf', 'std::path::PathBuf::from("../b/fixture.txt")')):
+            for callee in (
+                    '({ |_: &mut ' + path_type + '| {} })',
+                    '(if true { |_: &mut ' + path_type + '| {} } else { |_: &mut ' + path_type + '| {} })',
+                    'Box::new(|_: &mut ' + path_type + '| {})'):
+                for argument in ('&mut p', '((&mut ((p))))'):
+                    for reads_first in (False, True):
+                        with self.subTest(path_type=path_type, callee=callee,
+                                          argument=argument, reads_first=reads_first):
+                            source = ('fn example() { let mut p = ' + initializer + '; '
+                                      + ('std::fs::read(&p); ' if reads_first else '')
+                                      + callee + '(' + argument + '); std::fs::read(p); }')
+                            analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                            self.assertEqual('b/fixture.txt' in analysis.resolved_reads, reads_first)
+                            self.assertTrue(analysis.uncertainties)
+
     def test_cargo_config_include_requires_top_level_key(self):
         from select_platforms import patch_tables_possible
 
@@ -12911,6 +12931,17 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
             ("value = '''\ninclude = 'extra.toml'\n'''\n", False),
             ('value = """\n[env]\n"""\ninclude = "extra.toml"\n', True),
             ('# [env]\ninclude = "extra.toml"\n', True),
+            ('[[include]]\npath = "extra.toml"\n', True),
+            ('[env]\nvalue = "set"\n  [[  include  ]] # extra\npath = "extra.toml"\n', True),
+            ('\t[[\t"include"\t]]\npath = "extra.toml"\n', True),
+            (" [[ 'include' ]]\npath = 'extra.toml'\n", True),
+            ('# [[include]]\n', False),
+            ('value = "[[include]]"\n', False),
+            ('value = """\n[[include]]\n"""\n', False),
+            ("value = '''\n[[include]]\n'''\n", False),
+            ('[[env.include]]\npath = "extra.toml"\n', False),
+            ('[[include.extra]]\npath = "extra.toml"\n', False),
+            ('[[include_path]]\npath = "extra.toml"\n', False),
         )
         for name in ('config.toml', 'config'):
             path = self.root / name
@@ -13005,6 +13036,8 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                 ('../home/config.toml', '[patch.crates-io]\na = { path = "ws/a" }\n'),
                 ('.cargo/config.toml', 'include = "extra.toml"\n'),
                 ('.cargo/config', 'include = ["extra.toml"]\n'),
+                ('.cargo/config.toml', '[[include]]\npath = "extra.toml"\n'),
+                ('.cargo/config', "[[ 'include' ]]\npath = 'extra.toml'\n"),
                 ('../.cargo/config.toml', 'include = "extra.toml"\n'),
                 ('../.cargo/config', 'include = ["extra.toml"]\n'),
                 ('../home/config.toml', '"include" = "extra.toml"\n'),

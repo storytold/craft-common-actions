@@ -4769,6 +4769,17 @@ class Analysis:
                 return self.invoke(function, values, env, args, data)
             if computed_callee:
                 self.uncertain('A computed callee cannot be resolved')
+                for argument, argument_value in zip(args, values):
+                    base = argument
+                    mutable = False
+                    while base.kind in ('borrow', 'group') and base.args:
+                        mutable = mutable or base.value == '&mut' or (
+                            base.node is not None and base.node.type == 'reference_expression'
+                            and any(child.type == 'mutable_specifier'
+                                    for child in base.node.named_children))
+                        base = base.args[0]
+                    if mutable:
+                        self.mutable_elements(base, argument_value, env)
                 value = self.merge_values(values)
                 self.used.update(value.origins)
                 return replace(value, text=None, changed=True, text_kind=None, function=None, items=(),
