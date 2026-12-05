@@ -27,7 +27,7 @@ env:
 jobs:
   fixtures:
     # One made-up package (tests/fixtures/msi-lint/fixture.wxs) built once per case; nothing is
-    # installed.
+    # installed. The clean case uses WixShellExec, as every Craft app does, so it needs the Util extension.
     name: MSI lint fixtures
     runs-on: windows-latest
     timeout-minutes: 10
@@ -41,15 +41,13 @@ jobs:
           persist-credentials: false
       - name: Install WiX
         uses: ./actions/install-wix
-        with:
-          install-extensions: "false"
       - name: Build one MSI per case
         shell: pwsh
         working-directory: tests/fixtures/msi-lint
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($case in 'clean', 'blocks-downgrades', 'script', 'exe-in-directory', 'exe-from-property', 'set-property') {
-            wix build fixture.wxs -arch x64 -d "Case=$case" -o (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi")
+          foreach ($case in 'clean', 'blocks-downgrades', 'script', 'exe-in-directory', 'exe-from-property', 'set-property', 'cmd-after-folder', 'batch-file', 'registry-search') {
+            wix build fixture.wxs -arch x64 -ext WixToolset.Util.wixext -d "Case=$case" -o (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi")
             if ($LASTEXITCODE -ne 0) { throw "WiX could not build the $case fixture." }
           }
       - name: A clean MSI that allows downgrades passes
@@ -70,6 +68,9 @@ jobs:
             'exe-in-directory' = 'custom action LintExe starts a script host'
             'exe-from-property' = 'custom action LintExe starts a script host'
             'set-property' = 'starts a script host'
+            'cmd-after-folder' = 'custom action LintExe starts a script host'
+            'batch-file' = 'custom action LintExe starts a script host'
+            'registry-search' = 'looks for a script host'
             'blocks-downgrades' = 'blocks downgrades'
           }
           foreach ($case in $cases.Keys) {

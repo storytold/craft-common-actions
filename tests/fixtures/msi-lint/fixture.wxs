@@ -2,7 +2,7 @@
 <!-- A made-up package for the MSI lint test (.github/workflows/test-msi-lint.yml). It is built
      with -d Case=<case>, never installed. Each bad case starts PowerShell with harmless arguments
      in one of the ways a custom action can. -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="Craft MSI lint fixture" Manufacturer="Craft test fixture" Version="1.0.0"
       UpgradeCode="5B7C7C0E-3A3E-4D0B-9F43-0B3C2A6E1D41">
     <?if $(var.Case) = "blocks-downgrades" ?>
@@ -21,7 +21,12 @@
       <ComponentRef Id="Payload" />
     </Feature>
 
-    <?if $(var.Case) = "script" ?>
+    <?if $(var.Case) = "clean" ?>
+    <!-- What every Craft app does: start the app after install through WiX's WixShellExec. -->
+    <Property Id="WixShellExecTarget" Value="[#Payload]" />
+    <CustomAction Id="LintLaunch" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintLaunch" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "script" ?>
     <!-- Type 5: JScript from a Binary. -->
     <CustomAction Id="LintScript" Script="jscript" ScriptSourceFile="noop.js" Return="ignore" />
     <InstallExecuteSequence><Custom Action="LintScript" Before="InstallFinalize" /></InstallExecuteSequence>
@@ -34,6 +39,23 @@
     <!-- Type 50: the program comes from a property; the Target holds only the arguments. -->
     <Property Id="LINTHOST" Value="[System64Folder]WindowsPowerShell\v1.0\powershell.exe" />
     <CustomAction Id="LintExe" Property="LINTHOST" ExeCommand="-NoProfile -Help" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "cmd-after-folder" ?>
+    <!-- Type 34 with the host right after a folder property, no separator before its name. -->
+    <CustomAction Id="LintExe" Directory="SystemFolder" Execute="immediate" Return="ignore"
+        ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c exit" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "batch-file" ?>
+    <!-- A script file: starting it hands it to cmd.exe. -->
+    <CustomAction Id="LintExe" Directory="INSTALLFOLDER" Execute="immediate" Return="ignore"
+        ExeCommand="&quot;[INSTALLFOLDER]tidy.cmd&quot;" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "registry-search" ?>
+    <!-- Type 50 from a property a registry search fills at install time, so it has no Property row. -->
+    <Property Id="LINTPSEXE">
+      <RegistrySearch Id="LintPowerShell" Root="HKLM" Key="SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell" Name="Path" Type="raw" />
+    </Property>
+    <CustomAction Id="LintExe" Property="LINTPSEXE" ExeCommand="-NoProfile -Help" Return="ignore" />
     <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
     <?elseif $(var.Case) = "set-property" ?>
     <!-- Type 51: a command line handed to another action, as WiX's exec actions take it. -->

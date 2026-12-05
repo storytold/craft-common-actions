@@ -6,8 +6,10 @@
   Reads the tables only (OpenDatabase read-only); nothing in the package runs.
   A script custom action (JScript or VBScript) fails whatever it contains. Any other action's
   program and arguments can come from its Target, from a Property value (type 50, and the command
-  lines that type-51 actions and WiX's exec actions pass on), from a File (type 18) or from a
-  Binary (type 2), so all of those are searched for a script host.
+  lines that type-51 actions and WiX's exec actions pass on), from a File name (type 18) or from a
+  Binary key name (type 2; the stream itself isn't read), and a property can be filled by a
+  registry, file or directory search, so all of those are searched for a script host, a script
+  file a host would open, or %ComSpec%.
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $MsiPath,
@@ -15,8 +17,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-# The script hosts of standards/processes.md rule 1, as a program name or path.
-$scriptHost = '(?i)(^|[\\/\s"''])(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32)(\.exe)?($|[\s"''])'
+# The script hosts of standards/processes.md rule 1 as a name anywhere in a formatted string
+# ("[SystemFolder]cmd.exe", "POWERS~1.EXE|powershell.exe"), a script file that starting would
+# hand to one, and %ComSpec% (cmd.exe).
+$scriptHost = '(?i)(?<![a-z0-9_.-])(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32)(\.exe)?(?![a-z0-9_.-])|\.(bat|cmd|vbs|vbe|js|jse|wsf|ps1|hta)(?![a-z0-9_])|%comspec'
 function Read-Rows($Database, [string] $Table, [string[]] $Columns) {
   $tables = $Database.OpenView("SELECT ``Name`` FROM ``_Tables`` WHERE ``Name`` = '$Table'")
   [void]$tables.Execute()
@@ -61,6 +65,13 @@ foreach ($action in @(Read-Rows $database 'CustomAction' @('Action', 'Type', 'So
   }
   foreach ($text in $texts) {
     if ($text -match $scriptHost) { $problems += "custom action $id starts a script host: $text" }
+  }
+}
+# A property filled at run time by AppSearch (WiX's POWERSHELLEXE is one) has no Property row;
+# what it searches for names the program.
+foreach ($search in @(Read-Rows $database 'RegLocator' @('Signature_', 'Key', 'Name')) + @(Read-Rows $database 'DrLocator' @('Signature_', 'Path')) + @(Read-Rows $database 'Signature' @('Signature', 'FileName'))) {
+  foreach ($text in $search[1..($search.Count - 1)]) {
+    if ($text -match $scriptHost) { $problems += "search $($search[0]) looks for a script host: $text" }
   }
 }
 foreach ($property in $properties.Keys) {
