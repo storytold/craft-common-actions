@@ -1,0 +1,46 @@
+name: Protected PhotoCraft 0.24.0 Flatpak OCI promotion
+
+on:
+  workflow_call:
+    inputs:
+      draft_id:
+        type: string
+        required: true
+      dry-run:
+        type: boolean
+        default: true
+
+permissions: {}
+jobs:
+  promote:
+    # Do not let a direct app workflow bind the environment, and never admit nightly-signer.
+    if: >-
+      github.repository == 'storytold/photocraft' &&
+      github.ref == 'refs/heads/release' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.workflow_ref == 'storytold/photocraft/.github/workflows/promote-photocraft-024-oci.yml@refs/heads/release' &&
+      github.actor == 'FredApps' && github.triggering_actor == 'FredApps'
+    environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install release tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo gnupg
+      - name: Verify the signed draft and exact producer, then promote verified layouts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+          PUBLISH: ${{ !inputs.dry-run }}
+        run: python3 packaging/linux/promote-024-oci.py
