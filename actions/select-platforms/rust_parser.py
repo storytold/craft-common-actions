@@ -2070,6 +2070,10 @@ def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0, b
 
 def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory):
     parsed = unit(text)
+    if 'Rust use bindings exceeded their nesting budget' in parsed.uncertainties:
+        if uncertainties is not None:
+            uncertainties.add('Rust use bindings exceeded their nesting budget')
+        return True
     documentation_groups = {}
 
     def add_documentation(node, content, conditions=()):

@@ -13327,6 +13327,22 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
 
 
 class RustSelectorCfgAndMacroRegressionTests(unittest.TestCase):
+    def test_doctest_use_binding_budget_keeps_platform_cfg_visible(self):
+        from rust_parser import rust_platform_cfg
+
+        depth = 300
+        code = ('use std::{' + 'nested::{' * depth + 'item'
+                + ', sibling}' * depth + ', assert as stringify};\n'
+                'fn main() { stringify!(cfg!(windows)); }')
+        documentation = '```rust\n' + code + '\n```'
+        for source in ('#![doc = ' + json.dumps(documentation) + ']',
+                       '\n'.join('//! ' + line for line in documentation.splitlines())):
+            with self.subTest(source=source):
+                self.assertTrue(has_platform_cfg(source))
+                problems = set()
+                self.assertTrue(rust_platform_cfg(source, uncertainties=problems))
+                self.assertIn('Rust use bindings exceeded their nesting budget', problems)
+
     def test_html_comment_markers_in_code_conservatively_make_fences_ambiguous(self):
         from rust_parser import DOC_FENCE_AMBIGUOUS, rust_doc_blocks
 
