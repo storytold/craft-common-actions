@@ -1,5 +1,7 @@
 """Frozen PhotoCraft promotion may use only the existing stable Flatpak job."""
 from pathlib import Path
+import json
+import re
 import os
 import subprocess
 import unittest
@@ -16,6 +18,7 @@ class FrozenPhotoCraftPromotion(unittest.TestCase):
     def test_promotion_cannot_start_builds_or_publish_a_github_release(self):
         inputs = self.workflow[True]["workflow_call"]["inputs"]
         self.assertEqual(inputs["photocraft-024-draft-id"]["default"], "")
+        self.assertIs(inputs["photocraft-024-publish"]["default"], False)
         for name, job in self.jobs.items():
             if name not in ("git-sources", "version", "flatpak"):
                 with self.subTest(job=name):
@@ -26,8 +29,17 @@ class FrozenPhotoCraftPromotion(unittest.TestCase):
         self.assertEqual(job["needs"], ["version", "linux"])
         self.assertIn("needs.version.result == 'success'", job["if"])
         self.assertIn("!contains(needs.*.result, 'failure')", job["if"])
-        self.assertEqual(job["strategy"]["matrix"].count("ubuntu-24.04-arm"), 1)
-        self.assertIn('ubuntu-24.04"}]}', job["strategy"]["matrix"])
+        matrix = job["strategy"]["matrix"]
+        branch = re.fullmatch(
+            r"\$\{\{ fromJSON\(inputs\.photocraft-024-draft-id (==|!=) '' "
+            r"&& '([^']+)' \|\| '([^']+)'\) \}\}", matrix)
+        self.assertIsNotNone(branch)
+        operator, yes, no = branch.groups()
+        for draft_id, expected in (("", ["x86_64", "aarch64"]), ("470496413", ["x86_64"])):
+            with self.subTest(draft_id=draft_id):
+                selected = (not draft_id) if operator == "==" else bool(draft_id)
+                legs = json.loads(yes if selected else no)["include"]
+                self.assertEqual([leg["arch"] for leg in legs], expected)
         steps = job["steps"]
         guard = next(i for i, step in enumerate(steps) if step.get("run") == "python3 packaging/linux/promote-024-oci.py")
         self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
@@ -36,7 +48,7 @@ class FrozenPhotoCraftPromotion(unittest.TestCase):
         self.assertEqual(relay["if"], "inputs.photocraft-024-draft-id != ''")
         self.assertEqual(relay["with"], {"name": "photocraft-024-frozen-oci-input", "path": "frozen-oci"})
         self.assertEqual(steps[guard]["if"], "inputs.photocraft-024-draft-id != ''")
-        self.assertEqual(steps[guard]["env"]["PUBLISH"], "${{ !inputs.dry-run }}")
+        self.assertEqual(steps[guard]["env"]["PUBLISH"], "${{ !inputs.dry-run && inputs.photocraft-024-publish }}")
         for step in steps[guard+1:]:
             self.assertIn("inputs.photocraft-024-draft-id == ''", step["if"])
 

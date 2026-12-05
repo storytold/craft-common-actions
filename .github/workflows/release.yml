@@ -7,6 +7,10 @@ on:
         description: "Nonempty only for frozen PhotoCraft 0.24.0 Flatpak promotion."
         type: string
         default: ""
+      photocraft-024-publish:
+        description: "Explicitly publish the frozen PhotoCraft Flatpak images after verification."
+        type: boolean
+        default: false
       app-name:
         description: "Application repository name (e.g. photocraft, cadcraft)"
         type: string
@@ -767,7 +771,7 @@ jobs:
     needs: [version, linux]
     runs-on: ${{ matrix.runner }}
     # LINUX_SIGNING_KEY comes from the repo's release environment, as the macOS secrets do.
-    environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
+    environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && (inputs.photocraft-024-draft-id == '' || inputs.photocraft-024-publish) && 'release' || '' }}
     permissions:
       contents: read
       packages: write
@@ -817,7 +821,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DRAFT_ID: ${{ inputs.photocraft-024-draft-id }}
-          PUBLISH: ${{ !inputs.dry-run }}
+          PUBLISH: ${{ !inputs.dry-run && inputs.photocraft-024-publish }}
         run: python3 packaging/linux/promote-024-oci.py
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.photocraft-024-draft-id == ''
