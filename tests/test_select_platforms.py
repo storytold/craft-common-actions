@@ -1,4 +1,5 @@
 """The platform-leg selector, run on a small git repository with a stand-in cargo."""
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 import json
@@ -11184,6 +11185,21 @@ class RustFencedDocsAndPathFreeModulesTests(unittest.TestCase):
                 documentation = opening + '\n' + code + '\n' + opening[0] * 8
                 self.assertEqual(list(rust_doc_blocks(documentation)), [code])
 
+    def test_deep_block_quotes_use_linear_memory(self):
+        import tracemalloc
+        from rust_parser import rust_doc_blocks
+
+        depth = 5000
+        documentation = '```rust\nfn first() {}\n' + '>' * depth + 'x\n```'
+        tracemalloc.start()
+        try:
+            blocks = list(rust_doc_blocks(documentation))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(blocks, ['fn first() {}\n' + '>' * depth + 'x'])
+        self.assertLess(peak, 2_000_000)
+
     def test_nonrust_long_and_tilde_fences_ignore_platform_examples(self):
         from rust_parser import rust_doc_blocks
 
@@ -12835,6 +12851,28 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                 self.assertNotIn('b/fixture.rs', analysis.resolved_reads)
                 self.assertIn('b/runtime.txt', analysis.resolved_reads)
 
+    def test_computed_callee_reads_are_not_skipped(self):
+        for call in ('Box::new(|| std::fs::read("../b/fixture.txt"))()',
+                     '[|| std::fs::read("../b/fixture.txt")][0]()',
+                     'Some(|| std::fs::read("../b/fixture.txt")).unwrap()()'):
+            with self.subTest(call=call):
+                source = 'fn example() { ' + call + '; }'
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertTrue('b/fixture.txt' in analysis.resolved_reads
+                                or analysis.uncertainties)
+        source = ('fn example() { let mut p = "../b/fixture.txt"; '
+                  'Box::new(move |_: ()| { std::fs::read(p); })({ p = "local.txt"; }); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertIn('b/fixture.txt', analysis.resolved_reads)
+        source = ('fn example() { let p = "../c/unused.txt"; '
+                  '({ let p = "../b/fixture.txt"; move || std::fs::read(p) })(); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertTrue('b/fixture.txt' in analysis.resolved_reads or analysis.uncertainties)
+        source = ('fn example() { let mut p = "../b/fixture.txt"; p.len(); '
+                  '({ move |_: ()| { std::fs::read(p); } })({ p = "local.txt"; }); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertTrue('b/fixture.txt' in analysis.resolved_reads or analysis.uncertainties)
+
     def test_external_dependency_with_member_name_keeps_external_macros(self):
         sources = {
             'a/src/lib.rs': '#[macro_export] macro_rules! fixture { () => { '
@@ -12868,6 +12906,53 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                     reads = workspace.undeclared_reads(sources, compiled)
                     self.assertIn(('b/src/lib.rs', 'c/confirmed.txt', 'b'), reads)
                     self.assertNotIn(('b/src/lib.rs', 'c/wrong.txt', 'b'), reads)
+
+    def test_patched_registry_dependency_keeps_dependent_edge(self):
+        for manifest, text in (
+                ('Cargo.toml', '[workspace]\n[patch.crates-io]\na = { path = "a" }\n'),
+                ('.cargo/config.toml', '[patch."https://example.com/library"]\n'
+                                       'a = { path = "a" }\n'),
+                ('Cargo.toml', '[workspace]\n["patch".crates-io]\na = { path = "a" }\n'),
+                ('Cargo.toml', 'patch.crates-io.a = { path = "a" }\n[workspace]\n'),
+                ('Cargo.toml', "[workspace]\n[ 'patch' . crates-io ]\na = { path = 'a' }\n"),
+                ('Cargo.toml', '[workspace]\n["p\\u0061tch".crates-io]\na = { path = "a" }\n'),
+                ('../.cargo/config.toml', '[patch.crates-io]\na = { path = "ws/a" }\n'),
+                ('../home/config.toml', '[patch.crates-io]\na = { path = "ws/a" }\n'),
+                ('Cargo.toml', '[workspace]\n' + ' ' * 64)):
+            with self.subTest(manifest=manifest, text=text):
+                self.setUp()
+                workspace_root = self.root / 'ws'
+                self.workspace({'ws/a/src/lib.rs': '', 'ws/b/src/lib.rs': '',
+                                'ws/' + manifest: text}, {})
+                packages = [
+                    {'name': name, 'id': name,
+                     'manifest_path': str(workspace_root / name / 'Cargo.toml'),
+                     'dependencies': ([{'name': 'a', 'source': 'registry+https://example.com/index'}]
+                                      if name == 'b' else []),
+                     'targets': [{'name': name, 'kind': ['lib'],
+                                  'src_path': str(workspace_root / name / 'src/lib.rs')}]}
+                    for name in ('a', 'b')]
+                with patch.dict(os.environ, {'CARGO_HOME': str(self.root / 'home')}), \
+                        (patch('select_platforms.MANIFEST_SCAN_LIMIT', 48)
+                         if text == '[workspace]\n' + ' ' * 64 else nullcontext()):
+                    workspace = Workspace(workspace_root, {
+                        'packages': packages, 'workspace_members': ['a', 'b']})
+                self.assertIn('b', workspace.dependents['a'])
+        self.setUp()
+        self.workspace({'ws/a/src/lib.rs': '', 'ws/b/src/lib.rs': '',
+                        'ws/Cargo.toml': '[workspace]\n'}, {})
+        with patch.dict(os.environ, {'CARGO_HOME': str(self.root / 'home')}):
+            workspace = Workspace(self.root / 'ws', {
+                'packages': [
+                    {'name': name, 'id': name,
+                     'manifest_path': str(self.root / 'ws' / name / 'Cargo.toml'),
+                     'dependencies': ([{'name': 'a', 'source': 'registry+https://example.com/index'}]
+                                      if name == 'b' else []),
+                     'targets': [{'name': name, 'kind': ['lib'],
+                                  'src_path': str(self.root / 'ws' / name / 'src/lib.rs')}]}
+                    for name in ('a', 'b')],
+                'workspace_members': ['a', 'b']})
+        self.assertNotIn('b', workspace.dependents['a'])
 
     def test_unclosed_nonrust_fence_cannot_swallow_next_list_item(self):
         for marker in ('- ', '* ', '+ ', '1. ', '12) '):

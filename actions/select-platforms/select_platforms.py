@@ -53,6 +53,9 @@ BUILD_SETUP = ('.github/*', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain', 'rust-
                '.cargo/*', '.config/*')
 # Files outside every workspace member that no build reads.
 DOCUMENTATION = ('*.md', 'docs/*', 'LICENSE*')
+# Bytes read from each Cargo manifest or configuration file scanned for `[patch]` tables. A larger
+# file is treated as one that may patch dependencies.
+MANIFEST_SCAN_LIMIT = 1024 * 1024
 
 
 # TOML comments and strings have different delimiters from Rust.
@@ -318,6 +321,39 @@ def format_captures(code, text, binding_code=None, offset=None):
                         yield capture, parsed.char(argument.start)
 
 
+def cargo_patch_sources(root):
+    """The files that can hold `[patch]` tables for the workspace at `root`: its manifest, the
+    Cargo configuration files of `root` and every ancestor directory, and `$CARGO_HOME`'s."""
+    yield root / 'Cargo.toml'
+    for directory in (root, *root.parents):
+        yield directory / '.cargo' / 'config.toml'
+        yield directory / '.cargo' / 'config'
+    home = os.environ.get('CARGO_HOME')
+    home = Path(home) if home else Path.home() / '.cargo'
+    yield home / 'config.toml'
+    yield home / 'config'
+
+
+def patch_tables_possible(path):
+    """Whether the TOML file at `path` may define a `[patch]` table. A file over
+    MANIFEST_SCAN_LIMIT or one that cannot be decoded counts as one that may, and so does any
+    Unicode escape, which can spell a quoted `patch` key."""
+    try:
+        with open(path, 'rb') as file:
+            data = file.read(MANIFEST_SCAN_LIMIT + 1)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return path.exists()
+    if len(data) > MANIFEST_SCAN_LIMIT:
+        return True
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        return True
+    return 'patch' in text or re.search(r'\\[uU]', text) is not None
+
+
 class Workspace:
     """The members of the Cargo workspace at `root`, their directories, dependency edges and
     declared reads (`[package.metadata.craft] reads`: repository paths of other members' files that
@@ -376,6 +412,10 @@ class Workspace:
             if every:
                 self.reads_every_member.add(p['name'])
         self.dependents = {name: set() for name in self.dirs}
+        # `cargo metadata --no-deps` reports a dependency's declared source even when a `[patch]`
+        # table redirects it to a workspace member, so any patch table keeps registry and git
+        # dependency edges on members of the same name.
+        patched = any(patch_tables_possible(manifest) for manifest in cargo_patch_sources(root))
         for p in packages:
             for dep in p['dependencies']:
                 if dep['name'] in self.dirs and dep['name'] != p['name']:
@@ -385,6 +425,8 @@ class Workspace:
                         if Path(dependency_path).resolve() != member_directory:
                             continue
                     elif dep.get('source') is not None:
+                        if patched:
+                            self.dependents[dep['name']].add(p['name'])
                         continue
                     self.dependents[dep['name']].add(p['name'])
                     alias = (dep.get('rename') or dep['name']).replace('-', '_')

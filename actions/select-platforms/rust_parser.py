@@ -1825,17 +1825,22 @@ def rust_doc_blocks(documentation, budget=None):
             yield DOC_BUDGET_EXCEEDED
             return
     lines = []
-    for line in documentation.splitlines():
-        quote_depth = 0
-        quote_lines = [line]
+    for source in documentation.splitlines():
+        # Each block quote level is kept as an offset into the source line, so a line with
+        # many '>' markers costs memory linear in its length.
+        offsets = [0]
+        start = 0
         while True:
-            marker = len(line) - len(line.lstrip(' '))
-            if marker > 3 or line[marker:marker + 1] != '>':
+            marker = start
+            while marker < len(source) and source[marker] == ' ':
+                marker += 1
+            if marker - start > 3 or source[marker:marker + 1] != '>':
                 break
-            line = line[marker + 1:].removeprefix(' ')
-            quote_depth += 1
-            quote_lines.append(line)
-        lines.append((line, quote_depth, quote_lines))
+            start = marker + 1
+            if source[start:start + 1] == ' ':
+                start += 1
+            offsets.append(start)
+        lines.append((source[start:], len(offsets) - 1, (source, offsets)))
     if not any('```' in line or '~~~' in line for line, _, _ in lines):
         yield documentation
         return
@@ -1846,9 +1851,9 @@ def rust_doc_blocks(documentation, budget=None):
     indented = []
     list_indents = []
     previous_quote_depth = 0
-    for line, quote_depth, quote_lines in lines:
+    for line, quote_depth, (source, offsets) in lines:
         if block is not None and quote_depth > block_quote_depth:
-            line = quote_lines[block_quote_depth]
+            line = source[offsets[block_quote_depth]:]
             quote_depth = block_quote_depth
         if quote_depth != previous_quote_depth:
             list_indents = []
@@ -4743,13 +4748,21 @@ class Analysis:
                 return replace(receiver, text=None, pathish=True)
             return self.unknown_method(expression, receiver, values, env, data)
         if kind == 'call':
-            values = [self.evaluate(arg, env, data) for arg in args]
             function = field(node, 'function') if node is not None else None
             while function is not None and function.type == 'parenthesized_expression':
                 function = next((child for child in function.named_children
                                  if child.type not in COMMENTS), None)
+            computed_callee = function is not None and function.type in (
+                    'call_expression', 'block', 'unsafe_block', 'if_expression', 'match_expression',
+                    'macro_invocation', 'try_expression', 'await_expression')
+            if computed_callee:
+                self.evaluate(self.unit.expr(function), env, data)
+            values = [self.evaluate(arg, env, data) for arg in args]
             if function is not None and function.type == 'closure_expression':
                 return self.invoke(function, values, env, args, data)
+            if computed_callee:
+                self.uncertain('A computed callee cannot be resolved')
+                return UNKNOWN
             resolved = self.unit.resolve(name, expression.start, self.crate_root)
             if node is not None and isinstance(resolved, tuple) and resolved[0] == 'function':
                 self.visited_calls.add(node.id)
