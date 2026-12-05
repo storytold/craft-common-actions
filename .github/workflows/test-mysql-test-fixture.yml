@@ -4,6 +4,7 @@ on:
     paths:
       - actions/mysql-test-fixture/**
       - .github/workflows/test-mysql-test-fixture.yml
+      - .github/workflows/sonarcloud.yml
   workflow_dispatch:
 
 permissions:
