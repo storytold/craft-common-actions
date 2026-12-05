@@ -12372,6 +12372,86 @@ class RustReviewReadResolutionTests(unittest.TestCase):
                     self.assertFalse(any(reader == 'a' for _, _, reader in problems), problems)
 
 
+class RustPlatformReviewFixTests(unittest.TestCase):
+    def test_explicit_rust_tag_overrides_other_fence_languages(self):
+        from rust_parser import rust_doc_blocks
+
+        for info in ('rust,sh', 'sh,rust', 'rust,text', 'text,rust'):
+            with self.subTest(info=info):
+                self.assertEqual(list(rust_doc_blocks('```' + info + '\n#[cfg(windows)]\n```')),
+                                 ['#[cfg(windows)]'])
+                self.assertTrue(has_platform_cfg(
+                    '/// ```' + info + '\n/// #[cfg(windows)]\n/// fn f() {}\n/// ```'))
+
+    def test_flat_macro_prefixes_report_operand_budget_uncertainty(self):
+        from rust_parser import analyze
+
+        source = 'const TEXT: &str = stringify!(' + '!' * 2000 + 'value);'
+        problems = set()
+        self.assertEqual(list(include_paths('a/src/lib.rs', source,
+                                            uncertainties=problems)), [])
+        self.assertTrue(problems)
+        analysis = analyze('a/src/lib.rs', source, 'a', cwd_relative=True)
+        self.assertTrue(analysis.uncertainties)
+        self.assertFalse(analysis.resolved_reads)
+
+    def test_nongenerating_attributes_require_builtin_resolution(self):
+        from rust_parser import analyze
+
+        for attribute in ('link(name = "m")', 'used', 'no_mangle',
+                          'export_name = "entry"', 'link_name = "entry"',
+                          'link_section = ".data"', 'automatically_derived',
+                          'inline', 'doc = "description"', 'allow(dead_code)',
+                          'unsafe(no_mangle)', 'unsafe(export_name = "entry")'):
+            with self.subTest(attribute=attribute):
+                source = '#[' + attribute + '] fn f() {}'
+                analysis = analyze('a/src/lib.rs', source, 'a', cwd_relative=True)
+                self.assertFalse(analysis.uncertainties)
+                name = attribute.split('(')[0].split(' =')[0]
+                if name != 'unsafe':
+                    shadowed = analyze('a/src/lib.rs', 'use custom::' + name + '; ' + source,
+                                       'a', cwd_relative=True)
+                    self.assertIn('An attribute may generate items or read paths',
+                                  shadowed.uncertainties)
+        for declaration, attribute in (
+                ('use custom::*;', 'inline'),
+                ('mod attrs { pub use custom::inline; } use attrs::*;', 'inline'),
+                ('', 'inline::decorate'), ('', 'doc::decorate'), ('', 'allow::decorate')):
+            with self.subTest(declaration=declaration, attribute=attribute):
+                analysis = analyze('a/src/lib.rs', declaration + '#[' + attribute + '] fn f() {}',
+                                   'a', cwd_relative=True)
+                self.assertIn('An attribute may generate items or read paths', analysis.uncertainties)
+
+    def test_private_read_helpers_use_all_resolved_call_sites(self):
+        from rust_parser import analyze
+
+        helper = 'fn load(p: &str) { std::fs::read(p); } '
+        for source in (helper + 'fn check() { load("../b/one"); load("../b/two"); }',
+                       'fn check() { load("../b/one"); load("../b/two"); } ' + helper,
+                       helper + 'fn middle(p: &str) { load(p); } '
+                       'fn check() { middle("../b/one"); middle("../b/two"); }'):
+            with self.subTest(source=source):
+                analysis = analyze('a/src/lib.rs', source, 'a', cwd_relative=True)
+                self.assertEqual(analysis.resolved_reads, {'b/one', 'b/two'})
+                self.assertFalse(analysis.uncertainties)
+        for prefix, caller in (('pub ', 'fn check() { load("../b/one"); }'),
+                               ('pub(crate) ', 'fn check() { load("../b/one"); }'),
+                               ('#[no_mangle] ', 'fn check() { load("../b/one"); }'),
+                               ('#[unsafe(export_name = "entry")] ', 'fn check() { load("../b/one"); }'),
+                               ('', 'fn check(p: &str) { load(p); }'),
+                               ('', 'fn check() { unknown(load); }'),
+                               ('', 'fn check() { load("../b/one"); } fn other(p: &str) { load(p); }'),
+                               ('', 'fn check() { load("../b/one"); } fn other() { let f = load; }'),
+                               ('', 'fn check() { load("../b/one"); } '
+                                'struct Holder { load: fn(&str) } fn other() { let x = Holder { load }; }'),
+                               ('', 'fn check() { load("../b/one"); } '
+                                'fn other(p: &str) { other(p); load(p); }')):
+            with self.subTest(prefix=prefix, caller=caller):
+                analysis = analyze('a/src/lib.rs', prefix + helper + caller,
+                                   'a', cwd_relative=True)
+                self.assertTrue(analysis.uncertainties)
+
+
 class SelectPlatformsInstallEventTests(unittest.TestCase):
     def test_parser_install_and_selector_use_a_temporary_virtual_environment(self):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)

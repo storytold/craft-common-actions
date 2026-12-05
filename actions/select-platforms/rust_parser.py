@@ -242,6 +242,7 @@ class TokenExpressions:
         self.index = 0
         self.mutable_borrows = mutable_borrows
         self.certain = True
+        self.depth = 0
 
     def take(self, value=None):
         if self.index < len(self.items) and (value is None or self.items[self.index].value == value):
@@ -251,6 +252,20 @@ class TokenExpressions:
         return None
 
     def expression(self, minimum=0):
+        if self.depth >= 64:
+            self.certain = False
+            if self.index == len(self.items):
+                return Expr('budget')
+            first, last = self.items[self.index], self.items[-1]
+            self.index = len(self.items)
+            return Expr('budget', start=first.start, end=last.end)
+        self.depth += 1
+        try:
+            return self.operand(minimum)
+        finally:
+            self.depth -= 1
+
+    def operand(self, minimum=0):
         first = self.take()
         if first is None:
             self.certain = False
@@ -376,14 +391,23 @@ def parse_tokens(items, mutable_borrows=False):
     return result
 
 
-def macro_arguments(name, items):
+def macro_arguments(name, items, uncertainties=None):
     mutable_borrows = name.split('::')[-1] == 'vec'
+    arguments = None
     if mutable_borrows:
         parts = split_tokens(items, ';')
         if len(parts) == 2 and all(parts):
-            return (Expr('array_repeat', args=tuple(parse_tokens(part, mutable_borrows=True) for part in parts),
-                         start=items[0].start, end=items[-1].end),)
-    return tuple(parse_tokens(part, mutable_borrows) for part in split_tokens(items))
+            arguments = (Expr('array_repeat', args=tuple(parse_tokens(part, mutable_borrows=True) for part in parts),
+                              start=items[0].start, end=items[-1].end),)
+    if arguments is None:
+        arguments = tuple(parse_tokens(part, mutable_borrows) for part in split_tokens(items))
+    pending = list(arguments)
+    while pending:
+        expression = pending.pop()
+        if expression.kind == 'budget' and uncertainties is not None:
+            uncertainties.add('Rust macro operands exceeded their nesting budget')
+        pending.extend(expression.args)
+    return arguments
 
 
 def field(node, name):
@@ -478,6 +502,7 @@ class RustUnit:
         self.resolve_cache = {}
         self.resolving = set()
         self.expansion_scopes = None
+        self.active_attributes = set()
         self.uncertainties = set()
         if self.invalid:
             self.uncertainties.add('Rust syntax has ERROR or MISSING nodes' if self.root else 'Rust parser is unavailable')
@@ -589,33 +614,89 @@ class RustUnit:
                  'deprecated', 'track_caller', 'repr', 'non_exhaustive',
                  'no_std', 'no_main', 'crate_type', 'crate_name', 'recursion_limit',
                  'feature', 'windows_subsystem', 'type_length_limit'}
+        known.update({'link', 'used', 'no_mangle', 'export_name', 'link_name',
+                      'link_section', 'automatically_derived'})
         pending = list(self.attrs(node))
         while pending:
             attribute = pending.pop()
             if not attribute:
                 continue
             name = ident(attribute[0].value)
-            if name in ('macro_export', 'macro_use') and (len(attribute) == 1 or (
+            builtin = self.builtin_attribute(name, node.start_byte)
+            if name == 'unsafe' and builtin and len(attribute) == 2 and attribute[1].value == '(':
+                pending.extend(split_tokens(attribute[1].children))
+                continue
+            if name in ('macro_export', 'macro_use') and builtin and (len(attribute) == 1 or (
                     len(attribute) == 2 and attribute[1].kind == 'group'
                     and attribute[1].value == '(')):
                 continue
-            if name == 'cfg_attr':
+            if name == 'cfg_attr' and builtin:
                 if len(attribute) != 2 or attribute[1].value != '(':
                     return True
                 branches = split_tokens(attribute[1].children)
                 if branches and cfg_predicate_value(branches[0]) is not False:
                     pending.extend(branches[1:])
                 continue
-            if name == 'default' and node.type == 'enum_variant' and len(attribute) == 1:
+            if name == 'default' and builtin and node.type == 'enum_variant' and len(attribute) == 1:
                 continue
-            if name == 'derive' and len(attribute) == 2 and attribute[1].value == '(':
+            if name == 'derive' and builtin and len(attribute) == 2 and attribute[1].value == '(':
                 derives = split_tokens(attribute[1].children)
                 if derives and all(self.builtin_derive(token_key(derive), node.start_byte)
                                    for derive in derives):
                     continue
-            if name not in known and not token_key(attribute).startswith(('rustfmt::', 'clippy::')):
+            if not (name in known and builtin and (len(attribute) == 1 or attribute[1].value != '::')) and not token_key(attribute).startswith(('rustfmt::', 'clippy::')):
                 return True
         return False
+
+    def builtin_attribute(self, name, position):
+        if self.visible(name, position, namespace='macro'):
+            return False
+        key = (name, position)
+        if key in self.active_attributes:
+            return True
+        self.active_attributes.add(key)
+        try:
+            scope = self.scope_at(position)
+            while scope is not None:
+                if any(not self.attribute_glob_absent(binding, name, set())
+                       for binding in self.scopes[scope].globs):
+                    return False
+                if any(self.macro_imported_bindings(binding, name)
+                       for bindings in self.scopes[scope].bindings.values() for binding in bindings
+                       if binding.node is not None and binding.node.start_byte != position
+                       and (binding.kind != 'module' or binding.node.end_byte <= position)):
+                    return False
+                scope = self.scopes[scope].parent
+            return True
+        finally:
+            self.active_attributes.remove(key)
+
+    def attribute_glob_absent(self, binding, name, active):
+        key = (binding.scope, binding.target)
+        if key in active or len(active) >= 64:
+            return False
+        module = self.module_scope(binding.target.removesuffix('::*'), binding.scope, True, set())
+        if module is None:
+            return self.glob_supplies(binding, name, macro=True) is False
+        current = self.scopes[module]
+        if self.visible(name, current.node.start_byte + 1, module, 'macro'):
+            return False
+        owner = current.node.parent
+        if self.conditional(owner) or self.generated(owner):
+            return False
+        if any(b.kind == 'macro' or self.attrs(b.node)
+               for bindings in current.bindings.values() for b in bindings
+               if b.kind not in ('module', 'function')):
+            return False
+        if any(self.scope_of.get(node.id) == module
+               and not self.macro_standard(self.expr(node))
+               for node in self.by_kind.get('macro_invocation', ())):
+            return False
+        active.add(key)
+        try:
+            return all(self.attribute_glob_absent(glob, name, active) for glob in current.globs)
+        finally:
+            active.remove(key)
 
     def builtin_derive(self, path, position):
         modules = {'Clone': 'clone', 'Copy': 'marker', 'Debug': 'fmt', 'Default': 'default',
@@ -1211,7 +1292,7 @@ class RustUnit:
         elif kind == 'macro_invocation':
             value = self.path(field(node, 'macro'))
             body = next((n for n in node.named_children if n.type == 'token_tree'), None)
-            args = macro_arguments(value, tokens(body, self)) if body else ()
+            args = macro_arguments(value, tokens(body, self), self.uncertainties) if body else ()
             kind = 'macro'
         elif kind == 'call_expression':
             function = field(node, 'function')
@@ -1349,7 +1430,7 @@ def macro_calls(parsed, definitions=False):
                     start -= 1
                 parts = tokens(arguments, parsed)
                 value = ''.join(parsed.text(n) for n in children[start:index + 1])
-                expression = Expr('macro', value, macro_arguments(value, parts),
+                expression = Expr('macro', value, macro_arguments(value, parts, parsed.uncertainties),
                                   children[start].start_byte, arguments.end_byte, arguments)
                 yield expression, parts
                 if macro_tokens_opaque(parsed, expression):
@@ -1509,7 +1590,7 @@ def rust_doc_blocks(documentation, budget=None):
             indent = match[2]
             opener_columns = len(line[:indent].expandtabs(4))
             tags = [tag.strip() for tag in info.split(',')]
-            rust = not info or not any(tag in (
+            rust = 'rust' in tags or not info or not any(tag in (
                 'text', 'sh', 'bash', 'toml', 'json', 'yaml', 'console', 'markdown',
                 'md', 'python', 'c', 'cpp', 'html', 'xml') for tag in tags)
             block = []
@@ -2096,6 +2177,7 @@ class Analysis:
         self.method_receivers = {}
         self.result_events = set()
         self.origin_bindings = set()
+        self.visited_calls = set()
 
     def std_method(self, name, position=None, receiver=None):
         if receiver is not None:
@@ -4231,6 +4313,8 @@ class Analysis:
             if function is not None and function.type == 'closure_expression':
                 return self.invoke(function, values, env, args, data)
             resolved = self.unit.resolve(name, expression.start, self.crate_root)
+            if node is not None and isinstance(resolved, tuple) and resolved[0] == 'function':
+                self.visited_calls.add(node.id)
             target = self.lookup(name, expression.start, env)
             if target.function is not None and not isinstance(target.function, str):
                 return self.invoke(target.function, values, env, args, data)
@@ -4590,6 +4674,89 @@ class Analysis:
                                for argument in expression.args), exact_index_prefix=None)
         return self.merge_values(values) if name == 'dbg' else UNKNOWN
 
+    def private_helper_calls(self):
+        candidates = {}
+        for function in self.function_nodes.values():
+            if not self.in_file(function) or self.unit.disabled(function):
+                continue
+            if any(child.type == 'visibility_modifier' for child in function.named_children):
+                continue
+            parent = function.parent
+            if parent is None or parent.type not in ('source_file', 'declaration_list', 'block'):
+                continue
+            if parent.type == 'declaration_list' and parent.parent.type != 'mod_item':
+                continue
+            pending = list(self.unit.attrs(function))
+            exported = False
+            while pending:
+                for token in pending.pop():
+                    exported |= ident(token.value) in ('no_mangle', 'export_name')
+                    if token.kind == 'group':
+                        pending.append(token.children)
+            if exported or self.unit.generated(function):
+                continue
+            candidates[function.id] = set()
+        names = {}
+        for function_id in candidates:
+            name = self.unit.text(field(self.function_nodes[function_id], 'name'))
+            names.setdefault(name, set()).add(function_id)
+        rejected = set()
+        for node in self.unit.nodes:
+            if self.unit.disabled(node):
+                continue
+            if node.type in ('identifier', 'scoped_identifier', 'generic_function'):
+                if node.parent is not None and node.parent.type in ('scoped_identifier', 'generic_function'):
+                    continue
+                path = self.unit.path(node)
+                possible = names.get(path.split('::')[-1], set())
+                if not possible:
+                    continue
+                if node.parent is not None and field(node.parent, 'name') == node:
+                    continue
+                resolved = self.unit.resolve(path, node.start_byte, self.crate_root)
+                function_id = resolved[1] if isinstance(resolved, tuple) and resolved[0] == 'function' else None
+                if function_id not in possible:
+                    rejected.update(possible)
+                    continue
+                parent = node.parent
+                if (parent is not None and parent.type == 'call_expression'
+                        and field(parent, 'function') == node and self.in_file(parent)):
+                    candidates[function_id].add(parent.id)
+                else:
+                    rejected.add(function_id)
+            elif node.type == 'token_tree':
+                pending = [tokens(node, self.unit)]
+                while pending:
+                    for token in pending.pop():
+                        rejected.update(names.get(ident(token.value), ()))
+                        if token.kind == 'group':
+                            pending.append(token.children)
+        callers = {function_id: set() for function_id in candidates}
+        call_owners = {}
+        relevant_calls = set().union(*candidates.values()) if candidates else set()
+        for call in self.unit.by_kind.get('call_expression', ()):
+            if call.id not in relevant_calls:
+                continue
+            parent = call.parent
+            while parent is not None and parent.type != 'function_item':
+                parent = parent.parent
+            call_owners[call.id] = parent.id if parent is not None else None
+        for function_id, sites in candidates.items():
+            callers[function_id].update(call_owners[site] for site in sites)
+        for function_id in candidates:
+            pending = list(callers[function_id])
+            seen = set()
+            while pending:
+                caller = pending.pop()
+                if caller == function_id:
+                    rejected.add(function_id)
+                    break
+                if caller not in seen:
+                    seen.add(caller)
+                    pending.extend(callers.get(caller, ()))
+        return {function_id: sites for function_id, sites in candidates.items()
+                if sites and function_id not in rejected}
+
     def run(self):
         if self.unit.root is None:
             return self
@@ -4616,8 +4783,11 @@ class Analysis:
                 if isinstance(resolved, tuple) and resolved[0] == 'function':
                     referenced.add(resolved[1])
         # Analyze callable bodies with symbolic parameters, then their concrete call sites.
+        deferred = self.private_helper_calls()
         for function in self.by_kind.get('function_item', ()):
             if self.in_file(function) and not self.unit.disabled(function):
+                if function.id in deferred:
+                    continue
                 result = self.invoke(function, (), {})
                 if function.id not in referenced and result.origins and result.text is not None:
                     self.record(result, exact=True)
@@ -4627,6 +4797,10 @@ class Analysis:
                 continue
             if node.type not in COMMENTS | {'attribute_item', 'inner_attribute_item', 'function_item'}:
                 self.evaluate(self.unit.expr(node))
+        for function_id, sites in deferred.items():
+            if not sites <= self.visited_calls:
+                self.invoke(self.function_nodes[function_id], (), {})
+        self.uncertainties.update(self.unit.uncertainties)
         self.reads.update(self.candidates - self.used)
         self.resolved_reads.update(self.candidates - self.used)
         self.reads = {p for p in self.reads
