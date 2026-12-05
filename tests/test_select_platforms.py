@@ -1192,17 +1192,17 @@ class ReadPathTests(unittest.TestCase):
 
 
 class ModulePathTests(unittest.TestCase):
-    def test_many_cfg_attr_paths_have_bounded_work(self):
-        source = ''.join(f'#[cfg_attr(feature = "p{i}", path = "alt{i}")]\n' for i in range(25))
-        source += 'mod outer { #[path = "child.rs"] mod child; }'
+    def bounded_module_paths(self, source):
         previous = sys.gettrace()
         steps = 0
 
         def trace(frame, event, arg):
             nonlocal steps
-            if frame.f_code.co_filename == str(SCRIPT) and event == 'line':
+            if frame.f_code.co_filename in (str(SCRIPT), str(ACTION_DIR / 'rust_parser.py')) and event == 'line':
                 steps += 1
-                if steps > 100000:
+                # 25 alternatives take about 124,000 lines across both modules; trying every
+                # combination of them would take millions.
+                if steps > 250000:
                     raise AssertionError('Module path selection exceeded the work budget')
             return trace
 
@@ -1211,9 +1211,23 @@ class ModulePathTests(unittest.TestCase):
             paths = list(module_paths('a/src/lib.rs', source))
         finally:
             sys.settrace(previous)
+        return paths
+
+    def test_many_cfg_attr_paths_have_bounded_work(self):
+        source = ''.join(f'#[cfg_attr(feature = "p{i}", path = "alt{i}")]\n' for i in range(25))
+        source += 'mod outer { #[path = "child.rs"] mod child; }'
+        paths = self.bounded_module_paths(source)
         expected = {'a/src/outer/child.rs'} | {f'a/src/alt{i}/child.rs' for i in range(25)}
         self.assertEqual(set(paths), expected)
         self.assertEqual(len(paths), len(expected))
+
+    def test_module_path_work_budget_catches_excessive_enumeration(self):
+        from itertools import repeat
+
+        choices = repeat(('outer', ('path', 'child.rs')), 100001)
+        with patch('rust_parser.module_choices', return_value=choices):
+            with self.assertRaisesRegex(AssertionError, 'exceeded the work budget'):
+                self.bounded_module_paths('mod outer { #[path = "child.rs"] mod child; }')
 
     def test_outline_cfg_attr_paths_share_parent_predicate_choices(self):
         for predicate, directories in (
@@ -11586,6 +11600,167 @@ class RustSelectionReachabilityTests(unittest.TestCase):
     setUp = RunFromMemberReadTests.setUp
     workspace = RunFromMemberReadTests.workspace
     two_members = RunFromMemberReadTests.two_members
+
+    def test_namespaced_macro_export_attribute_can_generate_items(self):
+        from rust_parser import unit
+
+        for attribute in ('macro_export::decorate',
+                          'cfg_attr(all(), macro_export::decorate)',
+                          'cfg_attr(feature = "x", macro_export::decorate)'):
+            with self.subTest(attribute=attribute):
+                text = '#[' + attribute + '] macro_rules! fixture { () => { "" }; }'
+                parsed = unit(text)
+                self.assertTrue(parsed.generated(parsed.by_kind['macro_definition'][0]))
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                workspace.undeclared_reads(sources)
+                self.assertTrue(workspace.uncertainties)
+
+    def test_unqualified_macro_export_attributes_remain_builtin(self):
+        from rust_parser import unit
+
+        for attribute in ('macro_export', 'macro_export(local_inner_macros)',
+                          'cfg_attr(all(), macro_export)',
+                          'cfg_attr(any(), macro_export::decorate)'):
+            with self.subTest(attribute=attribute):
+                parsed = unit('#[' + attribute + '] macro_rules! fixture { () => { "" }; }')
+                self.assertFalse(parsed.generated(parsed.by_kind['macro_definition'][0]))
+
+    def test_binary_calls_to_library_macros_report_undeclared_reads(self):
+        for caller in ('use a::fixture; fixture!();',
+                       'use a::fixture as load; load!();',
+                       'a::fixture!();', '::a::fixture!();',
+                       '#[macro_use] extern crate a; fixture!();',
+                       'fixture!();'):
+            with self.subTest(caller=caller):
+                sources = {
+                    'a/src/lib.rs': '#[macro_export] macro_rules! fixture { () => { '
+                                    'include_str!("../../b/data/x.txt") }; }',
+                    'a/src/main.rs': caller,
+                    'b/src/lib.rs': '',
+                    'b/data/x.txt': 'fixture',
+                }
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs'), ('bin', 'a/src/main.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertIn(('a/src/lib.rs', 'b/data/x.txt', 'a'),
+                              workspace.undeclared_reads(sources, compiled))
+
+    def test_library_macro_calls_use_the_metadata_crate_name(self):
+        sources = {
+            'a/src/lib.rs': '#[macro_export] macro_rules! fixture { () => { '
+                            'include_str!("../../b/data/x.txt") }; }',
+            'a/src/main.rs': 'use custom_lib::fixture; fixture!();',
+            'b/src/lib.rs': '',
+            'b/data/x.txt': 'fixture',
+        }
+        self.workspace(sources, {})
+        workspace = Workspace(self.root, {
+            'workspace_members': ['a', 'b'],
+            'packages': [
+                {'name': member, 'id': member,
+                 'manifest_path': str(self.root / member / 'Cargo.toml'),
+                 'dependencies': [],
+                 'targets': [{'name': name, 'kind': [kind],
+                              'src_path': str(self.root / member / 'src' / filename)}
+                             for name, kind, filename in targets]}
+                for member, targets in (
+                    ('a', [('custom_lib', 'lib', 'lib.rs'), ('app', 'bin', 'main.rs')]),
+                    ('b', [('b', 'lib', 'lib.rs')]))]})
+        compiled = workspace.compiled_sources(sources)
+        self.assertIn(('a/src/lib.rs', 'b/data/x.txt', 'a'),
+                      workspace.undeclared_reads(sources, compiled))
+
+    def test_macro_invocation_indexes_are_reused_and_invalidated(self):
+        sources = {
+            'a/src/lib.rs': 'mod defs; mod shared; mod lib_call;',
+            'a/src/main.rs': 'mod defs; mod shared; mod bin_call;',
+            'a/src/defs.rs': '#[macro_export] macro_rules! fixture { () => { "" }; }',
+            'a/src/shared.rs': '',
+            'a/src/lib_call.rs': 'crate::fixture!();',
+            'a/src/bin_call.rs': 'crate::fixture!();',
+        }
+        workspace = self.workspace(sources, {
+            'a': ('a', [('lib', 'a/src/lib.rs'), ('bin', 'a/src/main.rs')])})
+        workspace.compiled_sources(sources)
+        self.assertIs(workspace.macro_invocation_paths('a/src/lib_call.rs', 'a'),
+                      workspace.invocation_paths['a', 'a/src/lib.rs'])
+        merged = workspace.macro_invocation_paths('a/src/defs.rs', 'a')
+        self.assertEqual(merged['fixture'], {'a/src/lib_call.rs', 'a/src/bin_call.rs'})
+        self.assertIs(workspace.macro_invocation_paths('a/src/defs.rs', 'a'), merged)
+        self.assertIs(workspace.macro_invocation_paths('a/src/shared.rs', 'a'), merged)
+        self.assertIs(workspace.macro_invocation_paths('a/src/lib.rs', 'a'),
+                      workspace.invocation_paths['a', 'a/src/lib.rs'])
+        sources['a/src/bin_call.rs'] = 'other!();'
+        with patch('select_platforms.read_source', side_effect=sources.__getitem__):
+            workspace.compiled_sources(sources)
+        refreshed = workspace.macro_invocation_paths('a/src/defs.rs', 'a')
+        self.assertEqual(refreshed['fixture'], {'a/src/lib_call.rs'})
+        self.assertIsNot(refreshed, merged)
+        sources['a/src/main.rs'] = 'mod bin_call;'
+        with patch('select_platforms.read_source', side_effect=sources.__getitem__):
+            workspace.compiled_sources(sources)
+        self.assertIs(workspace.macro_invocation_paths('a/src/defs.rs', 'a'),
+                      workspace.invocation_paths['a', 'a/src/lib.rs'])
+
+    def test_macro_export_is_not_a_generating_attribute(self):
+        from rust_parser import unit
+
+        for prefix, body, suffix, generated, uncertain in (
+                ('#[macro_export]', '""', '', False, False),
+                ('#[macro_export] #[decorate]', '""', '', True, True),
+                ('#[macro_export]', 'unknown!()', 'fixture!();', False, True)):
+            with self.subTest(prefix=prefix, body=body):
+                text = prefix + ' macro_rules! fixture { () => { ' + body + ' }; } ' + suffix
+                parsed = unit(text)
+                self.assertEqual(parsed.generated(parsed.by_kind['macro_definition'][0]), generated)
+                workspace, sources = self.two_members('a/src/lib.rs', text)
+                workspace.undeclared_reads(sources)
+                self.assertEqual(bool(workspace.uncertainties), uncertain)
+
+    def test_false_cfg_attr_branches_are_not_generating_attributes(self):
+        from rust_parser import unit
+
+        for predicate, expected in (('any()', False), ('not(all())', False),
+                                    ('all(feature = "x", any())', False),
+                                    ('all()', True), ('feature = "x"', True)):
+            for attribute in ('cfg_attr(PRED, decorate)',
+                              'cfg_attr(all(), cfg_attr(PRED, decorate))'):
+                with self.subTest(predicate=predicate, attribute=attribute):
+                    text = '#[' + attribute.replace('PRED', predicate) + '] struct Item;'
+                    parsed = unit(text)
+                    self.assertEqual(parsed.generated(parsed.by_kind['struct_item'][0]), expected)
+                    workspace, sources = self.two_members('a/src/lib.rs', text)
+                    workspace.undeclared_reads(sources)
+                    self.assertEqual(bool(workspace.uncertainties), expected)
+
+    def test_library_and_binary_macro_include_sites_are_separate(self):
+        for name in ('include', 'include_str', 'include_bytes'):
+            for shared in (False, True):
+                with self.subTest(name=name, shared=shared):
+                    definition = '#[macro_export] macro_rules! fixture { () => { ' + name + '!("leaf.inc") }; }'
+                    sources = {
+                        'a/src/lib.rs': '#[path = "defs.rs"] mod defs; mod lib_call;',
+                        'a/src/main.rs': ('#[path = "defs.rs"] mod defs;' if shared else
+                                          '#[path = "bin_defs.rs"] mod defs;') + ' mod bin_call;',
+                        'a/src/defs.rs': definition,
+                        'a/src/bin_defs.rs': '#[macro_export] macro_rules! fixture { () => { "" }; }',
+                        'a/src/lib_call/mod.rs': 'crate::fixture!();',
+                        'a/src/bin_call/mod.rs': 'crate::fixture!();',
+                        'a/src/lib_call/leaf.inc': '',
+                        'a/src/bin_call/leaf.inc': '',
+                    }
+                    workspace = self.workspace(sources, {
+                        'a': ('a', [('lib', 'a/src/lib.rs'), ('bin', 'a/src/main.rs')])})
+                    compiled = workspace.compiled_sources(sources)
+                    workspace.undeclared_reads(sources, compiled)
+                    if name == 'include':
+                        self.assertEqual('a' in compiled['compilers'].get('a/src/lib_call/leaf.inc', ()), True)
+                        self.assertEqual('a' in compiled['compilers'].get('a/src/bin_call/leaf.inc', ()), shared)
+                    else:
+                        reads = workspace.resolved_reads['a/src/defs.rs', 'a']
+                        self.assertIn('a/src/lib_call/leaf.inc', reads)
+                        self.assertEqual('a/src/bin_call/leaf.inc' in reads, shared)
 
     def test_inner_platform_attributes_and_docs_precede_disabled_items(self):
         for inner in ('#![cfg_attr(windows, windows_subsystem = "windows")]\n',

@@ -593,10 +593,16 @@ class RustUnit:
             if not attribute:
                 continue
             name = ident(attribute[0].value)
+            if name == 'macro_export' and (len(attribute) == 1 or (
+                    len(attribute) == 2 and attribute[1].kind == 'group'
+                    and attribute[1].value == '(')):
+                continue
             if name == 'cfg_attr':
                 if len(attribute) != 2 or attribute[1].value != '(':
                     return True
-                pending.extend(split_tokens(attribute[1].children)[1:])
+                branches = split_tokens(attribute[1].children)
+                if branches and cfg_predicate_value(branches[0]) is not False:
+                    pending.extend(branches[1:])
                 continue
             if name == 'default' and node.type == 'enum_variant' and len(attribute) == 1:
                 continue

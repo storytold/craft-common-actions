@@ -328,6 +328,8 @@ class Workspace:
         root = Path(root).resolve()
         self.uncertainties = set()
         self.invocation_paths = {}
+        self.invocation_targets = {}
+        self.merged_invocation_paths = {}
         self.resolved_reads = {}
         members = set(metadata['workspace_members'])
         packages = [p for p in metadata['packages'] if p['id'] in members]
@@ -342,6 +344,7 @@ class Workspace:
         self.target_members = {p['name'] for p in packages if 'targets' in p}
         # Build script, test and bench roots: Cargo runs these from their member's directory.
         self.run_roots = set()
+        self.library_roots = {}
         for p in packages:
             directory = Path(p['manifest_path']).resolve().parent
             relative = directory.relative_to(root).as_posix()
@@ -353,6 +356,9 @@ class Workspace:
                         relative_root = source.relative_to(root).as_posix()
                         self.crate_roots.add(relative_root)
                         self.root_members.setdefault(relative_root, set()).add(p['name'])
+                        if {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'} & set(target.get('kind', ())):
+                            crate_name = target.get('name', p['name']).replace('-', '_')
+                            self.library_roots.setdefault(p['name'], {})[crate_name] = relative_root
                         if {'custom-build', 'test', 'bench'} & set(target.get('kind', ())):
                             self.run_roots.add(relative_root)
             else:
@@ -600,7 +606,7 @@ class Workspace:
                 path, text, code, sources=True, directory=self.dirs[member],
                 uncertainties=self.uncertainties,
                 context=(include_contexts or {}).get((path, member)),
-                invocation_paths=self.invocation_paths.get(member, {})))
+                invocation_paths=self.macro_invocation_paths(path, member)))
         if not members:
             problems = set()
             named.extend((target, False) for target in include_paths(
@@ -669,6 +675,8 @@ class Workspace:
         `nodes` (see node_compilers) and `compilers` ({file: the members that compile it})."""
         self.uncertainties = set()
         self.invocation_paths = {}
+        self.invocation_targets = {}
+        self.merged_invocation_paths = {}
         self.resolved_reads = {}
         files = set(files)
         sources = {}
@@ -693,6 +701,24 @@ class Workspace:
                 self.uncertainties.add('The compilation graph did not converge')
                 break
             compilers = self.compilers(sources, graph)
+            invocation_targets = {}
+            pending_targets = [((root, self.own_directory(root)), member, root)
+                               for root, members in self.root_members.items() if root in sources
+                               for member in members]
+            visited_targets = set()
+            while pending_targets:
+                node, member, root = pending_targets.pop()
+                if (node, member, root) in visited_targets:
+                    continue
+                visited_targets.add((node, member, root))
+                invocation_targets.setdefault((node[0], member), set()).add(root)
+                pending_targets.extend((child, member, root) for child in
+                                       self.member_edges.get((node, member), graph.get(node, ())))
+            for source_path, members in compilers.items():
+                for member in members - self.target_members:
+                    invocation_targets.setdefault((source_path, member), set()).add(None)
+            targets_changed = invocation_targets != self.invocation_targets
+            self.invocation_targets = invocation_targets
             exported_macros = {}
             for source_path, members in compilers.items():
                 parsed = rust_unit(sources[source_path])
@@ -701,7 +727,8 @@ class Workspace:
                         continue
                     name = parsed.path(field(definition, 'name'))
                     for member in members:
-                        exported_macros.setdefault(member, set()).add(name)
+                        for root in invocation_targets.get((source_path, member), ()):
+                            exported_macros.setdefault((member, root), set()).add(name)
             invocation_paths = {}
             for source_path, _ in graph:
                 invoking = rust_unit(sources[source_path])
@@ -709,15 +736,34 @@ class Workspace:
                     if invoking.macro_definition_at(invocation) is not None:
                         continue
                     qualifier, separator, name = invocation.value.rpartition('::')
-                    if separator and qualifier not in ('crate', '$crate'):
-                        continue
+                    resolved = invoking.resolve(invocation.value, invocation.start, True, macro=True)
+                    library_qualifier, library_separator, library_name = (
+                        resolved.lstrip(':').rpartition('::') if isinstance(resolved, str)
+                        else ('', '', name))
                     for member in compilers.get(source_path, ()):
-                        if separator and name not in exported_macros.get(member, ()):
+                        if not separator or qualifier in ('crate', '$crate'):
+                            for root in invocation_targets.get((source_path, member), ()):
+                                if separator and name not in exported_macros.get((member, root), ()):
+                                    continue
+                                invocation_paths.setdefault((member, root), {}).setdefault(
+                                    name, set()).add(source_path)
+                        if separator and qualifier in ('crate', '$crate'):
                             continue
-                        invocation_paths.setdefault(member, {}).setdefault(
-                            name, set()).add(source_path)
+                        for crate_name, root in self.library_roots.get(member, {}).items():
+                            if library_separator and library_qualifier == crate_name:
+                                exported_name = library_name
+                            elif not separator and not library_separator:
+                                exported_name = name
+                            else:
+                                continue
+                            if exported_name not in exported_macros.get((member, root), ()):
+                                continue
+                            invocation_paths.setdefault((member, root), {}).setdefault(
+                                exported_name, set()).add(source_path)
             invocations_changed = invocation_paths != self.invocation_paths
             self.invocation_paths = invocation_paths
+            if invocations_changed or targets_changed:
+                self.merged_invocation_paths.clear()
             # A dropped file is loaded once more when a retained context names it.
             pending = (missing & files - attempted) | (missing & dropped - reloaded)
             reloaded |= pending & dropped
@@ -727,7 +773,7 @@ class Workspace:
                 stray = {path for path in sources
                          if not path.endswith('.rs') and path not in self.crate_roots and path not in retained}
                 if not stray:
-                    if self.member_edges == previous_edges and not invocations_changed:
+                    if self.member_edges == previous_edges and not invocations_changed and not targets_changed:
                         break
                     previous_edges = {key: list(children) for key, children in self.member_edges.items()}
                     provisional = {'sources': sources}
@@ -771,6 +817,20 @@ class Workspace:
             self.uncertainties.update(rust_unit(sources[path]).uncertainties)
         return {'sources': sources, 'codes': codes, 'graph': graph, 'nodes': nodes,
                 'compilers': compilers, 'contexts': contexts, 'context_index': context_index}
+
+    def macro_invocation_paths(self, path, member):
+        roots = frozenset(self.invocation_targets.get((path, member), ()))
+        if len(roots) == 1:
+            return self.invocation_paths.get((member, next(iter(roots))), {})
+        key = (member, roots)
+        if key in self.merged_invocation_paths:
+            return self.merged_invocation_paths[key]
+        paths = {}
+        for root in roots:
+            for name, sites in self.invocation_paths.get((member, root), {}).items():
+                paths.setdefault(name, set()).update(sites)
+        self.merged_invocation_paths[key] = paths
+        return paths
 
     def compilation_contexts(self, sources, graph, nodes):
         contexts = set()
@@ -949,7 +1009,7 @@ class Workspace:
                 include_context = self.parent_contexts(compiled, path, reader).get(path)
             found = reads[(path, reader)] | set(include_paths(
                 path, text, code, directory=self.dirs[reader], uncertainties=self.uncertainties,
-                context=include_context, invocation_paths=self.invocation_paths.get(reader, {})))
+                context=include_context, invocation_paths=self.macro_invocation_paths(path, reader)))
             resolved = self.resolved_reads.setdefault((path, reader), set())
             resolved.update(found)
             # Target metadata names the crate roots; a member without it falls back to file names.
