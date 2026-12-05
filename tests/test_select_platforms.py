@@ -12911,6 +12911,59 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                             self.assertEqual('b/fixture.txt' in analysis.resolved_reads, reads_first)
                             self.assertTrue(analysis.uncertainties)
 
+    def test_computed_callee_mutable_temporaries_preserve_paths(self):
+        for argument in ('&mut p.clone()', '&mut String::from(p)', '&mut "temporary"',
+                         '&mut { p }', '&mut (if true { p } else { "local.txt" })',
+                         '&mut Some(p)?', '&mut ((p.clone()))', '&mut &p'):
+            for callee in ('({ |_: &mut _| {} })',
+                           '(if true { |_: &mut _| {} } else { |_: &mut _| {} })',
+                           'Box::new(|_: &mut _| {})'):
+                with self.subTest(argument=argument, callee=callee):
+                    source = ('fn example() { let mut p = "../b/fixture.txt"; '
+                              + callee + '(' + argument + '); std::fs::read(p); }')
+                    analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                    self.assertIn('b/fixture.txt', analysis.resolved_reads)
+                    self.assertTrue(analysis.uncertainties)
+
+    def test_computed_callee_mutable_try_temporary_preserves_payload(self):
+        source = ('fn example() { let p = Some("../b/fixture.txt"); '
+                  '({ |_: &mut &str| {} })(&mut p?); std::fs::read(p.unwrap()); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertIn('b/fixture.txt', analysis.resolved_reads)
+        self.assertTrue(analysis.uncertainties)
+
+    def test_computed_callee_mutable_fields_preserve_sibling_paths(self):
+        for initializer, borrowed, sibling in (
+                ('("../b/changed.txt", "../c/fixture.txt")', 'paths.0', 'paths.1'),
+                ('(("../b/changed.txt", "../c/fixture.txt"),)', 'paths.0.0', 'paths.0.1'),
+                ('Paths { first: "../b/changed.txt", second: "../c/fixture.txt" }',
+                 'paths.first', 'paths.second')):
+            for argument in ('&mut ' + borrowed, '((&mut ((' + borrowed + '))))'):
+                for callee in ('({ |_: &mut &str| {} })',
+                               '(if true { |_: &mut &str| {} } else { |_: &mut &str| {} })',
+                               'Box::new(|_: &mut &str| {})'):
+                    with self.subTest(initializer=initializer, argument=argument, callee=callee):
+                        source = ('struct Paths { first: &\'static str, second: &\'static str } '
+                                  'fn example() { let mut paths = ' + initializer + '; '
+                                  + callee + '(' + argument + '); std::fs::read(' + borrowed
+                                  + '); std::fs::read(' + sibling + '); }')
+                        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                        self.assertNotIn('b/changed.txt', analysis.resolved_reads)
+                        self.assertIn('c/fixture.txt', analysis.resolved_reads)
+                        self.assertTrue(analysis.uncertainties)
+
+    def test_computed_callee_mutable_places_invalidate_paths(self):
+        for initializer, argument, read in (
+                ('&mut "../b/fixture.txt"', '&mut *p', '*p'),
+                ('["../b/fixture.txt"]', '&mut p[0]', 'p[0]')):
+            with self.subTest(argument=argument):
+                source = ('fn example() { let mut p = ' + initializer + '; '
+                          '({ |_: &mut &str| {} })(' + argument + '); std::fs::read('
+                          + read + '); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertNotIn('b/fixture.txt', analysis.resolved_reads)
+                self.assertTrue(analysis.uncertainties)
+
     def test_cargo_config_include_requires_top_level_key(self):
         from select_platforms import patch_tables_possible
 

@@ -4772,14 +4772,26 @@ class Analysis:
                 for argument, argument_value in zip(args, values):
                     base = argument
                     mutable = False
-                    while base.kind in ('borrow', 'group') and base.args:
+                    while (base.kind in ('borrow', 'group') and base.args
+                           and (base.node is None or base.node.type in (
+                               'reference_expression', 'parenthesized_expression')
+                               or base.value == '*')):
                         mutable = mutable or base.value == '&mut' or (
                             base.node is not None and base.node.type == 'reference_expression'
                             and any(child.type == 'mutable_specifier'
                                     for child in base.node.named_children))
                         base = base.args[0]
-                    if mutable:
-                        self.mutable_elements(base, argument_value, env)
+                        if mutable:
+                            break
+                    place = base
+                    while place.args and (place.kind in ('field', 'group')
+                            or place.kind == 'borrow' and (
+                                place.value == '*' or place.node is not None
+                                and place.node.type == 'parenthesized_expression')
+                            or place.node is not None and place.node.type == 'index_expression'):
+                        place = place.args[0]
+                    if mutable and place.kind == 'name':
+                        self.invalidate_collection(base, argument_value, env)
                 value = self.merge_values(values)
                 self.used.update(value.origins)
                 return replace(value, text=None, changed=True, text_kind=None, function=None, items=(),
