@@ -9,7 +9,9 @@ that group does not reach (a turn job that starts after the newer run's turn has
 A run's state is read from its jobs: a `main CI turn` job still running means the run is waiting
 (so waiting runs never block each other), and one whose `Start main CI` step ran means the run's
 work started at that job's end. A failed or timed-out turn job counts as started, since its
-callers then run (they fail open).
+callers then run (they fail open). A run gives up the turn once its `gate (<os>)` jobs have
+concluded and only `cache warm` legs still run, and a run whose jobs all ended more than
+STALE_MINUTES ago counts as ended even while GitHub still reports it as in progress.
 """
 import datetime as dt
 import json
@@ -24,6 +26,11 @@ import urllib.request
 
 TURN_JOB = 'main CI turn'
 START_STEP = 'Start main CI'
+GATE_JOB = 'gate'
+WARM_JOB = 'cache warm'
+# GitHub can leave a run `in_progress` after its last job ended (one job that concluded `cancelled` is enough). Once
+# every listed job has been complete for this many minutes, the run no longer holds the turn.
+STALE_MINUTES = 15
 # A run or superseded decision is confirmed once after this many seconds, so a push that lands while
 # two runs decide is seen before either starts, and a turn job the concurrency group just cancelled
 # shows as cancelled.
@@ -60,10 +67,49 @@ def attempt_key(run):
     return run['id'], run.get('run_attempt', 1)
 
 
-def classify(run, jobs):
+def own_name(name):
+    return name.rsplit(' / ', 1)[-1]
+
+
+def is_gate_job(name):
+    return own_name(name).startswith(GATE_JOB + ' (')
+
+
+def is_warm_job(name):
+    return own_name(name).startswith(WARM_JOB + ' ')
+
+
+def gate_concluded(jobs):
+    """True when the run has `gate (<os>)` jobs, every one of them has completed, and every job
+    that has not completed is a `cache warm` leg."""
+    gates = [j for j in jobs if is_gate_job(j.get('name', ''))]
+    return bool(gates) and all(
+        j.get('status') == 'completed' or is_warm_job(j.get('name', '')) for j in jobs)
+
+
+def stale(jobs, now):
+    """True when the run lists jobs, all of them have completed, and the last one ended more than
+    STALE_MINUTES before `now`."""
+    if not jobs or any(j.get('status') != 'completed' for j in jobs):
+        return False
+    ends = [parse_time(j.get('completed_at')) for j in jobs]
+    return all(ends) and now - max(ends) > dt.timedelta(minutes=STALE_MINUTES)
+
+
+def tested_without_turn(jobs):
+    """True when the run has no turn job and one of its jobs ended with a result other than
+    `cancelled` or `skipped`: the run tested its commit, although no turn job records when."""
+    if any(is_turn_job(j.get('name', '')) and j.get('conclusion') != 'skipped' for j in jobs):
+        return False
+    return any(j.get('status') == 'completed' and j.get('conclusion') not in (None, 'cancelled', 'skipped') for j in jobs)
+
+
+def classify(run, jobs, now=None):
     """(state, start): state is `running` (its work started and the run has not ended), `waiting`
     (a turn job is still deciding), `idle` (no job yet), `ended` (every turn ended without starting
-    the work: superseded or cancelled) or `done`; start is when its work started, or None."""
+    the work: superseded or cancelled) or `done`; start is when its work started, or None. A run
+    whose gate has concluded, with only `cache warm` legs left, is `done`, and so is a run that is
+    not completed although every job in it ended more than STALE_MINUTES before `now`."""
     turns = [j for j in jobs if is_turn_job(j.get('name', '')) and j.get('conclusion') != 'skipped']
     pending, start = False, None
     for job in turns:
@@ -77,7 +123,9 @@ def classify(run, jobs):
         when = parse_time(job.get('completed_at'))
         if started and when and (start is None or when > start):
             start = when
-    if run.get('status') == 'completed':
+    if run.get('status') == 'completed' or (now is not None and stale(jobs, now)):
+        return 'done', start
+    if start and gate_concluded(jobs):
         return 'done', start
     if start:
         return 'running', start
@@ -100,8 +148,9 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
     behind = ''
     if not rerun and tip != own['head_sha']:
         for run in sorted((r for r in others if r['id'] > own['id']), key=lambda r: -r['id']):
-            state, start = classify(run, jobs_of(run))
-            if state in ('running', 'waiting', 'idle') or start:
+            jobs = jobs_of(run)
+            state, start = classify(run, jobs, now)
+            if state in ('running', 'waiting', 'idle') or start or tested_without_turn(jobs):
                 return 'superseded', (f'{short(own["head_sha"])} is no longer the tip of {branch} (the tip is '
                                       f'{short(tip)}), and run {run["id"]} tests a newer commit')
         behind = f'; the tip {short(tip)} has no run of this workflow that will test it, so this run tests {short(own["head_sha"])}'
@@ -109,11 +158,12 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
         for run in sorted(others, key=lambda r: r['id']):
             if run['id'] > own['id'] or run['head_sha'] != own['head_sha']:
                 continue
-            state, start = classify(run, jobs_of(run))
-            if state in ('running', 'waiting') or (start and run.get('conclusion') != 'cancelled'):
+            jobs = jobs_of(run)
+            state, start = classify(run, jobs, now)
+            if state in ('running', 'waiting') or ((start or tested_without_turn(jobs)) and run.get('conclusion') != 'cancelled'):
                 return 'superseded', f'run {run["id"]} already tests {short(own["head_sha"])}'
     for run in sorted((r for r in others if r.get('status') != 'completed'), key=lambda r: r['id']):
-        state, _ = classify(run, jobs_of(run))
+        state, _ = classify(run, jobs_of(run), now)
         if state == 'running':
             return 'wait', f'waiting for run {run["id"]} ({short(run["head_sha"])}) to finish'
     if rerun or interval <= 0:
@@ -124,7 +174,7 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
         updated = parse_time(run.get('updated_at'))
         if updated and updated < since:
             continue
-        _, start = classify(run, jobs_of(run))
+        _, start = classify(run, jobs_of(run), now)
         if start and (last is None or start > last):
             last = start
     if last and now < last + dt.timedelta(minutes=interval):
