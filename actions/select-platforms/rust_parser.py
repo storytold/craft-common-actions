@@ -532,11 +532,13 @@ class RustUnit:
         for parent in self.nodes:
             pending = []
             for node in parent.named_children:
-                if node.type in ('attribute_item', 'inner_attribute_item'):
+                if node.type == 'inner_attribute_item':
+                    self.attributes[parent.id] = self.attributes.get(parent.id, ()) + (node,)
+                elif node.type == 'attribute_item':
                     pending.append(node)
                 elif node.type not in COMMENTS:
                     if pending:
-                        self.attributes[node.id] = tuple(pending)
+                        self.attributes[node.id] = self.attributes.get(node.id, ()) + tuple(pending)
                     pending = []
 
     def attrs(self, node):
@@ -1908,6 +1910,14 @@ class Value:
             if replace(self, alternatives=(), binding=baseline.binding) == baseline:
                 return choices
         return ()
+
+    def convert_path(self, **changes):
+        choices = self.path_alternatives()
+        converted = replace(self, alternatives=(), **changes)
+        if choices:
+            return replace(converted, alternatives=(converted, tuple(
+                choice.convert_path(**changes) for choice in choices)))
+        return converted
 
 
 UNKNOWN = Value()
@@ -3795,15 +3805,15 @@ class Analysis:
                 if receiver.bound is not None and name in ('to_str', 'to_string_lossy'):
                     return replace(receiver, changed=True)
                 if name == 'to_path_buf' and receiver.verified and receiver.pathish:
-                    return replace(receiver, text_kind='pathbuf')
+                    return receiver.convert_path(text_kind='pathbuf')
                 if name in ('into', 'as_ref', 'into_bytes', 'as_bytes', 'as_encoded_bytes',
                             'into_os_string', 'into_string', 'into_boxed_path'):
-                    return replace(receiver, text_kind=None)
+                    return receiver.convert_path(text_kind=None)
                 if name == 'as_str' and receiver.text_kind == 'string':
-                    return replace(receiver, text_kind='str')
+                    return receiver.convert_path(text_kind='str')
                 if (name == 'to_owned' and receiver.text_kind == 'str') or (
                         name == 'to_string' and receiver.text_kind in ('str', 'string', 'char', 'display')):
-                    return replace(receiver, text_kind='string')
+                    return receiver.convert_path(text_kind='string')
                 return receiver
             if name == 'display':
                 self.uncertain('A display adapter is not an unchanged path conversion')
@@ -4261,7 +4271,7 @@ class Analysis:
                     self.uncertain('A path constructor has no verified standard binding')
                 custom = not constructor and bool(self.unit.visible(name.split('::')[0], expression.start, namespace='type'))
                 standard_root = name.startswith('::') or self.unit.resolve('std', expression.start, self.crate_root) == '::std'
-                return replace(value, verified=not expansion and not custom and resolved is not None and (constructor or self.crate_root),
+                return value.convert_path(verified=not expansion and not custom and resolved is not None and (constructor or self.crate_root),
                                narrowable=self.crate_root and (not constructor or standard_root),
                                pathish=True,
                                text_kind='pathbuf' if constructor and '::PathBuf::' in resolved else None,
@@ -4419,7 +4429,11 @@ class Analysis:
         if name in ('stringify', 'cfg') and standard:
             return UNKNOWN
         if name in ('include', 'include_str', 'include_bytes') and standard:
-            values = [self.evaluate(arg, env) for arg in expression.args]
+            candidates = self.candidates.copy()
+            try:
+                values = [self.evaluate(arg, env) for arg in expression.args]
+            finally:
+                self.candidates = candidates
             value = values[0] if values else UNKNOWN
             if value.text is None or not value.trusted:
                 self.uncertain('An include path cannot be evaluated')
@@ -4663,7 +4677,8 @@ def macro_matching_rule(parsed, definition, arguments):
 
 
 def include_paths(path, text, code=None, sources=False, directory=None, uncertainties=None,
-                  context=None, invocation_paths=None, exported_definition=None):
+                  context=None, invocation_paths=None, exported_definition=None,
+                  exported_arguments=None):
     analysis = Analysis(path, text, directory or '', True, True, context=context)
     parsed = analysis.unit
     problems = set(parsed.uncertainties)
@@ -4692,8 +4707,11 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
             external_sites = set((invocation_paths or {}).get(macro_name, ()))
             if parsed.macro_exported(ancestor):
                 external_sites.update((invocation_paths or {}).get(('export', macro_name), ()))
+            selected = (macro_matching_rule(parsed, ancestor, exported_arguments)
+                        if exported_arguments is not None else None)
             sites = ({site for site in external_sites if site != path}
-                     if len(rules) == 1 else set())
+                     if len(rules) == 1 or (selected is not None
+                         and selected.start_byte <= expression.start < selected.end_byte) else set())
             for invocation, arguments in macro_calls(parsed):
                 if exported_definition is not None:
                     continue
@@ -4729,6 +4747,7 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
                 problems.add('An include path is outside the source graph')
     if uncertainties is not None:
         uncertainties.update(problems)
+        uncertainties.update(parsed.uncertainties)
 
 
 def test_module_targets(code, targets):

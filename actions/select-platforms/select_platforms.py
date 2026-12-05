@@ -759,7 +759,7 @@ class Workspace:
             visibility_context = {'sources': sources}
             for source_path, _ in graph:
                 invoking = rust_unit(sources[source_path])
-                for invocation, _ in macro_calls(invoking):
+                for invocation, arguments in macro_calls(invoking):
                     if invoking.macro_definition_at(invocation) is not None:
                         continue
                     qualifier, separator, name = invocation.value.rpartition('::')
@@ -798,7 +798,7 @@ class Workspace:
                                                   if node.start_byte == definition_offset)
                                 if not definition_unit.conditional(definition) and not definition_unit.generated(definition):
                                     dependency_calls.setdefault((source_path, member), set()).add(
-                                        (definition_path, library_name))
+                                        (definition_path, library_name, tuple(arguments)))
                         for crate_name, root in self.library_roots.get(member, {}).items():
                             if library_separator and library_qualifier == crate_name:
                                 exported_name = library_name
@@ -913,14 +913,15 @@ class Workspace:
                 and parsed.text(visible) == definition_unit.text(expected))
 
     def dependency_macro_reads(self, path, member, sources, sources_only=False):
-        for definition_path, name in self.dependency_macro_calls.get((path, member), ()):
+        for definition_path, name, arguments in self.dependency_macro_calls.get((path, member), ()):
             if definition_path not in sources:
                 self.uncertainties.add('A dependency macro definition is unavailable for analysis')
                 continue
             yield from include_paths(
                 definition_path, sources[definition_path], sources=sources_only,
                 directory=self.dirs[member], uncertainties=self.uncertainties,
-                invocation_paths={('export', name): {path}}, exported_definition=name)
+                invocation_paths={('export', name): {path}}, exported_definition=name,
+                exported_arguments=arguments)
 
     def macro_invocation_paths(self, path, member):
         roots = frozenset(self.invocation_targets.get((path, member), ()))

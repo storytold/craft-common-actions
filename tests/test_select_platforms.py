@@ -12159,6 +12159,64 @@ class RustReviewRegressionTests(unittest.TestCase):
                 self.assertTrue(active.uncertainties)
 
 
+class RustMacroScopeAndConversionTests(unittest.TestCase):
+    setUp = RunFromMemberReadTests.setUp
+    workspace = RunFromMemberReadTests.workspace
+
+    def test_include_concat_does_not_create_a_working_directory_read(self):
+        source = '#[test] fn f() { include_str!(concat!("..", "/..", "/b/fixture.txt")); }'
+        analysis = Analysis('crates/a/src/lib.rs', source, 'crates/a', True, True).run()
+        self.assertIn('crates/b/fixture.txt', analysis.resolved_reads)
+        self.assertNotIn('b/fixture.txt', analysis.resolved_reads)
+
+    def test_inner_cfg_disables_every_item_in_its_container(self):
+        body = ('const FIRST: &str = include_str!("../../b/first.txt"); '
+                'fn later() { include_str!("../../b/second.txt"); }')
+        for source in ('#![cfg(any())] ' + body,
+                       'mod disabled { #![cfg(any())] ' + body + ' }'):
+            with self.subTest(source=source):
+                self.assertEqual(list(include_paths('a/src/lib.rs', source, directory='a')), [])
+                self.assertFalse(Analysis('a/src/lib.rs', source, 'a', True, True).run().resolved_reads)
+
+    def test_path_conversions_preserve_branch_alternatives(self):
+        for conversion in ('p.to_owned()', 'p.to_string()', 'p.into()', 'p.as_ref()',
+                           'p.clone()', 'std::path::Path::new(p)',
+                           'std::path::PathBuf::from(p)',
+                           'std::path::Path::new(p).to_path_buf()'):
+            with self.subTest(conversion=conversion):
+                source = ('fn f(flag: bool) { let p = if flag { "../b/first.txt" } '
+                          'else { "../c/second.txt" }; std::fs::read(' + conversion + '); }')
+                analysis = Analysis('a/tests/read.rs', source, 'a', True, True).run()
+                self.assertTrue({'b/first.txt', 'c/second.txt'} <= analysis.resolved_reads,
+                                analysis.resolved_reads)
+
+    def test_dependency_macro_uses_the_invoked_literal_arm(self):
+        for argument, expected in (('', set()), ('data', {'c/fixture.txt'}),
+                                   ('(data)', {'c/fixture.txt'}), ('other', set())):
+            with self.subTest(argument=argument):
+                sources = {
+                    'a/src/lib.rs': ('#[macro_export] macro_rules! load { () => { "" }; '
+                                     '(data) => { include_str!("../../c/fixture.txt") }; '
+                                     '((data)) => { include_str!("../../c/fixture.txt") }; }'),
+                    'b/src/lib.rs': 'a::load!(' + argument + ');',
+                    'c/src/lib.rs': '', 'c/fixture.txt': '',
+                }
+                self.workspace(sources, {})
+                packages = [
+                    {'name': name, 'id': name,
+                     'manifest_path': str(self.root / name / 'Cargo.toml'),
+                     'dependencies': ([{'name': 'a'}] if name == 'b' else []),
+                     'targets': [{'kind': ['lib'], 'name': name,
+                                  'src_path': str(self.root / name / 'src/lib.rs')}]}
+                    for name in ('a', 'b', 'c')]
+                workspace = Workspace(self.root, {'packages': packages,
+                                                   'workspace_members': ['a', 'b', 'c']})
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                self.assertEqual(set(workspace.dependency_macro_reads('b/src/lib.rs', 'b', sources)),
+                                 expected)
+
+
 class RustReviewReadResolutionTests(unittest.TestCase):
     setUp = RunFromMemberReadTests.setUp
     workspace = RunFromMemberReadTests.workspace
