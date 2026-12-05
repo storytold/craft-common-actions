@@ -9,14 +9,16 @@ try:
     from tree_sitter import Language, Parser
     import tree_sitter_rust
     LANGUAGE = Language(tree_sitter_rust.language())
+    Parser(LANGUAGE).parse(b'')
     IMPORT_ERROR = None
-except (ImportError, OSError, ValueError, TypeError) as error:
+except Exception as error:
     LANGUAGE = None
     IMPORT_ERROR = str(error)
 
 
 LITERALS = frozenset(('string_literal', 'raw_string_literal', 'char_literal'))
 MAX_STRING_LENGTH = 1024 * 1024
+MAX_WORK_STEPS = 200000
 COMMENTS = frozenset(('line_comment', 'block_comment'))
 READERS = frozenset(('read', 'read_dir', 'read_to_string', 'open', 'metadata',
                      'symlink_metadata', 'canonicalize', 'read_link'))
@@ -51,12 +53,47 @@ def ident(text):
     return text[2:] if text.startswith('r#') else text
 
 
+def path_components(text):
+    if text is None or '\\' in text or ':' in text:
+        return None
+    parts = []
+    if text.startswith('/'):
+        parts.append('/')
+    for part in text.split('/'):
+        if part and (part != '.' or not parts):
+            parts.append(part)
+    return parts
+
+
+def path_parent(text):
+    parts = path_components(text)
+    if not parts or parts == ['/']:
+        return None
+    parts.pop()
+    return ('/' + '/'.join(parts[1:])) if parts[:1] == ['/'] else '/'.join(parts)
+
+
 def walk(node):
     stack = [node]
     while stack:
         current = stack.pop()
         yield current
         stack.extend(reversed(current.named_children))
+
+
+def control_flow_node(node):
+    if node is not None and node.type == 'call_expression':
+        function = field(node, 'function')
+        if (function is not None and function.type in ('break_expression', 'return_expression')
+                and all(child.type in COMMENTS | {'label'} for child in function.named_children)):
+            return function
+    return node
+
+
+def control_flow_values(node):
+    control = control_flow_node(node)
+    values = field(node, 'arguments') if control != node else node
+    return tuple(child for child in values.named_children if child.type not in COMMENTS | {'label'})
 
 
 def decode_literal(token):
@@ -197,9 +234,10 @@ class Expr:
 class TokenExpressions:
     """Read expressions inside macro token trees from their grouped tokens."""
 
-    def __init__(self, items):
+    def __init__(self, items, mutable_borrows=False):
         self.items = items
         self.index = 0
+        self.mutable_borrows = mutable_borrows
 
     def take(self, value=None):
         if self.index < len(self.items) and (value is None or self.items[self.index].value == value):
@@ -213,17 +251,17 @@ class TokenExpressions:
         if first is None:
             return Expr('unknown')
         if first.value in ('&', '*', '!', '-', 'mut'):
-            if first.value == '&':
-                self.take('mut')
+            mutable = first.value == '&' and self.take('mut') is not None
             inner = self.expression()
-            return Expr('borrow' if first.value in ('&', '*') else 'unary', first.value,
+            return Expr('borrow' if first.value in ('&', '*') else 'unary',
+                        '&mut' if mutable and self.mutable_borrows else first.value,
                         (inner,), first.start, inner.end)
         if first.kind == 'literal':
             result = Expr('literal', first.value, start=first.start, end=first.end)
         elif first.kind in ('integer_literal', 'float_literal', 'boolean_literal') or first.value in ('true', 'false'):
             result = Expr('number', first.value, start=first.start, end=first.end)
         elif first.kind == 'group':
-            parts = tuple(parse_tokens(part) for part in split_tokens(first.children))
+            parts = tuple(parse_tokens(part, self.mutable_borrows) for part in split_tokens(first.children))
             kind = {'(': 'group', '[': 'array', '{': 'token_block'}[first.value]
             if first.value == '(' and (len(parts) != 1 or first.children and first.children[-1].value == ','):
                 kind = 'tuple'
@@ -254,7 +292,7 @@ class TokenExpressions:
                 group = self.take()
                 if group and group.kind == 'group':
                     result = Expr('macro', result.value,
-                                  tuple(parse_tokens(part) for part in split_tokens(group.children)),
+                                  macro_arguments(result.value, group.children),
                                   first.start, group.end)
                 else:
                     result = Expr('unknown', start=first.start, end=first.end)
@@ -263,7 +301,7 @@ class TokenExpressions:
             if following.kind == 'group' and following.value == '(':
                 self.index += 1
                 result = Expr('call', result.value,
-                              tuple(parse_tokens(part) for part in split_tokens(following.children)),
+                              tuple(parse_tokens(part, self.mutable_borrows) for part in split_tokens(following.children)),
                               result.start, following.end)
             elif self.take('.'):
                 name = self.take()
@@ -272,7 +310,7 @@ class TokenExpressions:
                 group = self.take()
                 if group and group.kind == 'group' and group.value == '(':
                     result = Expr('method', ident(name.value),
-                                  (result,) + tuple(parse_tokens(part) for part in split_tokens(group.children)),
+                                  (result,) + tuple(parse_tokens(part, self.mutable_borrows) for part in split_tokens(group.children)),
                                   result.start, group.end)
                 else:
                     if group:
@@ -289,12 +327,31 @@ class TokenExpressions:
         return result
 
 
-def parse_tokens(items):
-    parser = TokenExpressions(items)
+def parse_tokens(items, mutable_borrows=False):
+    parser = TokenExpressions(items, mutable_borrows)
     result = parser.expression()
-    if parser.index != len(items):
-        return Expr('unknown', args=(result,), start=items[0].start, end=items[-1].end)
+    if items and parser.index != len(items):
+        borrows = []
+        pending = [items] if mutable_borrows else []
+        while pending:
+            group = pending.pop()
+            for index, token in enumerate(group):
+                if token.kind == 'group':
+                    pending.append(token.children)
+                if token.value == '&' and index + 1 < len(group) and group[index + 1].value == 'mut':
+                    borrows.append(TokenExpressions(group[index:], mutable_borrows=True).expression())
+        return Expr('unknown', args=(result, *borrows), start=items[0].start, end=items[-1].end)
     return result
+
+
+def macro_arguments(name, items):
+    mutable_borrows = name.split('::')[-1] == 'vec'
+    if mutable_borrows:
+        parts = split_tokens(items, ';')
+        if len(parts) == 2 and all(parts):
+            return (Expr('array_repeat', args=tuple(parse_tokens(part, mutable_borrows=True) for part in parts),
+                         start=items[0].start, end=items[-1].end),)
+    return tuple(parse_tokens(part, mutable_borrows) for part in split_tokens(items))
 
 
 def field(node, name):
@@ -398,6 +455,37 @@ class RustUnit:
         self._index_attributes()
         self._index_scopes()
         self._index_bindings()
+
+    @functools.cached_property
+    def custom_methods(self):
+        imported_traits = {}
+        for declaration in self.by_kind.get('use_declaration', ()):
+            if self.disabled(declaration):
+                continue
+            for path, _ in use_bindings(field(declaration, 'argument'), self):
+                imported_traits.setdefault(path.split('::')[-1], set()).add(
+                    self.scope_of[declaration.id])
+        methods = {}
+        for definition in self.by_kind.get('trait_item', ()):
+            if self.disabled(definition):
+                continue
+            body = field(definition, 'body')
+            declaring_scope = self.outer_scope(definition)
+            imported = imported_traits.get(self.text(field(definition, 'name')), ())
+            for member in body.named_children if body is not None else ():
+                if (member.type in ('function_item', 'function_signature_item')
+                        and not self.disabled(member)):
+                    parameters = field(member, 'parameters')
+                    first = next((parameter for parameter in parameters.named_children
+                                  if parameter.type not in COMMENTS
+                                  and parameter.type != 'attribute_item'), None) if parameters else None
+                    if first is None or not (first.type == 'self_parameter' or (
+                            first.type == 'parameter'
+                            and self.text(field(first, 'pattern')) == 'self')):
+                        continue
+                    name = self.text(field(member, 'name'))
+                    methods.setdefault(name, []).append((declaring_scope, imported))
+        return methods
 
     def text(self, node):
         return self.data[node.start_byte:node.end_byte].decode('utf-8') if node else ''
@@ -744,7 +832,9 @@ class RustUnit:
         elif path.startswith(('::std', '::core', 'std', 'core')):
             root = path.lstrip(':').split('::')[0]
             if path.startswith('::') or not self.visible(root, binding.node.start_byte, binding.scope):
-                result = False if path in ('std', '::std', 'core', '::core',
+                absent_crate = (path in ('std::fmt', '::std::fmt', 'core::fmt', '::core::fmt')
+                                and name in ('std', 'core', 'alloc'))
+                result = False if absent_crate or path in ('std', '::std', 'core', '::core',
                                             'core::prelude', '::core::prelude',
                                             'core::convert', '::core::convert',
                                             'std::io::prelude', '::std::io::prelude',
@@ -868,11 +958,11 @@ class RustUnit:
                     result = result + '::' + rest if isinstance(result, str) else None
             elif name in ('std', 'core', 'alloc'):
                 result = '::' + '::'.join(parts)
-            elif name in ('String', 'Vec', 'Box', 'Option', 'Result', 'Some', 'Ok', 'Err'):
+            elif name in ('String', 'Vec', 'Box', 'Option', 'Result', 'Some', 'None', 'Ok', 'Err'):
                 result = '::std::' + {
                     'String': 'string::String', 'Vec': 'vec::Vec', 'Box': 'boxed::Box',
                     'Option': 'option::Option', 'Result': 'result::Result',
-                    'Some': 'option::Option::Some', 'Ok': 'result::Result::Ok',
+                    'Some': 'option::Option::Some', 'None': 'option::Option::None', 'Ok': 'result::Result::Ok',
                     'Err': 'result::Result::Err',
                 }[name]
                 if rest:
@@ -1003,7 +1093,7 @@ class RustUnit:
         elif kind == 'macro_invocation':
             value = self.path(field(node, 'macro'))
             body = next((n for n in node.named_children if n.type == 'token_tree'), None)
-            args = tuple(parse_tokens(part) for part in split_tokens(tokens(body, self))) if body else ()
+            args = macro_arguments(value, tokens(body, self)) if body else ()
             kind = 'macro'
         elif kind == 'call_expression':
             function = field(node, 'function')
@@ -1028,7 +1118,7 @@ class RustUnit:
                 value = next((self.text(n) for n in node.children if not n.is_named), '')
                 if value != '*':
                     kind = 'unary'
-        elif kind in ('array_expression', 'tuple_expression'):
+        elif kind in ('array_expression', 'tuple_expression', 'unit_expression'):
             kind = 'array' if kind == 'array_expression' else 'tuple'
             args = tuple(self.expr(n) for n in node.named_children if n.type not in COMMENTS)
         elif kind in ('binary_expression', 'assignment_expression', 'compound_assignment_expr'):
@@ -1102,7 +1192,7 @@ def macro_calls(parsed, definitions=False):
                     start -= 1
                 parts = tokens(arguments, parsed)
                 value = ''.join(parsed.text(n) for n in children[start:index + 1])
-                expression = Expr('macro', value, tuple(parse_tokens(part) for part in split_tokens(parts)),
+                expression = Expr('macro', value, macro_arguments(value, parts),
                                   children[start].start_byte, arguments.end_byte, arguments)
                 yield expression, parts
                 if value.split('::')[-1] == 'stringify' and parsed.macro_standard(expression):
@@ -1424,19 +1514,63 @@ class Value:
     query: bool = False
     text_kind: str = None
     narrowable: bool = True
+    payload: object = None
+    exact_items: bool = False
+    exact_index_prefix: int = None
+    normalized: bool = False
 
 
 UNKNOWN = Value()
 
 
-def merge_values(values):
+def merge_values(values, *, merge_items=True, charge_work=None):
     values = tuple(values)
     if not values:
         return UNKNOWN
+    if charge_work is None:
+        steps = 0
+
+        def charge_work(count):
+            nonlocal steps
+            steps += count
+            return steps <= MAX_WORK_STEPS
+
+    if not charge_work(1):
+        return Value(origins=frozenset().union(*(v.origins for v in values)),
+                     changed=True, trusted=False, narrowable=False,
+                     normalized=any(v.normalized for v in values))
     first = values[0]
     items = first.items if len(values) == 1 else ()
-    if len(values) > 1 and first.items and all(len(v.items) == len(first.items) for v in values):
-        items = tuple(merge_values(v.items[i] for v in values) for i in range(len(first.items)))
+    if merge_items and len(values) > 1 and first.items and all(len(v.items) == len(first.items) for v in values):
+        merged = []
+        for i in range(len(first.items)):
+            item = merge_values((v.items[i] for v in values), charge_work=charge_work)
+            if not charge_work(0):
+                return Value(origins=frozenset().union(*(v.origins for v in values)),
+                             changed=True, trusted=False, narrowable=False,
+                             normalized=any(v.normalized for v in values))
+            merged.append(item)
+        items = tuple(merged)
+    payload = first.payload
+    if not all(v.payload is payload for v in values):
+        attributes = ('text', 'text_kind', 'origins', 'rooted', 'assumed',
+                      'parent_steps', 'pathish', 'verified', 'function', 'normalized')
+
+        def equal_payload(left, right, depth=0):
+            if left is None or right is None:
+                return left is right
+            if depth >= 8:
+                return False
+            return (not left.items and not right.items
+                    and all(getattr(left, key) == getattr(right, key) for key in attributes)
+                    and equal_payload(left.payload, right.payload, depth + 1))
+
+        if not (first.function in ('Some', 'Ok', 'Err') and payload is not None
+                and all(
+                    v.function == first.function and v.payload is not None
+                    and equal_payload(payload, v.payload)
+                    for v in values)):
+            payload = None
     return Value(first.text if all(v.text == first.text for v in values) else None,
                  frozenset().union(*(v.origins for v in values)),
                  all(v.rooted for v in values), all(v.verified for v in values),
@@ -1453,7 +1587,12 @@ def merge_values(values):
                  if len({v.binding for v in values if v.origins}) <= 1 else None,
                  bool(any(v.origins for v in values)) and all(v.query for v in values if v.origins),
                  first.text_kind if all(v.text_kind == first.text_kind for v in values) else None,
-                 all(v.narrowable for v in values))
+                 all(v.narrowable for v in values),
+                 payload,
+                 all(v.exact_items and len(v.items) == len(first.items) for v in values)
+                 and len(items) == len(first.items),
+                 min((v.exact_index_prefix for v in values if v.exact_index_prefix is not None),
+                     default=None), any(v.normalized for v in values))
 
 
 def format_fields(template):
@@ -1543,14 +1682,108 @@ class Analysis:
         self.wide = set()
         self.uncertainties = set(self.unit.uncertainties)
         self.env = {}
+        self.exit_states = []
+        self.block_exit_values = {}
+        self.loop_exit_values = {}
+        self.block_frames = []
         self.active_functions = set()
         self.active_bindings = set()
         self.function_nodes = (self.unit.function_nodes if context else
                                {n.id: n for n in self.unit.by_kind.get('function_item', ())})
+        self.custom_methods = self.unit.custom_methods
         self.steps = 0
         self.method_receivers = {}
         self.result_events = set()
         self.origin_bindings = set()
+
+    def std_method(self, name, position=None, receiver=None):
+        if receiver is not None:
+            if (receiver.function in ('Some', 'Ok', 'Err', 'None')
+                    or receiver.payload is not None) and name in (
+                    'unwrap', 'expect', 'unwrap_or', 'unwrap_or_default', 'unwrap_or_else',
+                    'map', 'map_or', 'and_then', 'ok', 'err', 'as_ref', 'as_deref',
+                    'is_some', 'is_none', 'is_ok', 'is_err', 'take', 'replace',
+                    'iter', 'into_iter'):
+                return True
+            if (receiver.pathish or receiver.text_kind in ('path', 'pathbuf')) and name in (
+                    'join', 'parent', 'file_name', 'extension', 'with_extension', 'with_file_name',
+                    'ancestors', 'components', 'display', 'to_path_buf', 'to_str', 'to_string_lossy',
+                    'exists', 'is_dir', 'is_file', 'read_dir', 'metadata', 'canonicalize',
+                    'strip_prefix', 'starts_with', 'ends_with', 'file_stem', 'as_os_str',
+                    'push', 'pop', 'set_file_name', 'set_extension', 'into_os_string',
+                    'as_path', 'as_mut_os_str', 'into_boxed_path'):
+                return True
+            if receiver.text_kind == 'string' and name in (
+                    'push', 'push_str', 'insert', 'insert_str', 'clear', 'truncate', 'as_str',
+                    'len', 'is_empty', 'capacity', 'reserve', 'reserve_exact', 'try_reserve',
+                    'try_reserve_exact', 'shrink_to_fit', 'shrink_to', 'as_bytes', 'into_bytes',
+                    'as_mut_str', 'as_mut_vec', 'pop', 'remove', 'retain', 'split_off',
+                    'drain', 'replace_range', 'into_boxed_str', 'leak'):
+                return True
+            if receiver.text_kind == 'collection:Vec' and name in (
+                    'push', 'insert', 'clear', 'truncate', 'pop', 'remove', 'swap_remove',
+                    'retain', 'retain_mut', 'dedup', 'dedup_by', 'dedup_by_key', 'drain',
+                    'append', 'split_off', 'as_slice', 'as_mut_slice', 'len', 'is_empty',
+                    'capacity', 'reserve', 'reserve_exact', 'try_reserve', 'try_reserve_exact',
+                    'shrink_to_fit', 'shrink_to', 'resize', 'resize_with', 'extend_from_slice',
+                    'extend_from_within', 'into_boxed_slice', 'as_ptr', 'as_mut_ptr',
+                    'set_len', 'leak', 'spare_capacity_mut'):
+                return True
+        traits = self.custom_methods.get(name, ())
+        if not traits:
+            return True
+        if position is None:
+            return False
+        scope = self.unit.scope_at(position)
+        while scope is not None:
+            current = self.unit.scopes[scope]
+            if any(scope == declaring_scope or scope in imported
+                   for declaring_scope, imported in traits):
+                return False
+            if any(glob.target.lstrip(':').split('::')[0] not in ('std', 'core', 'alloc')
+                   for glob in current.globs):
+                return False
+            if scope == current.module:
+                break
+            scope = current.parent
+        return True
+
+    def unknown_method(self, expression, receiver, values, env, data):
+        merged = self.merge_values((receiver, *values))
+        value = merged
+        if receiver.rooted and receiver.text_kind in ('str', 'string') and not receiver.pathish:
+            value = replace(receiver, origins=merged.origins, trusted=merged.trusted,
+                            text=None, changed=True)
+        elif value.origins and not data:
+            if receiver.origins:
+                value = self.arbitrary(receiver)
+            elif any(v.pathish and v.origins for v in values):
+                self.record(value)
+            else:
+                value = replace(receiver, text=None, changed=True)
+        self.uncertain('An unknown method may read or change a path')
+        payload = receiver
+        while payload is not None:
+            if (payload.text_kind in ('array', 'slice')
+                    or (payload.text_kind or '').startswith('collection:')):
+                self.invalidate_collection(expression.args[0], replace(receiver, origins=merged.origins), env)
+                value = replace(value, origins=merged.origins, items=(), fields=(), payload=None,
+                                exact_items=False)
+                break
+            payload = payload.payload
+        for argument in expression.args[1:]:
+            base = argument
+            mutable = False
+            while base.kind in ('borrow', 'group') and base.args:
+                mutable = mutable or (base.node is not None
+                                      and base.node.type == 'reference_expression'
+                                      and any(child.type == 'mutable_specifier'
+                                              for child in base.node.named_children))
+                base = base.args[0]
+            if (mutable and base.kind == 'name' and base.value in env
+                    and env[base.value].text_kind in ('array', 'slice', 'collection:Vec')):
+                env[base.value] = replace(env[base.value], text=None, items=(), exact_items=False, changed=True)
+        return replace(value, text=None, changed=True, text_kind=None)
 
     def in_file(self, node):
         return self.span[0] <= node.start_byte and node.end_byte <= self.span[1]
@@ -1567,6 +1800,449 @@ class Analysis:
 
     def uncertain(self, reason):
         self.uncertainties.add(reason)
+
+    def charge_work(self, count):
+        if count > MAX_WORK_STEPS - self.steps:
+            self.steps = MAX_WORK_STEPS + 1
+            self.uncertain('Rust path analysis exceeded its work budget')
+            return False
+        self.steps += count
+        return True
+
+    def merge_values(self, values, *, merge_items=True):
+        return merge_values(values, merge_items=merge_items, charge_work=self.charge_work)
+
+    def appended_text(self, receiver, suffix):
+        if (receiver.rooted and (receiver.normalized or receiver.text == '') and suffix != ''
+                and (suffix is None or not suffix.startswith('/'))):
+            self.uncertain('A string transformation may change its rooted prefix')
+            return None, receiver.normalized
+        text = self.bounded_text((receiver.text, suffix))
+        normalized = receiver.normalized
+        if (text is not None and receiver.rooted and receiver.text == self.directory
+                and suffix.startswith('/')):
+            components, base, offset = suffix[1:].split('/'), self.directory, 0
+            while offset < len(components) and components[offset] in ('.', '..'):
+                base = posixpath.normpath(posixpath.join(base, components[offset]))
+                offset += 1
+            text = posixpath.join(base, *components[offset:])
+            normalized = normalized or bool(offset)
+        return text, normalized
+
+    def append_string(self, receiver, suffix):
+        merged = self.merge_values((receiver, suffix))
+        text, normalized = self.appended_text(receiver, suffix.text)
+        if suffix.rooted:
+            self.uncertain('A string append has a rooted suffix')
+            return replace(merged, text=None, text_kind='string', changed=True)
+        value = replace(merged, text=text, text_kind='string', rooted=receiver.rooted,
+                        normalized=normalized or suffix.normalized,
+                        changed=merged.changed or text is None)
+        if receiver.rooted:
+            value = replace(value, assumed=receiver.assumed, parent_steps=receiver.parent_steps)
+        return value
+
+    def merge_binding(self, original, alternatives):
+        alternatives = tuple(alternatives)
+        if all(value is original for value in alternatives):
+            return original
+        return self.merge_values(alternatives)
+
+    def evaluate_loop_body(self, node, env, data, stop=None):
+        label = next((self.unit.text(child).rstrip(':') for child in node.named_children
+                      if child.type == 'label'), None)
+        states, values = [], []
+        self.exit_states.append((node.type, label, states, env))
+        self.loop_exit_values[id(states)] = values
+        try:
+            body = field(node, 'body')
+            result = (self.evaluate_block(body, env, data, stop) if stop is not None else
+                      self.evaluate(self.unit.expr(body), env, data))
+        finally:
+            self.exit_states.pop()
+            del self.loop_exit_values[id(states)]
+        for key, original in tuple(env.items()):
+            env[key] = self.merge_binding(original, (original, *(state.get(key, original)
+                                                               for state in states)))
+        return self.merge_values(values) if node.type == 'loop_expression' and values else result
+
+    def invalidate_callback_bindings(self, before, env):
+        for name, previous in before.items():
+            current = env.get(name, UNKNOWN)
+            if current is not previous:
+                merged = self.merge_values((previous, current), merge_items=False)
+                env[name] = Value(origins=merged.origins, changed=True)
+                self.uncertain('A callback may update captured state repeatedly')
+
+    def consume_iterator(self, expression, receiver, env):
+        if receiver.directory:
+            return
+        while expression.args:
+            if expression.kind in ('borrow', 'group'):
+                expression = expression.args[0]
+            elif (expression.kind == 'method' and expression.value == 'by_ref'
+                  and len(expression.args) == 1
+                  and self.std_method('by_ref', expression.start)):
+                expression = expression.args[0]
+            else:
+                break
+        if (expression.kind == 'name' and expression.value in env
+                and (receiver.text_kind == 'iterator' or receiver.function == 'ancestors')):
+            value = env[expression.value]
+            origins = self.merge_values((value, *value.items), merge_items=False).origins
+            env[expression.value] = replace(value, origins=origins, text=None, items=(),
+                                            exact_items=False, exact_index_prefix=None)
+
+    def borrow_is_stored(self, node, include_arguments=False):
+        current = node
+        while current.parent is not None and current != getattr(self, 'evaluation_root', None):
+            parent = current.parent
+            if parent.type == 'parenthesized_expression':
+                current = parent
+                continue
+            if parent.type == 'expression_statement':
+                if parent.children[-1].type == ';':
+                    return False
+                current = parent
+                continue
+            if parent.type == 'block':
+                children = [child for child in parent.named_children if child.type not in COMMENTS]
+                if not children or children[-1] != current:
+                    return False
+                current = parent
+                continue
+            if parent.type == 'if_expression':
+                if current not in (field(parent, 'consequence'), field(parent, 'alternative')):
+                    return False
+                current = parent
+                continue
+            if parent.type == 'else_clause':
+                children = [child for child in parent.named_children if child.type not in COMMENTS]
+                if not children or current != children[-1]:
+                    return False
+                current = parent
+                continue
+            if parent.type == 'match_arm':
+                if field(parent, 'value') != current:
+                    return False
+                current = parent
+                continue
+            if parent.type == 'match_block' and current.type == 'match_arm':
+                current = parent
+                continue
+            if parent.type == 'match_expression' and field(parent, 'body') == current:
+                current = parent
+                continue
+            if parent.type == 'closure_expression':
+                if field(parent, 'body') != current:
+                    return False
+                current = parent
+                continue
+            if parent.type == 'call_expression' and field(parent, 'function') == current:
+                function = current
+                while function.type == 'parenthesized_expression':
+                    function = function.named_children[0]
+                if function.type != 'closure_expression':
+                    return False
+                current = parent
+                continue
+            if parent.type == 'arguments' and control_flow_node(parent.parent).type == 'break_expression':
+                parent = control_flow_node(parent.parent)
+            if parent.type == 'break_expression':
+                label = next((self.unit.text(child).rstrip(':') for child in parent.named_children
+                              if child.type == 'label'), None)
+                target = parent.parent
+                while target is not None:
+                    target_label = next((self.unit.text(child).rstrip(':')
+                                         for child in target.named_children if child.type == 'label'), None)
+                    if (label is not None and target_label == label
+                            and target.type in ('block', 'loop_expression', 'for_expression', 'while_expression')
+                            or label is None and target.type in (
+                                'loop_expression', 'for_expression', 'while_expression')):
+                        break
+                    if (target == getattr(self, 'evaluation_root', None)
+                            or target.type in ('closure_expression', 'function_item')):
+                        return False
+                    target = target.parent
+                if target is None or target.type not in ('block', 'loop_expression'):
+                    return False
+                current = target
+                continue
+            if parent.type in ('let_declaration', 'field_initializer'):
+                return field(parent, 'value') == current
+            if parent.type == 'assignment_expression':
+                return field(parent, 'right') == current
+            if parent.type in ('tuple_expression', 'array_expression'):
+                return field(parent, 'length') != current
+            if parent.type == 'arguments':
+                call = parent.parent
+                function = field(call, 'function') if call.type == 'call_expression' else None
+                callee = (self.unit.path(function) if function is not None and function.type in (
+                    'identifier', 'scoped_identifier', 'generic_function') else '')
+                segments = callee.lstrip(':').split('::')
+                return (include_arguments or bool(segments[-1][:1].isupper())
+                        or len(segments) >= 2 and segments[-2] in (
+                            'Box', 'Rc', 'Arc', 'RefCell', 'Cell', 'Mutex') and segments[-1] == 'new')
+            return False
+        return False
+
+    def mutable_elements(self, expression, receiver, env):
+        payload = receiver
+        while payload is not None:
+            if (payload.payload is not None or payload.pathish or payload.text_kind in (
+                    'array', 'slice', 'string', 'pathbuf', 'osstring')
+                    or (payload.text_kind or '').startswith('collection:')):
+                origins = self.invalidate_collection(expression, receiver, env)
+                break
+            payload = payload.payload
+        else:
+            origins = self.merge_values((receiver, *receiver.items), merge_items=False).origins
+            base = expression
+            while base.args and (base.kind in ('borrow', 'group', 'field', 'method') or (
+                    base.node is not None and base.node.type == 'index_expression')):
+                base = base.args[0]
+            if base.kind == 'name' and base.value in env:
+                previous = env[base.value]
+                origins |= self.merge_values((previous, *previous.items), merge_items=False).origins
+                env[base.value] = replace(previous, origins=origins, text=None, items=(), fields=(),
+                                          payload=None, exact_items=False, changed=True)
+            self.candidates.update(origins)
+        self.uncertain('An assignment destination cannot be updated')
+        return Value(origins=origins, changed=True)
+
+    def invalidate_collection(self, expression, receiver, env):
+        origins = set()
+        exhausted = False
+
+        def collect(value):
+            nonlocal exhausted
+            origins.update(value.origins)
+            if exhausted:
+                return
+            pending = [value]
+            seen = set()
+            while pending:
+                current = pending.pop()
+                if id(current) in seen:
+                    continue
+                seen.add(id(current))
+                origins.update(current.origins)
+                for item in current.items:
+                    if not self.charge_work(1):
+                        exhausted = True
+                        return
+                    pending.append(item)
+                if current.payload is not None:
+                    if not self.charge_work(1):
+                        exhausted = True
+                        return
+                    pending.append(current.payload)
+
+        collect(receiver)
+        base = expression
+        fields = []
+        exact = True
+        while base.args and (base.kind in ('borrow', 'group', 'field', 'method', 'call') or (
+                base.node is not None and base.node.type == 'index_expression')):
+            if base.kind == 'field':
+                fields.append(ident(base.value))
+            elif base.kind not in ('borrow', 'group'):
+                exact = False
+            base = base.args[0]
+        if base.kind == 'name' and base.value in env:
+            previous = env[base.value]
+            aggregate = previous
+            parents = []
+            if exhausted:
+                exact = False
+            for field_name in (reversed(fields) if exact else ()):
+                index = aggregate.fields.index(field_name) if field_name in aggregate.fields else integer(field_name)
+                if index is None or not 0 <= index < len(aggregate.items):
+                    exact = False
+                    break
+                parents.append((aggregate, index))
+                aggregate = aggregate.items[index]
+            if not exact:
+                aggregate, parents = previous, []
+            collect(aggregate)
+            if exhausted:
+                aggregate, parents = previous, []
+                origins.update(previous.origins)
+            if (aggregate.items or aggregate.fields or aggregate.payload is not None
+                    or aggregate.text is not None or aggregate.pathish
+                    or aggregate.text_kind in ('array', 'slice', 'string', 'pathbuf', 'osstring')
+                    or (aggregate.text_kind or '').startswith('collection:')):
+                updated = replace(aggregate, origins=frozenset(origins), text=None, items=(),
+                                  fields=(), payload=None, exact_items=False, changed=True)
+                for parent, index in reversed(parents):
+                    items = list(parent.items)
+                    items[index] = updated
+                    updated = replace(parent, items=tuple(items), origins=parent.origins | updated.origins)
+                env[base.value] = updated
+        self.candidates.update(origins)
+        return frozenset(origins)
+
+    def loop_exit_nodes(self, body):
+        pending = [(node, False, frozenset()) for node in body.named_children] if body is not None else []
+        while pending:
+            node, nested, labels = pending.pop()
+            control = control_flow_node(node)
+            children = control_flow_values(node) if control != node else node.named_children
+            node = control
+            if node.type in ('closure_expression', 'function_item'):
+                continue
+            if node.type in ('for_expression', 'while_expression', 'loop_expression'):
+                if node.type == 'for_expression':
+                    iterable = field(node, 'value')
+                    if iterable is not None:
+                        pending.append((iterable, nested, labels))
+                label = next((self.unit.text(child) for child in node.named_children
+                              if child.type == 'label'), None)
+                labels = labels | {label} if label is not None else labels
+                loop_body = field(node, 'body')
+                if loop_body is not None:
+                    pending.append((loop_body, True, labels))
+                if node.type == 'while_expression':
+                    condition = field(node, 'condition')
+                    if condition is not None:
+                        pending.append((condition, True, labels))
+                continue
+            elif node.type == 'block':
+                label = next((self.unit.text(child) for child in node.named_children
+                              if child.type == 'label'), None)
+                labels = labels | {label} if label is not None else labels
+            elif not nested:
+                if node.type in ('break_expression', 'continue_expression', 'return_expression',
+                                 'try_expression', 'macro_invocation', 'call_expression'):
+                    label = next((self.unit.text(child) for child in node.named_children
+                                  if child.type == 'label'), None)
+                    if node.type not in ('break_expression', 'continue_expression') or label not in labels:
+                        yield node, False
+            elif node.type in ('break_expression', 'continue_expression'):
+                label = next((self.unit.text(child) for child in node.named_children
+                              if child.type == 'label'), None)
+                if label is not None and label not in labels:
+                    yield node, True
+            pending.extend((child, nested, labels) for child in children)
+
+    def loop_exit_statement(self, body):
+        for node, nested in self.loop_exit_nodes(body):
+            if node.type == 'continue_expression' or nested:
+                return None
+            if node.type == 'break_expression':
+                expression = (node.parent if node.parent.type == 'call_expression'
+                              and control_flow_node(node.parent) == node else node)
+                statement = expression.parent if expression.parent.type == 'expression_statement' else expression
+                if statement.parent != body:
+                    return None
+        for statement in body.named_children if body is not None else ():
+            node = statement
+            if self.unit.conditional(node):
+                continue
+            if node.type == 'expression_statement' and node.named_children:
+                node = node.named_children[0]
+            if self.unit.conditional(node):
+                continue
+            if control_flow_node(node).type in ('break_expression', 'return_expression'):
+                return statement
+            if self.diverging_expression(node):
+                return statement
+        return None
+
+    def evaluate_block(self, node, env, data, stop=None):
+        local = dict(env)
+        result = UNKNOWN
+        local_names = set()
+        label = next((self.unit.text(child).rstrip(':') for child in node.named_children
+                      if child.type == 'label'), None)
+        states, values = [], []
+        if label is not None:
+            self.exit_states.append(('block', label, states, env))
+            self.block_exit_values[id(states)] = values
+        self.block_frames.append((local, env, local_names))
+        try:
+            for child in node.named_children:
+                if child.type not in COMMENTS | {'attribute_item', 'inner_attribute_item'}:
+                    result = self.evaluate(self.unit.expr(child), local, data)
+                    if child.type == 'let_declaration':
+                        local_names.update(self.unit.pattern_names(field(child, 'pattern')))
+                        result = UNKNOWN
+                if child == stop:
+                    break
+        finally:
+            self.block_frames.pop()
+            if label is not None:
+                self.exit_states.pop()
+                del self.block_exit_values[id(states)]
+        # Mutable output arguments propagate back to their callers.
+        for key in env.keys() & local.keys():
+            if key not in local_names and local[key] is not env[key]:
+                env[key] = local[key]
+        if label is not None:
+            for key, original in tuple(env.items()):
+                env[key] = self.merge_binding(original, (original, *(state.get(key, original)
+                                                                   for state in states)))
+            if values:
+                result = self.merge_values((result, *values))
+        if local_names and result.rooted and result.text is not None and posixpath.normpath(result.text) in result.origins:
+            result = replace(result, changed=True)
+        return result
+
+    def diverging_expression(self, node, *, include_unimplemented=False):
+        if node.type == 'macro_invocation':
+            expression = self.unit.expr(node)
+            names = ('panic', 'unreachable', 'todo')
+            if include_unimplemented:
+                names += ('unimplemented',)
+            return (expression.value.split('::')[-1] in names
+                    and self.unit.macro_standard(expression, self.crate_root))
+        return (node.type == 'call_expression'
+                and self.unit.resolve(self.unit.path(field(node, 'function')),
+                                      node.start_byte, self.crate_root) == '::std::process::exit')
+
+    def loop_has_possible_exit(self, body):
+        for node, _ in self.loop_exit_nodes(body):
+            if node.type in ('break_expression', 'return_expression', 'try_expression',
+                             'continue_expression') or self.diverging_expression(
+                                 node, include_unimplemented=True):
+                return True
+        return False
+
+    def predicate_always_returns(self, function, result, returns, expected):
+        if function.type != 'closure_expression':
+            return False
+        if result.text_kind != 'display' or result.text != expected:
+            return False
+        pending = [field(function, 'body')]
+        while pending:
+            if not self.charge_work(1):
+                return False
+            node = pending.pop()
+            if node.type in ('closure_expression', 'function_item') or self.unit.disabled(node):
+                continue
+            control = control_flow_node(node)
+            if (control.type == 'break_expression' and control_flow_values(node)
+                    or node.type == 'block' and any(
+                        child.type == 'label' for child in node.named_children)):
+                return False
+            if control.type == 'return_expression':
+                value = returns.get(control.id, UNKNOWN)
+                if value.text_kind != 'display' or value.text != expected:
+                    return False
+            pending.extend(control_flow_values(node) if control != node else node.named_children)
+        return True
+
+    def bounded_text(self, chunks):
+        chunks = tuple(chunks)
+        length = 0
+        for chunk in chunks:
+            if chunk is None:
+                return None
+            length += len(chunk.encode('utf-8'))
+            if length > MAX_STRING_LENGTH:
+                self.uncertain('Rust path analysis exceeded its work budget')
+                return None
+        return ''.join(chunks)
 
     def relative(self, text):
         if text is None or any(c in text for c in ('\n', '\r', '\0')):
@@ -1683,8 +2359,9 @@ class Analysis:
             self.reads.difference_update(value.origins)
             self.reads.add('.')
             self.read_origins['.'] = value.origins
-            return replace(value, text=None, origins=frozenset(('.',)), changed=True)
-        return replace(value, text=None, changed=True)
+            return replace(value, text=None, origins=frozenset(('.',)), changed=True,
+                           text_kind=None)
+        return replace(value, text=None, changed=True, text_kind=None)
 
     def paths(self):
         if '.' in self.reads:
@@ -1700,6 +2377,10 @@ class Analysis:
         resolved = self.unit.resolve(name, position, self.crate_root)
         if isinstance(resolved, tuple) and resolved[0] == 'function':
             return Value(function=self.function_nodes.get(resolved[1]))
+        if resolved in ('::std::option::Option::None', '::core::option::Option::None'):
+            return Value(function='None')
+        if isinstance(resolved, str) and resolved.startswith('::std::fs::'):
+            return Value(function=resolved)
         if isinstance(resolved, str) and resolved.startswith(('::std::', '::core::', '::alloc::')):
             return UNKNOWN
         if '::' in name:
@@ -1727,18 +2408,19 @@ class Analysis:
             self.active_bindings.add(binding.node.id)
             values.append(self.evaluate(self.unit.expr(target), env))
             self.active_bindings.remove(binding.node.id)
-        return merge_values(values)
+        return self.merge_values(values)
 
     def bind(self, pattern, value, env):
         if pattern is not None and sum(1 for _ in walk(pattern)) > 512:
             self.uncertain('A destructuring pattern exceeds the analysis budget')
             for name in self.unit.pattern_names(pattern):
-                env[name] = replace(value, text=None, items=(), changed=True)
+                env[name] = replace(value, text=None, items=(), changed=True,
+                                    text_kind=None, exact_items=False)
             return
         pending = [(pattern, value)]
         while pending:
             current, bound = pending.pop()
-            if current is not None and current.type in ('tuple_pattern', 'slice_pattern', 'tuple_struct_pattern') and bound.items:
+            if current is not None and current.type in ('tuple_pattern', 'slice_pattern', 'tuple_struct_pattern'):
                 children = [n for n in current.children if (n.is_named or n.type == '_')
                             and n.type not in COMMENTS and n != field(current, 'type')]
                 if current.type == 'tuple_struct_pattern' and len(children) == 1:
@@ -1748,8 +2430,16 @@ class Analysis:
                                        for crate in ('std', 'core', 'alloc')
                                        for variant in ('option::Option::Some', 'result::Result::Ok',
                                                        'result::Result::Err')}:
-                        pending.append((children[0], bound))
-                        continue
+                        if bound.payload is not None:
+                            variant = constructor.rsplit('::', 1)[-1]
+                            pending.append((children[0], bound.payload if bound.function == variant else UNKNOWN))
+                            continue
+                        if bound.items:
+                            pending.append((children[0], bound))
+                            continue
+                if not bound.items and bound.text_kind not in ('array', 'slice'):
+                    self.bind_leaf(current, bound, env)
+                    continue
                 rests = [i for i, child in enumerate(children)
                          if child.type == 'remaining_field_pattern' or child.type == 'captured_pattern'
                          and any(n.type == 'remaining_field_pattern' for n in child.named_children)]
@@ -1763,7 +2453,8 @@ class Analysis:
                     if i in rests:
                         if child.type == 'captured_pattern':
                             items = bound.items[i:len(bound.items) - (len(children) - i - 1)]
-                            rest = replace(merge_values(items), text=None, items=items, fields=()) if valid else UNKNOWN
+                            rest = replace(self.merge_values(items, merge_items=False), text=None, items=items,
+                                           fields=(), text_kind='slice', exact_items=False) if valid else UNKNOWN
                             bindings.append((child, rest))
                         continue
                     index = len(bound.items) - (len(children) - i) if rests and i > rests[0] else i
@@ -1779,7 +2470,7 @@ class Analysis:
         if pattern.type == 'struct_pattern':
             for child in pattern.named_children:
                 if child.type == 'field_pattern':
-                    name = self.unit.text(field(child, 'name'))
+                    name = ident(self.unit.text(field(child, 'name')))
                     bound = UNKNOWN
                     if name in value.fields and value.fields.index(name) < len(value.items):
                         bound = value.items[value.fields.index(name)]
@@ -1828,15 +2519,17 @@ class Analysis:
         self.active_functions.add(node.id)
         local = dict(env) if node.type == 'closure_expression' else {}
         parameters = field(node, 'parameters')
+        parameter_nodes = ([n for n in parameters.children if (n.is_named or n.type == '_')
+                            and n.type not in COMMENTS] if parameters else [])
         patterns = []
         if parameters:
             patterns = [field(n, 'pattern') if n.type == 'parameter' else n
-                        for n in parameters.named_children if n.type not in COMMENTS]
+                        for n in parameter_nodes]
         for index, pattern in enumerate(patterns):
             value = arguments[index] if index < len(arguments) else UNKNOWN
             if value.origins and value.text is not None and value.pathish:
                 value = replace(value, bound=self.destination(value))
-            parameter = parameters.named_children[index] if parameters and index < len(parameters.named_children) else None
+            parameter = parameter_nodes[index]
             parameter_type = field(parameter, 'type') if parameter is not None and parameter.type == 'parameter' else None
             if parameter_type is not None:
                 type_paths = [self.unit.path(n) for n in walk(parameter_type)
@@ -1856,7 +2549,10 @@ class Analysis:
                                            self.crate_root) in ('Vec', '::std::vec::Vec', '::alloc::vec::Vec')
                 if vector:
                     standard_path = False
-                    value = Value(items=value.items or ((value,) if value.origins else ()))
+                    value = Value(items=value.items or ((value,) if value.origins else ()),
+                                  text_kind='collection:Vec')
+                elif container_type.type == 'array_type':
+                    value = replace(value, text_kind='array' if field(container_type, 'length') else 'slice')
                 if parameter_type.type == 'abstract_type':
                     standard_path = standard_path and any(p in ('AsRef', '::std::convert::AsRef')
                                                          for p in resolved_types)
@@ -1885,7 +2581,23 @@ class Analysis:
             self.bind(pattern, value, local)
         body = field(node, 'body')
         before_reads = set(self.reads)
-        result = self.evaluate(self.unit.expr(body), local, data)
+        previous_returns = getattr(self, 'invocation_returns', None)
+        returns = {}
+        self.invocation_returns = returns
+        previous_exits = self.exit_states
+        states = []
+        capture_exits = (node.type == 'closure_expression'
+                         and getattr(self, 'capture_closure_exits', False))
+        self.exit_states = [('closure_expression', None, states, local)] if capture_exits else []
+        try:
+            result = self.evaluate(self.unit.expr(body), local, data)
+        finally:
+            self.invocation_returns = previous_returns
+            self.exit_states = previous_exits
+        for name, original in tuple(local.items()):
+            local[name] = self.merge_binding(original, (original, *(state.get(name, original)
+                                                                   for state in states)))
+        self.last_invocation_returns = returns
         if node.type == 'closure_expression':
             parameter_names = {name for pattern in patterns for name in self.unit.pattern_names(pattern)}
             for name in env.keys() & local.keys():
@@ -1896,7 +2608,7 @@ class Analysis:
                 if value.origins and value.pathish and not value.origins & self.wide and not any(
                         value.origins & origins for path, origins in self.read_origins.items() if path in self.reads):
                     self.record(value, exact=True)
-        for index, parameter in enumerate(parameters.named_children if parameters else ()):
+        for index, parameter in enumerate(parameter_nodes):
             if index >= len(argument_expressions) or parameter.type != 'parameter':
                 continue
             parameter_type = field(parameter, 'type')
@@ -1917,22 +2629,103 @@ class Analysis:
             result = replace(result, changed=True)
         return replace(result, result_from=node.id) if result.text is not None and result.origins and not result.directory else result
 
+    def filesystem_call(self, resolved, argument_values, argument_exprs, env, data):
+        if not argument_values and resolved in (
+                '::std::fs::OpenOptions::new', '::std::fs::OpenOptions::default',
+                '::std::fs::File::options'):
+            return Value(text_kind='open_options')
+        terminal = resolved.split('::')[-1]
+        if resolved in ({'::std::fs::' + reader for reader in READERS}
+                        | {'::std::fs::File::open'}):
+            value = argument_values[0] if argument_values else UNKNOWN
+            if value.query and value.bound is None:
+                return UNKNOWN
+            if value.text is None:
+                self.uncertain('A filesystem path argument cannot be evaluated')
+            self.record(value, exact=True)
+            if terminal == 'read_dir':
+                return replace(value, directory=True, bound=self.destination(value),
+                               text_kind=None)
+            if terminal in ('canonicalize', 'read_link'):
+                self.uncertain('A filesystem result may redirect a path')
+                self.record(value)
+                return replace(value, text=None, changed=True)
+            return UNKNOWN
+        value = self.merge_values(argument_values)
+        if value.origins and not data:
+            self.record(value)
+        self.uncertain('An unknown function may read a path')
+        return replace(value, text=None, changed=True, text_kind=None)
+
     def evaluate(self, expression, env=None, data=False):
         env = self.env if env is None else env
         conditional = expression.node is not None and self.unit.conditional(expression.node)
         previous = dict(env) if conditional else None
         result = self._evaluate(expression, env, data)
+        control = control_flow_node(expression.node)
+        if expression.node is not None and not self.unit.disabled(expression.node):
+            exit_kind = control.type
+            if exit_kind in ('break_expression', 'continue_expression', 'return_expression'):
+                label = next((self.unit.text(child).rstrip(':')
+                              for child in control.named_children if child.type == 'label'), None)
+                for construct, target, states, enclosing in reversed(self.exit_states):
+                    if construct == 'block' and not (
+                            exit_kind == 'break_expression' and label is not None and label == target):
+                        continue
+                    if (exit_kind == 'return_expression' and construct == 'closure_expression'
+                            or exit_kind != 'return_expression' and construct != 'closure_expression'
+                            and (label is None or label == target)):
+                        if not self.charge_work(len(enclosing)):
+                            break
+                        snapshot = {}
+                        for key in enclosing:
+                            value = env.get(key, enclosing[key])
+                            for local, outer, shadows in reversed(self.block_frames):
+                                if local is enclosing:
+                                    break
+                                if key in shadows:
+                                    value = outer.get(key, enclosing[key])
+                                if outer is enclosing:
+                                    break
+                            snapshot[key] = value
+                        states.append(snapshot)
+                        if construct == 'block':
+                            self.block_exit_values[id(states)].append(result)
+                        elif (construct == 'loop_expression' and exit_kind == 'break_expression'
+                              and id(states) in self.loop_exit_values):
+                            self.loop_exit_values[id(states)].append(result)
+                        break
+        if self.steps > MAX_WORK_STEPS:
+            self.used.update(result.origins)
+            result = Value(origins=result.origins, changed=True, trusted=False, narrowable=False)
         if conditional:
             for key, value in previous.items():
-                if env.get(key, UNKNOWN) != value:
-                    env[key] = merge_values((value, env.get(key, UNKNOWN)))
+                if env.get(key, UNKNOWN) is not value:
+                    env[key] = self.merge_binding(value, (value, env.get(key, UNKNOWN)))
+        if (control is not None and control.type == 'return_expression'
+                and getattr(self, 'invocation_returns', None) is not None):
+            previous_return = self.invocation_returns.get(control.id)
+            self.invocation_returns[control.id] = (
+                self.merge_binding(previous_return, (previous_return, result))
+                if previous_return is not None else result)
         return result
 
     def _evaluate(self, expression, env=None, data=False):
         env = self.env if env is None else env
-        self.steps += 1
-        if self.steps > 200000:
-            self.uncertain('Rust path analysis exceeded its work budget')
+        consumed_iterators = []
+        previous_root = getattr(self, 'evaluation_root', None)
+        if previous_root is None:
+            self.evaluation_root = expression.node
+        try:
+            result = self._evaluate_result(expression, env, data, consumed_iterators)
+            for receiver_expression, receiver in consumed_iterators:
+                self.consume_iterator(receiver_expression, receiver, env)
+            return result
+        finally:
+            self.evaluation_root = previous_root
+
+    def _evaluate_result(self, expression, env, data, consumed_iterators):
+        if not self.charge_work(1):
             return UNKNOWN
         kind, name, args = expression.kind, expression.value, expression.args
         node = expression.node
@@ -1940,6 +2733,13 @@ class Analysis:
             return UNKNOWN
         if node is not None and node.type in ('macro_definition', 'use_declaration', 'extern_crate_declaration'):
             return UNKNOWN
+        control = control_flow_node(node)
+        if control is not None and control.type in ('break_expression', 'return_expression'):
+            values = [self.evaluate(self.unit.expr(child), env, data)
+                      for child in control_flow_values(node)]
+            if control != node and len(values) > 1:
+                return replace(self.merge_values(values), text=None, items=tuple(values), text_kind=None)
+            return values[-1] if values else UNKNOWN
         if kind == 'literal':
             value = self.literal(expression)
             if value.text and any(p not in ('', '.', '..') for p in value.text.split('/')):
@@ -1972,8 +2772,31 @@ class Analysis:
         if kind == 'name':
             return self.lookup(name, expression.start, env)
         if kind in ('borrow', 'group', 'statement'):
+            if (args and (kind == 'borrow' and name == '&mut'
+                    or node is not None and node.type == 'reference_expression'
+                    and any(child.type == 'mutable_specifier' for child in node.named_children))):
+                target = args[0]
+                while target.args and (target.kind == 'group' or (
+                        target.node is not None and target.node.type == 'parenthesized_expression')):
+                    target = target.args[0]
+                if target.node is not None and target.node.type == 'index_expression' and target.args:
+                    receiver = self.evaluate(target.args[0], env, data)
+                    for index in target.args[1:]:
+                        self.evaluate(index, env, data)
+                    return self.mutable_elements(target.args[0], receiver, env)
+                receiver = self.evaluate(target, env, data)
+                if (receiver.text_kind in ('array', 'slice')
+                        or (receiver.text_kind or '').startswith('collection:')
+                        or ((receiver.pathish or receiver.text_kind in ('string', 'pathbuf', 'osstring'))
+                            and (node is None or self.borrow_is_stored(node)))):
+                    result = self.mutable_elements(target, receiver, env)
+                    return replace(result, text_kind=receiver.text_kind)
+                return receiver
             values = [self.evaluate(arg, env, data) for arg in args]
-            discarded = kind == 'statement' and node is not None and node.children[-1].type == ';'
+            discarded = (kind == 'statement' and node is not None and node.children[-1].type == ';'
+                         and not (args and args[-1].node is not None
+                                  and control_flow_node(args[-1].node).type in (
+                                      'break_expression', 'return_expression')))
             if discarded and values and values[-1].origins and values[-1].result_from is not None and not values[-1].directory:
                 self.record(values[-1])
             elif discarded and values and values[-1].pathish and not values[-1].directory and not (
@@ -1985,65 +2808,89 @@ class Analysis:
                     self.used.update(value.origins)
                 else:
                     self.record(value, exact=True)
-            if kind == 'statement' and node is not None and node.children[-1].type == ';':
+            if discarded:
                 return UNKNOWN
-            return values[-1] if values else UNKNOWN
-        if kind in ('array', 'tuple'):
+            result = values[-1] if values else UNKNOWN
+            if node is not None and node.type == 'try_expression' and result.payload is not None:
+                return result.payload
+            if node is not None and node.type == 'try_expression' and result.directory:
+                return replace(result, text_kind='iterator')
+            return result
+        if kind in ('array', 'tuple', 'array_repeat'):
             pending = [(expression, [])]
             while pending:
                 current, values = pending[-1]
                 if len(values) == len(current.args):
-                    if current.node is not None and field(current.node, 'length') is not None:
+                    exact_items = current.kind in ('array', 'array_repeat') and all(
+                        argument.kind != 'unknown' and (argument.node is None
+                            or not self.unit.conditional(argument.node))
+                        for argument in current.args)
+                    if self.steps > MAX_WORK_STEPS:
+                        for _, partial in pending:
+                            self.used.update(self.merge_values(partial, merge_items=False).origins)
+                        return UNKNOWN
+                    if current.kind == 'array_repeat' or current.node is not None and field(current.node, 'length') is not None:
                         length = integer(values[-1].text or '') if values else None
                         if length is None or not 0 <= length <= 512:
+                            exact_items = False
                             self.uncertain('An array repeat length cannot be evaluated within the analysis budget')
-                            values = [replace(merge_values(values), text=None, items=(), changed=True)]
+                            values = [replace(self.merge_values(values, merge_items=False), text=None,
+                                              items=(), exact_items=False, changed=True)]
                         else:
+                            if length == 0:
+                                self.used.update(self.merge_values(values[:1], merge_items=False).origins)
+                            if not self.charge_work(length):
+                                for _, partial in pending:
+                                    self.used.update(self.merge_values(partial, merge_items=False).origins)
+                                return UNKNOWN
                             values = values[:1] * length
-                    result = replace(merge_values(values), items=tuple(values), text_kind=None)
+                    result = replace(self.merge_values(values, merge_items=False), items=tuple(values),
+                                     function=None, payload=None, exact_items=exact_items,
+                                     exact_index_prefix=None,
+                                     text_kind='array' if current.kind in ('array', 'array_repeat') else None)
                     pending.pop()
                     if not pending:
                         return result
                     pending[-1][1].append(result)
                 else:
                     argument = current.args[len(values)]
-                    if argument.kind in ('array', 'tuple'):
+                    if argument.kind in ('array', 'tuple', 'array_repeat'):
                         pending.append((argument, []))
                     else:
                         values.append(self.evaluate(argument, env, data))
         if kind == 'closure_expression':
-            self.invoke(node, (), env, data=data)
-            return Value(function=node)
-        if kind == 'block':
+            concrete_callback = getattr(self, 'concrete_callback_argument', False)
+            before_callback = dict(env) if getattr(self, 'callback_argument', False) else None
             local = dict(env)
-            result = UNKNOWN
-            local_names = set()
-            for child in node.named_children:
-                if child.type not in COMMENTS | {'attribute_item', 'inner_attribute_item'}:
-                    result = self.evaluate(self.unit.expr(child), local, data)
-                    if child.type == 'let_declaration':
-                        local_names.update(self.unit.pattern_names(field(child, 'pattern')))
-                        result = UNKNOWN
-            # Mutable output arguments propagate back to their callers.
-            for key in env.keys() & local.keys():
-                if key not in local_names and local[key] != env[key]:
-                    env[key] = local[key]
-            if local_names and result.rooted and result.text is not None and posixpath.normpath(result.text) in result.origins:
-                result = replace(result, changed=True)
-            return result
+            self.concrete_callback_argument = False
+            try:
+                result = self.invoke(node, (), local, data=data)
+            finally:
+                self.concrete_callback_argument = concrete_callback
+            if not concrete_callback:
+                for key, previous in tuple(env.items()):
+                    if local.get(key, UNKNOWN) is not previous:
+                        env[key] = self.merge_binding(previous, (previous, local.get(key, UNKNOWN)))
+            if before_callback is not None and not concrete_callback:
+                self.invalidate_callback_bindings(before_callback, env)
+            return Value(origins=result.origins, function=node)
+        if kind == 'block':
+            return self.evaluate_block(node, env, data)
         if kind == 'token_block':
             self.uncertain('A macro contains statements that require expansion')
             for value in env.values():
                 if value.origins:
                     self.record(value)
-            return merge_values(self.evaluate(arg, env, data) for arg in args)
+            return replace(self.merge_values(self.evaluate(arg, env, data) for arg in args),
+                           text_kind=None)
         if kind == 'let_declaration':
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
             annotation = field(node, 'type')
             if (annotation is not None and annotation.type == 'primitive_type'
                     and self.unit.text(annotation) != 'str' and not value.origins and not value.pathish):
                 value = replace(value, text_kind='display')
-            if self.unit.conditional(node) and (value.origins or value.pathish or self.relative(value.text) is not None):
+            if self.unit.conditional(node) and (value.origins or value.pathish or self.relative(value.text) is not None
+                                                or field(node, 'pattern').type == 'struct_pattern'):
                 self.uncertain('A conditional path binding cannot be selected statically')
             if value.origins and value.binding is None:
                 value = replace(value, binding=node.id)
@@ -2061,7 +2908,8 @@ class Analysis:
             if self.unit.conditional(node):
                 for bound_name in self.unit.pattern_names(field(node, 'pattern')):
                     bound = env.get(bound_name, UNKNOWN)
-                    env[bound_name] = merge_values((previous.get(bound_name, bound), bound))
+                    original = previous.get(bound_name, bound)
+                    env[bound_name] = self.merge_binding(original, (original, bound))
             alternative = field(node, 'alternative')
             if alternative:
                 self.evaluate(self.unit.expr(alternative), dict(env), data)
@@ -2072,17 +2920,26 @@ class Analysis:
             return value
         if node is not None and node.type == 'struct_expression':
             body = field(node, 'body')
-            entries = [n for n in body.named_children if n.type == 'field_initializer'] if body else []
-            values = tuple(self.evaluate(self.unit.expr(field(n, 'value')), env, data) for n in entries)
-            return replace(merge_values(values), items=values,
-                           text_kind=None,
-                           fields=tuple(self.unit.text(field(n, 'field')) for n in entries))
+            entries = [n for n in body.named_children if n.type in (
+                'field_initializer', 'shorthand_field_initializer')] if body else []
+            names = tuple(ident(self.unit.text(field(n, 'field') or n.named_children[0])) for n in entries)
+            values = tuple(self.lookup(key, n.start_byte, env) if n.type == 'shorthand_field_initializer'
+                           else self.evaluate(self.unit.expr(field(n, 'value')), env, data)
+                           for key, n in zip(names, entries))
+            if any(n.type == 'shorthand_field_initializer' and (
+                    value is UNKNOWN or any(binding.conditional for binding in self.unit.visible(key, n.start_byte)))
+                   for key, n, value in zip(names, entries, values)):
+                self.uncertain('A shorthand struct field binding cannot be selected statically')
+            return replace(self.merge_values(values, merge_items=False), items=values,
+                           text_kind=None, exact_items=False,
+                           fields=names)
         if kind in ('const_item', 'static_item'):
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
             if self.unit.conditional(node) and (value.origins or value.pathish or self.relative(value.text) is not None):
                 self.uncertain('A conditional path binding cannot be selected statically')
             bound_name = ident(self.unit.text(field(node, 'name')))
-            env[bound_name] = merge_values((env.get(bound_name, value), value)) if self.unit.conditional(node) else value
+            original = env.get(bound_name, value)
+            env[bound_name] = self.merge_binding(original, (original, value)) if self.unit.conditional(node) else value
             return value
         if kind == 'function_item':
             env[ident(self.unit.text(field(node, 'name')))] = Value(function=node)
@@ -2097,42 +2954,69 @@ class Analysis:
             return UNKNOWN
         if kind == 'for_expression':
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
+            self.consume_iterator(self.unit.expr(field(node, 'value')), value, env)
             if value.function == 'ancestors':
                 self.record(value)
                 value = replace(value, text=None, changed=True)
-            values = value.items or (value,)
+            if value.function in ('Some', 'Ok'):
+                values = (value.payload if value.payload is not None else UNKNOWN,)
+            elif value.function in ('Err', 'None'):
+                values = (UNKNOWN,)
+            else:
+                values = value.items or (value,)
+            if not value.items and not value.directory and value.function not in ('Some', 'Ok', 'Err', 'None'):
+                value = Value(origins=value.origins, changed=True, trusted=value.trusted)
+                values = (value,)
             pattern_names = set(self.unit.pattern_names(field(node, 'pattern')))
+            outcomes = (dict(env) if value.items
+                        and (not value.exact_items
+                             or self.loop_has_possible_exit(field(node, 'body'))) else {})
+            stop = self.loop_exit_statement(field(node, 'body')) if value.exact_items else None
+            may_continue = any(child.type == 'continue_expression'
+                               for child, _ in self.loop_exit_nodes(field(node, 'body')))
+            if len(values) > 1 and stop is not None:
+                for item in values[1:]:
+                    self.candidates.update(item.origins)
+                    self.used.update(item.origins)
+                self.uncertain('A loop may exit before later items')
+                values = values[:1]
             for item in values:
+                if not self.charge_work(1):
+                    break
                 local = dict(env)
                 self.bind(field(node, 'pattern'), item, local)
-                self.evaluate(self.unit.expr(field(node, 'body')), local, data)
+                self.evaluate_loop_body(node, local, data, stop)
                 for key in env:
-                    if key not in pattern_names and local.get(key) != env[key]:
+                    if key not in pattern_names and local.get(key) is not env[key]:
                         if not value.items and any(v.origins or self.relative(v.text) is not None
                                                    for v in (env[key], local.get(key, UNKNOWN))):
                             self.uncertain('A loop may change an outer path binding across iterations')
-                        env[key] = (local.get(key, UNKNOWN) if value.items or (
-                                    local.get(key, UNKNOWN).items and not env[key].origins) else
-                                    merge_values((env[key], local.get(key, UNKNOWN))))
+                        env[key] = (local.get(key, UNKNOWN) if not may_continue and (value.items or (
+                                    local.get(key, UNKNOWN).items and not env[key].origins)) else
+                                    self.merge_binding(env[key], (env[key], local.get(key, UNKNOWN))))
+                        if key in outcomes:
+                            outcomes[key] = self.merge_binding(outcomes[key], (outcomes[key], env[key]))
+            env.update(outcomes)
             return UNKNOWN
         if kind in ('if_expression', 'while_expression'):
             local = dict(env)
             condition = field(node, 'condition')
             self.evaluate(self.unit.expr(condition), local, data)
-            yes = self.evaluate(self.unit.expr(field(node, 'consequence') or field(node, 'body')), local, data)
+            yes = (self.evaluate_loop_body(node, local, data) if kind == 'while_expression' else
+                   self.evaluate(self.unit.expr(field(node, 'consequence')), local, data))
             other = dict(env)
             alternative = field(node, 'alternative')
             no = self.evaluate(self.unit.expr(alternative), other, data) if alternative is not None else UNKNOWN
             condition_names = {name for child in walk(condition) if child.type == 'let_condition'
                                for name in self.unit.pattern_names(field(child, 'pattern'))} if condition else set()
             for key in env:
-                if key not in condition_names and (local.get(key) != env[key] or other.get(key) != env[key]):
+                if key not in condition_names and (local.get(key) is not env[key] or other.get(key) is not env[key]):
                     alternatives = (env[key], local.get(key, UNKNOWN), other.get(key, UNKNOWN))
-                    env[key] = merge_values(alternatives[1:])
+                    env[key] = self.merge_binding(env[key], alternatives[1:])
                     if kind == 'while_expression' and any(
                             v.origins or self.relative(v.text) is not None for v in alternatives):
                         self.uncertain('A loop may change an outer path binding across iterations')
-            return merge_values((yes, no))
+            return self.merge_values((yes, no))
         if kind == 'match_expression':
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
             body = field(node, 'body')
@@ -2151,38 +3035,48 @@ class Analysis:
                 pattern_names = set(self.unit.pattern_names(pattern))
                 branches.append({key: local.get(key, UNKNOWN) for key in env if key not in pattern_names})
             for key in env:
-                env[key] = merge_values(branch.get(key, env[key]) for branch in branches)
-            return merge_values(results)
+                env[key] = self.merge_binding(env[key], (branch.get(key, env[key]) for branch in branches))
+            return self.merge_values(results)
         if kind == 'loop_expression':
             values = []
             local = dict(env)
             for _ in range(2):
-                for child in node.named_children:
-                    values.append(self.evaluate(self.unit.expr(child), local, data))
+                values.append(self.evaluate_loop_body(node, local, data))
                 for key in env:
-                    if local.get(key) != env[key]:
+                    if local.get(key) is not env[key]:
                         alternatives = (env[key], local.get(key, UNKNOWN))
-                        env[key] = merge_values(alternatives)
+                        env[key] = self.merge_binding(env[key], alternatives)
                         if any(v.origins or self.relative(v.text) is not None for v in alternatives):
                             self.uncertain('A loop may change an outer path binding across iterations')
                 local = dict(env)
-            return merge_values(values)
+            return self.merge_values(values)
         if kind == 'assign':
             value = self.evaluate(args[1], env, data)
             target = args[0]
             while target.kind == 'borrow' and target.args:
                 target = target.args[0]
-            if target.kind == 'name':
+            base = target
+            element_write = False
+            mutable_access = False
+            while base.args and (base.kind in ('borrow', 'group', 'field', 'method') or (
+                    base.node is not None and base.node.type == 'index_expression')):
+                element_write = element_write or (base.node is not None and base.node.type == 'index_expression')
+                mutable_access = mutable_access or (base.kind == 'method' and base.value in (
+                    'get_mut', 'first_mut', 'last_mut', 'iter_mut', 'split_at_mut',
+                    'chunks_mut', 'as_mut_slice', 'values_mut'))
+                base = base.args[0]
+            if element_write:
+                self.mutable_elements(target, self.evaluate(base, env, data), env)
+            elif mutable_access:
+                self.evaluate(target, env, data)
+            elif target.kind == 'name':
                 if name != '=':
                     receiver = env.get(target.value, UNKNOWN)
-                    if name == '+=' and receiver.text_kind == 'string' and value.text_kind in ('str', 'string'):
-                        text = receiver.text + value.text if receiver.text is not None and value.text is not None else None
-                        if text is not None and len(text) > MAX_STRING_LENGTH:
-                            self.uncertain('Rust path analysis exceeded its work budget')
-                            text = None
-                        value = replace(merge_values((receiver, value)), text=text, text_kind='string')
+                    if (name == '+=' and receiver.text_kind == 'string'
+                            and (value.rooted or value.text_kind in ('str', 'string'))):
+                        value = self.append_string(receiver, value)
                     else:
-                        value = replace(merge_values((receiver, value)), text=None, text_kind=None)
+                        value = replace(self.merge_values((receiver, value)), text=None, text_kind=None)
                         if value.origins or self.relative(receiver.text) is not None:
                             self.uncertain('A compound assignment may change a path')
                 env[target.value] = value
@@ -2197,7 +3091,7 @@ class Analysis:
                 base = target
                 while base.kind in ('field', 'borrow') and base.args:
                     if base.kind == 'field':
-                        fields.append(base.value)
+                        fields.append(ident(base.value))
                     base = base.args[0]
                 aggregate = env.get(base.value, UNKNOWN) if base.kind == 'name' else UNKNOWN
                 parents = []
@@ -2213,8 +3107,9 @@ class Analysis:
                     for aggregate, index in reversed(parents):
                         items = list(aggregate.items)
                         items[index] = updated
-                        updated = replace(merge_values(items), items=tuple(items), fields=aggregate.fields,
-                                          text_kind=None)
+                        updated = replace(self.merge_values(items, merge_items=False), items=tuple(items),
+                                          fields=aggregate.fields, text_kind=aggregate.text_kind,
+                                          exact_items=aggregate.exact_items)
                     if base.kind == 'name':
                         env[base.value] = updated
                     else:
@@ -2232,7 +3127,7 @@ class Analysis:
                     local = dict(env)
                     right = self.evaluate(args[1], local, data)
                     for key in env:
-                        env[key] = merge_values((env[key], local.get(key, UNKNOWN)))
+                        env[key] = self.merge_binding(env[key], (env[key], local.get(key, UNKNOWN)))
                 else:
                     right = self.evaluate(args[1], env, data)
                 if truth in ('true', 'false'):
@@ -2240,7 +3135,11 @@ class Analysis:
                 values = [left, right]
             else:
                 values = [left, self.evaluate(args[1], env, data)]
-            value = merge_values(values)
+            value = self.merge_values(values)
+            if (name == '+' and left.text_kind == 'string'
+                    and (values[1].rooted or values[1].text_kind in ('str', 'string'))
+                    and (left.rooted or values[1].rooted or not value.origins)):
+                return self.append_string(left, values[1])
             if name in ('==', '!=', '<', '>', '<=', '>=', '&&', '||'):
                 for operand in values:
                     if operand.pathish and operand.origins and operand.text is not None:
@@ -2252,21 +3151,29 @@ class Analysis:
                 return value
             if value.origins and not data:
                 return self.arbitrary(value)
-            return replace(value, text=None, changed=True)
+            return replace(value, text=None, changed=True,
+                           text_kind='display' if all(v.text_kind == 'display' for v in values) else None)
         if kind == 'field':
             value = self.evaluate(args[0], env, data)
+            name = ident(name)
             index = value.fields.index(name) if name in value.fields else integer(name)
             if index is None:
                 target = self.lookup('self::' + name, expression.start, env)
                 if target.function is not None:
                     return target
-            return value.items[index] if index is not None and index < len(value.items) else value
+            if index is not None and 0 <= index < len(value.items):
+                return value.items[index]
+            return replace(value, text=None, items=(), fields=(), function=None, text_kind=None,
+                           directory=False, bound=None, exact_items=False, changed=True)
         if kind == 'macro':
             return self.macro(expression, env, data)
         if kind == 'method':
             if not args[1:]:
                 candidates = [n for n in self.function_nodes.values() if
-                              self.unit.text(field(n, 'name')) == name and not field(n, 'parameters').named_children]
+                              self.unit.text(field(n, 'name')) == name
+                              and not field(n, 'parameters').named_children
+                              and not (n.parent.type == 'declaration_list'
+                                       and n.parent.parent.type in ('trait_item', 'impl_item'))]
                 if len(candidates) == 1:
                     self.uncertain('A method reference has no verified function binding')
                     return self.invoke(candidates[0], (), env)
@@ -2281,7 +3188,184 @@ class Analysis:
                     receiver = self.evaluate(method, env, data)
                 return receiver
             receiver = self.method_receivers.pop(id(expression)) if id(expression) in self.method_receivers else self.evaluate(args[0], env, data)
-            values = [self.evaluate(arg, env, data) for arg in args[1:]]
+            lazy_callback = (receiver.text_kind == 'iterator' and self.std_method(name, expression.start)
+                             and name in ('map', 'filter_map', 'flat_map', 'filter', 'inspect',
+                                          'map_while', 'take_while', 'skip_while', 'scan',
+                                          'intersperse_with', 'map_windows'))
+            eager_callback = (receiver.text_kind == 'iterator' and self.std_method(name, expression.start)
+                              and name in ('for_each', 'try_for_each', 'any', 'all', 'find',
+                                           'find_map', 'position', 'rposition', 'fold'))
+            standard_iterator = receiver.text_kind == 'iterator'
+            if (standard_iterator or receiver.function == 'ancestors') and self.std_method(
+                    name, expression.start) and name not in (
+                    'clone', 'size_hint', 'len', 'is_empty', 'by_ref'):
+                consumed_iterators.append((args[0], receiver))
+            if (standard_iterator and name == 'by_ref' and not args[1:]
+                    and self.std_method(name, expression.start)):
+                if node is not None and self.borrow_is_stored(node, include_arguments=True):
+                    self.consume_iterator(args[0], receiver, env)
+                return receiver
+            walkdir_callback = receiver.text_kind == 'walkdir_builder' and name in (
+                'sort_by', 'sort_by_key', 'filter_entry')
+            vec_callback = receiver.text_kind == 'collection:Vec' and name in (
+                'retain', 'retain_mut', 'dedup_by', 'dedup_by_key')
+            callback_method = (vec_callback or walkdir_callback or standard_iterator and name in (
+                'map', 'filter_map', 'flat_map', 'for_each', 'try_for_each',
+                'filter', 'any', 'all', 'find', 'find_map', 'position', 'rposition',
+                'inspect', 'map_while', 'take_while', 'skip_while', 'scan',
+                'fold', 'rfold', 'try_fold', 'try_rfold', 'reduce', 'try_reduce',
+                'partition', 'partition_in_place', 'is_partitioned', 'try_find',
+                'intersperse_with', 'map_windows', 'eq_by', 'ne_by', 'cmp_by',
+                'partial_cmp_by', 'is_sorted_by', 'is_sorted_by_key',
+                'min_by', 'max_by', 'min_by_key', 'max_by_key'))
+            previous_callback_argument = getattr(self, 'callback_argument', False)
+            previous_concrete_callback = getattr(self, 'concrete_callback_argument', False)
+            self.callback_argument = (previous_callback_argument or callback_method
+                                      and self.std_method(name, expression.start, receiver))
+            self.concrete_callback_argument = (eager_callback and name in ('any', 'all')
+                                               and bool(receiver.items))
+            try:
+                values = [self.evaluate(arg, env, data) for arg in args[1:]]
+            finally:
+                self.callback_argument = previous_callback_argument
+                self.concrete_callback_argument = previous_concrete_callback
+            if not self.std_method(name, expression.start, receiver):
+                return self.unknown_method(expression, receiver, values, env, data)
+            rooted_mutation = receiver.rooted and name in (
+                'replace_range', 'insert', 'insert_str', 'truncate', 'clear', 'retain',
+                'drain', 'remove', 'pop', 'split_off', 'make_ascii_lowercase', 'make_ascii_uppercase')
+            if (receiver.rooted
+                    and (rooted_mutation
+                         or name in TRANSFORMATIONS | {'repeat', 'len', 'get', 'get_unchecked',
+                                                   'chars', 'bytes', 'as_bytes', 'into_bytes',
+                                                   'as_encoded_bytes', 'to_lowercase', 'to_uppercase',
+                                                   'to_ascii_lowercase', 'to_ascii_uppercase'}
+                         or name.startswith(('replace', 'split', 'rsplit')))):
+                self.uncertain('A string transformation may change its rooted prefix')
+                merged = self.merge_values((receiver, *values))
+                if rooted_mutation:
+                    self.invalidate_collection(args[0], merged, env)
+                return replace(receiver, text=None, origins=merged.origins,
+                               trusted=merged.trusted, normalized=merged.normalized,
+                               changed=True, text_kind=None)
+            if (args[0].kind != 'name'
+                    and receiver.text_kind not in ('array', 'slice')
+                    and not (receiver.text_kind or '').startswith('collection:')
+                    and (receiver.pathish or receiver.origins
+                         or receiver.text_kind in ('string', 'pathbuf', 'osstring'))
+                    and name in ('push_str', 'push', 'insert', 'insert_str', 'clear', 'truncate',
+                                 'set_file_name', 'set_extension', 'add_extension', 'pop', 'extend',
+                                 'remove', 'retain', 'replace_range', 'drain', 'split_off',
+                                 'as_mut_str', 'as_mut_os_str', 'as_mut_vec', 'as_encoded_bytes_mut')):
+                origins = self.invalidate_collection(
+                    args[0], self.merge_values((receiver, *values), merge_items=False), env)
+                self.uncertain('An assignment destination cannot be updated')
+                return Value(origins=origins, changed=True)
+            mutable_receiver = receiver
+            while mutable_receiver.payload is not None:
+                mutable_receiver = mutable_receiver.payload
+            if (name in ('get_mut', 'first_mut', 'last_mut', 'iter_mut', 'split_at_mut',
+                         'chunks_mut', 'as_mut_slice', 'values_mut', 'as_mut')
+                    and (receiver.text_kind in ('array', 'slice')
+                         or (receiver.text_kind or '').startswith('collection:')
+                         or mutable_receiver.text_kind in ('array', 'slice')
+                         or (mutable_receiver.text_kind or '').startswith('collection:')
+                         or receiver.function in ('Some', 'Ok') and receiver.payload is not None
+                         and name in ('iter_mut', 'as_mut', 'get_mut'))):
+                result = self.mutable_elements(args[0], receiver, env)
+                if name == 'iter_mut' and receiver.function in ('Some', 'Ok'):
+                    return replace(result, items=(UNKNOWN,), text_kind='iterator', exact_items=False)
+                return replace(result, text_kind='iterator') if name in (
+                    'iter_mut', 'chunks_mut', 'values_mut') else result
+            if name in ('unwrap_or_default', 'unwrap', 'expect'):
+                if receiver.function in ('Err', 'None'):
+                    return UNKNOWN
+                if receiver.payload is not None:
+                    return receiver.payload
+            if (receiver.directory and receiver.text_kind != 'walkdir_builder'
+                    and name in ('unwrap_or_default', 'unwrap', 'expect', 'flatten')):
+                return replace(receiver, text_kind='iterator')
+            if callback_method and values:
+                callback = values[-1].function
+                if callback is None or isinstance(callback, str) or callback.type not in ('closure_expression', 'function_item'):
+                    resolved = callback
+                    if (values[-1].trusted and isinstance(resolved, str) and resolved.startswith('::std::fs::')
+                            and not self.unit.foreign_glob(expression.start)
+                            and not self.unit.enclosing_expansion(expression.start)):
+                        self.uncertain('An iterator callback may read a path lazily')
+                        value = self.merge_values((receiver, *receiver.items, *values), merge_items=False)
+                        self.used.update(value.origins)
+                        return Value(origins=value.origins, changed=True, trusted=False,
+                                     text_kind='iterator' if lazy_callback else None)
+                    else:
+                        self.uncertain('An iterator callback has no verified filesystem binding')
+                elif lazy_callback:
+                    output = (self.invoke(callback, (), env, data=data)
+                              if callback.type == 'function_item' else values[-1])
+                    self.uncertain('An iterator callback may read a path lazily')
+                    value = self.merge_values((receiver, *receiver.items, *values, output), merge_items=False)
+                    self.used.update(value.origins)
+                    return Value(origins=value.origins, changed=True, trusted=False, text_kind='iterator')
+                elif (vec_callback or walkdir_callback) and callback.type == 'function_item':
+                    self.uncertain('An iterator callback has no verified filesystem binding')
+                elif eager_callback and not (name in ('any', 'all') and callback.type == 'closure_expression'):
+                    if callback.type == 'function_item':
+                        self.invoke(callback, (), env, data=data)
+                    return UNKNOWN
+            if receiver.text_kind == 'walkdir_builder':
+                if name == 'into_iter' and not values:
+                    return replace(receiver, text_kind='iterator')
+                if name in ('follow_links', 'follow_root_links') and not (
+                        len(args) == 2 and args[1].kind == 'number' and args[1].value == 'false'):
+                    return self.unknown_method(expression, receiver, values, env, data)
+                if name in ('min_depth', 'max_depth', 'follow_links', 'sort_by',
+                            'sort_by_key', 'filter_entry', 'sort_by_file_name', 'contents_first',
+                            'same_file_system', 'max_open', 'follow_root_links'):
+                    return receiver
+                return self.unknown_method(expression, receiver, values, env, data)
+            if receiver.text_kind == 'collection:Vec' and name == 'append':
+                return self.unknown_method(expression, receiver, values, env, data)
+            bindings = (self.unit.visible(args[0].value, expression.start)
+                        if args[0].kind == 'name' else ())
+            local_collection = bool(bindings and bindings[0].kind == 'let')
+            if (receiver.text_kind == 'collection:Vec'
+                    and (local_collection or args[0].kind != 'name' or name != 'push')
+                    and name in (
+                    'push', 'insert', 'clear', 'truncate', 'pop', 'remove', 'swap_remove',
+                    'retain', 'retain_mut', 'dedup_by', 'dedup_by_key', 'drain')):
+                items = None
+                if name == 'clear' and not values:
+                    items = ()
+                elif local_collection and receiver.exact_items and name == 'push' and len(values) == 1:
+                    items = receiver.items + (values[0],)
+                exact_push = items is not None and name == 'push'
+                aggregate = self.merge_values(
+                    (receiver, *values) if exact_push else (receiver, *receiver.items, *values),
+                    merge_items=False)
+                origins = aggregate.origins
+                self.candidates.update(origins)
+                if name in ('clear', 'truncate', 'drain', 'pop', 'remove', 'swap_remove'):
+                    self.used.update(self.merge_values((receiver, *receiver.items), merge_items=False).origins)
+                if items is not None and self.charge_work(1 if exact_push else len(items)):
+                    result = replace(aggregate if exact_push else self.merge_values(items, merge_items=False),
+                                     text=None, items=items,
+                                     origins=origins, exact_items=receiver.exact_items,
+                                     function=None, payload=None, text_kind='collection:Vec')
+                else:
+                    result = replace(receiver, origins=origins,
+                                     text=None, items=(), exact_items=False, changed=True)
+                if args[0].kind == 'name':
+                    env[args[0].value] = result
+                else:
+                    base = args[0]
+                    while base.kind in ('field', 'borrow', 'group') and base.args:
+                        base = base.args[0]
+                    if base.kind == 'name' and base.value in env:
+                        env[base.value] = replace(env[base.value], origins=env[base.value].origins | result.origins,
+                                                  text=None, items=(), exact_items=False, changed=True)
+                    self.uncertain('An assignment destination cannot be updated')
+                if local_collection or name != 'push':
+                    return UNKNOWN
             if receiver.text_kind == 'open_options':
                 if name in ('read', 'write', 'append', 'truncate', 'create', 'create_new') and len(values) == 1:
                     if values[0].text_kind == 'display' and values[0].text in ('true', 'false'):
@@ -2289,6 +3373,10 @@ class Analysis:
                 if name == 'open' and len(values) == 1:
                     self.record(values[0], exact=True)
                     return UNKNOWN
+            if (name in ('clone', 'to_vec', 'to_owned') and not values
+                    and (receiver.text_kind in ('array', 'slice')
+                         or (receiver.text_kind or '').startswith('collection:'))):
+                return replace(receiver, text_kind='collection:Vec' if name == 'to_vec' else receiver.text_kind)
             if name in PRESERVING:
                 if receiver.origins and receiver.bound is not None and (
                         not receiver.verified or name in ('into_os_string', 'into_boxed_path') and not receiver.owned):
@@ -2316,8 +3404,8 @@ class Analysis:
                     return UNKNOWN
                 if (receiver.verified and receiver.pathish and receiver.bound is None and receiver.text is not None
                         and '\\' not in receiver.text and not values):
-                    parts = [part for part in receiver.text.split('/') if part not in ('', '.')]
-                    if parts and parts[-1] != '..':
+                    parts = path_components(receiver.text)
+                    if parts and parts[-1] not in ('/', '.', '..'):
                         filename = parts[-1]
                         stem, dot, extension = filename.rpartition('.')
                         if name == 'file_name':
@@ -2353,7 +3441,12 @@ class Analysis:
                                 while receiver.text.endswith(pattern, start, end):
                                     end -= len(pattern)
                             text = receiver.text[start:end]
-                value = merge_values((receiver, *values))
+                value = self.merge_values((receiver, *values))
+                if receiver.rooted:
+                    self.used.update(value.origins)
+                    self.uncertain('A string transformation may change its rooted prefix')
+                    return replace(receiver, text=None, origins=value.origins, changed=True,
+                                   trusted=value.trusted, pathish=False, text_kind=None)
                 if text is not None:
                     self.used.update(value.origins)
                     origin = self.relative(text)
@@ -2364,7 +3457,7 @@ class Analysis:
                 return replace(receiver, text=None, changed=receiver.bound is not None,
                                pathish=False, query=False, text_kind=None)
             if name in QUERIES:
-                self.used.update(merge_values((receiver, *values)).origins)
+                self.used.update(self.merge_values((receiver, *values), merge_items=False).origins)
                 if receiver.pathish and receiver.text is not None and receiver.origins:
                     self.record(receiver, exact=True)
                 return replace(receiver, text=None, changed=receiver.bound is not None, pathish=False, query=True)
@@ -2384,7 +3477,11 @@ class Analysis:
                     receiver = replace(receiver, trusted=False)
                 self.record(receiver, exact=receiver.verified and receiver.pathish and path_method)
                 if name == 'read_dir':
-                    return replace(receiver, directory=True, bound=self.destination(receiver))
+                    if not receiver.verified or not receiver.pathish:
+                        return replace(receiver, directory=True, bound=self.destination(receiver),
+                                       text_kind=None)
+                    return replace(receiver, directory=True, bound=self.destination(receiver),
+                                   text_kind=None)
                 if name in ('canonicalize', 'read_link'):
                     self.uncertain('A filesystem result may redirect a path')
                     self.record(receiver)
@@ -2392,6 +3489,11 @@ class Analysis:
                 return replace(receiver, text=None, changed=True, pathish=False, query=True)
             if name == 'join':
                 argument = values[0] if values else UNKNOWN
+                if argument.rooted:
+                    if argument.text is None:
+                        self.uncertain('A join argument or receiver cannot be resolved')
+                        return replace(argument, pathish=True, text_kind='pathbuf', changed=True)
+                    return replace(argument, pathish=True, text_kind='pathbuf')
                 if receiver.bound is not None and argument.text and argument.text.startswith('../') and any(
                         p not in ('', '.', '..') for p in argument.text.split('/')):
                     self.record(argument, exact=True)
@@ -2407,20 +3509,24 @@ class Analysis:
                 if not receiver.verified or not receiver.pathish:
                     self.uncertain('A join call has an unverified path receiver')
                     receiver = replace(receiver, trusted=False)
-                if receiver.text is not None and argument.text is not None and '\\' not in argument.text and not (
-                        len(argument.text) > 1 and argument.text[1] == ':'):
-                    text = posixpath.join(receiver.text, argument.text)
+                if path_components(receiver.text) is not None and path_components(argument.text) is not None:
+                    text = self.bounded_text((receiver.text, '' if not receiver.text or receiver.text.endswith('/')
+                                             or argument.text.startswith('/') else '/', argument.text))
+                    if text is None:
+                        return replace(receiver, text=None, changed=True)
+                    if argument.text.startswith('/'):
+                        text = argument.text
                     if argument.origins and receiver.origins and traverses_named_parent(text) and argument.text.startswith('../') and not traverses_named_parent(argument.text):
                         self.reads.update(argument.origins)
                         for origin in argument.origins:
                             self.read_origins[origin] = argument.origins
                     offset = 0
                     if receiver.rooted and receiver.text == self.directory and not receiver.origins:
-                        components = argument.text.split('/')
+                        components = path_components(argument.text)
                         base = receiver.text
                         offset = 0
-                        while offset < len(components) and components[offset] == '..':
-                            base = posixpath.normpath(posixpath.join(base, '..'))
+                        while offset < len(components) and components[offset] in ('.', '..'):
+                            base = posixpath.normpath(posixpath.join(base, components[offset]))
                             offset += 1
                         if offset:
                             text = posixpath.join(base, *components[offset:])
@@ -2456,11 +3562,12 @@ class Analysis:
                     if any(p not in ('', '.', '..') for p in argument.text.split('/')):
                         self.candidates.update(origins)
                     return replace(receiver, text=text, origins=origins, text_kind='pathbuf',
+                                   normalized=receiver.normalized or argument.normalized or bool(offset),
                                    rooted=receiver.rooted and not argument.text.startswith('/'),
                                    changed=receiver.changed or receiver.assumed and not receiver.rooted and argument.text.startswith('../') and any(p not in ('', '.', '..') for p in argument.text.split('/')),
                                    verified=receiver.verified and not (argument.text.startswith('../') and
                                        (receiver.text == '' or not receiver.rooted and not receiver.origins)))
-                value = merge_values((receiver, argument))
+                value = self.merge_values((receiver, argument))
                 self.uncertain('A join argument or receiver cannot be resolved')
                 return replace(value, text=None, changed=True)
             if name == 'parent':
@@ -2470,14 +3577,15 @@ class Analysis:
                 if receiver.rooted and receiver.assumed:
                     steps = receiver.parent_steps + 1
                     origins = frozenset(('.',)) if steps >= len(self.directory.split('/')) + 2 else receiver.origins
-                    return replace(receiver, text=posixpath.dirname((receiver.text or '').rstrip('/')),
+                    return replace(receiver, text=posixpath.normpath(posixpath.join(receiver.text, '..'))
+                                   if receiver.text is not None else None,
                                    origins=origins, changed=True, parent_steps=steps)
                 if receiver.assumed and receiver.text is not None and not any(
                         part not in ('', '.', '..') for part in receiver.text.split('/')):
                     return replace(receiver, text=None, changed=True)
                 if receiver.text is not None and receiver.verified and receiver.pathish and receiver.narrowable:
-                    text = (posixpath.normpath(posixpath.join(receiver.text, '..')) if receiver.rooted
-                            else posixpath.dirname(receiver.text.rstrip('/')))
+                    text = (posixpath.normpath(posixpath.join(receiver.text, '..'))
+                            if receiver.rooted else path_parent(receiver.text))
                     return replace(receiver, text=text)
                 self.uncertain('A parent call has an unverified path receiver')
                 return replace(receiver, text=None, changed=True)
@@ -2489,12 +3597,26 @@ class Analysis:
                 return replace(receiver, function='ancestors')
             if name in ('nth', 'next') and receiver.function == 'ancestors':
                 count = integer(values[0].text or '') if values and name == 'nth' else 0
-                if (count is not None and count <= 1024 and receiver.text is not None
+                if (count is not None and 0 <= count <= 1024 and receiver.text is not None
                         and receiver.verified and receiver.pathish):
+                    work = count * (1 + len(receiver.text) // 1024) if receiver.rooted else count
+                    if not self.charge_work(work):
+                        return UNKNOWN
                     text = receiver.text
-                    for _ in range(count):
-                        text = (posixpath.normpath(posixpath.join(text, '..')) if receiver.rooted
-                                else posixpath.dirname(text.rstrip('/')))
+                    if receiver.rooted:
+                        for _ in range(count):
+                            parent = posixpath.normpath(posixpath.join(text, '..'))
+                            if parent == text:
+                                break
+                            text = parent
+                    elif count:
+                        parts = path_components(text)
+                        if parts is None or count > len(parts) or (
+                                parts[:1] == ['/'] and count >= len(parts)):
+                            text = None
+                        else:
+                            parts = parts[:-count]
+                            text = ('/' + '/'.join(parts[1:])) if parts[:1] == ['/'] else '/'.join(parts)
                     if receiver.assumed and receiver.rooted:
                         origins = frozenset(('.',)) if count >= len(self.directory.split('/')) + 2 else receiver.origins
                         return replace(receiver, text=text, function=None, origins=origins,
@@ -2505,17 +3627,52 @@ class Analysis:
                                origins=frozenset(('.',)) if receiver.rooted else receiver.origins)
             if name == 'repeat':
                 count = integer(values[0].text or '') if values else None
-                if receiver.text is not None and count is not None and 0 <= count <= 10000:
-                    if len(receiver.text) * count > MAX_STRING_LENGTH:
+                if receiver.text_kind in ('array', 'slice', 'collection:Vec'):
+                    return self.unknown_method(expression, receiver, values, env, data)
+                if receiver.rooted:
+                    if count == 1:
+                        return receiver
+                    if count == 0:
+                        return Value('', text_kind='string')
+                    self.uncertain('A string transformation may change its rooted prefix')
+                    return replace(receiver, text=None, changed=True,
+                                   origins=self.merge_values((receiver, *values), merge_items=False).origins)
+                if (receiver.text_kind in ('str', 'string') and receiver.text is not None
+                        and count is not None and 0 <= count <= 10000):
+                    if len(receiver.text.encode('utf-8')) * count > MAX_STRING_LENGTH:
                         self.uncertain('Rust path analysis exceeded its work budget')
                         return replace(receiver, text=None, changed=True)
-                    return replace(receiver, text=receiver.text * count)
+                    return replace(receiver, text=receiver.text * count, text_kind='string')
                 return replace(receiver, text=None, changed=True)
             if name in ('any', 'all'):
+                before = dict(env)
+                outcomes = dict(before)
                 for function in values:
                     if function.function is not None and not isinstance(function.function, str):
-                        for item in receiver.items or (receiver,):
-                            self.invoke(function.function, (item,), env, data=True)
+                        terminating = 'true' if name == 'any' else 'false'
+                        items = receiver.items or (receiver,)
+                        for item in items:
+                            if not self.charge_work(1):
+                                break
+                            local = dict(env)
+                            self.last_invocation_returns = {}
+                            previous_capture = getattr(self, 'capture_closure_exits', False)
+                            self.capture_closure_exits = True
+                            try:
+                                result = self.invoke(function.function, (item,), local, data=True)
+                            finally:
+                                self.capture_closure_exits = previous_capture
+                            returns = self.last_invocation_returns
+                            for key, original in before.items():
+                                current = local.get(key, UNKNOWN)
+                                outcomes[key] = self.merge_binding(original, (outcomes[key], current))
+                                env[key] = current
+                            if receiver.exact_items and self.predicate_always_returns(
+                                    function.function, result, returns, terminating):
+                                break
+                env.update(outcomes)
+                if not receiver.items:
+                    self.invalidate_callback_bindings(before, env)
                 self.used.update(receiver.origins)
                 return UNKNOWN
             collection_methods = {
@@ -2532,8 +3689,8 @@ class Analysis:
                 return UNKNOWN
             if name == 'insert':
                 self.uncertain('A collection method has no verified binding')
-                self.used.update(merge_values(values).origins)
-                value = merge_values((receiver, *values))
+                self.used.update(self.merge_values(values, merge_items=False).origins)
+                value = self.merge_values((receiver, *values))
                 if args[0].kind == 'name':
                     binding = self.unit.visible(args[0].value, expression.start)
                     if binding and binding[0].kind == 'parameter' and value.origins:
@@ -2542,50 +3699,117 @@ class Analysis:
                 return UNKNOWN
             if name in ('push', 'push_str') and values:
                 value = values[0]
-                if receiver.text_kind == 'string' and value.text_kind in (
-                        ('char',) if name == 'push' else ('str', 'string')):
-                    result = merge_values((receiver, value))
-                    text = receiver.text + value.text if receiver.text is not None and value.text is not None else None
-                    if text is not None and len(text) > MAX_STRING_LENGTH:
-                        self.uncertain('Rust path analysis exceeded its work budget')
-                        text = None
-                    result = replace(result, text=text, text_kind='string', rooted=receiver.rooted)
+                if receiver.text_kind == 'string' and (value.rooted or value.text_kind in (
+                        ('char',) if name == 'push' else ('str', 'string'))):
+                    result = self.append_string(receiver, value)
                     if args[0].kind == 'name':
                         env[args[0].value] = result
                     return result
-                if not receiver.origins and not receiver.directory and not value.directory and not value.pathish and args[1].kind == 'literal' and args[0].kind == 'name' and args[0].value in env and receiver.text is None:
+                if name == 'push' and receiver.text_kind == 'pathbuf' and value.rooted:
+                    result = replace(value, pathish=True, text_kind='pathbuf')
+                    if value.text is None:
+                        self.uncertain('A path push cannot be resolved for every platform')
+                        result = replace(result, changed=True)
+                    if args[0].kind == 'name':
+                        env[args[0].value] = result
+                    return result
+                if (receiver.text_kind not in ('array', 'slice', 'collection:Vec')
+                        and not receiver.origins and not receiver.directory and not value.directory
+                        and not value.pathish and args[1].kind == 'literal'
+                        and args[0].kind == 'name' and args[0].value in env and receiver.text is None):
                     self.uncertain('A path mutation has an unverified receiver')
                     self.used.update(value.origins)
                     return UNKNOWN
                 if not receiver.origins and value.origins and value.directory:
                     self.used.update(value.origins)
                     if args[0].kind == 'name':
-                        env[args[0].value] = replace(value, items=receiver.items + (value,))
+                        env[args[0].value] = replace(value, items=receiver.items + (value,), exact_items=False)
                     return UNKNOWN
                 if (name == 'push' and receiver.verified and receiver.text_kind == 'pathbuf'
                         and receiver.text is not None and value.text is not None):
-                    result = replace(receiver, text=posixpath.join(receiver.text, value.text))
+                    text = None
+                    if path_components(receiver.text) is not None and path_components(value.text) is not None:
+                        text = value.text if value.text.startswith('/') else self.bounded_text((
+                            receiver.text, '' if not receiver.text or receiver.text.endswith('/') else '/', value.text))
+                    else:
+                        self.uncertain('A path push cannot be resolved for every platform')
+                    result = replace(receiver, text=text,
+                                     normalized=receiver.normalized or value.normalized)
                     if args[0].kind == 'name':
                         env[args[0].value] = result
                     return result
                 if receiver.origins:
                     self.record(receiver)
-            if name in ('iter', 'into_iter', 'flatten', 'filter_map', 'enumerate'):
-                return receiver
+            if name in ('iter', 'into_iter', 'iter_mut') and not values and (
+                    receiver.function in ('Some', 'Ok', 'Err', 'None')
+                    or receiver.payload is not None):
+                item = (receiver.payload if receiver.function in ('Some', 'Ok')
+                        and receiver.payload is not None else UNKNOWN)
+                return Value(origins=receiver.origins, items=(item,), text_kind='iterator',
+                             exact_items=receiver.function in ('Some', 'Ok')
+                             and receiver.payload is not None)
+            if (name in ('iter', 'into_iter', 'iter_mut') and not values
+                    and receiver.text_kind is None and not receiver.directory):
+                result = self.unknown_method(expression, receiver, values, env, data)
+                return replace(result, items=(UNKNOWN,), function=None, payload=None,
+                               text_kind='iterator', exact_items=False)
+            if (name in ('iter', 'into_iter')
+                    and (receiver.text_kind in ('array', 'slice', 'collection:Vec', 'iterator')
+                         or receiver.directory and receiver.trusted)):
+                return replace(receiver, text_kind='iterator')
+            if standard_iterator and name in ('map', 'flat_map', 'filter_map', 'flatten', 'enumerate', 'filter'):
+                if not receiver.items and receiver.directory and name in ('flatten', 'enumerate', 'filter'):
+                    return receiver
+                if (name == 'flatten' and not values and receiver.items
+                        and self.charge_work(len(receiver.items))):
+                    items = []
+                    exact_index_prefix = None
+                    for index, item in enumerate(receiver.items):
+                        if (not receiver.exact_items and exact_index_prefix is None
+                                and (receiver.exact_index_prefix is None
+                                     or index >= receiver.exact_index_prefix)):
+                            exact_index_prefix = len(items)
+                        if item.text_kind in ('array', 'slice', 'collection:Vec'):
+                            children = item.items or (() if item.exact_items else (UNKNOWN,))
+                            exact = item.exact_items
+                        elif item.function in ('Some', 'Ok') and item.payload is not None:
+                            children, exact = (item.payload,), True
+                        elif item.function in ('None', 'Err'):
+                            children, exact = (), True
+                        else:
+                            children, exact = (UNKNOWN,), False
+                        if not self.charge_work(len(children)):
+                            break
+                        if not exact and exact_index_prefix is None:
+                            exact_index_prefix = len(items)
+                        items.extend(children)
+                    else:
+                        return replace(receiver, items=tuple(items), function=None, payload=None,
+                                       exact_items=exact_index_prefix is None,
+                                       exact_index_prefix=exact_index_prefix)
+                if (name == 'enumerate' and not values and receiver.items
+                        and self.charge_work(len(receiver.items))):
+                    items = tuple(Value(items=(Value(str(i), text_kind='display')
+                                               if receiver.exact_items
+                                               or (receiver.exact_index_prefix is not None
+                                                   and i < receiver.exact_index_prefix)
+                                               else UNKNOWN, item))
+                                  for i, item in enumerate(receiver.items))
+                    return replace(receiver, items=items, function=None, payload=None)
+                value = self.merge_values((receiver, *values), merge_items=False)
+                return Value(origins=value.origins, changed=True, trusted=False,
+                             text_kind='iterator')
             if name == 'path' and receiver.directory:
                 return replace(receiver, text=None, pathish=True)
-            value = merge_values((receiver, *values))
-            if value.origins and not data:
-                if receiver.origins:
-                    value = self.arbitrary(receiver)
-                elif any(v.pathish and v.origins for v in values):
-                    self.record(value)
-                else:
-                    value = replace(receiver, text=None, changed=True)
-            self.uncertain('An unknown method may read or change a path')
-            return replace(value, text=None, changed=True)
+            return self.unknown_method(expression, receiver, values, env, data)
         if kind == 'call':
             values = [self.evaluate(arg, env, data) for arg in args]
+            function = field(node, 'function') if node is not None else None
+            while function is not None and function.type == 'parenthesized_expression':
+                function = next((child for child in function.named_children
+                                 if child.type not in COMMENTS), None)
+            if function is not None and function.type == 'closure_expression':
+                return self.invoke(function, values, env, args, data)
             resolved = self.unit.resolve(name, expression.start, self.crate_root)
             target = self.lookup(name, expression.start, env)
             if target.function is not None and not isinstance(target.function, str):
@@ -2595,7 +3819,7 @@ class Analysis:
             alternatives = self.possible_functions(name, expression.start)
             if alternatives:
                 self.uncertain('A callable binding has multiple possible targets')
-                return merge_values(self.invoke(function, values, env, args, data) for function in alternatives)
+                return self.merge_values(self.invoke(function, values, env, args, data) for function in alternatives)
             terminal = name.split('::')[-1]
             standard = isinstance(resolved, str) and resolved.startswith('::std::')
             if standard:
@@ -2606,7 +3830,7 @@ class Analysis:
             if not expansion and not values and resolved in (
                     '::std::fs::OpenOptions::new', '::std::fs::OpenOptions::default',
                     '::std::fs::File::options'):
-                return Value(text_kind='open_options')
+                return self.filesystem_call(resolved, values, args, env, data)
             string_type, _, string_method = (resolved.rpartition('::') if isinstance(resolved, str)
                                              else ('', '', ''))
             if not expansion and string_type in ('::std::string::String', '::alloc::string::String'):
@@ -2616,9 +3840,9 @@ class Analysis:
                         and values[0].text_kind in ('str', 'string')):
                     return replace(values[0], text_kind='string')
                 if string_method in ('from_utf8', 'from_utf8_lossy', 'from_utf16', 'from_utf16_lossy'):
-                    return replace(merge_values(values), text=None)
+                    return replace(self.merge_values(values), text=None)
             if not expansion and resolved in ('::std::fmt::format', '::alloc::fmt::format'):
-                return replace(merge_values(values), text=None, text_kind='string')
+                return replace(self.merge_values(values), text=None, text_kind='string')
             if constructor or name in ('Path::new', 'PathBuf::from', 'PathBuf::new'):
                 value = values[0] if values else Value('')
                 if expansion:
@@ -2654,6 +3878,8 @@ class Analysis:
                     self.uncertain('A macro may replace a filesystem reader')
                     self.record(value)
                     return UNKNOWN
+                if standard_reader:
+                    return self.filesystem_call(resolved, values, args, env, data)
                 if not standard_reader:
                     self.uncertain('A filesystem reader has no verified standard binding')
                     value = replace(value, trusted=False)
@@ -2664,7 +3890,8 @@ class Analysis:
                     self.uncertain('A filesystem path argument cannot be evaluated')
                 self.record(value, exact=True)
                 if terminal == 'read_dir':
-                    return replace(value, directory=True, bound=self.destination(value))
+                    return replace(value, directory=True, bound=self.destination(value),
+                                   text_kind=None)
                 if terminal in ('canonicalize', 'read_link'):
                     self.uncertain('A filesystem result may redirect a path')
                     self.record(value)
@@ -2676,20 +3903,26 @@ class Analysis:
                     self.uncertain('A directory walker has no verified binding')
                     value = replace(value, trusted=False)
                 self.record(value, exact=True)
-                return replace(value, directory=True)
+                return replace(value, directory=True,
+                               text_kind='walkdir_builder' if resolved == 'walkdir::WalkDir::new' else None)
+            if not expansion and resolved in {
+                    '::' + crate + '::boxed::Box::new' for crate in ('std', 'core', 'alloc')}:
+                return values[0] if values else UNKNOWN
             if not expansion and resolved in {
                     '::' + crate + '::' + constructor
                     for crate in ('std', 'core', 'alloc')
                     for constructor in ('option::Option::Some', 'result::Result::Ok',
-                                        'result::Result::Err', 'boxed::Box::new')}:
-                return values[0] if values else UNKNOWN
+                                        'result::Result::Err')}:
+                return replace(values[0], items=(), text_kind=None, function=resolved.rsplit('::', 1)[-1],
+                               payload=values[0], exact_items=False) if values else UNKNOWN
             if name and name[0].isupper() and '::' not in name:
                 self.uncertain('A constructor has no verified binding')
-                return replace(merge_values(values), items=tuple(values))
+                return replace(self.merge_values(values, merge_items=False), items=tuple(values),
+                               text_kind=None, exact_items=False)
             if resolved in ('::std::hint::black_box', '::core::hint::black_box'):
                 return values[0] if values else UNKNOWN
             if resolved in ('::std::mem::drop', '::core::mem::drop', 'str::is_empty', 'drop'):
-                self.used.update(merge_values(values).origins)
+                self.used.update(self.merge_values(values, merge_items=False).origins)
                 return UNKNOWN
             path_free_constructors = {
                 '::std::vec::Vec::new', '::alloc::vec::Vec::new',
@@ -2714,21 +3947,23 @@ class Analysis:
                 collection = resolved.rsplit('::', 2)[-2]
                 if collection in ('HashMap', 'HashSet', 'BTreeMap', 'BTreeSet', 'Vec',
                                   'VecDeque', 'BinaryHeap', 'LinkedList'):
-                    return Value('', text_kind='collection:' + collection)
+                    return Value('', text_kind='collection:' + collection, exact_items=collection == 'Vec')
                 if collection == 'mem':
                     return Value(text_kind='display')
                 if collection == 'cmp' and all(v.text_kind == 'display' for v in values):
-                    return replace(merge_values(values), text=None)
+                    return replace(self.merge_values(values), text=None)
                 return UNKNOWN
             if resolved in ('::std::path::Path::parent', '::std::path::Path::join') and values:
                 self.uncertain('An associated path method requires receiver analysis')
-            value = merge_values(values)
+            if standard and resolved.startswith('::std::fs::'):
+                return self.filesystem_call(resolved, values, args, env, data)
+            value = self.merge_values(values)
             if value.origins and (not data or '::' in name and not standard):
                 self.record(value)
             self.uncertain('An unknown function may read a path')
-            return replace(value, text=None, changed=True)
+            return replace(value, text=None, changed=True, text_kind=None)
         values = [self.evaluate(arg, env, data) for arg in args]
-        value = merge_values(values)
+        value = self.merge_values(values)
         if kind == 'unknown' and (node is None or node.type.endswith('_expression')):
             if (node is not None and node.type == 'range_expression' and not value.origins
                     and all(integer(v.text or '') is not None for v in values)):
@@ -2741,7 +3976,7 @@ class Analysis:
                 if node is not None and node.type == 'index_expression':
                     return self.arbitrary(value)
                 self.record(value)
-            return replace(value, text=None, changed=True)
+            return replace(value, text=None, changed=True, text_kind=None)
         return value
 
     def macro(self, expression, env, data):
@@ -2779,20 +4014,16 @@ class Analysis:
         if name == 'env' and standard and expression.args:
             variable = decode_literal(expression.args[0].value)
             if variable == 'CARGO_MANIFEST_DIR':
-                return Value(self.directory, rooted=True, verified=True)
+                return Value(self.directory, rooted=True, verified=True, text_kind='str')
             return UNKNOWN
         if name == 'concat' and standard:
             values = [self.evaluate(arg, env) for arg in expression.args]
             if values and all(v.text is not None for v in values):
-                text = ''.join(v.text for v in values)
-                suffix = ''.join(v.text for v in values[1:])
-                if values[0].rooted and values[0].text == self.directory:
-                    if suffix.startswith('/'):
-                        components, base, offset = suffix[1:].split('/'), self.directory, 0
-                        while offset < len(components) and components[offset] == '..':
-                            base = posixpath.normpath(posixpath.join(base, '..'))
-                            offset += 1
-                        text = posixpath.join(base, *components[offset:])
+                suffix = self.bounded_text(v.text for v in values[1:])
+                text, normalized = self.appended_text(values[0], suffix)
+                if text is None:
+                    return replace(self.merge_values(values), text=None, changed=True)
+                normalized = normalized or any(v.normalized for v in values)
                 origin = self.relative(text)
                 if values[0].rooted:
                     origin = posixpath.normpath(text)
@@ -2806,9 +4037,10 @@ class Analysis:
                 return Value(text,
                              frozenset().union(*(v.origins for v in values)),
                              values[0].rooted, all(v.verified for v in values),
-                             any(v.changed for v in values), trusted=all(v.trusted for v in values))
+                             any(v.changed for v in values), trusted=all(v.trusted for v in values),
+                             text_kind='str', normalized=normalized)
             self.uncertain('A concat argument cannot be evaluated')
-            return replace(merge_values(values), text=None, changed=True)
+            return replace(self.merge_values(values), text=None, changed=True)
         if name in ('format', 'format_args', 'write', 'writeln') and standard:
             arguments = list(expression.args)
             writer = arguments.pop(0) if name in ('write', 'writeln') and arguments else None
@@ -2835,7 +4067,7 @@ class Analysis:
                     chunks.append(value.text or '')
                     offset = high
                 chunks.append(format_literal((template or '')[offset:]))
-                result = merge_values(values)
+                result = self.merge_values(values)
                 self.used.update(result.origins)
                 evaluable = template is not None and all(chunk is not None for chunk in chunks) and all(
                     v.text is not None and not v.items and not v.fields
@@ -2843,26 +4075,43 @@ class Analysis:
                     for v in values) and all(
                     ':' not in template[low:high] and '!' not in template[low:high]
                     for _, low, high in fields)
-                result = replace(result, text=''.join(chunks) if evaluable else None,
+                result = replace(result, text=self.bounded_text(chunks) if evaluable else None,
                                  changed=result.changed or bool(result.origins),
                                  pathish=False, verified=False,
                                  text_kind='string' if name == 'format' else None)
+                if evaluable and fields and fields[0][1] == 0:
+                    result = replace(result, rooted=values[0].rooted, assumed=values[0].assumed,
+                                     parent_steps=values[0].parent_steps)
+                    text, normalized = self.appended_text(values[0], self.bounded_text(chunks[2:]))
+                    result = replace(result, text=text, normalized=result.normalized or normalized,
+                                     changed=result.changed or text is None)
+                next_chunks = [''] * len(chunks)
+                following = ''
+                for index in range(len(chunks) - 1, -1, -1):
+                    if chunks[index]:
+                        following = chunks[index]
+                    next_chunks[index] = following
+                if any(value.rooted and value.normalized
+                       and (suffix := next_chunks[2 * index + 2])
+                       and not suffix.startswith('/')
+                       for index, value in enumerate(values)):
+                    self.uncertain('A string transformation may change its rooted prefix')
+                    result = replace(result, text=None, changed=True)
+                if any(value.rooted and (index > 0 or fields[0][1] != 0)
+                       for index, value in enumerate(values)):
+                    self.uncertain('A string append has a rooted suffix')
+                    result = replace(result, text=None, changed=True)
                 if writer:
                     receiver = self.evaluate(writer, env)
                     while writer.args and (writer.kind == 'borrow' or writer.kind == 'method' and writer.value == 'by_ref'):
                         writer = writer.args[0]
-                    combined = merge_values((receiver, result))
-                    if receiver.text_kind == 'string' and receiver.text is not None and result.text is not None:
-                        text = receiver.text + result.text + ('\n' if name == 'writeln' else '')
-                        if len(text) > MAX_STRING_LENGTH:
-                            self.uncertain('Rust path analysis exceeded its work budget')
-                            text = None
-                    else:
-                        if receiver.text_kind != 'string':
-                            self.uncertain('A format writer has unresolved behavior or contents')
-                        text = None
-                    result = replace(combined, text=text, text_kind=receiver.text_kind,
-                                     rooted=receiver.rooted)
+                    if name == 'writeln':
+                        result = self.append_string(result, Value('\n', text_kind='str'))
+                    if receiver.text_kind != 'string':
+                        self.uncertain('A format writer has unresolved behavior or contents')
+                        receiver = replace(receiver, text=None)
+                    result = replace(self.append_string(receiver, result),
+                                     text_kind=receiver.text_kind)
                     if writer.kind == 'name':
                         env[writer.value] = result
                     else:
@@ -2872,7 +4121,7 @@ class Analysis:
         values = [self.evaluate(arg, env, data or name in DATA_MACROS and standard)
                   for arg in expression.args]
         if standard and name in DATA_MACROS:
-            self.used.update(merge_values(values).origins)
+            self.used.update(self.merge_values(values, merge_items=False).origins)
             for argument in expression.args:
                 if argument.kind == 'literal':
                     for capture, _, _ in format_fields(decode_literal(argument.value) or ''):
@@ -2892,7 +4141,15 @@ class Analysis:
                     self.record(value)
             for value in values:
                 self.record(value)
-        return merge_values(values) if name in ('vec', 'dbg') else UNKNOWN
+        if name == 'vec' and standard:
+            if len(expression.args) == 1 and expression.args[0].kind == 'array_repeat':
+                return replace(values[0], text_kind='collection:Vec')
+            return replace(self.merge_values(values, merge_items=False), items=tuple(values),
+                           function=None, payload=None, text_kind='collection:Vec',
+                           exact_items=all(argument.kind != 'unknown' and (argument.node is None
+                               or not self.unit.conditional(argument.node))
+                               for argument in expression.args), exact_index_prefix=None)
+        return self.merge_values(values) if name == 'dbg' else UNKNOWN
 
     def run(self):
         if self.unit.root is None:

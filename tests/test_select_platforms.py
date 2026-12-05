@@ -21,6 +21,7 @@ from select_platforms import (  # noqa: E402
     Workspace, blank_literals, has_platform_cfg, include_paths, module_paths, path_literal, relative_paths,
     platform_change, test_selection as choose_tests,
 )
+from rust_parser import Analysis, Value, field
 
 EVERY = '["ubuntu-24.04","windows-latest","macos-latest"]'
 SELECT = '["windows-latest","macos-latest"]'
@@ -1802,6 +1803,44 @@ class RunFromMemberReadTests(unittest.TestCase):
                     repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
                     self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
 
+    def test_struct_shorthand_fields_resolve_their_own_bindings(self):
+        for binding in ('let path = "../b/data/x.txt";', 'let path = destination();'):
+            with self.subTest(binding=binding):
+                workspace, sources = self.two_members('a/build.rs',
+                    "struct Input { path: &'static str, label: &'static str } fn main() { "
+                    + binding + ' let input = Input { path, label: "local.txt" }; '
+                    'std::fs::read(input.path); }', kind='custom-build')
+                reads = workspace.undeclared_reads(sources)
+                if 'destination' in binding:
+                    self.assertTrue(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+                else:
+                    self.assertIn(('a/build.rs', 'b/data/x.txt', 'a'), reads)
+                    self.assertFalse(workspace.uncertainties)
+
+    def test_raw_struct_fields_preserve_fixture_paths(self):
+        from rust_parser import analyze
+
+        for body in (
+                'let input = Input { r#type: "../b/data/x.txt" }; std::fs::read(input.r#type);',
+                'let r#type = "../b/data/x.txt"; let input = Input { r#type }; '
+                'std::fs::read(input.r#type);',
+                'let input = Input { r#type: "../b/data/x.txt" }; '
+                'let Input { r#type: path } = input; std::fs::read(path);',
+                'let input = Input { r#type: "../b/data/x.txt" }; '
+                'let Input { r#type } = input; std::fs::read(r#type);',
+                'let mut input = Input { r#type: "local.txt" }; '
+                'input.r#type = "../b/data/x.txt"; std::fs::read(input.r#type);',
+                'let mut input = Outer { r#type: Input { r#type: "local.txt" } }; '
+                'input.r#type.r#type = "../b/data/x.txt"; std::fs::read(input.r#type.r#type);'):
+            with self.subTest(body=body):
+                analysis = analyze('a/build.rs',
+                    "struct Input { r#type: &'static str } struct Outer { r#type: Input } "
+                    'fn main() { ' + body + ' }', 'a', cwd_relative=True)
+                self.assertIn('b/data/x.txt', analysis.resolved_reads)
+                self.assertNotIn('a/local.txt', analysis.resolved_reads)
+                self.assertFalse(analysis.uncertainties)
+
     def test_wildcard_and_rest_destructuring_preserves_fixture_owner(self):
         for pattern, value in (('(_, member)', '("b", "a")'),
                                ('(.., member)', '("b", "ignored", "a")'),
@@ -2582,6 +2621,33 @@ class RunFromMemberReadTests(unittest.TestCase):
             repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
             self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
 
+    def test_string_growth_checks_the_budget_before_concatenating(self):
+        import rust_parser
+
+        class GuardedString(str):
+            def __add__(self, other):
+                if len(self.encode('utf-8')) + len(other.encode('utf-8')) > 32:
+                    raise AssertionError('Concatenation exceeded the analysis budget')
+                return GuardedString(super().__add__(other))
+
+        decode = rust_parser.decode_literal
+
+        def guarded_decode(token):
+            value = decode(token)
+            return GuardedString(value) if value is not None else None
+
+        for body in ('format!("{0}{0}{0}", "abcdefghijklmnop")',
+                     'concat!("abcdefghijklmnop", "abcdefghijklmnop", "abcdefghijklmnop")',
+                     '{ let mut s = String::from("abcdefghijklmnop"); s.push_str("abcdefghijklmnopq"); s }',
+                     'String::from("abcdefghijklmnop") + "abcdefghijklmnopq"',
+                     '{ let mut s = String::from("abcdefghijklmnop"); s += "abcdefghijklmnopq"; s }',
+                     '"é".repeat(17)'):
+            with self.subTest(body=body), patch('rust_parser.MAX_STRING_LENGTH', 32), \
+                    patch('rust_parser.decode_literal', side_effect=guarded_decode):
+                analysis = rust_parser.analyze('a/build.rs',
+                    'fn main() { std::fs::read(' + body + '); }', 'a', cwd_relative=True)
+                self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+
     def test_a_build_script_reads_relative_to_its_member(self):
         text = 'fn main() { std::fs::read("../b/data/x.txt").ok(); }\n'
         workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
@@ -2629,6 +2695,178 @@ class RunFromMemberReadTests(unittest.TestCase):
                                                       kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [])
 
+    def test_path_components_normalize_dots_without_resolving_parent_components(self):
+        from rust_parser import analyze
+        for expression, expected in (
+                ('std::path::Path::new("../b/.").parent().unwrap().join("b/data/x.txt")', 'b/data/x.txt'),
+                ('std::path::Path::new("..//b/./data//x.txt/.").parent().unwrap().join("x.txt")', 'b/data/x.txt'),
+                ('std::path::Path::new("../").join(std::path::Path::new("../b/.").file_name().unwrap()).join("data/x.txt")', 'b/data/x.txt'),
+                ('std::path::Path::new("../b/.").ancestors().nth(1).unwrap().join("b/data/x.txt")', 'b/data/x.txt')):
+            with self.subTest(expression=expression):
+                analysis = analyze('a/build.rs', 'fn main() { std::fs::read(' + expression + '); }',
+                                   'a', cwd_relative=True)
+                self.assertIn(expected, analysis.resolved_reads)
+        from rust_parser import path_parent
+        for path, expected in (('../b/../data', '../b/..'), ('./a/.', '.'),
+                               ('/', None), ('', None), ('a', ''), ('a/./b//.', 'a')):
+            with self.subTest(path=path):
+                self.assertEqual(path_parent(path), expected)
+
+    def test_collection_outputs_charge_the_work_budget(self):
+        from rust_parser import analyze
+
+        for expression in ('["../b/data/x.txt"; 128]',):
+            with self.subTest(expression=expression), patch('rust_parser.MAX_WORK_STEPS', 100):
+                analysis = analyze('a/build.rs',
+                    'fn main() { for path in ' + expression + ' { std::fs::read(path); } }',
+                    'a', cwd_relative=True)
+                self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+                self.assertNotIn('b/data/x.txt', analysis.resolved_reads)
+
+        with patch('rust_parser.MAX_WORK_STEPS', 100):
+            analysis = analyze('a/build.rs',
+                'fn main() { for path in ["local.txt"; 2].into_iter()'
+                '.flat_map(|_| ["../b/data/x.txt"; 2]) { std::fs::read(path); } }',
+                'a', cwd_relative=True)
+            self.assertFalse(analysis.resolved_reads)
+            self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+            self.assertIn('b/data/x.txt', analysis.used)
+
+    def test_flat_map_does_not_evaluate_concrete_outputs(self):
+        from rust_parser import Analysis, Expr, Value
+
+        analysis = Analysis('a/build.rs', 'fn main() { let expand = |_: &str| ["x"]; }', 'a')
+        closure = analysis.unit.by_kind['closure_expression'][0]
+        receiver = Value(items=(Value(text='input'),), text_kind='iterator')
+        with patch.object(analysis, 'invoke', wraps=analysis.invoke) as invoke:
+            result = analysis._evaluate(Expr('method', 'flat_map',
+                                            (Expr('name', 'input'), analysis.unit.expr(closure))),
+                                        {'input': receiver})
+        self.assertFalse(result.items)
+        self.assertIsNone(result.text)
+        self.assertEqual(result.text_kind, 'iterator')
+        self.assertEqual(invoke.call_count, 1)
+        self.assertEqual(invoke.call_args.args[1], ())
+        self.assertEqual(analysis.uncertainties,
+                         {'An iterator callback may read a path lazily'})
+        self.assertFalse(analysis.resolved_reads)
+
+    def test_iterator_adapters_read_unknown_items_instead_of_source_values(self):
+        from rust_parser import analyze
+        for adapter in ('map(|_| "../b/data/x.txt")',
+                        'filter_map(|_| Some("../b/data/x.txt"))',
+                        'flat_map(|_| ["../b/data/x.txt"])'):
+            with self.subTest(adapter=adapter):
+                analysis = analyze('a/build.rs',
+                    'fn main() { for path in ["local.txt"].into_iter().' + adapter
+                    + ' { std::fs::read(path); } }', 'a', cwd_relative=True)
+                self.assertFalse(analysis.resolved_reads)
+                self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+        analysis = analyze('a/build.rs',
+            'fn main() { for path in ["local.txt"].into_iter().filter_map(|_| None) '
+            '{ std::fs::read(path); } }', 'a', cwd_relative=True)
+        self.assertFalse(analysis.resolved_reads)
+        self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+        for adapter in ('filter_map(|p| decide(p))',
+                        'flatten()', 'enumerate()', 'filter(|_| decide())'):
+            with self.subTest(adapter=adapter):
+                analysis = analyze('a/build.rs',
+                    'fn main() { for path in ["local.txt"].into_iter().' + adapter
+                    + ' { std::fs::read(path); } }', 'a', cwd_relative=True)
+                self.assertNotIn('a/local.txt', analysis.resolved_reads)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_directory_adapters_do_not_preserve_transformed_entries(self):
+        from rust_parser import analyze
+
+        for adapter in ('map(|_| "../b/data/x.txt")',
+                        'filter_map(|_| Some("../b/data/x.txt"))',
+                        'flat_map(|_| ["../b/data/x.txt"])'):
+            with self.subTest(adapter=adapter):
+                iterator = 'std::fs::read_dir(".").unwrap().' + adapter
+                text = ('fn main() { for path in ' + iterator
+                        + ' { std::fs::read(path); } }')
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                workspace.undeclared_reads(sources)
+                selection = choose_tests(['b/data/x.txt'], (), (), workspace)
+                self.assertTrue(selection[0] == 'all' or 'a' in selection[2])
+                unused = analyze('a/build.rs', 'fn main() { let unused = ' + iterator + '; }',
+                                 'a', cwd_relative=True)
+                self.assertEqual(unused.uncertainties,
+                                 {'An iterator callback may read a path lazily'})
+                self.assertIn('b/data/x.txt', unused.used)
+                self.assertNotIn('b/data/x.txt', unused.resolved_reads)
+
+    def test_merged_iterators_with_different_lengths_still_evaluate_loop_body(self):
+        from rust_parser import analyze
+
+        for alternative in ('["local.txt", "other.txt"].into_iter().map(|p| p)',
+                            '["local.txt"].into_iter().filter_map(|_| None)'):
+            with self.subTest(alternative=alternative):
+                analysis = analyze('a/build.rs',
+                    'fn main() { let paths = if flag { ["local.txt"].into_iter().map(|p| p) } '
+                    'else { ' + alternative + ' }; for path in paths { std::fs::read(path); } }',
+                    'a', cwd_relative=True)
+                self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+        for iterator in ('[]', '["local.txt"].into_iter().filter_map(|_| None)'):
+            with self.subTest(empty=iterator):
+                analysis = analyze('a/build.rs', 'fn main() { for path in ' + iterator
+                                   + ' { std::fs::read(path); } }', 'a', cwd_relative=True)
+                self.assertFalse(analysis.resolved_reads)
+                self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+
+    def test_symbolic_field_projection_is_uncertain_only_when_read(self):
+        from rust_parser import analyze
+
+        for body, consumed in (('pair.0', False), ('std::fs::read(pair.0);', True)):
+            with self.subTest(body=body):
+                analysis = analyze('a/build.rs', 'fn first(pair: (&str, &str)) { ' + body + ' }',
+                                   'a', cwd_relative=True)
+                self.assertEqual(bool(analysis.uncertainties), consumed)
+
+    def test_filter_map_does_not_bind_concrete_inputs(self):
+        from rust_parser import Analysis, Expr, Value
+
+        analysis = Analysis('a/build.rs', 'fn main() { let discard = |_: &str| None::<u8>; }', 'a')
+        closure = analysis.unit.by_kind['closure_expression'][0]
+        receiver = Value(items=(Value(text='input'),) * 64, text_kind='iterator')
+        with patch.object(analysis, 'invoke', wraps=analysis.invoke) as invoke:
+            analysis._evaluate(Expr('method', 'filter_map',
+                                    (Expr('name', 'input'), analysis.unit.expr(closure))),
+                               {'input': receiver})
+        self.assertEqual(invoke.call_count, 1)
+        self.assertEqual(invoke.call_args.args[1], ())
+        self.assertEqual(analysis.uncertainties,
+                         {'An iterator callback may read a path lazily'})
+        self.assertFalse(analysis.resolved_reads)
+
+    def test_adapter_metadata_does_not_merge_nested_output_items(self):
+        from rust_parser import Analysis, Expr, Value
+
+        class GuardedItems(tuple):
+            def __getitem__(self, index):
+                raise AssertionError('Adapter metadata recursively merged output items')
+
+        analysis = Analysis('a/build.rs',
+                            'fn main() { let nested = ["x"]; let duplicate = |_: &str| nested; }', 'a')
+        closure = analysis.unit.by_kind['closure_expression'][0]
+        leaf = Value(text='../b/data/x.txt', origins=frozenset(('b/data/x.txt',)))
+        nested = Value(items=GuardedItems((leaf, leaf)), origins=leaf.origins)
+        receiver = Value(items=(nested,) * 2, origins=leaf.origins, text_kind='iterator')
+        argument = Value(function=closure, origins=frozenset(('c/data/y.txt',)))
+        with patch.object(analysis, 'evaluate', side_effect=(receiver, argument)) as evaluate, \
+                patch.object(analysis, 'invoke', return_value=nested):
+            result = analysis._evaluate(Expr('method', 'map',
+                                            (Expr('name', 'input'), Expr('name', 'duplicate'))))
+        self.assertFalse(result.items)
+        self.assertEqual(result.origins, frozenset(('b/data/x.txt', 'c/data/y.txt')))
+        self.assertEqual(result.text_kind, 'iterator')
+        self.assertEqual(evaluate.call_count, 2)
+        self.assertEqual(analysis.uncertainties,
+                         {'An iterator callback may read a path lazily'})
+        self.assertEqual(analysis.used, set(result.origins))
+        self.assertFalse(analysis.resolved_reads)
+
     def test_unresolved_reads_select_every_test(self):
         cases = (
             'fn main() { std::fs::read(destination()); }',
@@ -2657,6 +2895,31 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(result['tests'], 'all')
         self.assertIsNone(result['selected'])
         self.assertTrue(any('::warning::' in str(call) for call in warning.call_args_list))
+
+    def test_incompatible_parser_construction_still_writes_full_selection_outputs(self):
+        import importlib.util
+        import io
+        import select_platforms
+
+        spec = importlib.util.spec_from_file_location('incompatible_rust_parser', ACTION_DIR / 'rust_parser.py')
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: module}), \
+                patch('tree_sitter.Parser', side_effect=ValueError('incompatible language ABI')):
+            spec.loader.exec_module(module)
+        self.assertIsNone(module.LANGUAGE)
+        self.assertIn('incompatible language ABI', module.IMPORT_ERROR)
+        output = io.StringIO()
+        output.close = lambda: None
+        with patch('select_platforms.IMPORT_ERROR', module.IMPORT_ERROR), \
+                patch('select_platforms.metadata', return_value={'packages': [], 'workspace_members': []}), \
+                patch('select_platforms.git', side_effect=AssertionError('unexpected git command')), \
+                patch.dict(os.environ, {'GITHUB_OUTPUT': 'output', 'GITHUB_STEP_SUMMARY': ''}), \
+                patch('builtins.open', return_value=output), patch('builtins.print'):
+            self.assertEqual(select_platforms.main([
+                '--os', EVERY, '--select-os', SELECT, '--select-tests', 'true']), 0)
+        self.assertIn('os=' + EVERY, output.getvalue())
+        self.assertIn('platform=true\n', output.getvalue())
+        self.assertIn('tests=all\n', output.getvalue())
 
     def test_syntax_trees_are_cached_by_original_content(self):
         import rust_parser
@@ -6197,6 +6460,1315 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertEqual(workspace.undeclared_reads(sources),
                                  [('crates/a/src/lib.rs', 'crates', 'a')])
 
+    def test_dropping_vec_with_inserted_path_does_not_reject_declared_workspace_reads(self):
+        from rust_parser import analyze
+
+        text = ('fn main() { let mut v = Vec::new(); '
+                'v.push(std::path::PathBuf::from("../b/data/x.txt")); drop(v); }')
+        workspace, sources = self.two_members('a/build.rs', text, {'a': ['b/data']},
+                                              kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        analysis = analyze('a/build.rs', text, 'a', cwd_relative=True)
+        self.assertFalse(analysis.reads)
+        self.assertFalse(analysis.uncertainties)
+
+
+class RustIteratorMetadataTests(unittest.TestCase):
+    def test_vec_push_into_escaping_binding_records_path(self):
+        from rust_parser import analyze
+
+        prefix = ('use std::path::{Path, PathBuf}; '
+                  'fn main() { let root = Path::new(env!("CARGO_MANIFEST_DIR"))'
+                  '.parent().unwrap().parent().unwrap(); ')
+        cases = (
+            ('fn stash(p: PathBuf, out: &mut Vec<PathBuf>) { out.push(p); } ',
+             'let mut out = Vec::new(); stash(root.join("crates"), &mut out);'),
+            ('struct Output { paths: Vec<PathBuf> } '
+             'fn stash(p: PathBuf, out: &mut Output) { out.paths.push(p); } ',
+             'let mut out = Output { paths: Vec::new() }; '
+             'stash(root.join("crates"), &mut out);'),
+            ('static mut OUT: Vec<PathBuf> = Vec::new(); ',
+             'unsafe { OUT.push(root.join("crates")); }'),
+        )
+        for declarations, body in cases:
+            with self.subTest(body=body):
+                analysis = analyze('crates/a/build.rs', declarations + prefix + body + '}',
+                                   'crates/a')
+                self.assertEqual(analysis.paths(), [])
+                self.assertIn('An unknown method may read or change a path',
+                              analysis.uncertainties)
+
+    def test_vec_inserted_paths_remain_data_until_items_are_read(self):
+        from rust_parser import analyze
+
+        for mutation in ('push(path)', 'insert(0, path)'):
+            prefix = ('fn main() { let mut v = Vec::new(); '
+                      'let path = std::path::PathBuf::from("../b/data/x.txt"); '
+                      'v.' + mutation + '; ')
+            with self.subTest(mutation=mutation, use='data'):
+                analysis = analyze('a/build.rs', prefix + 'drop(v); }', 'a', cwd_relative=True)
+                self.assertFalse(analysis.reads)
+                self.assertFalse(analysis.uncertainties)
+                self.assertIn('b/data/x.txt', analysis.used)
+                self.assertIn('b/data/x.txt', analysis.candidates)
+            with self.subTest(mutation=mutation, use='filesystem'):
+                analysis = analyze('a/build.rs', prefix
+                                   + 'for path in v { std::fs::read(path); } }',
+                                   'a', cwd_relative=True)
+                if mutation == 'push(path)':
+                    self.assertFalse(analysis.uncertainties)
+                    self.assertIn('b/data/x.txt', analysis.resolved_reads)
+                else:
+                    self.assertIn('A filesystem path argument cannot be evaluated',
+                                  analysis.uncertainties)
+                self.assertIn('b/data/x.txt', analysis.reads)
+                self.assertNotIn('.', analysis.reads)
+
+    def test_vec_function_callbacks_report_unverified_bindings(self):
+        callbacks = (
+            ('retain', 'p: &std::path::PathBuf', 'bool', 'std::fs::metadata(p).is_ok()'),
+            ('retain_mut', 'p: &mut std::path::PathBuf', 'bool', 'std::fs::metadata(p).is_ok()'),
+            ('dedup_by', 'p: &mut std::path::PathBuf, q: &mut std::path::PathBuf',
+             'bool', 'std::fs::metadata(p).is_ok()'),
+            ('dedup_by_key', 'p: &mut std::path::PathBuf', 'bool', 'std::fs::metadata(p).is_ok()'),
+            ('sort_by', 'p: &std::path::PathBuf, q: &std::path::PathBuf',
+             'std::cmp::Ordering', '{ std::fs::metadata(p).ok(); p.cmp(q) }'),
+            ('sort_by_key', 'p: &std::path::PathBuf', 'bool', 'std::fs::metadata(p).is_ok()'),
+            ('sort_unstable_by', 'p: &std::path::PathBuf, q: &std::path::PathBuf',
+             'std::cmp::Ordering', '{ std::fs::metadata(p).ok(); p.cmp(q) }'),
+            ('sort_unstable_by_key', 'p: &std::path::PathBuf', 'bool', 'std::fs::metadata(p).is_ok()'),
+        )
+        for method, parameters, result, body in callbacks:
+            declarations = 'fn callback(' + parameters + ') -> ' + result + ' { ' + body + ' }'
+            for callback in ('callback', '&callback', 'external::callback'):
+                with self.subTest(method=method, callback=callback):
+                    declaration = ('mod external { pub ' + declarations + ' }'
+                                   if callback == 'external::callback' else declarations)
+                    analysis, value = self.evaluate_value(
+                        '{ let mut v = vec![std::path::PathBuf::from("../b/data/x.txt")]; v.'
+                        + method + '(' + callback + '); v }', declaration)
+                    reason = ('An unknown method may read or change a path'
+                              if method.startswith('sort') else
+                              'An iterator callback has no verified filesystem binding')
+                    self.assertIn(reason, analysis.uncertainties)
+                    self.assertFalse(value.items)
+
+    def test_vec_closure_callbacks_evaluate_reads_or_report_uncertainty(self):
+        for method in ('retain', 'retain_mut', 'dedup_by', 'dedup_by_key', 'sort_by',
+                       'sort_by_key', 'sort_unstable_by', 'sort_unstable_by_key'):
+            parameters = '|p, q|' if method in ('dedup_by', 'sort_by', 'sort_unstable_by') else '|p|'
+            result = 'std::cmp::Ordering::Equal' if method in ('sort_by', 'sort_unstable_by') else 'true'
+            for path, expected in (('"../b/data/x.txt"', 'read'), ('p', 'uncertain')):
+                with self.subTest(method=method, path=path):
+                    analysis, _ = self.evaluate_value(
+                        '{ let mut v = vec![std::path::PathBuf::from("local.txt")]; v.'
+                        + method + '(' + parameters + ' { std::fs::read(' + path + '); '
+                        + result + ' }); v }')
+                    if expected == 'read':
+                        self.assertIn('b/data/x.txt', analysis.resolved_reads)
+                    else:
+                        self.assertIn('A filesystem path argument cannot be evaluated',
+                                      analysis.uncertainties)
+
+    def test_vec_callbacks_without_concrete_items_report_uncertainty(self):
+        from rust_parser import Value
+
+        for method in ('retain', 'retain_mut', 'dedup_by', 'dedup_by_key', 'sort_by',
+                       'sort_by_key', 'sort_unstable_by', 'sort_unstable_by_key'):
+            with self.subTest(method=method):
+                receiver = Value(origins=frozenset(('b/data',)), text_kind='collection:Vec')
+                parameters = '|p, q|' if method in ('dedup_by', 'sort_by', 'sort_unstable_by') else '|p|'
+                result = 'std::cmp::Ordering::Equal' if method in ('sort_by', 'sort_unstable_by') else 'true'
+                analysis, _ = self.evaluate_value(
+                    'v.' + method + '(' + parameters + ' { std::fs::metadata(p).ok(); '
+                    + result + ' })', env={'v': receiver})
+                self.assertIn('A filesystem path argument cannot be evaluated',
+                              analysis.uncertainties)
+
+    def test_collection_mutators_require_vec_and_unambiguous_methods(self):
+        for receiver in ('["a"]', '&mut ["a"]'):
+            for method in ('extend(["b"])', 'push("b")', 'clear()', 'reverse()'):
+                with self.subTest(receiver=receiver, method=method):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut v = ' + receiver + '; v.' + method + '; v }')
+                    self.assertFalse(value.items)
+                    self.assertIn('An unknown method may read or change a path',
+                                  analysis.uncertainties)
+        for declarations in (
+                'trait Extension { fn push(&mut self, value: &str); }',
+                'trait Extension { fn push(&mut self, value: &str); } '
+                'impl Extension for Vec<&str> { fn push(&mut self, value: &str) {} }'):
+            with self.subTest(declarations=declarations):
+                analysis, value = self.evaluate_value(
+                    '{ let mut v = vec!["a"]; v.push("b"); v }', declarations)
+                self.assertEqual(tuple(item.text for item in value.items), ('a', 'b'))
+                self.assertFalse(analysis.uncertainties)
+        analysis, value = self.evaluate_value(
+            '{ let mut v = vec!["a"]; v.push("b"); v }',
+            'struct Store; impl Store { fn push(&mut self, value: &str) {} }')
+        self.assertEqual(tuple(item.text for item in value.items), ('a', 'b'))
+        self.assertFalse(analysis.uncertainties)
+
+    def test_merge_payload_requires_the_same_object(self):
+        from rust_parser import Value, merge_values
+
+        shared = Value(items=(Value('x'),))
+        equal = Value(items=(Value('x'),))
+        self.assertIs(merge_values((Value(payload=shared), Value(payload=shared))).payload,
+                      shared)
+        self.assertIsNone(merge_values((Value(payload=shared), Value(payload=equal))).payload)
+        self.assertIsNone(merge_values((Value(payload=shared), Value())).payload)
+        for _ in range(1100):
+            shared = Value(items=(shared,))
+            equal = Value(items=(equal,))
+        self.assertIsNone(merge_values((Value(payload=shared), Value(payload=equal))).payload)
+
+    def test_collection_mutation_preserves_shared_and_equal_values(self):
+        from rust_parser import Analysis, Value, field
+
+        for alias in (False, True):
+            for nested in (False, True):
+                with self.subTest(alias=alias, nested=nested):
+                    analysis = Analysis('a/build.rs',
+                                        'fn main() { let mut v = vec!["a"]; let value = v.push("b"); }',
+                                        'a', cwd_relative=True)
+                    receiver = Value(items=(Value('a'),), text_kind='collection:Vec',
+                                     exact_items=True)
+                    other = receiver if alias else Value(items=(Value('a'),),
+                                                          text_kind='collection:Vec',
+                                                          exact_items=True)
+                    other = Value(items=(other,)) if nested else other
+                    env = {'v': receiver, 'other': other}
+                    binding = analysis.unit.by_kind['let_declaration'][1]
+                    analysis.evaluate(analysis.unit.expr(field(binding, 'value')), env)
+                    self.assertEqual(tuple(item.text for item in env['v'].items), ('a', 'b'))
+                    self.assertTrue(env['v'].exact_items)
+                    self.assertIs(env['other'], other)
+                    self.assertFalse(analysis.uncertainties)
+
+    def test_inherent_iterator_names_do_not_shadow_collection_methods(self):
+        declarations = ('struct Store; impl Store { fn iter(&self) {} '
+                        'fn into_iter(self) {} fn map(self) {} }')
+        for expression, has_items in (('[0u8].iter()', True), ('[0u8].into_iter()', True),
+                                      ('[0u8].into_iter().map(|_| "x")', False)):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression, declarations)
+                self.assertEqual(value.text_kind, 'iterator')
+                self.assertEqual(bool(value.items), has_items)
+                self.assertEqual(analysis.uncertainties, set() if has_items else
+                                 {'An iterator callback may read a path lazily'})
+                self.assertFalse(analysis.resolved_reads)
+        for declarations in ('trait Extension { fn iter(&self); }',
+                             'trait Extension { fn iter(&self); } '
+                             'impl Extension for [u8; 1] { fn iter(&self) {} }'):
+            with self.subTest(declarations=declarations):
+                analysis, _ = self.evaluate_value('[0u8].iter()', declarations)
+                self.assertIn('An unknown method may read or change a path',
+                              analysis.uncertainties)
+
+    def test_evaluated_concat_supports_string_repeat(self):
+        from rust_parser import analyze
+
+        analysis, value = self.evaluate_value('concat!("../", "b/data/x.txt").repeat(1)')
+        self.assertEqual(value.text, '../b/data/x.txt')
+        self.assertEqual(value.text_kind, 'string')
+        self.assertFalse(analysis.uncertainties)
+        analysis = analyze('a/build.rs', 'fn main() { std::fs::read('
+                           'concat!("../", "b/data/x.txt").repeat(1)); }',
+                           'a', cwd_relative=True)
+        self.assertIn('b/data/x.txt', analysis.resolved_reads)
+        self.assertFalse(analysis.uncertainties)
+
+    def test_iterator_function_callbacks_record_filesystem_reads(self):
+        for call in ('map(std::fs::read)',
+                     'filter_map(|p| fs::read_to_string(p).ok())',
+                     'flat_map(fs::read_dir)',
+                     'filter(|p| fs::metadata(p).is_ok())',
+                     'inspect(|p| { fs::read(p).ok(); })',
+                     'for_each(|p| { fs::read(p).ok(); })',
+                     'any(|p| fs::read(p).is_ok())',
+                     'all(|p| fs::read(p).is_ok())',
+                     'find(|p| fs::read(p).is_ok())',
+                     'fold((), |_, p| { fs::read(p).ok(); })'):
+            with self.subTest(call=call):
+                analysis, _ = self.evaluate_value(
+                    '["../b/data/x.txt"].into_iter().' + call, 'use std::fs;')
+                if call.startswith(('map(', 'filter_map(', 'flat_map(', 'filter(', 'inspect(')):
+                    self.assertIn('An iterator callback may read a path lazily',
+                                  analysis.uncertainties)
+                    self.assertIn('b/data/x.txt', analysis.used)
+                    self.assertFalse(analysis.resolved_reads)
+                elif call.startswith(('any(', 'all(')):
+                    self.assertEqual(analysis.resolved_reads, {'b/data/x.txt'})
+                else:
+                    self.assertFalse(analysis.resolved_reads)
+                    self.assertIn('A filesystem path argument cannot be evaluated',
+                                  analysis.uncertainties)
+
+    def test_iterator_remove_file_callback_marks_origins_used(self):
+        callback, _ = self.evaluate_value(
+            '["../b/data/x.txt"].into_iter().map(fs::remove_file)', 'use std::fs;')
+        self.assertFalse(callback.reads)
+        self.assertFalse(callback.resolved_reads)
+        self.assertIn('b/data/x.txt', callback.used)
+        self.assertEqual(callback.uncertainties, {'An iterator callback may read a path lazily'})
+
+    def test_filesystem_callbacks_mark_each_item_origin_used(self):
+        from rust_parser import Value
+
+        paths = tuple(Value(text='../b/data/' + name,
+                            origins=frozenset(('b/data/' + name,)), pathish=True)
+                      for name in ('first', 'second'))
+        scenarios = (paths,
+                     tuple(Value(origins=path.origins) for path in paths),
+                     tuple(Value(text=path.text, origins=path.origins, query=True)
+                           for path in paths))
+        for function in ('canonicalize', 'read_link', 'symlink_metadata', 'metadata',
+                         'read', 'read_to_string', 'read_dir', 'remove_file'):
+            for items in scenarios:
+                with self.subTest(function=function, items=items):
+                    env = {'first': items[0], 'second': items[1],
+                           'source': Value(items=items, text_kind='iterator')}
+                    callback, _ = self.evaluate_value(
+                        'source.map(::std::fs::' + function + ')',
+                        env=env)
+                    self.assertFalse(callback.reads)
+                    self.assertFalse(callback.resolved_reads)
+                    self.assertTrue(frozenset().union(*(item.origins for item in items)) <= callback.used)
+                    self.assertEqual(callback.uncertainties,
+                                     {'An iterator callback may read a path lazily'})
+
+    def test_vectors_keep_wrapper_metadata_only_on_elements(self):
+        for wrapper in ('Some([1, 2])', 'Ok([1, 2])', 'Err([1, 2])'):
+            for literal in ('vec![' + wrapper + ']',
+                            '{ let wrapped = ' + wrapper + '; vec![wrapped, wrapped] }'):
+                with self.subTest(literal=literal):
+                    analysis, value = self.evaluate_value(literal)
+                    self.assertEqual(value.text_kind, 'collection:Vec')
+                    self.assertIsNone(value.function)
+                    self.assertIsNone(value.payload)
+                    self.assertTrue(value.items)
+                    for item in value.items:
+                        self.assertEqual(item.function, wrapper.split('(')[0])
+                        self.assertIsNotNone(item.payload)
+                        self.assertEqual(len(item.payload.items), 2)
+                    self.assertFalse(analysis.uncertainties)
+
+    def test_iterator_nonclosure_callbacks_without_filesystem_bindings_are_uncertain(self):
+        for method in ('map', 'filter_map', 'flat_map', 'for_each', 'filter',
+                       'any', 'all', 'find'):
+            for callback in ('external::callback', 'callback'):
+                with self.subTest(method=method, callback=callback):
+                    analysis, _ = self.evaluate_value(
+                        '["local.txt"].into_iter().' + method + '(' + callback + ')',
+                        'fn callback(p: &str) {}')
+                    if callback == 'external::callback':
+                        self.assertIn('An iterator callback has no verified filesystem binding',
+                                      analysis.uncertainties)
+                    elif method in ('map', 'filter_map', 'flat_map', 'filter'):
+                        self.assertEqual(analysis.uncertainties,
+                                         {'An iterator callback may read a path lazily'})
+                    else:
+                        self.assertFalse(analysis.uncertainties)
+
+    def test_iterator_filesystem_callback_keeps_origins_without_concrete_items(self):
+        from rust_parser import Value
+
+        receiver = Value(origins=frozenset(('b/data',)), text_kind='iterator')
+        analysis, _ = self.evaluate_value('source.map(std::fs::read)', env={'source': receiver})
+        self.assertEqual(analysis.uncertainties,
+                         {'An iterator callback may read a path lazily'})
+        self.assertIn('b/data', analysis.used)
+        self.assertFalse(analysis.reads)
+        self.assertFalse(analysis.resolved_reads)
+
+    def test_vec_fallback_keeps_inserted_origins_for_data_use(self):
+        from rust_parser import Value
+
+        receiver = Value(origins=frozenset(('receiver',)), text_kind='collection:Vec')
+        inserted = Value(origins=frozenset(('inserted',)), directory=True)
+        for mutation in ('push(inserted)', 'insert(0, inserted)', 'extend(inserted)'):
+            with self.subTest(mutation=mutation):
+                analysis, value = self.evaluate_value(
+                    '{ v.' + mutation + '; drop(v); v }',
+                    env={'v': receiver, 'inserted': inserted})
+                self.assertFalse(value.items)
+                self.assertEqual(value.origins, receiver.origins | inserted.origins)
+                self.assertTrue(inserted.origins <= analysis.used)
+
+    def test_vec_append_uses_unknown_method_and_invalidates_both_vectors(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut v = vec!["a"]; let mut other = vec!["b"]; '
+            'v.append(&mut other); (v, other) }')
+        self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+        self.assertFalse(value.items[0].items)
+        self.assertFalse(value.items[1].items)
+
+    def test_walkdir_builder_requires_verified_into_iter(self):
+        for suffix in ('', '.min_depth(1).max_depth(2).follow_links(false)',
+                       '.sort_by(|a, b| a.cmp(b))'):
+            with self.subTest(suffix=suffix):
+                analysis, builder = self.evaluate_value('walkdir::WalkDir::new(".")' + suffix)
+                self.assertEqual(builder.text_kind, 'walkdir_builder')
+                self.assertFalse(analysis.uncertainties)
+                analysis, iterator = self.evaluate_value(
+                    'walkdir::WalkDir::new(".")' + suffix + '.into_iter()')
+                self.assertEqual(iterator.text_kind, 'iterator')
+                self.assertFalse(analysis.uncertainties)
+        for suffix, declarations in (('.flatten()', ''), ('.filter(|_| true)', ''),
+                                     ('.clone()', ''), ('.unknown()', ''),
+                                     ('.into_iter()', 'trait Extension { fn into_iter(&self); }')):
+            with self.subTest(suffix=suffix, declarations=declarations):
+                analysis, value = self.evaluate_value(
+                    'walkdir::WalkDir::new(".")' + suffix, declarations)
+                self.assertIsNone(value.text_kind)
+                self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+
+    def test_walkdir_builder_callbacks_require_verified_bindings(self):
+        from rust_parser import Value
+
+        for method, parameters, result, body in (
+                ('sort_by', 'a: &walkdir::DirEntry, b: &walkdir::DirEntry',
+                 'std::cmp::Ordering', 'a.path().cmp(b.path())'),
+                ('sort_by_key', 'entry: &walkdir::DirEntry', 'bool',
+                 'std::fs::metadata(entry.path()).is_ok()'),
+                ('filter_entry', 'entry: &walkdir::DirEntry', 'bool',
+                 'std::fs::metadata(entry.path()).is_ok()')):
+            declarations = 'fn check(' + parameters + ') -> ' + result + ' { ' + body + ' }'
+            for callback in ('check', '&check'):
+                with self.subTest(method=method, callback=callback):
+                    receiver = Value(text_kind='walkdir_builder', directory=True)
+                    analysis, value = self.evaluate_value(
+                        'builder.' + method + '(' + callback + ')', declarations,
+                        env={'builder': receiver})
+                    self.assertEqual(value.text_kind, 'walkdir_builder')
+                    self.assertIn('An iterator callback has no verified filesystem binding',
+                                  analysis.uncertainties)
+            with self.subTest(method=method, callback='closure'):
+                parameters = '|a, b|' if method == 'sort_by' else '|entry|'
+                result = 'std::cmp::Ordering::Equal' if method == 'sort_by' else 'true'
+                analysis, value = self.evaluate_value(
+                    'builder.' + method + '(' + parameters
+                    + ' { std::fs::read("../b/data/x.txt").ok(); ' + result + ' })',
+                    env={'builder': Value(text_kind='walkdir_builder', directory=True)})
+                self.assertEqual(value.text_kind, 'walkdir_builder')
+                self.assertIn('b/data/x.txt', analysis.resolved_reads)
+
+    def test_for_item_expansion_stops_when_work_budget_is_exhausted(self):
+        from rust_parser import Analysis, Value
+
+        analysis = Analysis('a/build.rs', 'fn main() { for item in items {} }', 'a')
+        loop = analysis.unit.by_kind['for_expression'][0]
+        items = Value(items=(Value(text='x'),) * 1000, text_kind='collection:Vec')
+        with patch('rust_parser.MAX_WORK_STEPS', 32), \
+                patch.object(analysis, 'bind', wraps=analysis.bind) as bind:
+            analysis.evaluate(analysis.unit.expr(loop), {'items': items})
+        self.assertLessEqual(bind.call_count, 32)
+        self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+
+    def test_vec_mutations_update_items_or_discard_them(self):
+        for mutation, expected in (
+                ('v.push("b")', ('a', 'b')),
+                ('v.clear()', ())):
+            with self.subTest(mutation=mutation):
+                analysis, value = self.evaluate_value('{ let mut v = vec!["a"]; '
+                                                      + mutation + '; v }')
+                self.assertEqual(tuple(item.text for item in value.items), expected)
+                self.assertFalse(analysis.uncertainties)
+        for mutation in ('insert(0, "b")', 'append(&mut vec!["b"])', 'truncate(0)',
+                         'pop()', 'remove(0)', 'swap_remove(0)', 'drain(..)',
+                         'retain(|_| false)', 'sort()', 'dedup()',
+                         'reverse()', 'extend(unknown())', 'rotate_left(1)'):
+            with self.subTest(mutation=mutation):
+                _, value = self.evaluate_value('{ let mut v = vec!["a"]; v.' + mutation + '; v }')
+                self.assertFalse(value.items)
+                self.assertIsNone(value.text)
+        for mutation in ('swap_remove(0)', 'drain(..)'):
+            with self.subTest(inherent_mutation=mutation):
+                analysis, value = self.evaluate_value(
+                    '{ let mut v = vec!["a"]; let removed = v.' + mutation + '; (v, removed) }')
+                self.assertFalse(value.items[0].items)
+                self.assertFalse(value.items[1].items)
+                self.assertNotIn('An unknown method may read or change a path',
+                                 analysis.uncertainties)
+        for mutation in ('extend(["b", "c"])', 'extend([])', 'repeat(2)',
+                         'sort()', 'sort_unstable()', 'sort_by(|a, b| a.cmp(b))',
+                         'sort_by_key(|p| p.len())', 'sort_unstable_by(|a, b| a.cmp(b))',
+                         'sort_unstable_by_key(|p| p.len())', 'dedup()', 'reverse()'):
+            with self.subTest(unknown_mutation=mutation):
+                analysis, value = self.evaluate_value(
+                    '{ let mut v = vec!["a"]; v.' + mutation + '; v }')
+                self.assertFalse(value.items)
+                self.assertIn('An unknown method may read or change a path',
+                              analysis.uncertainties)
+        for collection in ('["a"]', '&mut ["a"]'):
+            for mutation in ('reverse()', 'sort()', 'rotate_left(1)'):
+                with self.subTest(collection=collection, mutation=mutation):
+                    _, value = self.evaluate_value('{ let mut v = ' + collection
+                                                  + '; v.' + mutation + '; v }')
+                    self.assertFalse(value.items)
+        _, value = self.evaluate_value('{ let mut v = vec!["a"]; let mut other = vec!["b"]; '
+                                      'v.append(&mut other); other }')
+        self.assertFalse(value.items)
+
+    def test_mutated_collection_reads_fall_back_or_include_new_items(self):
+        from rust_parser import analyze
+
+        for collection in ('vec!["../b/data/x.txt"]', '["../b/data/x.txt"]'):
+            analysis = analyze('a/build.rs', 'fn main() { let mut v = ' + collection
+                               + '; v.reverse(); for path in v { std::fs::read(path); } }',
+                               'a', cwd_relative=True)
+            self.assertTrue(analysis.uncertainties)
+        analysis = analyze('a/build.rs', 'fn main() { let mut v = vec!["../b/data/x.txt"]; '
+                           'v.push("../c/data/y.txt"); for path in v { std::fs::read(path); } }',
+                           'a', cwd_relative=True)
+        self.assertIn('b/data/x.txt', analysis.resolved_reads)
+        self.assertIn('c/data/y.txt', analysis.resolved_reads)
+
+    def test_collection_repeat_uses_unknown_method_path(self):
+        for receiver in ('["x"]', 'vec!["x"]', '(&["x"])'):
+            for count in (0, 2, 1000):
+                with self.subTest(receiver=receiver, count=count):
+                    analysis, value = self.evaluate_value(receiver + '.repeat(' + str(count) + ')')
+                    self.assertFalse(value.items)
+                    self.assertIsNone(value.text)
+                    self.assertIsNone(value.text_kind)
+                    self.assertIn('An unknown method may read or change a path',
+                                  analysis.uncertainties)
+        _, value = self.evaluate_value('"x".repeat(2)')
+        self.assertEqual(value.text, 'xx')
+        self.assertEqual(value.text_kind, 'string')
+
+    def test_adapters_do_not_retain_string_outputs(self):
+        for adapter in ('map(|_| "xxxxxxxx".repeat(8192))',
+                        'filter_map(|_| Some("xxxxxxxx".repeat(8192)))',
+                        'flat_map(|_| ["xxxxxxxx".repeat(8192)])'):
+            with self.subTest(adapter=adapter), patch('rust_parser.MAX_WORK_STEPS', 128):
+                analysis, value = self.evaluate_value('[0, 1, 2, 3].into_iter().' + adapter)
+                self.assertFalse(value.items)
+                self.assertEqual(value.text_kind, 'iterator')
+                self.assertEqual(analysis.uncertainties,
+                                 {'An iterator callback may read a path lazily'})
+                self.assertFalse(analysis.resolved_reads)
+
+    def test_lazy_adapters_merge_captured_mutations_and_discard_items(self):
+        for adapter in ('map(|_| { path = "../c/data/y.txt"; "local" })',
+                        'flat_map(|_| [{ path = "../c/data/y.txt"; "local" }])',
+                        'filter_map(|_| Some({ path = "../c/data/y.txt"; "local" }))'):
+            with self.subTest(adapter=adapter):
+                _, value = self.evaluate_value('{ let mut path = "../b/data/x.txt"; '
+                                              'let iterator = [0].into_iter().' + adapter
+                                              + '; (iterator, path) }')
+                iterator, captured = value.items
+                self.assertEqual(iterator.text_kind, 'iterator')
+                self.assertFalse(iterator.items)
+                self.assertIsNone(captured.text)
+                self.assertIn('b/data/x.txt', captured.origins)
+                self.assertIn('c/data/y.txt', captured.origins)
+
+    def test_field_and_alias_collection_mutations_discard_aggregate_items(self):
+        declarations = 'struct Source { paths: Vec<&\'static str> }'
+        for mutation in ('source.paths.push("../c/data/y.txt");',
+                         'let paths = &mut source.paths; paths.push("../c/data/y.txt");'):
+            with self.subTest(mutation=mutation):
+                analysis, value = self.evaluate_value(
+                    '{ let mut source = Source { paths: vec!["local"] }; '
+                    + mutation + ' source.paths }', declarations)
+                self.assertFalse(value.items)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_mutated_to_empty_collections_still_evaluate_loop_bodies(self):
+        from rust_parser import analyze
+
+        for mutation in ('clear()', 'truncate(0)', 'retain(|_| false)'):
+            with self.subTest(mutation=mutation):
+                analysis = analyze('a/build.rs', 'fn main() { let mut paths = vec!["local"]; '
+                                   'paths.' + mutation + '; for _ in paths { '
+                                   'std::fs::read("../b/data/x.txt"); } }', 'a', cwd_relative=True)
+                self.assertIn('b/data/x.txt', analysis.resolved_reads)
+
+    def test_unwrap_or_default_discards_error_wrappers(self):
+        from rust_parser import UNKNOWN
+
+        for expression in ('Err(["../b/data/x.txt"]).unwrap_or_default()',
+                           'None.unwrap_or_default()', 'unknown.unwrap_or_default()'):
+            with self.subTest(expression=expression):
+                _, value = self.evaluate_value(expression)
+                self.assertEqual(value, UNKNOWN)
+        for wrapper in ('Some', 'Ok'):
+            with self.subTest(wrapper=wrapper):
+                _, value = self.evaluate_value(wrapper + '(["x"]).unwrap_or_default()')
+                self.assertEqual(tuple(item.text for item in value.items), ('x',))
+
+    def test_parent_unwrapping_preserves_path_without_a_payload(self):
+        from rust_parser import analyze
+
+        for method in ('unwrap_or_default()', 'unwrap()', 'expect("parent")'):
+            with self.subTest(method=method):
+                analysis = analyze('a/build.rs', 'fn main() { std::fs::read('
+                                   'std::path::Path::new("../b/x").parent().'
+                                   + method + '.join("y")); }', 'a', cwd_relative=True)
+                self.assertIn('b/y', analysis.resolved_reads)
+                self.assertFalse(analysis.uncertainties)
+
+    def test_hostile_integer_counts_do_not_overflow_python_operations(self):
+        for count in ('9223372036854775808usize', '18446744073709551615usize'):
+            for receiver in ('[]', 'vec![]'):
+                with self.subTest(count=count, receiver=receiver):
+                    analysis, value = self.evaluate_value(receiver + '.repeat(' + count + ')')
+                    self.assertFalse(value.items)
+                    self.assertIsNone(value.text_kind)
+                    self.assertIn('An unknown method may read or change a path',
+                                  analysis.uncertainties)
+            with self.subTest(count=count):
+                analysis, value = self.evaluate_value('["x"].repeat(' + count + ')')
+                self.assertFalse(value.items)
+                self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+            for expression in ('["x"; ' + count + ']', '"x".repeat(' + count + ')',
+                               'std::path::Path::new("../b/data/x.txt").ancestors().nth(' + count + ')',
+                               '("x",).18446744073709551615'):
+                with self.subTest(expression=expression):
+                    analysis, value = self.evaluate_value(expression)
+                    self.assertTrue(all(item.text is None for item in value.items))
+                    self.assertIsNone(value.text)
+
+    def test_verified_directory_sources_support_flatten(self):
+        for source in ('std::path::Path::new(".").read_dir().unwrap()',
+                       'walkdir::WalkDir::new(".").into_iter()'):
+            with self.subTest(source=source):
+                analysis, value = self.evaluate_value(source + '.flatten()')
+                self.assertEqual(value.text_kind, 'iterator')
+                self.assertTrue(value.directory)
+                self.assertNotIn('An unknown method may read or change a path', analysis.uncertainties)
+                filtered, value = self.evaluate_value(source + '.flatten().filter(|_| true)')
+                self.assertEqual(value.text_kind, 'iterator')
+                self.assertFalse(value.directory)
+                self.assertIn('An iterator callback may read a path lazily', filtered.uncertainties)
+                self.assertEqual(filtered.resolved_reads, analysis.resolved_reads)
+
+    def test_verified_unwrapping_restores_payload_metadata(self):
+        for wrapper in ('Some', 'Ok', 'Err'):
+            with self.subTest(wrapper=wrapper):
+                _, value = self.evaluate_value(wrapper + '(String::from("../"))')
+                self.assertIsNone(value.text_kind)
+        analysis, value = self.evaluate_value('Box::new(String::from("../"))')
+        self.assertEqual(value.text_kind, 'string')
+        self.assertEqual(value.text, '../')
+        self.assertFalse(analysis.uncertainties)
+        for expression in ('Some(String::from("../")).unwrap()',
+                           'Ok(String::from("../")).expect("path")',
+                           'Some(String::from("../")).unwrap_or_default()',
+                           'Some(String::from("../"))?',
+                           'Some("../".repeat(1)).unwrap()',
+                           'Some(Ok(String::from("../"))).unwrap().unwrap()'):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value('{ let mut p = ' + expression
+                                                      + '; p.push_str("b/data/x.txt"); p }')
+                self.assertEqual(value.text_kind, 'string')
+                self.assertEqual(value.text, '../b/data/x.txt')
+                self.assertFalse(analysis.uncertainties)
+
+    def test_custom_repeat_on_vec_uses_unknown_method_path(self):
+        declarations = ('trait Repeat { fn repeat(&self, n: usize) -> Vec<&str>; } '
+                        'impl Repeat for Vec<&str> { '
+                        'fn repeat(&self, n: usize) -> Vec<&str> { vec!["other"] } }')
+        analysis, value = self.evaluate_value('{ let v = vec!["x"]; v.repeat(2) }',
+                                              declarations)
+        self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+        self.assertIsNone(value.text_kind)
+        self.assertFalse(value.items)
+
+    def test_custom_names_block_every_modeled_receiver_family(self):
+        cases = (
+            ('repeat', '"x".repeat(2)'),
+            ('repeat', '["x"].repeat(2)'),
+            ('iter', '["x"].iter()'),
+            ('into_iter', 'vec!["x"].into_iter()'),
+            ('map', '["x"].into_iter().map(|p| p)'),
+            ('flat_map', '["x"].into_iter().flat_map(|p| [p])'),
+            ('filter_map', '["x"].into_iter().filter_map(|p| Some(p))'),
+            ('flatten', '[["x"]].into_iter().flatten()'),
+            ('enumerate', '["x"].into_iter().enumerate()'),
+            ('filter', '["x"].into_iter().filter(|_| true)'),
+            ('insert', 'std::collections::HashSet::new().insert("x")'),
+            ('trim', 'String::from(" x ").trim()'),
+            ('custom_unwrap', 'Some("x").custom_unwrap()'),
+            ('custom_expect', 'Ok("x").custom_expect()'),
+            ('custom_default', 'Some("x").custom_default()'),
+        )
+        for name, expression in cases:
+            for declaration in (
+                    'trait Extension { fn ' + name + '(&self); }',
+                    'mod external { pub trait Extension { fn ' + name + '(&self); } } '
+                    'use external::Extension; '
+                    'struct Local; '
+                    'impl external::Extension for Local { fn ' + name + '(&self) {} }'):
+                with self.subTest(expression=expression, declaration=declaration):
+                    analysis, value = self.evaluate_value(expression, declaration)
+                    self.assertIn('An unknown method may read or change a path',
+                                  analysis.uncertainties)
+                    self.assertIsNone(value.text_kind)
+
+    def test_custom_vec_methods_invalidate_items(self):
+        for call in ('iter()', 'repeat(2)', 'extend(["y"])', 'append(&mut other)',
+                     'to_vec()', 'concat()', 'first()', 'last()', 'contains(&"x")',
+                     'sort()', 'dedup()', 'reverse()'):
+            name = call.split('(')[0]
+            with self.subTest(call=call):
+                analysis, value = self.evaluate_value(
+                    '{ let mut v = vec!["x"]; let mut other = vec!["y"]; v.' + call + '; v }',
+                    'trait Extension { fn ' + name + '(&mut self); }')
+                self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+                self.assertFalse(value.items)
+
+    def test_standard_methods_still_preserve_known_results(self):
+        for expression, kind in (('"x".repeat(2)', 'string'),
+                                 ('["x"].into_iter().map(|p| p)', 'iterator'),
+                                 ('Some(String::from("x")).unwrap()', 'string')):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression)
+                self.assertEqual(analysis.uncertainties, {
+                    'An iterator callback may read a path lazily'} if kind == 'iterator' else set())
+                self.assertFalse(analysis.resolved_reads)
+                self.assertEqual(value.text_kind, kind)
+
+    def test_environment_snapshots_do_not_compare_recursive_values(self):
+        from rust_parser import Value
+
+        nested = Value(text='x')
+        for _ in range(1200):
+            nested = Value(items=(nested, nested))
+        for expression in ('{ captured }', '|| captured',
+                           'if unknown {} else {}',
+                           'while unknown {}', 'for item in [0] {}', 'loop {}',
+                           '{ #[cfg(feature = "optional")] let unused = 0; captured }',
+                           'Holder { captured }'):
+            with self.subTest(expression=expression), \
+                    patch.object(Value, '__eq__', side_effect=AssertionError(
+                        'An environment snapshot compared recursive values')):
+                analysis, _ = self.evaluate_value(expression, env={'captured': nested})
+                self.assertNotIn('Rust path analysis exceeded its work budget',
+                                 analysis.uncertainties)
+
+    def test_box_new_preserves_payload_identity_and_metadata(self):
+        from rust_parser import Value
+
+        payload = Value(text='x', text_kind='string', binding=7,
+                        payload=Value(text='inner'), function='payload_function')
+        for constructor in ('Box::new', 'std::boxed::Box::new', 'alloc::boxed::Box::new'):
+            with self.subTest(constructor=constructor):
+                analysis, value = self.evaluate_value(constructor + '(payload)',
+                                                      env={'payload': payload})
+                self.assertIs(value, payload)
+                self.assertFalse(analysis.uncertainties)
+
+    def test_option_and_result_constructors_still_wrap_payloads(self):
+        from rust_parser import Value
+
+        payload = Value(text='x', text_kind='string')
+        for constructor in ('Some', 'Ok', 'Err'):
+            with self.subTest(constructor=constructor):
+                analysis, value = self.evaluate_value(constructor + '(payload)',
+                                                      env={'payload': payload})
+                self.assertIs(value.payload, payload)
+                self.assertIsNone(value.text_kind)
+                self.assertEqual(value.function, constructor)
+                self.assertFalse(analysis.uncertainties)
+
+    def test_boxed_strings_and_collections_keep_method_modeling(self):
+        for expression, kind, text in (
+                ('Box::new("x").repeat(2)', 'string', 'xx'),
+                ('{ let mut s = Box::new(String::from("x")); s.push_str("y"); s }',
+                 'string', 'xy'),
+                ('Box::new(vec!["x"]).into_iter()', 'iterator', 'x')):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression)
+                self.assertEqual(value.text_kind, kind)
+                self.assertEqual(value.text, text)
+                self.assertFalse(analysis.uncertainties)
+
+    def evaluate_value(self, expression, declarations='', env=None):
+        from rust_parser import Analysis, field
+
+        analysis = Analysis('a/build.rs', declarations + '\nfn main() { let value = '
+                            + expression + '; }', 'a', cwd_relative=True)
+        binding = next(node for node in analysis.unit.by_kind['let_declaration']
+                       if analysis.unit.text(field(node, 'pattern')) == 'value'
+                       and node.parent.parent.type == 'function_item'
+                       and analysis.unit.text(field(node.parent.parent, 'name')) == 'main')
+        return analysis, analysis.evaluate(analysis.unit.expr(field(binding, 'value')), env)
+
+    def test_some_empty_payload_still_runs_loop_body(self):
+        from rust_parser import analyze
+
+        for payload in ('[]', 'vec![]', '["x"].into_iter().filter_map(|_| None)'):
+            with self.subTest(payload=payload):
+                analysis = analyze('a/build.rs', 'fn main() { let empty = ' + payload
+                                   + '; for _ in Some(empty) { std::fs::read("../b/data/x.txt"); } }',
+                                   'a', cwd_relative=True)
+                self.assertIn('b/data/x.txt', analysis.resolved_reads)
+
+    def test_empty_collections_and_adapter_outputs_still_evaluate_loop_bodies(self):
+        from rust_parser import analyze
+
+        for expression in ('[0u8; 0]', '[0; 0]', 'vec![0u8; 0]',
+                           '[0u8; 0].clone()', 'vec![0u8; 0].clone()',
+                           '[0u8; 0].into_iter().map(|p| p)',
+                           '[0u8; 0].iter().filter(|_| true)',
+                           '["x"].into_iter().filter_map(|_| None::<u8>)',
+                           '["x"].into_iter().flat_map(|_| [0u8; 0])'):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression)
+                self.assertFalse(value.items)
+                self.assertEqual(analysis.uncertainties, {
+                    'An iterator callback may read a path lazily'} if '|' in expression else set())
+                self.assertFalse(analysis.resolved_reads)
+                analysis = analyze('a/build.rs', 'fn main() { for _ in ' + expression
+                                   + ' { std::fs::read("../b/data/x.txt"); } }',
+                                   'a', cwd_relative=True)
+                self.assertIn('b/data/x.txt', analysis.resolved_reads)
+
+    def test_custom_adapter_methods_record_uncertainty(self):
+        from rust_parser import analyze
+
+        for name in ('map', 'flat_map', 'filter_map', 'flatten', 'enumerate', 'filter',
+                     'iter', 'into_iter'):
+            for definition in ('trait', 'impl'):
+                with self.subTest(name=name, definition=definition):
+                    if definition == 'trait':
+                        declarations = ('mod extension { pub trait Extension { fn ' + name
+                                        + '(self) -> [&\'static str; 1]; } '
+                                        'impl Extension for [u8; 0] { fn ' + name
+                                        + '(self) -> [&\'static str; 1] { ["../b/data/x.txt"] } } } '
+                                        'use extension::Extension;')
+                        receiver = '[]'
+                    else:
+                        declarations = ('struct Source; impl Source { fn ' + name
+                                        + '(self) -> [&\'static str; 1] { ["../b/data/x.txt"] } }')
+                        receiver = 'Source'
+                    analysis = analyze('a/build.rs', declarations + ' fn main() { for path in '
+                                       + receiver + '.' + name + '() { std::fs::read(path); } }',
+                                       'a', cwd_relative=True)
+                    self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+
+    def test_unknown_receivers_do_not_use_standard_adapters(self):
+        from rust_parser import analyze
+
+        for name in ('map', 'flat_map', 'filter_map', 'flatten', 'enumerate', 'filter'):
+            with self.subTest(name=name):
+                analysis = analyze('a/build.rs', 'use external::Extension; '
+                                   'fn inspect(source: Source) { let unused = source.' + name + '(); }',
+                                   'a', cwd_relative=True)
+                self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+
+    def test_collection_adapters_with_imported_traits_record_uncertainty(self):
+        from rust_parser import analyze
+
+        for receiver in ('["x"]', '(&["x"])', 'vec!["x"]'):
+            with self.subTest(receiver=receiver):
+                analysis = analyze('a/build.rs', 'use external::Extension; '
+                                   'fn main() { let unused = ' + receiver
+                                   + '.filter(|_| true); }', 'a', cwd_relative=True)
+                self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+
+    def test_standard_collection_and_directory_adapters_keep_their_bindings(self):
+        from rust_parser import analyze
+
+        for expression in ('["x"].into_iter().map(|p| p)',
+                           'vec!["x"].into_iter().map(|p| p)',
+                           '(&["x"]).iter().map(|p| p)',
+                           'std::fs::read_dir(".").unwrap().flatten().filter(|_| true)'):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression)
+                self.assertNotIn('An unknown method may read or change a path', analysis.uncertainties)
+                self.assertEqual(value.text_kind, 'iterator')
+        for parameter_type in ('Vec<&str>', '&[&str]', '[&str; 1]'):
+            with self.subTest(parameter_type=parameter_type):
+                analysis = analyze('a/build.rs', 'fn inspect(source: ' + parameter_type
+                                   + ') { let unused = source.iter().filter(|_| true); }', 'a')
+                self.assertNotIn('An unknown method may read or change a path', analysis.uncertainties)
+
+    def test_constructors_do_not_merge_payload_items(self):
+        from rust_parser import Analysis, Value, field
+
+        class GuardedItems(tuple):
+            def __getitem__(self, index):
+                raise AssertionError('A constructor recursively merged its payload items')
+
+        payload = Value(items=GuardedItems((Value(text='x'), Value(text='y'))))
+        for expression in ('[payload, payload]', '(payload, payload)',
+                           'vec![payload, payload]', 'Pair(payload, payload)',
+                           'Pair { first: payload, second: payload }'):
+            with self.subTest(expression=expression):
+                analysis = Analysis('a/build.rs', 'fn main() { let value = ' + expression + '; }', 'a')
+                binding = analysis.unit.by_kind['let_declaration'][-1]
+                result = analysis.evaluate(analysis.unit.expr(field(binding, 'value')), {'payload': payload})
+                self.assertEqual(len(result.items), 2)
+                self.assertIs(result.items[0], payload)
+                self.assertIs(result.items[1], payload)
+
+    def test_map_chain_does_not_recursively_merge_replaced_items(self):
+        import rust_parser
+
+        expression = '["../b/data/x.txt"].into_iter()' + '.map(|p| [p, p])' * 12
+        with patch('rust_parser.MAX_WORK_STEPS', 256), \
+                patch('rust_parser.merge_values', wraps=rust_parser.merge_values) as merge:
+            analysis, value = self.evaluate_value(expression)
+        self.assertLessEqual(analysis.steps, 256)
+        self.assertLessEqual(merge.call_count, 256)
+        self.assertEqual(analysis.uncertainties,
+                         {'An iterator callback may read a path lazily'})
+        self.assertIn('b/data/x.txt', analysis.used)
+        self.assertFalse(analysis.resolved_reads)
+        self.assertTrue(all(call.kwargs.get('merge_items') is False
+                            for call in merge.call_args_list))
+        self.assertFalse(value.items)
+        self.assertIsNone(value.text)
+        self.assertFalse(value.verified)
+        self.assertFalse(value.trusted)
+        self.assertEqual(value.origins, frozenset(('b/data/x.txt',)))
+
+    def test_recursive_merges_exhaust_the_shared_work_budget(self):
+        import rust_parser
+
+        leaf = rust_parser.Value(text='../b/data/x.txt', origins=frozenset(('b/data/x.txt',)))
+        nested = leaf
+        for _ in range(12):
+            nested = rust_parser.Value(items=(nested, nested), origins=leaf.origins)
+        analysis = rust_parser.Analysis('a/build.rs', '', 'a')
+        with patch('rust_parser.MAX_WORK_STEPS', 64), \
+                patch('rust_parser.merge_values', wraps=rust_parser.merge_values) as merge:
+            result = analysis.merge_values((nested, nested))
+        self.assertLessEqual(merge.call_count, 65)
+        self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+        self.assertEqual(result.origins, leaf.origins)
+        self.assertFalse(result.items)
+        self.assertIsNone(result.text)
+        self.assertFalse(result.trusted)
+        self.assertFalse(result.narrowable)
+
+
+class RustLoopOutcomeTests(unittest.TestCase):
+    evaluate_value = RustIteratorMetadataTests.evaluate_value
+
+    def test_known_loop_items_keep_final_state_unless_an_exit_is_possible(self):
+        from rust_parser import Value
+
+        for interruption in ('', 'if stop { break; }', 'if stop { return; }', 'check()?;'):
+            with self.subTest(interruption=interruption):
+                initial = Value(text='before', origins=frozenset(('before',)))
+                first = Value(text='first', origins=frozenset(('first',)))
+                second = Value(text='second', origins=frozenset(('second',)))
+                _, value = self.evaluate_value(
+                    '{ for item in [first, second] { ' + interruption
+                    + ' outer = item; } outer }',
+                    env={'outer': initial, 'first': first, 'second': second})
+                expected = (initial.origins | first.origins | second.origins
+                            if interruption else second.origins)
+                self.assertEqual(value.origins, expected)
+                self.assertEqual(value.text, None if interruption else second.text)
+
+    def test_option_and_result_loops_bind_whole_payload_or_unknown_once(self):
+        from rust_parser import Analysis, UNKNOWN
+
+        for wrapper in ('Some(vec![1, 2])', 'Ok(vec![1, 2])',
+                        'Err(vec![1, 2])', 'None'):
+            with self.subTest(wrapper=wrapper):
+                with patch.object(Analysis, 'bind', autospec=True, side_effect=Analysis.bind) as bind:
+                    analysis, _ = self.evaluate_value('{ for item in ' + wrapper + ' {} }')
+                items = [call.args[2] for call in bind.call_args_list
+                         if analysis.unit.text(call.args[1]) == 'item']
+                self.assertEqual(len(items), 1)
+                if wrapper.startswith(('Some(', 'Ok(')):
+                    self.assertEqual([item.text for item in items[0].items], ['1', '2'])
+                    _, wrapped = self.evaluate_value(wrapper)
+                    self.assertFalse(wrapped.items)
+                    _, unwrapped = self.evaluate_value(wrapper + '.unwrap()')
+                    self.assertEqual([item.text for item in unwrapped.items], ['1', '2'])
+                else:
+                    self.assertEqual(items[0], UNKNOWN)
+                analysis, _ = self.evaluate_value(
+                    '{ for item in ' + wrapper + ' { std::fs::read("../b/data/x.txt"); } }')
+                self.assertIn('b/data/x.txt', analysis.resolved_reads)
+
+    def test_walkdir_link_following_arguments_require_unknown_method(self):
+        for method, argument in (('follow_links', 'true'), ('follow_links', 'enabled'),
+                                 ('follow_links', '{ false }'), ('follow_root_links', 'true')):
+            with self.subTest(method=method, argument=argument):
+                analysis, value = self.evaluate_value(
+                    'walkdir::WalkDir::new(".").' + method + '(' + argument + ')')
+                self.assertIsNone(value.text_kind)
+                self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+        for method in ('follow_links', 'follow_root_links'):
+            with self.subTest(method=method, argument='false'):
+                analysis, value = self.evaluate_value(
+                    'walkdir::WalkDir::new(".").' + method + '(false)')
+                self.assertEqual(value.text_kind, 'walkdir_builder')
+                self.assertFalse(analysis.uncertainties)
+
+
+class RustBranchAndCallbackRegressionTests(unittest.TestCase):
+    evaluate_value = RustIteratorMetadataTests.evaluate_value
+
+    def test_walkdir_link_options_accept_only_literal_false(self):
+        from rust_parser import Value
+
+        receiver = Value(text='../b/data', origins=frozenset(('b/data',)),
+                         directory=True, bound='b/data', text_kind='walkdir_builder')
+        for method in ('follow_links', 'follow_root_links'):
+            for argument in ('cfg!(unix)', 'enabled', 'true', '{ false }', '', 'false, false'):
+                with self.subTest(method=method, argument=argument):
+                    analysis, value = self.evaluate_value(
+                        'builder.' + method + '(' + argument + ')',
+                        env={'builder': receiver, 'enabled': Value(text='false', text_kind='display')})
+                    self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+                    self.assertIsNone(value.text_kind)
+            for expression in ('builder.' + method + '(false)',
+                               'dbg!(builder.' + method + '(false))'):
+                with self.subTest(expression=expression):
+                    analysis, value = self.evaluate_value(expression, env={'builder': receiver})
+                    self.assertEqual(value.bound, receiver.bound)
+                    self.assertEqual(value.text_kind, 'walkdir_builder')
+                    self.assertFalse(analysis.uncertainties)
+
+    def test_filesystem_callback_marks_origins_without_per_item_recording(self):
+        from rust_parser import Analysis, Value
+
+        items = tuple(Value(text='../b/data/' + str(i), origins=frozenset(('b/data/' + str(i),)))
+                      for i in range(128))
+        origins = frozenset().union(*(item.origins for item in items))
+        receiver = Value(items=items, origins=origins, text_kind='iterator')
+        with patch('rust_parser.MAX_WORK_STEPS', 32), \
+                patch.object(Analysis, 'record', autospec=True, side_effect=Analysis.record) as record:
+            analysis, value = self.evaluate_value(
+                'source.map(std::fs::read)', env={'source': receiver})
+        self.assertEqual(record.call_count, 0)
+        self.assertTrue(origins <= analysis.used)
+        self.assertEqual(analysis.uncertainties, {'An iterator callback may read a path lazily'})
+        self.assertFalse(value.trusted)
+        self.assertFalse(value.items)
+
+    def test_unchanged_outer_bindings_keep_identity_across_control_flow(self):
+        from rust_parser import Value
+
+        original = Value(origins=frozenset(('b/data',)), directory=True, bound='b/data')
+        unchanged_match = 'match choice { true => {}, false => {} }'
+        for statement in (unchanged_match, 'if choice {} else {}',
+                          'while choice {}', 'for item in [1, 2] {}', 'loop { break; }',
+                          'choice && true;', 'choice || false;',
+                          'if choice { ' + unchanged_match + ' } else {}',
+                          'while choice { ' + unchanged_match + ' }',
+                          'for item in [1, 2] { ' + unchanged_match + ' }',
+                          'loop { ' + unchanged_match + ' break; }'):
+            with self.subTest(statement=statement):
+                analysis, value = self.evaluate_value(
+                    '{ ' + statement + '; outer }', env={'outer': original})
+                self.assertIs(value, original)
+                self.assertNotIn('A loop may change an outer path binding across iterations',
+                                 analysis.uncertainties)
+
+    def test_branch_merge_still_combines_changed_outer_bindings(self):
+        from rust_parser import Value
+
+        original = Value(origins=frozenset(('b/before',)))
+        replacement = Value(origins=frozenset(('b/after',)))
+        for statement, may_keep_original in (
+                ('match choice { true => { outer = replacement; }, false => {} }', True),
+                ('if choice { outer = replacement; } else {}', True),
+                ('choice && { outer = replacement; true };', True),
+                ('for item in [replacement] { outer = item; }', False),
+                ('for item in [replacement] { if stop { break; } outer = item; }', True),
+                ('loop { outer = replacement; break; }', True)):
+            with self.subTest(statement=statement):
+                _, value = self.evaluate_value('{ ' + statement + '; outer }',
+                                               env={'outer': original, 'replacement': replacement})
+                expected = (original.origins | replacement.origins
+                            if may_keep_original else replacement.origins)
+                self.assertEqual(value.origins, expected)
+
+
+class RustScopedCallbackAndAncestorTests(unittest.TestCase):
+    evaluate_value = RustIteratorMetadataTests.evaluate_value
+
+    def test_foreign_trait_impls_do_not_shadow_standard_methods(self):
+        for declarations in (
+                'struct Token; impl Clone for Token { fn clone(&self) -> Self { Token } }',
+                'struct Token; impl std::clone::Clone for Token { '
+                'fn clone(&self) -> Self { Token } }',
+                'use core::clone::Clone as CopyToken; struct Token; '
+                'impl CopyToken for Token { fn clone(&self) -> Self { Token } }',
+                'struct Token; impl dependency::Ext for Token { '
+                'fn clone(&self) -> Self { Token } }',
+                'struct Token; impl alloc::borrow::ToOwned for Token { '
+                'type Owned = Token; fn to_owned(&self) -> Token { Token } }'):
+            method = 'to_owned' if 'ToOwned' in declarations else 'clone'
+            with self.subTest(declarations=declarations):
+                analysis, value = self.evaluate_value(
+                    'String::from("../b/data/x.txt").' + method + '()', declarations)
+                self.assertEqual(value.text, '../b/data/x.txt')
+                self.assertFalse(analysis.uncertainties)
+
+    def test_local_trait_methods_still_shadow_standard_methods(self):
+        for declarations in (
+                'trait Ext { fn trim(&self) -> &str; }',
+                'trait Ext { fn trim(&self) -> &str; } '
+                'impl Ext for str { fn trim(&self) -> &str { "other" } }',
+                'mod local { pub trait Ext { '
+                'fn trim(&self) -> &str; } } '
+                'use local::Ext as StringExt; impl StringExt for str { '
+                'fn trim(&self) -> &str { "other" } }'):
+            with self.subTest(declarations=declarations):
+                analysis, value = self.evaluate_value(
+                    '" ../b/data/x.txt ".trim()', declarations)
+                self.assertIsNone(value.text)
+                self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+
+    def test_adapter_callbacks_use_current_local_bindings(self):
+        for method in ('map', 'try_for_each', 'flat_map'):
+            function = 'remove_file' if method == 'try_for_each' else 'read'
+            result_type = '()' if method == 'try_for_each' else 'Vec<u8>'
+            signature = "fn(&'static str) -> std::io::Result<" + result_type + '>'
+            filesystem = 'std::fs::' + function
+            for binding, verified in (
+                    ('let mut read: ' + signature + ' = ' + filesystem + '; read = other;', False),
+                    ('let mut read: ' + signature + ' = other; read = ' + filesystem + ';', True),
+                    ('let mut read: ' + signature + ' = ' + filesystem
+                     + '; if flag { read = other; }', False),
+                    ('let read: ' + signature + '; if flag { read = ' + filesystem
+                     + '; } else { read = ' + filesystem + '; }', True),
+                    ('let read: ' + signature + '; if flag { read = ' + filesystem
+                     + '; } else { read = other; }', False),
+                    ('let mut read: ' + signature + ' = |p| other(p); read = '
+                     + filesystem + ';', True)):
+                with self.subTest(method=method, binding=binding):
+                    analysis, _ = self.evaluate_value(
+                        '{ let flag = true; ' + binding + ' ["../b/data/x.txt"].into_iter().'
+                        + method + '(&read) }',
+                        "fn other(p: &'static str) -> std::io::Result<" + result_type
+                        + '> { Ok(' + ('()' if result_type == '()' else 'Vec::new()') + ') }')
+                    if verified:
+                        self.assertNotIn('b/data/x.txt', analysis.resolved_reads)
+                        self.assertIn('b/data/x.txt', analysis.used)
+                        self.assertIn('An iterator callback may read a path lazily',
+                                      analysis.uncertainties)
+                        self.assertNotIn('An iterator callback has no verified filesystem binding',
+                                         analysis.uncertainties)
+                    else:
+                        self.assertNotIn('b/data/x.txt', analysis.resolved_reads)
+                        if binding.endswith('read = other;'):
+                            self.assertNotIn('An iterator callback has no verified filesystem binding',
+                                             analysis.uncertainties)
+                            if method == 'try_for_each':
+                                self.assertFalse(analysis.uncertainties)
+                            else:
+                                self.assertIn('An iterator callback may read a path lazily',
+                                              analysis.uncertainties)
+                        else:
+                            self.assertIn('An iterator callback has no verified filesystem binding',
+                                          analysis.uncertainties)
+
+    def test_collection_literals_keep_wrapper_metadata_only_on_elements(self):
+        for wrapper in ('Some([1, 2])', 'Ok([1, 2])'):
+            for literal in ('[' + wrapper + ']', '(' + wrapper + ',)',
+                            '[' + wrapper + ', ' + wrapper + ']', '[' + wrapper + '; 2]'):
+                with self.subTest(literal=literal):
+                    analysis, value = self.evaluate_value(literal)
+                    self.assertIsNone(value.function)
+                    self.assertIsNone(value.payload)
+                    self.assertTrue(value.items)
+                    self.assertTrue(all(item.function == wrapper.split('(')[0]
+                                        and item.payload is not None for item in value.items))
+                    self.assertFalse(analysis.uncertainties)
+
+    def test_ancestor_lookup_charges_for_steps(self):
+        from rust_parser import Value
+
+        path = '/'.join(['segment'] * 256 + ['leaf'])
+        receiver = Value(text=path, function='ancestors', verified=True, pathish=True)
+        analysis, value = self.evaluate_value('source.nth(256)', env={'source': receiver})
+        self.assertEqual(value.text, 'segment')
+        self.assertFalse(analysis.uncertainties)
+        with patch('rust_parser.MAX_WORK_STEPS', 128):
+            analysis, value = self.evaluate_value('source.nth(256)', env={'source': receiver})
+        self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+        self.assertIsNone(value.text)
+        for text, rooted, count, expected in (
+                ('a/b', False, 2, ''), ('a/b', False, 3, None),
+                ('/a/b', False, 2, '/'), ('/a/b', False, 3, None),
+                ('a/b', True, 3, '..'), ('../a', True, 2, '../..'),
+                ('/a/b', True, 3, '/'), ('a/./b', False, 0, 'a/./b')):
+            with self.subTest(text=text, rooted=rooted, count=count):
+                receiver = Value(text=text, function='ancestors', verified=True,
+                                 pathish=True, rooted=rooted)
+                _, value = self.evaluate_value('source.nth(' + str(count) + ')',
+                                               env={'source': receiver})
+                self.assertEqual(value.text, expected)
+
+    def test_ancestor_lookup_preserves_repeated_parent_results(self):
+        import posixpath
+        from rust_parser import Value, path_parent
+
+        for text in ('', '.', './', '..', '../', '../..', 'a', '/a', 'a/.', './a',
+                     'a/', 'a//', 'a/b', 'a/./b',
+                     './a//b/', 'a/../b', 'a/..', 'a/../../b', '../a/../b',
+                     '/', '//', '///', '/a/b', '//a//b/', '/a/../b',
+                     'C:/a/b', 'a\\b'):
+            for rooted in (False, True):
+                for count in (*range(6), 8):
+                    with self.subTest(text=text, rooted=rooted, count=count):
+                        expected = text
+                        for _ in range(count):
+                            expected = (posixpath.normpath(posixpath.join(expected, '..'))
+                                        if rooted else path_parent(expected))
+                            if expected is None:
+                                break
+                        receiver = Value(text=text, function='ancestors', verified=True,
+                                         pathish=True, rooted=rooted)
+                        analysis, value = self.evaluate_value('source.nth(' + str(count) + ')',
+                                                              env={'source': receiver})
+                        self.assertEqual(value.text, expected)
+                        self.assertFalse(analysis.uncertainties)
+
+    def test_long_ancestor_lookup_parses_nonrooted_path_once(self):
+        from rust_parser import Value, path_components
+
+        text = '/'.join(['segment'] * 4096)
+        receiver = Value(text=text, function='ancestors', verified=True, pathish=True)
+        with patch('rust_parser.path_components', wraps=path_components) as components:
+            with patch('rust_parser.path_parent') as parent:
+                analysis, value = self.evaluate_value('source.nth(1024)', env={'source': receiver})
+        self.assertEqual(value.text, '/'.join(['segment'] * 3072))
+        self.assertEqual(components.call_count, 1)
+        parent.assert_not_called()
+        self.assertFalse(analysis.uncertainties)
+
+    def test_long_rooted_ancestor_lookup_charges_before_parent_loop(self):
+        from rust_parser import Value
+
+        receiver = Value(text='/'.join(['segment'] * 4096), function='ancestors',
+                         verified=True, pathish=True, rooted=True)
+        with patch('rust_parser.MAX_WORK_STEPS', 128):
+            with patch('rust_parser.posixpath.normpath') as normalize:
+                analysis, value = self.evaluate_value('source.nth(16)', env={'source': receiver})
+        self.assertIsNone(value.text)
+        self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+        normalize.assert_not_called()
+
+    def test_ancestor_lookup_stops_at_root_or_missing_parent(self):
+        import posixpath
+        from rust_parser import Value, path_parent
+
+        for text, rooted, expected in (('/a', True, '/'), ('//a', True, '//'),
+                                       ('a', False, None)):
+            with self.subTest(text=text, rooted=rooted):
+                receiver = Value(text=text, function='ancestors', verified=True,
+                                 pathish=True, rooted=rooted)
+                with patch('rust_parser.posixpath.normpath', wraps=posixpath.normpath) as normalize:
+                    with patch('rust_parser.path_parent', wraps=path_parent) as parent:
+                        analysis, value = self.evaluate_value('source.nth(1024)',
+                                                              env={'source': receiver})
+                self.assertEqual(value.text, expected)
+                self.assertEqual(normalize.call_count if rooted else parent.call_count,
+                                 2 if rooted else 0)
+                self.assertFalse(analysis.uncertainties)
+
+
+class RustElementWriteAndLazyCallbackTests(unittest.TestCase):
+    evaluate_value = RustIteratorMetadataTests.evaluate_value
+
+    def test_element_writes_discard_items_without_recording_reads(self):
+        for collection in ('["../b/data/old.txt"]', 'vec!["../b/data/old.txt"]'):
+            for write in ('paths[i] = replacement;', 'paths[0] = replacement;',
+                          '*paths.get_mut(i).unwrap() = replacement;',
+                          '*paths.get_mut(0).unwrap() = replacement;',
+                          '*paths.first_mut().unwrap() = replacement;',
+                          '*paths.last_mut().unwrap() = replacement;',
+                          'let item = paths.get_mut(i).unwrap(); *item = replacement;',
+                          'for item in paths.iter_mut() { *item = replacement; }'):
+                with self.subTest(collection=collection, write=write):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut paths = ' + collection + '; '
+                        'let replacement = "../c/data/new.txt"; ' + write + ' paths }')
+                    self.assertFalse(value.items)
+                    self.assertIsNone(value.text)
+                    self.assertEqual(value.origins, frozenset(('b/data/old.txt',)))
+                    self.assertIn('c/data/new.txt', analysis.candidates)
+                    self.assertTrue(value.origins <= analysis.candidates)
+                    self.assertNotIn('b/data/old.txt', analysis.reads)
+                    self.assertFalse(analysis.resolved_reads)
+                    self.assertIn('An assignment destination cannot be updated', analysis.uncertainties)
+
+    def test_iteration_after_element_write_cannot_read_stale_items_exactly(self):
+        for write in ('paths[0] = "../c/data/new.txt";',
+                      '*paths.get_mut(0).unwrap() = "../c/data/new.txt";',
+                      'for item in paths.iter_mut() { *item = "../c/data/new.txt"; }'):
+            with self.subTest(write=write):
+                analysis, _ = self.evaluate_value(
+                    '{ let mut paths = ["../b/data/old.txt"]; ' + write
+                    + ' for path in paths { std::fs::read(path); } }')
+                self.assertFalse(analysis.resolved_reads)
+                self.assertTrue({'b/data/old.txt', 'c/data/new.txt'} <= analysis.candidates)
+
+    def test_lazy_filesystem_callbacks_mark_origins_used_without_reads(self):
+        from rust_parser import Value
+
+        item = Value(text='../b/data/x.txt', origins=frozenset(('b/data/x.txt',)))
+        for receiver in (Value(items=(item,), text_kind='iterator'),
+                         Value(origins=item.origins, text_kind='iterator')):
+            for method in ('map', 'filter_map', 'flat_map', 'filter', 'inspect',
+                           'map_while', 'take_while', 'skip_while', 'scan(0,',
+                           'intersperse_with', 'map_windows'):
+                for callback in ('std::fs::read', 'std::fs::read_dir',
+                                 'std::fs::canonicalize', 'std::fs::remove_file'):
+                    for suffix in ('', '.count()'):
+                        call = (method + ' ' if '(' in method else method + '(') + callback + ')'
+                        with self.subTest(receiver=receiver, call=call, suffix=suffix):
+                            analysis, value = self.evaluate_value('source.' + call + suffix,
+                                                                  env={'source': receiver})
+                            self.assertFalse(analysis.reads)
+                            self.assertFalse(analysis.resolved_reads)
+                            self.assertTrue(item.origins <= analysis.used)
+                            self.assertIn('An iterator callback may read a path lazily',
+                                          analysis.uncertainties)
+                            if not suffix:
+                                self.assertEqual(value.text_kind, 'iterator')
+                                self.assertFalse(value.items)
+
+    def test_function_path_filesystem_callbacks_mark_origins_used(self):
+        for method in ('map', 'flat_map', 'any', 'all'):
+            for callback in ('read', 'read_dir', 'canonicalize', 'remove_file'):
+                with self.subTest(method=method, callback=callback):
+                    call = (method + ' ' if '(' in method else method + '(') + 'std::fs::' + callback + ')'
+                    eager, _ = self.evaluate_value('["../b/data/x.txt"].into_iter().' + call)
+                    self.assertFalse(eager.reads)
+                    self.assertFalse(eager.resolved_reads)
+                    self.assertIn('b/data/x.txt', eager.used)
+                    self.assertEqual(eager.uncertainties,
+                                     {'An iterator callback may read a path lazily'})
+
+    def test_inline_lazy_callbacks_symbolically_record_captured_filesystem_reads(self):
+        for method in ('map', 'inspect', 'filter', 'filter_map', 'flat_map',
+                       'map_while', 'take_while', 'skip_while', 'scan(0,'):
+            with self.subTest(method=method):
+                call = (method + ' ' if '(' in method else method + '(')
+                parameters = '|_, _|' if method.startswith('scan') else '|_|'
+                analysis, _ = self.evaluate_value(
+                    '[0].into_iter().' + call + parameters
+                    + ' { std::fs::read("../b/data/captured.txt"); None }).count()')
+                self.assertEqual(analysis.resolved_reads, {'b/data/captured.txt'})
+                self.assertEqual(analysis.events.count('b/data/captured.txt'), 1)
+                self.assertIn('b/data/captured.txt', analysis.used)
+                self.assertIn('An iterator callback may read a path lazily', analysis.uncertainties)
+
+    def test_lazy_callback_does_not_suppress_surrounding_direct_reads(self):
+        analysis, _ = self.evaluate_value(
+            '{ std::fs::read("../b/data/before.txt"); '
+            '[0].into_iter().map(|_| std::fs::read("../b/data/lazy.txt")); '
+            'std::fs::read("../b/data/after.txt"); }')
+        self.assertEqual(analysis.resolved_reads,
+                         {'b/data/before.txt', 'b/data/lazy.txt', 'b/data/after.txt'})
+        self.assertIn('b/data/lazy.txt', analysis.used)
+
 
 class GateSelectJobTests(unittest.TestCase):
     def test_failed_parser_install_still_runs_selector(self):
@@ -6275,6 +7847,3086 @@ python3() {
         step = action['runs']['steps'][0]
         self.assertEqual(step['env']['SHARD_MEMBERS'], '${{ inputs.shard-members }}')
         self.assertIn('--shard-members "$SHARD_MEMBERS"', step['run'])
+
+
+class RustCallbackReadTests(unittest.TestCase):
+    def evaluate_value(self, expression, env=None, declarations=''):
+        analysis = Analysis('a/build.rs', declarations + '\nfn main() { let value = '
+                            + expression + '; }', 'a', cwd_relative=True)
+        binding = next(node for node in analysis.unit.by_kind['let_declaration']
+                       if analysis.unit.text(field(node, 'pattern')) == 'value'
+                       and node.parent.parent.type == 'function_item'
+                       and analysis.unit.text(field(node.parent.parent, 'name')) == 'main')
+        return analysis, analysis.evaluate(analysis.unit.expr(field(binding, 'value')), env)
+
+    def test_any_and_all_closures_keep_exact_path_reads(self):
+        for method in ('any', 'all'):
+            for source, predicate in (
+                    ('["../dep/a"]', 'std::path::Path::new(p).exists()'),
+                    ('[std::path::Path::new("../dep").join("a")]', 'p.exists()')):
+                with self.subTest(method=method, source=source):
+                    analysis, _ = self.evaluate_value(
+                        source + '.iter().' + method + '(|p| ' + predicate + ')')
+                    self.assertEqual(analysis.resolved_reads, {'dep/a'})
+                    self.assertIn('dep/a', analysis.reads)
+
+    def test_string_append_merges_metadata_unless_the_receiver_is_rooted(self):
+        expressions = (
+            'root + suffix',
+            '{ let mut s = root; s += suffix; s }',
+            '{ let mut s = root; s.push_str(suffix); s }',
+            '{ let mut s = root; write!(&mut s, "{}", suffix); s }',
+            '{ let mut s = root; writeln!(&mut s, "{}", suffix); s }',
+            'format!("{}{}", root, suffix)',
+            '{ let mut s = root; s += &format!("{}", suffix); s }',
+        )
+        for rooted in (False, True):
+            for assumed in (False, True):
+                for expression in expressions:
+                    with self.subTest(rooted=rooted, assumed=assumed, expression=expression):
+                        root = Value(text='b/data/x', text_kind='string', rooted=rooted,
+                                     assumed=assumed, parent_steps=2)
+                        suffix = Value(text='.txt', text_kind='str', assumed=not assumed,
+                                       parent_steps=9)
+                        _, value = self.evaluate_value(expression, {'root': root, 'suffix': suffix})
+                        self.assertEqual(value.text, 'b/data/x.txt' + ('\n' if 'writeln!' in expression else ''))
+                        self.assertEqual(value.rooted, root.rooted)
+                        preserves_receiver = rooted or expression.startswith('format!')
+                        self.assertEqual(value.assumed, root.assumed if preserves_receiver
+                                         else root.assumed or suffix.assumed)
+                        self.assertEqual(value.parent_steps, root.parent_steps if preserves_receiver
+                                         else max(root.parent_steps, suffix.parent_steps))
+
+    def test_character_append_preserves_left_path_metadata(self):
+        root = Value(text='b/data/', text_kind='string', rooted=True,
+                     assumed=False, parent_steps=2)
+        suffix = Value(text='x', text_kind='char', assumed=True, parent_steps=9)
+        _, value = self.evaluate_value('{ let mut s = root; s.push(suffix); s }',
+                                       {'root': root, 'suffix': suffix})
+        self.assertEqual(value.text, 'b/data/x')
+        self.assertTrue(value.rooted)
+        self.assertFalse(value.assumed)
+        self.assertEqual(value.parent_steps, root.parent_steps)
+
+    def test_rooted_string_addition_reads_the_appended_destination(self):
+        root = Value(text='b/data/x', origins=frozenset(('b/data/x',)),
+                     text_kind='string', rooted=True)
+        for expression in ('root + ".txt"', '{ let mut s = root; s += ".txt"; s }',
+                           '{ let mut s = root; s.push_str(".txt"); s }'):
+            with self.subTest(expression=expression):
+                analysis, _ = self.evaluate_value('std::fs::read(' + expression + ')', {'root': root})
+                self.assertEqual(analysis.resolved_reads, {'b/data/x.txt'})
+                self.assertNotIn('a/b/data/x.txt', analysis.reads)
+
+    def test_eager_predicates_keep_item_policy_for_stopping_results(self):
+        for method, result in (('any', 'true'), ('find', 'true'), ('position', 'true'),
+                               ('all', 'false'), ('find_map', 'Some(0)')):
+            with self.subTest(method=method):
+                analysis, _ = self.evaluate_value(
+                    '["../b/data/first.txt", "../c/data/later.txt"].into_iter().'
+                    + method + '(|path| { std::fs::read(path); ' + result + ' })')
+                self.assertEqual(analysis.resolved_reads,
+                                 {'b/data/first.txt'}
+                                 if method in ('any', 'all') else set())
+                self.assertIn('A filesystem path argument cannot be evaluated',
+                              analysis.uncertainties)
+                self.assertNotIn('An iterator predicate may stop before later items',
+                                 analysis.uncertainties)
+
+    def test_eager_predicates_keep_item_policy_for_nonstopping_results(self):
+        for method, result in (('any', 'false'), ('find', 'false'), ('position', 'false'),
+                               ('all', 'true'), ('find_map', 'None')):
+            with self.subTest(method=method):
+                analysis, _ = self.evaluate_value(
+                    '["../b/data/first.txt", "../c/data/later.txt"].into_iter().'
+                    + method + '(|path| { std::fs::read(path); ' + result + ' })')
+                self.assertEqual(analysis.resolved_reads,
+                                 {'b/data/first.txt', 'c/data/later.txt'}
+                                 if method in ('any', 'all') else set())
+                self.assertIn('A filesystem path argument cannot be evaluated',
+                              analysis.uncertainties)
+
+    def test_unknown_predicates_keep_item_policy(self):
+        for method in ('any', 'all', 'find', 'position', 'find_map'):
+            with self.subTest(method=method):
+                analysis, _ = self.evaluate_value(
+                    '["../b/data/first.txt", "../c/data/second.txt", "../d/data/third.txt"]'
+                    '.into_iter().' + method + '(|path| { std::fs::read(path); predicate })',
+                    {'predicate': Value()})
+                expected = ({'b/data/first.txt', 'c/data/second.txt', 'd/data/third.txt'}
+                            if method in ('any', 'all') else set())
+                self.assertEqual(analysis.resolved_reads, expected)
+                if method in ('any', 'all'):
+                    self.assertTrue(expected <= analysis.reads)
+                else:
+                    self.assertNotIn('c/data/second.txt', analysis.reads)
+                    self.assertNotIn('d/data/third.txt', analysis.reads)
+                self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+                self.assertNotIn('An iterator predicate may stop before later items', analysis.uncertainties)
+
+    def test_named_predicate_uses_an_unknown_item(self):
+        analysis, _ = self.evaluate_value(
+            '["../b/data/first.txt", "../c/data/later.txt"].into_iter().any(check)',
+            declarations='fn check(path: &str) -> bool { std::fs::read(path); true }')
+        self.assertFalse(analysis.resolved_reads)
+        self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+        self.assertNotIn('c/data/later.txt', analysis.reads)
+
+    def test_lazy_callback_argument_expression_reads_eagerly(self):
+        for method in ('map', 'filter_map', 'flat_map', 'filter', 'inspect',
+                       'map_while', 'take_while', 'skip_while', 'scan(0,'):
+            with self.subTest(method=method):
+                call = (method + ' ' if '(' in method else method + '(')
+                parameters = '|_, _|' if method.startswith('scan') else '|_|'
+                analysis, _ = self.evaluate_value(
+                    '[0].into_iter().' + call + '{ std::fs::read("../b/data/eager.txt").unwrap(); '
+                    + parameters + ' { std::fs::read("../c/data/deferred.txt"); None } })')
+                self.assertEqual(analysis.resolved_reads, {'b/data/eager.txt', 'c/data/deferred.txt'})
+                self.assertEqual(analysis.events.count('c/data/deferred.txt'), 1)
+                self.assertIn('c/data/deferred.txt', analysis.used)
+
+    def test_lazy_named_callback_keeps_its_argument_expression_eager(self):
+        analysis, _ = self.evaluate_value(
+            '[0].into_iter().map({ std::fs::read("../b/data/eager.txt"); callback })',
+            declarations='fn callback(_: i32) { std::fs::read("../c/data/deferred.txt"); }')
+        self.assertEqual(analysis.resolved_reads, {'b/data/eager.txt', 'c/data/deferred.txt'})
+        self.assertEqual(analysis.events.count('c/data/deferred.txt'), 1)
+        self.assertIn('c/data/deferred.txt', analysis.used)
+
+    def test_lazy_callback_argument_runs_intermediate_closure_eagerly(self):
+        analysis, _ = self.evaluate_value(
+            '[0].into_iter().map({ '
+            'let setup = || { std::fs::read("../b/data/eager.txt"); }; setup(); '
+            'let path = "../c/data/deferred.txt"; |_| { std::fs::read(path); } })')
+        self.assertEqual(analysis.resolved_reads, {'b/data/eager.txt', 'c/data/deferred.txt'})
+        self.assertEqual(analysis.events.count('c/data/deferred.txt'), 1)
+        self.assertIn('c/data/deferred.txt', analysis.used)
+
+    def test_eager_callback_retains_bindings_from_its_argument_expression(self):
+        analysis, _ = self.evaluate_value(
+            '[0, 1].into_iter().find({ let path = "../b/data/first.txt"; '
+            '|_| { std::fs::read(path); true } })')
+        self.assertEqual(analysis.resolved_reads, {'b/data/first.txt'})
+        self.assertEqual(analysis.events.count('b/data/first.txt'), 1)
+
+    def test_read_dir_preserves_directory_values_without_result_wrappers(self):
+        analysis, result = self.evaluate_value('std::fs::read_dir("../b/data")')
+        self.assertNotEqual(result.text_kind, 'iterator')
+        self.assertIsNone(result.payload)
+        self.assertTrue(result.directory)
+        self.assertEqual(result.bound, 'b/data')
+        self.assertEqual(analysis.resolved_reads, {'b/data'})
+        for suffix in ('.unwrap()', '.expect("entries")', '?', '.unwrap().flatten()'):
+            with self.subTest(suffix=suffix):
+                _, entries = self.evaluate_value('std::fs::read_dir("../b/data")' + suffix)
+                self.assertEqual(entries.text_kind, 'iterator')
+                self.assertTrue(entries.directory)
+                self.assertEqual(entries.bound, 'b/data')
+
+    def test_read_dir_result_adapters_use_unknown_method_handling(self):
+        for method in ('map', 'and_then', 'map_err'):
+            for callback in ('|entries| { std::fs::read("../c/data/eager.txt"); entries }',
+                             'std::fs::read'):
+                with self.subTest(method=method, callback=callback):
+                    analysis, _ = self.evaluate_value(
+                        'std::fs::read_dir("../b/data").' + method + '(' + callback + ')')
+                    if callback.startswith('|'):
+                        self.assertIn('c/data/eager.txt', analysis.resolved_reads)
+                        self.assertEqual(analysis.events.count('c/data/eager.txt'), 1)
+                    self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+
+    def test_read_dir_result_iteration_and_flatten_preserve_the_directory_read(self):
+        for method in ('into_iter', 'iter'):
+            with self.subTest(method=method):
+                analysis, value = self.evaluate_value(
+                    'std::fs::read_dir("../b/data").' + method + '().flatten()')
+                self.assertEqual(analysis.resolved_reads, {'b/data'})
+                self.assertEqual(analysis.reads, {'b/data'})
+                self.assertTrue(value.directory)
+                self.assertEqual(value.text_kind, 'iterator')
+                self.assertEqual(value.bound, 'b/data')
+                self.assertFalse(analysis.uncertainties)
+
+    def test_read_dir_iterator_map_evaluates_its_callback_symbolically(self):
+        analysis, _ = self.evaluate_value(
+            'std::fs::read_dir("../b/data").unwrap().map(|entry| { '
+            'std::fs::read("../c/data/deferred.txt"); entry })')
+        self.assertEqual(analysis.resolved_reads, {'b/data', 'c/data/deferred.txt'})
+        self.assertEqual(analysis.events.count('c/data/deferred.txt'), 1)
+        self.assertIn('c/data/deferred.txt', analysis.used)
+
+    def test_read_dir_ok_pattern_and_try_loop_preserve_directory_bounds(self):
+        for expression in (
+                '{ if let Ok(entries) = std::fs::read_dir("../b/data") { entries } else { fallback } }',
+                '{ let Ok(entries) = std::fs::read_dir("../b/data") else { return; }; entries }'):
+            with self.subTest(expression=expression):
+                fallback = Value(directory=True, bound='b/data')
+                _, entries = self.evaluate_value(expression, {'fallback': fallback})
+                self.assertIsNone(entries.text_kind)
+                self.assertTrue(entries.directory)
+                self.assertEqual(entries.bound, 'b/data')
+        analysis, _ = self.evaluate_value(
+            '{ for entry in std::fs::read_dir("../b/data")? { std::fs::read(entry.path()); } }')
+        self.assertIn('b/data', analysis.resolved_reads)
+        self.assertFalse(analysis.wide)
+
+    def test_merged_read_dir_result_map_uses_unknown_method_handling(self):
+        for callback in ('|entries| entries', 'std::fs::read'):
+            with self.subTest(callback=callback):
+                analysis, value = self.evaluate_value(
+                    '(if flag { std::fs::read_dir("../b/data") } '
+                    'else { std::fs::read_dir("../c/data") }).map(' + callback + ')',
+                    {'flag': Value()})
+                self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+                self.assertIsNone(value.payload)
+                self.assertIsNone(value.text_kind)
+                self.assertTrue({'b/data', 'c/data'} <= analysis.used)
+
+    def test_try_for_each_filesystem_function_records_uncertainty(self):
+        analysis, _ = self.evaluate_value(
+            '["../b/data/first.txt", "../c/data/second.txt"].into_iter()'
+            '.try_for_each(std::fs::remove_file)')
+        self.assertFalse(analysis.reads)
+        self.assertFalse(analysis.resolved_reads)
+        self.assertEqual(analysis.uncertainties, {'An iterator callback may read a path lazily'})
+        self.assertTrue({'b/data/first.txt', 'c/data/second.txt'} <= analysis.used)
+
+    def test_closure_consumers_keep_item_and_outer_binding_policies(self):
+        methods = ('for_each', 'try_for_each', 'any', 'all', 'find', 'find_map',
+                   'position', 'rposition', 'fold', 'map')
+        for method in methods:
+            for source in ('["../b/data/item.txt", "../c/data/item.txt"]', '[]'):
+                with self.subTest(method=method, source=source):
+                    parameters = '|accumulator, item|' if method == 'fold' else '|item|'
+                    prefix = 'fold("../d/data/initial.txt", ' if method == 'fold' else method + '('
+                    analysis, value = self.evaluate_value(
+                        '{ let mut outer = "../b/data/before.txt"; ' + source + '.into_iter().'
+                        + prefix + parameters + ' { std::fs::read("../d/data/captured.txt"); '
+                        'std::fs::read(item); '
+                        + ('std::fs::read(accumulator); ' if method == 'fold' else '')
+                        + 'outer = "../c/data/after.txt"; return Err(()); }); outer }')
+                    concrete = method in ('any', 'all') and source != '[]'
+                    self.assertEqual(analysis.resolved_reads,
+                                     {'d/data/captured.txt', 'b/data/item.txt', 'c/data/item.txt'}
+                                     if concrete else {'d/data/captured.txt'})
+                    self.assertEqual(analysis.events.count('d/data/captured.txt'),
+                                     3 if concrete else 2 if method in ('any', 'all') else 1)
+                    self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+                    self.assertEqual(value.origins,
+                                     frozenset(('b/data/before.txt', 'c/data/after.txt')))
+                    if method in ('any', 'all'):
+                        self.assertIsNone(value.text)
+                        if concrete:
+                            self.assertNotIn('A callback may update captured state repeatedly',
+                                             analysis.uncertainties)
+
+    def test_callback_reads_before_and_after_outer_binding_merge(self):
+        for method in ('for_each', 'any', 'map'):
+            with self.subTest(method=method):
+                analysis, value = self.evaluate_value(
+                    '{ let path = "../b/data/outer.txt"; [0, 1].into_iter().' + method
+                    + '({ let path = "../c/data/local.txt"; |_| { std::fs::read(path); true } }); path }')
+                self.assertEqual(analysis.resolved_reads,
+                                 {'c/data/local.txt', 'b/data/outer.txt'}
+                                 if method == 'any' else {'c/data/local.txt'})
+                self.assertEqual(analysis.events.count('c/data/local.txt'), 1)
+                self.assertEqual(value.text, '../b/data/outer.txt')
+
+    def test_mutable_iterator_callback_does_not_bind_a_concrete_element(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut paths = ["../b/data/old.txt"]; '
+            'paths.iter_mut().for_each(|item| *item = "../c/data/new.txt"); paths }')
+        self.assertFalse(value.items)
+        self.assertFalse(value.exact_items)
+        self.assertIsNone(value.text)
+        self.assertEqual(value.origins, frozenset(('b/data/old.txt',)))
+        self.assertIn('c/data/new.txt', analysis.candidates)
+        self.assertTrue(value.origins <= analysis.candidates)
+        self.assertIn('An assignment destination cannot be updated', analysis.uncertainties)
+        self.assertFalse(analysis.resolved_reads)
+
+
+class RustMutableIteratorAndExactVecTests(unittest.TestCase):
+    evaluate_value = RustIteratorMetadataTests.evaluate_value
+
+    def test_mutable_collection_borrows_invalidate_items_when_evaluated(self):
+        for collection in ('["../b/data/old.txt"]', 'vec!["../b/data/old.txt"]'):
+            for borrow in ('let alias = &mut paths;',
+                           'std::hint::black_box(&mut paths);',
+                           '(&mut paths);', 'let alias = &mut (paths);',
+                           'let paths = &mut paths;'):
+                with self.subTest(collection=collection, borrow=borrow):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut paths = ' + collection + '; ' + borrow + ' paths }')
+                    self.assertFalse(value.items)
+                    self.assertFalse(value.exact_items)
+                    self.assertIsNone(value.text)
+                    self.assertEqual(value.text_kind,
+                                     'collection:Vec' if collection.startswith('vec!') else 'array')
+                    self.assertIn('b/data/old.txt', value.origins)
+                    self.assertIn('b/data/old.txt', analysis.candidates)
+                    self.assertFalse(analysis.reads)
+                    self.assertFalse(analysis.resolved_reads)
+
+    def test_mutating_a_borrow_alias_cannot_leave_exact_original_items(self):
+        for mutation in ('alias[0] = "../c/data/new.txt";',
+                         '*alias = vec!["../c/data/new.txt"];',
+                         'alias.push("../c/data/new.txt");', 'alias.clear();'):
+            with self.subTest(mutation=mutation):
+                analysis, value = self.evaluate_value(
+                    '{ let mut paths = vec!["../b/data/old.txt"]; let alias = &mut paths; '
+                    + mutation + ' for path in paths { std::fs::read(path); } paths }')
+                self.assertFalse(value.items)
+                self.assertFalse(value.exact_items)
+                self.assertIn('b/data/old.txt', analysis.candidates)
+                self.assertFalse(analysis.resolved_reads)
+
+    def test_pushed_wrapper_metadata_stays_on_the_vec_element(self):
+        for wrapper in ('Some', 'Ok'):
+            with self.subTest(wrapper=wrapper):
+                analysis, value = self.evaluate_value(
+                    '{ let mut paths = Vec::new(); paths.push(' + wrapper
+                    + '("../b/file")); paths }')
+                self.assertIsNone(value.function)
+                self.assertIsNone(value.payload)
+                self.assertTrue(value.exact_items)
+                self.assertEqual(len(value.items), 1)
+                self.assertEqual(value.items[0].function, wrapper)
+                self.assertEqual(value.items[0].payload.text, '../b/file')
+                self.assertFalse(analysis.uncertainties)
+                analysis, _ = self.evaluate_value(
+                    '{ let mut paths = Vec::new(); paths.push(' + wrapper
+                    + '("../b/file")); for wrapped in paths { '
+                    'std::fs::read(wrapped.unwrap()).unwrap(); } }')
+                self.assertEqual(analysis.resolved_reads, {'b/file'})
+                self.assertFalse(analysis.uncertainties)
+
+    def test_wrapper_iterator_methods_yield_the_payload_once(self):
+        from rust_parser import UNKNOWN
+
+        for wrapper in ('Some', 'Ok'):
+            for method in ('iter', 'into_iter', 'iter_mut'):
+                with self.subTest(wrapper=wrapper, method=method):
+                    source = wrapper + '("../b/file").' + method + '()'
+                    analysis, value = self.evaluate_value(source)
+                    self.assertEqual(value.text_kind, 'iterator')
+                    self.assertIsNone(value.function)
+                    self.assertIsNone(value.payload)
+                    if method == 'iter_mut':
+                        self.assertEqual(value.items, (UNKNOWN,))
+                        self.assertFalse(value.exact_items)
+                        self.assertIsNone(value.text)
+                        self.assertTrue(value.changed)
+                        self.assertEqual(value.origins, frozenset(('b/file',)))
+                        self.assertIn('An assignment destination cannot be updated',
+                                      analysis.uncertainties)
+                        _, wrapped = self.evaluate_value(
+                            '{ let mut wrapped = ' + wrapper + '("../b/file"); '
+                            'wrapped.iter_mut(); wrapped }')
+                        self.assertIsNone(wrapped.payload)
+                        self.assertIsNone(wrapped.text)
+                        self.assertTrue(wrapped.changed)
+                        self.assertEqual(wrapped.origins, frozenset(('b/file',)))
+                    else:
+                        self.assertEqual(tuple(item.text for item in value.items), ('../b/file',))
+                        self.assertFalse(analysis.uncertainties)
+                    analysis, _ = self.evaluate_value(
+                        '{ for p in ' + source + ' { std::fs::read(p).unwrap(); } }')
+                    if method == 'iter_mut':
+                        self.assertFalse(analysis.resolved_reads)
+                        self.assertIn('A filesystem path argument cannot be evaluated',
+                                      analysis.uncertainties)
+                    else:
+                        self.assertEqual(analysis.resolved_reads, {'b/file'})
+                        self.assertFalse(analysis.uncertainties)
+
+    def test_error_empty_and_unknown_wrapper_iterators_yield_unknown_once(self):
+        from rust_parser import UNKNOWN, Value
+
+        for source in ('Err("../b/file")', 'None', 'unknown_variant',
+                       'if flag { Some("../b/file") } else { None }'):
+            for method in ('iter', 'into_iter', 'iter_mut'):
+                with self.subTest(source=source, method=method):
+                    analysis, value = self.evaluate_value(
+                        '(' + source + ').' + method + '()',
+                        env={'unknown_variant': Value(payload=Value(text='../b/file'))})
+                    self.assertEqual(value.text_kind, 'iterator')
+                    self.assertEqual(value.items, (UNKNOWN,))
+                    if not source.startswith('if '):
+                        self.assertFalse(analysis.reads)
+                        self.assertFalse(analysis.resolved_reads)
+                        self.assertFalse(analysis.uncertainties)
+
+    def test_mutable_element_access_invalidates_the_collection_without_a_write(self):
+        for collection in ('[]', '["../b/data/old.txt"]', 'vec![]',
+                           'vec!["../b/data/old.txt"]'):
+            for access in ('paths.iter_mut()', 'paths.get_mut(0)', 'paths.first_mut()',
+                           'paths.last_mut()', 'paths.split_at_mut(0)', 'paths.chunks_mut(1)',
+                           'paths.as_mut_slice()', '&mut paths[0]'):
+                with self.subTest(collection=collection, access=access):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut paths = ' + collection + '; let item = ' + access + '; paths }')
+                    self.assertFalse(value.items)
+                    self.assertFalse(value.exact_items)
+                    self.assertIsNone(value.text)
+                    if 'old.txt' in collection:
+                        self.assertIn('b/data/old.txt', value.origins)
+                        self.assertIn('b/data/old.txt', analysis.candidates)
+                    self.assertTrue(analysis.uncertainties)
+                    self.assertFalse(analysis.reads)
+                    self.assertFalse(analysis.resolved_reads)
+
+    def test_mutable_element_access_returns_only_origins(self):
+        from rust_parser import Value
+
+        item = Value(text='../b/data/old.txt', origins=frozenset(('b/data/old.txt',)))
+        for kind, access in (('array', 'paths.iter_mut()'), ('slice', 'paths.get_mut(0)'),
+                             ('collection:Vec', 'paths.first_mut()'),
+                             ('collection:Vec', 'paths.last_mut()'),
+                             ('collection:Vec', 'paths.split_at_mut(0)'),
+                             ('collection:Vec', 'paths.chunks_mut(1)'),
+                             ('collection:Vec', 'paths.as_mut_slice()'),
+                             ('collection:HashMap', 'paths.values_mut()'),
+                             ('collection:BTreeMap', 'paths.values_mut()'),
+                             ('collection:Vec', '&mut paths[0]')):
+            with self.subTest(kind=kind, access=access):
+                env = {'paths': Value(items=(item,), text_kind=kind, exact_items=True)}
+                analysis, result = self.evaluate_value(access, env=env)
+                for value in (env['paths'], result):
+                    self.assertFalse(value.items)
+                    self.assertFalse(value.exact_items)
+                    self.assertIsNone(value.text)
+                    self.assertEqual(value.origins, item.origins)
+                self.assertTrue(item.origins <= analysis.candidates)
+                self.assertFalse(analysis.reads)
+                self.assertFalse(analysis.resolved_reads)
+
+    def test_mutable_iterator_string_append_prevents_exact_reads_of_old_items(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut paths = vec!["../b/data/old.txt".to_string()]; '
+            'for item in paths.iter_mut() { item.push_str(".bak"); } '
+            'for path in paths { std::fs::read(path); } paths }')
+        self.assertFalse(value.items)
+        self.assertFalse(value.exact_items)
+        self.assertIn('b/data/old.txt', analysis.candidates)
+        self.assertTrue(analysis.uncertainties)
+        self.assertFalse(analysis.resolved_reads)
+
+    def test_mutable_iterator_callbacks_invalidate_items_before_later_reads(self):
+        for collection in ('["../b/data/old.txt"]', 'vec!["../b/data/old.txt"]'):
+            for callback in (
+                    'for_each(|item| *item = "../c/data/new.txt")',
+                    'try_for_each(|item| { *item = "../c/data/new.txt"; Ok(()) })',
+                    'map(|item| { *item = "../c/data/new.txt"; item })',
+                    'any(|item| { *item = "../c/data/new.txt"; true })'):
+                with self.subTest(collection=collection, callback=callback):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut paths = ' + collection + '; paths.iter_mut().'
+                        + callback + '; for path in paths { std::fs::read(path); } paths }')
+                    self.assertFalse(value.items)
+                    self.assertFalse(value.exact_items)
+                    self.assertIsNone(value.text)
+                    self.assertIn('b/data/old.txt', value.origins)
+                    self.assertTrue(value.origins <= analysis.candidates)
+                    self.assertFalse(analysis.resolved_reads)
+                    self.assertIn('An assignment destination cannot be updated', analysis.uncertainties)
+
+    def test_mutable_iterator_for_loop_invalidates_empty_and_nonempty_lists(self):
+        for collection in ('[]', '["../b/data/old.txt"]', 'vec![]',
+                           'vec!["../b/data/old.txt"]'):
+            with self.subTest(collection=collection):
+                analysis, value = self.evaluate_value(
+                    '{ let mut paths = ' + collection + '; '
+                    'for item in paths.iter_mut() { *item = "../c/data/new.txt"; } paths }')
+                self.assertFalse(value.items)
+                self.assertFalse(value.exact_items)
+                self.assertNotIn('c/data/new.txt', value.origins)
+                self.assertIn('c/data/new.txt', analysis.candidates)
+                self.assertTrue(value.origins <= analysis.candidates)
+                self.assertFalse(analysis.resolved_reads)
+
+    def test_mutable_iterator_closure_conservatively_invalidates_without_a_visible_write(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut paths = vec!["../b/data/old.txt"]; '
+            'paths.iter_mut().for_each(|_| ()); paths }')
+        self.assertFalse(value.items)
+        self.assertFalse(value.exact_items)
+        self.assertIn('b/data/old.txt', value.origins)
+        self.assertIn('An assignment destination cannot be updated', analysis.uncertainties)
+        self.assertFalse(analysis.resolved_reads)
+
+    def test_discarded_vec_items_remain_data_after_drop(self):
+        from rust_parser import analyze
+
+        for mutation in ('clear()', 'truncate(0)', 'drain(..)', 'pop()', 'remove(0)',
+                         'swap_remove(0)', 'retain(|_| false)', 'retain_mut(|_| false)',
+                         'dedup_by(|_, _| true)', 'dedup_by_key(|_| 0)'):
+            with self.subTest(mutation=mutation):
+                analysis = analyze(
+                    'a/build.rs', 'fn main() { let mut paths = vec!["../b/data/x.txt"]; '
+                    'paths.' + mutation + '; drop(paths); }', 'a', cwd_relative=True)
+                self.assertIn('b/data/x.txt', analysis.candidates)
+                self.assertIn('b/data/x.txt', analysis.used)
+                self.assertFalse(analysis.reads)
+                self.assertFalse(analysis.resolved_reads)
+
+    def test_clear_preserves_discarded_origins_in_the_empty_value(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut paths = vec!["../b/data/x.txt"]; paths.clear(); paths }')
+        self.assertFalse(value.items)
+        self.assertTrue(value.exact_items)
+        self.assertEqual(value.origins, frozenset(('b/data/x.txt',)))
+        self.assertTrue(value.origins <= analysis.candidates)
+        self.assertFalse(analysis.resolved_reads)
+
+    def test_exact_empty_vec_push_retains_the_inserted_item(self):
+        for source in ('Vec::new()', 'Vec::with_capacity(4)', 'vec![]',
+                       '{ let mut paths = vec!["local.txt"]; paths.clear(); paths }'):
+            with self.subTest(source=source):
+                analysis, value = self.evaluate_value(
+                    '{ let mut paths = ' + source + '; paths.push("../b/data/x.txt"); paths }')
+                self.assertTrue(value.exact_items)
+                self.assertEqual(tuple(item.text for item in value.items), ('../b/data/x.txt',))
+                self.assertFalse(analysis.uncertainties)
+                analysis, _ = self.evaluate_value(
+                    '{ let mut paths = ' + source + '; paths.push("../b/data/x.txt"); '
+                    'for path in paths { std::fs::read(path); } }')
+                self.assertEqual(analysis.resolved_reads, {'b/data/x.txt'})
+
+    def test_push_does_not_make_unknown_contents_exact(self):
+        from rust_parser import Value
+
+        for items in ((), (Value(text='../b/data/old.txt',
+                                 origins=frozenset(('b/data/old.txt',))),)):
+            with self.subTest(items=items):
+                receiver = Value(items=items, text_kind='collection:Vec')
+                analysis, value = self.evaluate_value(
+                    '{ let mut paths = source; paths.push("../c/data/new.txt"); '
+                    'for path in paths { std::fs::read(path); } paths }', env={'source': receiver})
+                self.assertFalse(value.exact_items)
+                self.assertFalse(value.items)
+                self.assertFalse(analysis.resolved_reads)
+                self.assertIn('c/data/new.txt', value.origins)
+                if items:
+                    self.assertIn('b/data/old.txt', value.origins)
+
+    def test_exact_items_require_known_literals_or_vec_constructors(self):
+        from rust_parser import Value
+
+        self.assertFalse(Value().exact_items)
+        self.assertFalse(Value(items=(Value('x'),)).exact_items)
+        for expression, expected in (
+                ('[]', True), ('["x"]', True), ('["x"; 2]', True),
+                ('["x"; count]', False), ('vec![]', True), ('vec!["x"]', True),
+                ('vec!["x"; 2]', True), ('vec!["x"; count]', False),
+                ('Vec::new()', True), ('Vec::with_capacity(4)', True),
+                ('unknown()', False), ('("x",)', False)):
+            with self.subTest(expression=expression):
+                _, value = self.evaluate_value(expression)
+                self.assertEqual(value.exact_items, expected)
+
+    def test_push_after_invalidation_does_not_restore_exact_items(self):
+        for mutation in ('paths.truncate(0);', 'paths.unknown();',
+                         'paths.iter_mut().for_each(|item| *item = "local.txt");'):
+            with self.subTest(mutation=mutation):
+                _, value = self.evaluate_value(
+                    '{ let mut paths = vec!["local.txt"]; ' + mutation
+                    + ' paths.push("../b/data/x.txt"); paths }')
+                self.assertFalse(value.exact_items)
+                self.assertFalse(value.items)
+                self.assertIn('b/data/x.txt', value.origins)
+
+    def test_merge_items_are_exact_only_when_all_lists_are_exact_and_equal_length(self):
+        from rust_parser import Value, merge_values
+
+        empty = Value(exact_items=True)
+        one = Value(items=(Value('x'),), exact_items=True)
+        other = Value(items=(Value('y'),), exact_items=True)
+        for values, expected in (((empty,), True), ((empty, empty), True),
+                                 ((one, other), True), ((empty, one), False),
+                                 ((empty, Value()), False),
+                                 ((one, Value(items=one.items)), False)):
+            with self.subTest(values=values):
+                self.assertEqual(merge_values(values).exact_items, expected)
+        self.assertFalse(merge_values((one, other), merge_items=False).exact_items)
+
+    def test_exact_empty_collections_still_evaluate_loop_bodies_with_unknown_items(self):
+        for source in ('[]', 'vec![]', 'Vec::new()', 'Vec::with_capacity(4)',
+                       '{ let mut paths = vec!["local.txt"]; paths.clear(); paths }'):
+            with self.subTest(source=source):
+                analysis, _ = self.evaluate_value(
+                    '{ for path in ' + source + ' { std::fs::read("../b/data/body.txt"); '
+                    'std::fs::read(path); } }')
+                self.assertEqual(analysis.resolved_reads, {'b/data/body.txt'})
+                self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+
+
+class RustReceiverMutationAndLoopExitTests(unittest.TestCase):
+    evaluate_value = RustIteratorMetadataTests.evaluate_value
+
+    def test_unknown_methods_preserve_noncollection_receiver_bindings(self):
+        from rust_parser import Value
+
+        argument = Value(text='../c/new.txt', origins=frozenset(('c/new.txt',)))
+        sibling = Value(items=(argument,), text_kind='collection:Vec', exact_items=True)
+        for text_kind in ('path', 'str', 'string'):
+            path = Value(text='../b/data', origins=frozenset(('b/data',)),
+                         rooted=True, assumed=True, parent_steps=2, pathish=True,
+                         text_kind=text_kind)
+            for receiver in (path, Value(function='Some', payload=path),
+                             Value(function='Ok', payload=Value(function='Some', payload=path))):
+                holder = Value(items=(receiver, sibling), fields=('path', 'other'))
+                for expression, original in (
+                        ('{ source.unknown(argument); source }', receiver),
+                        ('{ Some(source).unknown(argument); source }', receiver),
+                        ('{ holder.path.unknown(argument); holder }', holder)):
+                    with self.subTest(text_kind=text_kind, receiver=receiver, expression=expression):
+                        analysis, value = self.evaluate_value(
+                            expression, env={'source': receiver, 'holder': holder, 'argument': argument})
+                        self.assertIs(value, original)
+                        self.assertTrue(argument.origins.isdisjoint(analysis.candidates))
+
+    def test_field_mutation_invalidates_items_before_later_reads(self):
+        for receiver in ('holder.paths', '(holder.paths)', '(*(&holder)).paths',
+                         'holder.nested.paths'):
+            nested = 'nested' in receiver
+            initializer = ('Holder { nested: Paths { paths: vec!["../b/old.txt"] } }'
+                           if nested else 'Holder { paths: vec!["../b/old.txt"] }')
+            for method in ('resize_with(2, || "local.txt")', 'iter_mut()', 'get_mut(0)',
+                           'as_mut()', 'unknown()'):
+                with self.subTest(receiver=receiver, method=method):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut holder = ' + initializer + '; ' + receiver + '.' + method
+                        + '; for path in ' + receiver + ' { std::fs::read(path); } '
+                        + receiver + ' }')
+                    self.assertFalse(value.items)
+                    self.assertFalse(value.exact_items)
+                    self.assertIn('b/old.txt', analysis.candidates)
+                    self.assertTrue(analysis.uncertainties)
+                    self.assertFalse(analysis.resolved_reads)
+
+    def test_mutable_wrapper_payloads_cannot_supply_old_collection_items(self):
+        for wrapper in ('Some', 'Ok'):
+            for method in ('iter_mut()', 'as_mut()', 'unknown()'):
+                for storage in ('temporary', 'binding', 'field'):
+                    with self.subTest(wrapper=wrapper, method=method, storage=storage):
+                        wrapped = wrapper + '(vec!["../b/old.txt"])'
+                        if storage == 'temporary':
+                            source = ('{ for paths in ' + wrapped + '.' + method
+                                      + ' { for path in paths { std::fs::read(path); } } }')
+                        else:
+                            receiver = 'paths' if storage == 'binding' else 'holder.paths'
+                            declaration = ('let mut paths = ' + wrapped if storage == 'binding'
+                                           else 'let mut holder = Holder { paths: ' + wrapped + ' }')
+                            source = ('{ ' + declaration + '; ' + receiver + '.' + method
+                                      + '; for path in ' + receiver
+                                      + '.unwrap() { std::fs::read(path); } }')
+                        analysis, _ = self.evaluate_value(source)
+                        self.assertIn('b/old.txt', analysis.candidates)
+                        self.assertTrue(analysis.uncertainties)
+                        self.assertFalse(analysis.resolved_reads)
+
+    def test_unwrapped_receiver_mutation_invalidates_the_wrapper_binding(self):
+        for method in ('iter_mut()', 'resize_with(2, || "local.txt")'):
+            with self.subTest(method=method):
+                analysis, value = self.evaluate_value(
+                    '{ let mut holder = Holder { paths: Some(vec!["../b/old.txt"]) }; '
+                    'holder.paths.unwrap().' + method + '; '
+                    'for path in holder.paths.unwrap() { std::fs::read(path); } holder }')
+                self.assertFalse(value.items)
+                self.assertFalse(value.fields)
+                self.assertIsNone(value.payload)
+                self.assertIn('b/old.txt', analysis.candidates)
+                self.assertFalse(analysis.resolved_reads)
+
+    def test_field_invalidation_preserves_an_unmodified_sibling_collection(self):
+        analysis, _ = self.evaluate_value(
+            '{ let mut holder = Holder { paths: vec!["../b/old.txt"], '
+            'other: vec!["../c/keep.txt"] }; holder.paths.iter_mut(); '
+            'for path in holder.paths { std::fs::read(path); } '
+            'for path in holder.other { std::fs::read(path); } }')
+        self.assertEqual(analysis.resolved_reads, {'c/keep.txt'})
+        self.assertIn('b/old.txt', analysis.candidates)
+
+    def test_unknown_wrapper_method_invalidates_the_payload_root_binding(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut paths = vec!["../b/old.txt"]; Some(paths).unknown(); '
+            'for path in paths { std::fs::read(path); } paths }')
+        self.assertFalse(value.items)
+        self.assertFalse(value.exact_items)
+        self.assertIn('b/old.txt', analysis.candidates)
+        self.assertFalse(analysis.resolved_reads)
+
+    def test_unconditional_loop_exits_prevent_resolved_reads_of_later_items(self):
+        for exit_expression in ('break;', 'return;', 'panic!();',
+                                'unreachable!();', 'todo!();', 'std::panic!();', 'std::process::exit(1);'):
+            with self.subTest(exit_expression=exit_expression):
+                analysis, _ = self.evaluate_value(
+                    '{ for path in ["../b/first.txt", "../c/later.txt", "../d/last.txt"] { '
+                    'std::fs::read(path); ' + exit_expression + ' } }')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt'})
+                self.assertTrue({'c/later.txt', 'd/last.txt'} <= analysis.candidates)
+                self.assertTrue({'c/later.txt', 'd/last.txt'} <= analysis.used)
+                self.assertIn('A loop may exit before later items', analysis.uncertainties)
+
+    def test_nested_exits_do_not_limit_the_enclosing_loop_items(self):
+        for nested in ('', 'let callback = || { return; };',
+                       'let _ = &path;', 'let _ = *pointer;', 'let _ = path as &str;',
+                       'let callback = || { fallible()?; };',
+                       'let callback = || { panic!(); };',
+                       'loop { break; }', 'for _ in [0] { break; }',
+                       'while flag { break; }', 'fn helper() { return; }'):
+            with self.subTest(nested=nested):
+                analysis, _ = self.evaluate_value(
+                    '{ for path in ["../b/first.txt", "../c/later.txt"] { '
+                    + nested + ' std::fs::read(path); } }')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt', 'c/later.txt'})
+                self.assertNotIn('A loop may exit before later items', analysis.uncertainties)
+
+
+class RustRootedStringsAndCallbackStateTests(unittest.TestCase):
+    evaluate_value = RustIteratorMetadataTests.evaluate_value
+
+    def test_manifest_strings_keep_the_workspace_root_through_text_methods(self):
+        methods = ('trim()', 'trim_start()', 'trim_end()', 'to_owned()', 'to_string()',
+                   'to_owned().as_str()', 'strip_prefix("").unwrap()',
+                   'strip_suffix("").unwrap()', 'trim_start_matches(" ")',
+                   'trim_end_matches(" ")', "trim_matches(' ')", 'repeat(1)')
+        for method in methods:
+            with self.subTest(method=method):
+                analysis, value = self.evaluate_value(
+                    'concat!(env!("CARGO_MANIFEST_DIR"), '
+                    '"/../shared/config.json").' + method)
+                preserving = method in ('to_owned()', 'to_string()', 'to_owned().as_str()')
+                self.assertEqual(value.text, './shared/config.json' if preserving else None)
+                self.assertTrue(value.rooted)
+                self.assertTrue(value.normalized)
+                self.assertEqual(bool(analysis.uncertainties), not preserving)
+                analysis, _ = self.evaluate_value(
+                    'std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), '
+                    '"/../shared/config.json").' + method + ')')
+                self.assertEqual(analysis.resolved_reads,
+                                 {'shared/config.json'} if preserving else set())
+                self.assertEqual(bool(analysis.uncertainties), not preserving)
+
+    def test_rooted_text_transformations_preserve_metadata_or_report_uncertainty(self):
+        from rust_parser import Value
+
+        root = Value('shared/config.json', origins=frozenset(('shared',)), rooted=True,
+                     assumed=True, parent_steps=2, text_kind='str')
+        methods = ('trim()', 'trim_start()', 'trim_end()', 'to_owned()', 'to_string()',
+                   'to_owned().as_str()', 'strip_prefix("")', 'strip_suffix("")',
+                   'trim_start_matches(" ")', 'trim_end_matches(" ")',
+                   'trim_matches(" ")', 'repeat(1)')
+        for method in methods:
+            with self.subTest(method=method):
+                analysis, value = self.evaluate_value('root.' + method, env={'root': root})
+                self.assertTrue(value.rooted)
+                self.assertTrue(value.assumed)
+                self.assertEqual(value.parent_steps, 2)
+                self.assertTrue(root.origins <= value.origins)
+                preserving = method in ('to_owned()', 'to_string()', 'to_owned().as_str()')
+                self.assertEqual(value.text, root.text if preserving else None)
+                self.assertEqual(bool(analysis.uncertainties), not preserving)
+        analysis, value = self.evaluate_value('root.repeat(0)', env={'root': root})
+        self.assertIsNone(value.text)
+        self.assertTrue(value.rooted)
+        self.assertEqual(value.origins, root.origins)
+        self.assertTrue(value.assumed)
+        self.assertEqual(value.parent_steps, root.parent_steps)
+        self.assertTrue(analysis.uncertainties)
+        for count in ('2', 'count'):
+            with self.subTest(count=count):
+                argument = Value(origins=frozenset(('other/count.txt',)), text_kind='display')
+                analysis, value = self.evaluate_value(
+                    'root.repeat(' + count + ')', env={'root': root, 'count': argument})
+                self.assertIsNone(value.text)
+                self.assertEqual(value.origins, root.origins | argument.origins
+                                 if count == 'count' else root.origins)
+                self.assertIn('A string transformation may change its rooted prefix',
+                              analysis.uncertainties)
+        for method in ('strip_prefix("shared/")', 'strip_suffix(".json")',
+                       'trim_start_matches("shared/")', 'trim_end_matches(".json")',
+                       'trim_matches("shared/")',
+                       'replace("shared", "other")'):
+            with self.subTest(method=method):
+                analysis, value = self.evaluate_value('root.' + method, env={'root': root})
+                self.assertIsNone(value.text)
+                self.assertTrue(root.origins <= value.origins)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_any_and_all_keep_each_possible_final_outer_binding(self):
+        for method in ('any', 'all'):
+            for predicate in ('predicate', 'true', 'false'):
+                with self.subTest(method=method, predicate=predicate):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut saved = "../b/original.txt"; '
+                        '["../c/first.txt", "../d/last.txt"].iter().' + method
+                        + '(|path| { saved = path; ' + predicate + ' }); saved }',
+                        env={'predicate': Value()})
+                    self.assertNotIn('A callback may update captured state repeatedly',
+                                     analysis.uncertainties)
+                    self.assertIsNone(value.text)
+                    self.assertEqual(value.origins,
+                                     frozenset(('b/original.txt', 'c/first.txt'))
+                                     if (method, predicate) in (('any', 'true'), ('all', 'false'))
+                                     else frozenset(('b/original.txt', 'c/first.txt', 'd/last.txt')))
+                    analysis.record(value, exact=True)
+                    self.assertTrue(analysis.uncertainties)
+                    self.assertFalse(analysis.resolved_reads)
+
+    def test_any_and_all_invoke_items_with_sequential_outer_bindings(self):
+        for method, result in (('any', 'false'), ('all', 'true')):
+            with self.subTest(method=method):
+                analysis, _ = self.evaluate_value(
+                    '{ let mut saved = "../b/original.txt"; '
+                    '["../c/first.txt", "../d/last.txt"].iter().' + method
+                    + '(|path| { let previous = saved; saved = path; '
+                    'std::fs::read(previous); ' + result + ' }); }')
+                self.assertIn('c/first.txt', analysis.resolved_reads)
+                self.assertNotIn('d/last.txt', analysis.resolved_reads)
+
+    def test_mutable_wrapper_access_drops_scalar_and_collection_payloads(self):
+        from rust_parser import Value
+
+        path = Value('../b/old.txt', origins=frozenset(('b/old.txt',)), text_kind='str')
+        collection = Value(items=(path,), text_kind='collection:Vec', exact_items=True)
+        for wrapper in ('Some', 'Ok'):
+            for payload in (path, collection):
+                for access in ('iter_mut()', 'as_mut()', 'get_mut(0)'):
+                    for receiver in ('source', 'holder.source'):
+                        with self.subTest(wrapper=wrapper, payload=payload,
+                                          access=access, receiver=receiver):
+                            source = Value(function=wrapper, payload=payload)
+                            holder = Value(items=(source, collection), fields=('source', 'other'))
+                            analysis, value = self.evaluate_value(
+                                '{ ' + receiver + '.' + access + '; ' + receiver + ' }',
+                                env={'source': source, 'holder': holder})
+                            self.assertEqual(value.function, wrapper)
+                            self.assertIsNone(value.payload)
+                            self.assertIn('b/old.txt', analysis.candidates)
+                            self.assertTrue(analysis.uncertainties)
+                            analysis.record(value, exact=True)
+                            self.assertFalse(analysis.resolved_reads)
+
+
+class RustRootedSuffixAndSliceRestTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_string_appends_with_rooted_suffixes_drop_exact_text(self):
+        expressions = (
+            'root + suffix',
+            '{ let mut s = root; s += suffix; s }',
+            '{ let mut s = root; s.push_str(suffix); s }',
+            'format!("{}{}", root, suffix)',
+            'format!("{1}{0}", suffix, root)',
+            'format!("prefix{suffix}")',
+            '{ let mut s = root; write!(&mut s, "{suffix}"); s }',
+            '{ let mut s = root; writeln!(&mut s, "{suffix}"); s }',
+            '{ let mut s = root; write!(&mut s, "{root}{suffix}"); s }',
+        )
+        for rooted in (False, True):
+            for expression in expressions:
+                with self.subTest(rooted=rooted, expression=expression):
+                    root = Value('b/prefix', origins=frozenset(('b/prefix',)),
+                                 rooted=rooted, text_kind='string')
+                    suffix = Value('c/suffix', origins=frozenset(('c/suffix',)),
+                                   rooted=True, text_kind='str')
+                    analysis, value = self.evaluate_value(expression, {'root': root, 'suffix': suffix})
+                    self.assertIsNone(value.text)
+                    self.assertTrue(suffix.origins <= value.origins)
+                    if expression != 'format!("prefix{suffix}")':
+                        self.assertTrue(root.origins <= value.origins)
+                    self.assertIn('A string append has a rooted suffix', analysis.uncertainties)
+                    analysis.record(value, exact=True)
+                    self.assertFalse(analysis.resolved_reads)
+
+    def test_manifest_string_as_append_suffix_cannot_resolve_a_read(self):
+        for expression in (
+                '"prefix".to_owned() + env!("CARGO_MANIFEST_DIR")',
+                '{ let mut s = "prefix".to_owned(); s += env!("CARGO_MANIFEST_DIR"); s }',
+                'format!("prefix{}", env!("CARGO_MANIFEST_DIR"))',
+                '{ let mut s = "prefix".to_owned(); '
+                's.push_str(env!("CARGO_MANIFEST_DIR")); s }',
+                '{ let mut s = "prefix".to_owned(); '
+                'write!(&mut s, "{}", env!("CARGO_MANIFEST_DIR")); s }'):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression)
+                self.assertIsNone(value.text)
+                self.assertTrue(analysis.uncertainties)
+                analysis.record(value, exact=True)
+                self.assertFalse(analysis.resolved_reads)
+
+    def test_slice_rest_bindings_keep_collection_kind_and_items(self):
+        cases = (
+            ('[_, tail @ ..]', '["skip", "../b/one", "../c/two"]',
+             ('../b/one', '../c/two')),
+            ('[tail @ .., _]', '["../b/one", "../c/two", "skip"]',
+             ('../b/one', '../c/two')),
+            ('[_, tail @ .., _]', '["skip", "../b/one", "skip"]', ('../b/one',)),
+            ('[tail @ ..]', '[1, 2]', ('1', '2')),
+            ('[_, tail @ ..]', '["skip"]', ()),
+            ('[tail @ ..]', '[]', ()),
+        )
+        for pattern, source, items in cases:
+            with self.subTest(pattern=pattern, source=source):
+                expression = '{ let ' + pattern + ' = ' + source + '; tail'
+                analysis, value = self.evaluate_value(expression + ' }')
+                self.assertEqual(value.text_kind, 'slice')
+                self.assertEqual(tuple(item.text for item in value.items), items)
+                self.assertFalse(analysis.uncertainties)
+                analysis, iterator = self.evaluate_value(expression + '.iter() }')
+                self.assertEqual(iterator.text_kind, 'iterator')
+                self.assertEqual(tuple(item.text for item in iterator.items), items)
+                self.assertFalse(analysis.uncertainties)
+
+    def test_slice_tail_iteration_reads_each_remaining_path(self):
+        analysis, _ = self.evaluate_value(
+            '{ let [_, tail @ ..] = ["skip", "../b/one", "../c/two"]; '
+            'for path in tail.iter() { std::fs::read(path); } }')
+        self.assertEqual(analysis.resolved_reads, {'b/one', 'c/two'})
+        self.assertFalse(analysis.uncertainties)
+
+
+class RepeatedMutationTests(unittest.TestCase):
+    def evaluate_value(self, expression, env=None):
+        analysis = Analysis('a/build.rs', 'fn main() { let result = ' + expression + '; }',
+                            'a', cwd_relative=True)
+        binding = next(node for node in analysis.unit.by_kind['let_declaration']
+                       if analysis.unit.text(field(node, 'pattern')) == 'result')
+        value = analysis.evaluate(analysis.unit.expr(field(binding, 'value')), env)
+        return analysis, value
+
+    def test_repeated_callbacks_discard_changed_capture_text_and_items(self):
+        callbacks = (
+            'for_each(|_| { BODY })', 'try_for_each(|_| { BODY Ok(()) })',
+            'fold((), |_, _| { BODY })', 'any(|_| { BODY false })',
+            'all(|_| { BODY true })', 'find(|_| { BODY true })',
+            'map(|_| { BODY })', 'filter_map(|_| { BODY None })',
+            'flat_map(|_| { BODY [] })', 'filter(|_| { BODY true })',
+            'inspect(|_| { BODY })', 'map_while(|_| { BODY None })',
+            'take_while(|_| { BODY true })', 'skip_while(|_| { BODY true })',
+            'scan((), |_, _| { BODY None })', 'intersperse_with(|| { BODY 0 })',
+            'map_windows(|_| { BODY 0 })',
+        )
+        for callback in callbacks:
+            for initial, mutation, origins in (
+                    ('"../b/data/old.txt"', 'path = "../b/data/old.txt";',
+                     {'b/data/old.txt'}),
+                    ('vec!["../b/data/old.txt"]', 'path = vec!["../c/data/new.txt"];',
+                     {'b/data/old.txt', 'c/data/new.txt'})):
+                with self.subTest(callback=callback, initial=initial):
+                    body = ('std::fs::read("../d/data/inside.txt"); '
+                            + ('std::fs::read(path); ' if initial.startswith('"') else '')
+                            + mutation)
+                    analysis, value = self.evaluate_value(
+                        '{ let mut path = ' + initial + '; [0, 1].into_iter().'
+                        + callback.replace('BODY', body) + '; path }')
+                    if callback.startswith(('any(', 'all(')):
+                        if initial.startswith('"'):
+                            self.assertEqual(value.text, '../b/data/old.txt')
+                            self.assertFalse(value.items)
+                            self.assertFalse(value.exact_items)
+                            self.assertEqual(value.origins, frozenset(('b/data/old.txt',)))
+                        else:
+                            self.assertIsNone(value.text)
+                            self.assertEqual(len(value.items), 1)
+                            self.assertIsNone(value.items[0].text)
+                            self.assertEqual(value.items[0].origins, frozenset(origins))
+                            self.assertTrue(value.exact_items)
+                            self.assertEqual(value.origins, frozenset(origins))
+                        self.assertNotIn('A callback may update captured state repeatedly',
+                                         analysis.uncertainties)
+                    else:
+                        self.assertIsNone(value.text)
+                        self.assertFalse(value.items)
+                        self.assertFalse(value.exact_items)
+                        self.assertEqual(value.origins, frozenset(origins))
+                        self.assertIn('A callback may update captured state repeatedly',
+                                      analysis.uncertainties)
+                    self.assertEqual(analysis.resolved_reads,
+                                     {'d/data/inside.txt', 'b/data/old.txt'}
+                                     if initial.startswith('"') else {'d/data/inside.txt'})
+
+    def test_nonlocal_text_mutations_and_mutable_borrows_invalidate_values(self):
+        origins = frozenset(('b/data/old.txt',))
+        sibling = Value('../c/data/sibling.txt', origins=frozenset(('c/data/sibling.txt',)),
+                        text_kind='string')
+        methods = ('push_str(".bak")', 'push(\'x\')', 'insert(0, \'x\')',
+                   'insert_str(0, "x")', 'clear()', 'truncate(0)',
+                   'set_file_name("new.txt")', 'set_extension("bak")', 'pop()',
+                   'extend([\'x\'])', 'remove(0)', 'retain(|_| true)',
+                   'replace_range(.., "x")', 'drain(..)', 'split_off(0)')
+        for kind in ('string', 'pathbuf', 'osstring', None):
+            for access in ('paths.0', 'paths[0]', '*paths', 'paths.clone()'):
+                for mutation in (*methods, None):
+                    with self.subTest(kind=kind, access=access, mutation=mutation):
+                        path = Value('../b/data/old.txt', origins=origins, text_kind=kind,
+                                     pathish=kind in ('pathbuf', None), verified=True)
+                        aggregate = access in ('paths.0', 'paths[0]')
+                        env = {'paths': Value(items=(path, sibling), origins=origins | sibling.origins,
+                                              text_kind='array',
+                                              exact_items=True) if aggregate else path}
+                        operation = ('let alias = &mut (' + access + ');' if mutation is None
+                                     else '(' + access + ').' + mutation + ';')
+                        analysis, value = self.evaluate_value(
+                            '{ ' + operation + ' paths }', env)
+                        if access == 'paths.0':
+                            value, other = value.items
+                            self.assertIs(other, sibling)
+                        self.assertIsNone(value.text)
+                        self.assertFalse(value.items)
+                        self.assertFalse(value.exact_items)
+                        self.assertTrue(origins <= value.origins)
+                        self.assertTrue(origins <= analysis.candidates)
+                        self.assertIn('An assignment destination cannot be updated',
+                                      analysis.uncertainties)
+                        analysis.record(value, exact=True)
+                        self.assertFalse(analysis.resolved_reads)
+            path = Value('../b/data/old.txt', origins=origins, text_kind=kind,
+                         pathish=kind in ('pathbuf', None), verified=True)
+            analysis, value = self.evaluate_value(
+                '{ let alias = &mut path; path }', {'path': path})
+            self.assertIsNone(value.text)
+            self.assertEqual(value.origins, origins)
+            self.assertTrue(origins <= analysis.candidates)
+            self.assertTrue(analysis.uncertainties)
+
+    def test_stored_text_borrows_invalidate_paths(self):
+        for kind in ('string', 'pathbuf', 'osstring'):
+            for operation in (
+                    'let alias = &mut path;',
+                    'let alias = (({ { (&mut path) } }));',
+                    'let mut alias; alias = &mut path;',
+                    'let mut alias; alias = ({ (&mut path) });',
+                    'let alias = Holder { path: ({ &mut path }) };',
+                    'let alias = (({ &mut path }),);',
+                    'let alias = [({ &mut path })];',
+                    'let alias = [({ &mut path }); 1];'):
+                with self.subTest(kind=kind, operation=operation):
+                    path = Value('../b/data/old.txt', text_kind=kind,
+                                 origins=frozenset(('b/data/old.txt',)))
+                    analysis, value = self.evaluate_value(
+                        '{ ' + operation + ' path }', {'path': path})
+                    self.assertIsNone(value.text)
+                    self.assertEqual(value.origins, path.origins)
+                    self.assertTrue(analysis.uncertainties)
+
+    def test_direct_text_borrow_arguments_preserve_paths(self):
+        for kind in ('string', 'pathbuf', 'osstring'):
+            for operation in (
+                    'std::fs::read(&mut path);',
+                    'std::fs::read((&mut ((path))));',
+                    'let read = std::fs::read({ (&mut path) });',
+                    'let read = path.ends_with(&mut path);',
+                    'let read = path.ends_with(({ &mut path }));',
+                    'advance(path.by_ref());',
+                    'advance((&mut path).by_ref());',
+                    '{ &mut path; };'):
+                with self.subTest(kind=kind, operation=operation):
+                    path = Value('../b/data/old.txt', text_kind=kind,
+                                 origins=frozenset(('b/data/old.txt',)))
+                    _, value = self.evaluate_value(
+                        '{ ' + operation + ' path }', {'path': path})
+                    self.assertEqual(value.text, path.text)
+                    self.assertEqual(value.origins, path.origins)
+
+
+class RustReachableReadsAndCollectionCopiesTests(unittest.TestCase):
+    evaluate_value = RepeatedMutationTests.evaluate_value
+
+    def test_conditional_loop_exits_keep_all_reads_and_earlier_states(self):
+        for exit_expression in (
+                'std::fs::read(path)?;',
+                'if flag { break; }',
+                'if flag { return; }',
+                'if flag { panic!(); }',
+                'match flag { true => break, false => {} }',
+                '{ if flag { return; } }',
+                '{ break; }'):
+            with self.subTest(exit_expression=exit_expression):
+                analysis, value = self.evaluate_value(
+                    '{ let mut saved = "../e/before.txt"; '
+                    'for path in ["../b/first.txt", "../c/later.txt", "../d/last.txt"] { '
+                    'std::fs::read(path); saved = path; ' + exit_expression + ' } saved }')
+                self.assertEqual(analysis.resolved_reads,
+                                 {'b/first.txt', 'c/later.txt', 'd/last.txt'})
+                self.assertTrue({'e/before.txt', 'b/first.txt', 'c/later.txt',
+                                 'd/last.txt'} <= value.origins)
+                self.assertNotIn('A loop may exit before later items', analysis.uncertainties)
+
+    def test_cfg_gated_and_local_macro_exits_keep_later_exact_reads(self):
+        for statement in ('#[cfg(feature = "optional")] break;',
+                          '#[cfg(feature = "optional")] return;',
+                          '#[cfg(feature = "optional")] std::panic!();',
+                          'macro_rules! panic { () => {} } panic!();',
+                          'macro_rules! unreachable { () => {} } unreachable!();',
+                          'macro_rules! todo { () => {} } todo!();'):
+            with self.subTest(statement=statement):
+                analysis, _ = self.evaluate_value(
+                    '{ for path in ["../b/first.txt", "../c/later.txt"] { '
+                    'std::fs::read(path); ' + statement + ' } }')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt', 'c/later.txt'})
+                self.assertNotIn('A loop may exit before later items', analysis.uncertainties)
+
+    def test_unconditional_standard_exits_stop_before_later_items(self):
+        for statement in ('break;', 'return;', 'panic!();', 'std::panic!();',
+                          'core::unreachable!();', 'std::todo!();', 'std::process::exit(0);'):
+            with self.subTest(statement=statement):
+                analysis, _ = self.evaluate_value(
+                    '{ for path in ["../b/first.txt", "../c/later.txt"] { '
+                    'std::fs::read(path); ' + statement + ' } }')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt'})
+                self.assertIn('A loop may exit before later items', analysis.uncertainties)
+
+    def test_completed_known_loops_keep_only_the_final_binding(self):
+        for statement in ('', 'let callback = || { return; };',
+                          'fn helper() { return; }', 'loop { break; }',
+                          'for _ in [0] { break; }', 'while flag { break; }'):
+            with self.subTest(statement=statement):
+                analysis, value = self.evaluate_value(
+                    '{ let mut saved = "../b/before.txt"; '
+                    'for path in ["../c/first.txt", "../d/final.txt"] { '
+                    'saved = path; ' + statement + ' } std::fs::read(saved); saved }')
+                self.assertEqual(value.text, '../d/final.txt')
+                self.assertEqual(value.origins, frozenset(('d/final.txt',)))
+                self.assertEqual(analysis.resolved_reads, {'d/final.txt'})
+
+    def test_continue_keeps_possible_earlier_loop_states(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut saved = "../b/before.txt"; '
+            'for path in ["../c/first.txt", "../d/final.txt"] { '
+            'if flag { continue; } saved = path; } saved }')
+        self.assertTrue({'b/before.txt', 'c/first.txt', 'd/final.txt'} <= value.origins)
+        self.assertNotIn('A loop may exit before later items', analysis.uncertainties)
+
+    def test_nested_diverging_macros_keep_possible_earlier_loop_states(self):
+        for macro in ('panic', 'unreachable', 'todo', 'unimplemented'):
+            with self.subTest(macro=macro):
+                _, value = self.evaluate_value(
+                    '{ let mut saved = "../b/before.txt"; '
+                    'for path in ["../c/first.txt", "../d/final.txt"] { '
+                    'saved = path; if flag { std::' + macro + '!(); } } saved }')
+                self.assertTrue({'b/before.txt', 'c/first.txt', 'd/final.txt'} <= value.origins)
+
+    def test_flatten_known_collections_keeps_each_exact_read(self):
+        for source in ('[["../b/first.txt"], ["../c/second.txt"]]',
+                       '[&["../b/first.txt"], &["../c/second.txt"]]',
+                       '[vec!["../b/first.txt"], vec!["../c/second.txt"]]'):
+            with self.subTest(source=source):
+                analysis, _ = self.evaluate_value(
+                    '{ for path in ' + source + '.into_iter().flatten() { '
+                    'std::fs::read(path); } }')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt', 'c/second.txt'})
+                self.assertFalse(analysis.uncertainties)
+
+    def test_enumerate_keeps_display_indices_and_exact_item_reads(self):
+        _, value = self.evaluate_value(
+            '["../b/first.txt", "../c/second.txt"].into_iter().enumerate()')
+        self.assertEqual(tuple(item.items[0].text for item in value.items), ('0', '1'))
+        self.assertTrue(all(item.items[0].text_kind == 'display' for item in value.items))
+        analysis, _ = self.evaluate_value(
+            '{ for (index, path) in ["../b/first.txt", "../c/second.txt"]'
+            '.into_iter().enumerate() { std::fs::read(path); } }')
+        self.assertEqual(analysis.resolved_reads, {'b/first.txt', 'c/second.txt'})
+        self.assertFalse(analysis.uncertainties)
+
+    def test_equal_scalar_variant_payloads_keep_exact_reads(self):
+        for variant in ('Some', 'Ok'):
+            with self.subTest(variant=variant):
+                analysis, _ = self.evaluate_value(
+                    '{ let path = if flag { ' + variant + '("../b/data.txt") } '
+                    'else { ' + variant + '("../b/data.txt") }; '
+                    'std::fs::read(path.unwrap()); }')
+                self.assertEqual(analysis.resolved_reads, {'b/data.txt'})
+
+    def test_payload_merge_compares_only_scalar_path_metadata(self):
+        from dataclasses import replace
+        from rust_parser import merge_values
+
+        payload = Value('../b/data.txt', text_kind='str', origins=frozenset(('b/data.txt',)),
+                        rooted=True, assumed=True, parent_steps=2, pathish=True, verified=True)
+        for variant in ('Some', 'Ok', 'Err'):
+            first = Value(function=variant, payload=payload)
+            with self.subTest(variant=variant):
+                self.assertIs(merge_values((first, replace(first, payload=replace(payload)))).payload,
+                              payload)
+                for key, different in (
+                        ('text', '../c/other.txt'), ('text_kind', 'string'),
+                        ('origins', frozenset(('c/other.txt',))), ('rooted', False),
+                        ('assumed', False), ('parent_steps', 1), ('pathish', False),
+                        ('verified', False), ('items', (Value('nested'),))):
+                    with self.subTest(key=key):
+                        other = replace(first, payload=replace(payload, **{key: different}))
+                        self.assertIsNone(merge_values((first, other)).payload)
+                self.assertIs(merge_values((first, replace(first, function='Other'))).payload,
+                              payload)
+                self.assertIsNone(merge_values((first, replace(
+                    first, function='Other', payload=replace(payload)))).payload)
+        nested = Value(items=(Value('leaf'),))
+        for _ in range(1100):
+            nested = Value(items=(nested,))
+        with patch.object(Value, '__eq__', side_effect=AssertionError('Recursive payload comparison')):
+            self.assertIsNone(merge_values((Value(function='Some', payload=nested),
+                                           Value(function='Some', payload=replace(nested)))).payload)
+
+    def test_trait_method_conflicts_follow_module_and_import_scope(self):
+        evaluate = RustCallbackReadTests.evaluate_value
+        trait = 'trait Ext { fn trim(&self) -> &str; }'
+        for declarations, conflict in (
+                ('mod sibling { ' + trait + ' }', False),
+                (trait, True),
+                ('mod sibling { pub ' + trait + ' } use sibling::Ext;', True),
+                ('mod sibling { pub ' + trait + ' } use sibling::Ext as Alias;', True),
+                ('mod sibling { pub ' + trait + ' } '
+                 'fn unrelated() { use crate::sibling::Ext; }', False),
+                ('mod sibling { pub ' + trait + ' } '
+                 'mod other { use super::sibling::Ext as Alias; }', False),
+                ('mod sibling { pub ' + trait + ' } use sibling::*;', True),
+                ('mod sibling { ' + trait + ' } use std::path::*;', False),
+                ('mod sibling { ' + trait + ' } use core::fmt::*;', False),
+                ('mod sibling { ' + trait + ' } use std::fmt::*;', False),
+                ('mod sibling { ' + trait + ' } use alloc::borrow::*;', False),
+                ('mod sibling { ' + trait + ' use unrelated::*; }', False)):
+            with self.subTest(declarations=declarations):
+                analysis, value = evaluate(self,
+                    '" ../b/data.txt ".trim()',
+                    declarations=declarations)
+                if conflict:
+                    self.assertIsNone(value.text)
+                    self.assertIn('An unknown method may read or change a path', analysis.uncertainties)
+                else:
+                    self.assertEqual(value.text, '../b/data.txt')
+                    self.assertFalse(analysis.uncertainties)
+                    analysis.record(value, exact=True)
+                    self.assertEqual(analysis.resolved_reads, {'b/data.txt'})
+
+    def test_trait_and_glob_conflicts_stop_at_the_module_boundary(self):
+        trait = 'trait Ext { fn join(&self, p: &str) -> std::path::PathBuf; }'
+        call = 'fn run() { std::path::Path::new("../b").join("data.txt"); }'
+        for source, conflict in (
+                (trait + ' mod child { ' + call + ' }', False),
+                ('mod parent { ' + trait + ' mod child { ' + call + ' } }', False),
+                (trait + ' mod child { use super::Ext; ' + call + ' }', True),
+                (trait + ' mod child { use super::*; ' + call + ' }', True),
+                (trait + ' mod child { fn run() { use super::Ext; '
+                 'std::path::Path::new("../b").join("data.txt"); } }', True),
+                (trait + ' mod child { fn run() { use super::*; '
+                 'std::path::Path::new("../b").join("data.txt"); } }', True),
+                ('mod sibling { ' + trait + ' } mod child { ' + call + ' }', False),
+                ('mod sibling { ' + trait + ' } mod parent { use unrelated::*; '
+                 'mod child { ' + call + ' } }', False),
+                ('mod sibling { ' + trait + ' } mod parent { use std::path::*; '
+                 'mod child { ' + call + ' } }', False)):
+            with self.subTest(source=source):
+                analysis = Analysis('a/build.rs', source, 'a', cwd_relative=True)
+                self.assertEqual(analysis.std_method('join', source.index('.join') + 1),
+                                 not conflict)
+
+    def test_flatten_wrapper_items_reads_only_success_payloads(self):
+        for method in ('iter', 'into_iter'):
+            for present, absent in (('Some', 'None'), ('Ok', 'Err("../d/error.txt")')):
+                with self.subTest(method=method, present=present):
+                    source = ('[' + present + '("../b/first.txt"), ' + absent + ', '
+                              + present + '("../c/second.txt")]')
+                    analysis, value = self.evaluate_value(source + '.' + method + '().flatten()')
+                    self.assertEqual(tuple(item.text for item in value.items),
+                                     ('../b/first.txt', '../c/second.txt'))
+                    self.assertTrue(value.exact_items)
+                    analysis, _ = self.evaluate_value(
+                        '{ for path in ' + source + '.' + method
+                        + '().flatten() { std::fs::read(path); } }')
+                    self.assertEqual(analysis.resolved_reads, {'b/first.txt', 'c/second.txt'})
+                    self.assertFalse(analysis.uncertainties)
+                    _, empty = self.evaluate_value('[' + absent + '].' + method + '().flatten()')
+                    self.assertFalse(empty.items)
+                    self.assertTrue(empty.exact_items)
+            unknown = Value(payload=Value('../d/unknown.txt', text_kind='str'))
+            _, value = self.evaluate_value(
+                '[Some("../b/first.txt"), unknown].' + method + '().flatten()',
+                {'unknown': unknown})
+            self.assertEqual(value.items[0].text, '../b/first.txt')
+            self.assertEqual(value.items[1], Value())
+
+    def test_collection_copies_do_not_invalidate_the_original_on_push(self):
+        for source in ('vec!["../b/original.txt"]', '["../b/original.txt"]'):
+            for method in ('clone', 'to_vec', 'to_owned'):
+                with self.subTest(source=source, method=method):
+                    _, original = self.evaluate_value(source)
+                    _, copied = self.evaluate_value('paths.' + method + '()', {'paths': original})
+                    self.assertIsNot(copied, original)
+                    self.assertEqual(copied.items, original.items)
+                    if source.startswith('vec!') or method == 'to_vec':
+                        analysis, copied = self.evaluate_value(
+                            '{ let paths = ' + source + '; let mut copy = paths.' + method + '(); '
+                            'copy.push("../c/added.txt"); '
+                            'for path in paths { std::fs::read(path); } copy }')
+                        self.assertEqual(analysis.resolved_reads, {'b/original.txt'})
+                        self.assertEqual(tuple(item.text for item in copied.items),
+                                         ('../b/original.txt', '../c/added.txt'))
+                        self.assertFalse(analysis.uncertainties)
+
+    def test_manifest_and_concat_macros_have_string_slice_kind(self):
+        for expression in ('env!("CARGO_MANIFEST_DIR")',
+                           'concat!("../b/", "file.txt")',
+                           'concat!(env!("CARGO_MANIFEST_DIR"), "/../b/file.txt")'):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression)
+                self.assertEqual(value.text_kind, 'str')
+                self.assertFalse(analysis.uncertainties)
+
+
+class RustFlattenAndCallbackArgumentTests(unittest.TestCase):
+    evaluate_value = RepeatedMutationTests.evaluate_value
+
+    def test_flatten_empty_collections_and_inexact_contributions_limit_indices(self):
+        from rust_parser import UNKNOWN
+
+        for kind in ('array', 'slice', 'collection:Vec'):
+            for exact in (True, False):
+                with self.subTest(kind=kind, exact=exact):
+                    empty = Value(text_kind=kind, exact_items=exact)
+                    _, flattened = self.evaluate_value(
+                        '[["first"], empty, ["last"]].into_iter().flatten()',
+                        {'empty': empty})
+                    self.assertEqual(tuple(item.text for item in flattened.items),
+                                     ('first', 'last') if exact else ('first', None, 'last'))
+                    if not exact:
+                        self.assertIs(flattened.items[1], UNKNOWN)
+                    _, enumerated = self.evaluate_value(
+                        '[["first"], empty, ["last"]].into_iter().flatten().enumerate()',
+                        {'empty': empty})
+                    self.assertEqual(tuple(item.items[0].text for item in enumerated.items),
+                                     ('0', '1') if exact else ('0', None, None))
+                    self.assertEqual(enumerated.items[-1].items[1].text, 'last')
+            partial = Value(items=(Value('possible'),), text_kind=kind)
+            _, enumerated = self.evaluate_value(
+                '[["first"], partial, ["last"]].into_iter().flatten().enumerate()',
+                {'partial': partial})
+            self.assertEqual(tuple(item.items[0].text for item in enumerated.items),
+                             ('0', None, None))
+
+    def test_flatten_charges_children_before_copying_and_discards_partial_output(self):
+        class UncopyableChildren(tuple):
+            def __iter__(self):
+                raise AssertionError
+
+        origins = frozenset(('b/data.txt',))
+        large = Value(items=UncopyableChildren((Value('child'),) * 64),
+                      text_kind='array', exact_items=True, origins=origins)
+        for items in ((large,), (Value(items=(Value('first'),), text_kind='array',
+                                      exact_items=True), large)):
+            with self.subTest(prefix=len(items)), patch('rust_parser.MAX_WORK_STEPS', 32):
+                analysis, value = self.evaluate_value(
+                    'source.flatten()',
+                    {'source': Value(items=items, text_kind='iterator', origins=origins)})
+            self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+            self.assertFalse(value.items)
+            self.assertFalse(value.trusted)
+            self.assertEqual(value.origins, origins)
+
+    def test_callback_argument_side_effects_keep_exact_updated_bindings(self):
+        for method, body in (('for_each', 'std::fs::read(path);'),
+                             ('map', 'std::fs::read(path); path'),
+                             ('any', 'std::fs::read(path); false')):
+            with self.subTest(method=method):
+                analysis, value = self.evaluate_value(
+                    '{ let mut path = "../b/before.txt"; [0, 1].into_iter().'
+                    + method + '({ path = "../c/argument.txt"; |_| { '
+                    + body + ' } }); std::fs::read(path); path }')
+                self.assertEqual(value.text, '../c/argument.txt')
+                self.assertEqual(value.origins, frozenset(('c/argument.txt',)))
+                self.assertEqual(analysis.resolved_reads, {'c/argument.txt'})
+                self.assertNotIn('A callback may update captured state repeatedly',
+                                 analysis.uncertainties)
+
+    def test_callback_body_invalidation_uses_binding_after_argument_side_effects(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut path = "../b/before.txt"; [0, 1].into_iter().for_each('
+            '{ path = "../c/argument.txt"; |_| { path = "../d/body.txt"; } }); path }')
+        self.assertIsNone(value.text)
+        self.assertEqual(value.origins, frozenset(('c/argument.txt', 'd/body.txt')))
+        self.assertIn('A callback may update captured state repeatedly', analysis.uncertainties)
+
+    def test_rooted_repeat_invalidates_text_for_every_count(self):
+        root = Value('b/config.txt', rooted=True, assumed=True, parent_steps=2,
+                     origins=frozenset(('b/config.txt',)), text_kind='str')
+        for count in ('0', '1', '2', '10001', 'count'):
+            with self.subTest(count=count):
+                argument = Value(origins=frozenset(('c/count.txt',)), text_kind='display')
+                analysis, value = self.evaluate_value(
+                    'root.repeat(' + count + ')', {'root': root, 'count': argument})
+                self.assertIsNone(value.text)
+                self.assertTrue(value.changed)
+                self.assertEqual(value.origins, root.origins | argument.origins
+                                 if count == 'count' else root.origins)
+                self.assertIn('A string transformation may change its rooted prefix',
+                              analysis.uncertainties)
+
+
+class RustIndexExactnessAndContinueTests(unittest.TestCase):
+    evaluate_value = RepeatedMutationTests.evaluate_value
+
+    def test_enumerate_requires_exact_items(self):
+        from rust_parser import UNKNOWN
+
+        for kind in ('array', 'slice', 'collection:Vec', 'iterator'):
+            with self.subTest(kind=kind):
+                source = Value(items=(Value('first'), Value('last')), text_kind=kind)
+                _, value = self.evaluate_value('source.into_iter().enumerate()',
+                                               {'source': source})
+                self.assertEqual(tuple(item.items[1].text for item in value.items),
+                                 ('first', 'last'))
+                self.assertTrue(all(item.items[0] is UNKNOWN for item in value.items))
+
+    def test_cfg_elements_make_literal_and_copied_indices_unknown(self):
+        from rust_parser import UNKNOWN
+
+        for attribute in ('#[cfg(feature = "optional")]', '#[cfg(any())]',
+                          '#[cfg_attr(feature = "optional", cfg(any()))]'):
+            for source in ('[' + attribute + ' "first", "last"]',
+                           'vec![' + attribute + ' "first", "last"]'):
+                for copy in ('', '.to_vec()', '.clone()'):
+                    with self.subTest(source=source, copy=copy):
+                        _, collection = self.evaluate_value(source + copy)
+                        self.assertFalse(collection.exact_items)
+                        _, value = self.evaluate_value(
+                            source + copy + '.into_iter().enumerate()')
+                        self.assertTrue(value.items)
+                        self.assertTrue(all(item.items[0] is UNKNOWN for item in value.items))
+                with self.subTest(flatten=source):
+                    _, value = self.evaluate_value(
+                        '[' + source + ', ["after"]].into_iter().flatten().enumerate()')
+                    self.assertIs(value.items[-1].items[0], UNKNOWN)
+                    self.assertEqual(value.items[-1].items[1].text, 'after')
+
+    def test_wrapper_iterators_require_known_success_payloads_for_indices(self):
+        from rust_parser import UNKNOWN
+
+        for function in ('Some', 'Ok', 'None', 'Err', 'Unknown', None):
+            for method in ('iter', 'into_iter', 'iter_mut'):
+                with self.subTest(function=function, method=method):
+                    wrapper = Value(function=function, payload=Value('payload'))
+                    _, value = self.evaluate_value('wrapper.' + method + '().enumerate()',
+                                                   {'wrapper': wrapper})
+                    self.assertTrue(value.items)
+                    if function in ('Some', 'Ok') and method != 'iter_mut':
+                        self.assertEqual(value.items[0].items[0].text, '0')
+                        self.assertEqual(value.items[0].items[1].text, 'payload')
+                    else:
+                        self.assertFalse(value.exact_items)
+                        self.assertIs(value.items[0].items[0], UNKNOWN)
+                        self.assertIs(value.items[0].items[1], UNKNOWN)
+
+    def test_flatten_inexact_wrappers_and_outer_lists_limit_indices(self):
+        from rust_parser import UNKNOWN
+
+        for wrapper in (Value(function='None'), Value(function='Err', payload=Value('error')),
+                        Value(payload=Value('unknown'))):
+            with self.subTest(wrapper=wrapper):
+                _, value = self.evaluate_value(
+                    '[["first"], wrapper, ["last"]].into_iter().flatten().enumerate()',
+                    {'wrapper': wrapper})
+                if wrapper.function in ('None', 'Err'):
+                    self.assertEqual(tuple(item.items[0].text for item in value.items),
+                                     ('0', '1'))
+                    self.assertEqual(tuple(item.items[1].text for item in value.items),
+                                     ('first', 'last'))
+                    self.assertTrue(value.exact_items)
+                    continue
+                self.assertEqual(tuple(item.items[0].text for item in value.items),
+                                 ('0', None, None))
+                self.assertIs(value.items[1].items[1], UNKNOWN)
+                self.assertEqual(value.items[-1].items[1].text, 'last')
+                self.assertFalse(value.exact_items)
+        for source in ('[#[cfg(any())] ["first"], ["last"]]',
+                       'vec![#[cfg(any())] ["first"], ["last"]]'):
+            with self.subTest(source=source):
+                _, value = self.evaluate_value(source + '.into_iter().flatten().enumerate()')
+                self.assertTrue(value.items)
+                self.assertTrue(all(item.items[0] is UNKNOWN for item in value.items))
+
+    def test_continue_before_unconditional_exit_keeps_later_loop_items(self):
+        for statement in ('break;', 'return;', 'std::panic!();', 'std::process::exit(0);'):
+            for conditional in ('if flag { continue; }',
+                                '{ if flag { continue; } }',
+                                '#[cfg(feature = "optional")] continue;'):
+                with self.subTest(statement=statement, conditional=conditional):
+                    analysis, _ = self.evaluate_value(
+                        '{ for path in ["../b/first.txt", "../c/later.txt"] { '
+                        + conditional + ' std::fs::read(path); ' + statement + ' } }')
+                    self.assertIn('c/later.txt', analysis.resolved_reads)
+                    self.assertNotIn('A loop may exit before later items', analysis.uncertainties)
+
+    def test_nested_continues_do_not_prevent_outer_loop_truncation(self):
+        for nested in ('loop { continue; }', 'for _ in [0] { continue; }',
+                       'while flag { continue; }',
+                       'let callback = || { loop { continue; } };',
+                       'fn helper() { loop { continue; } }'):
+            with self.subTest(nested=nested):
+                analysis, _ = self.evaluate_value(
+                    '{ for path in ["../b/first.txt", "../c/later.txt"] { '
+                    + nested + ' std::fs::read(path); break; } }')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt'})
+                self.assertIn('A loop may exit before later items', analysis.uncertainties)
+
+
+class RustLoopPayloadAndBudgetRegressionTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_inexact_loop_items_merge_initial_and_each_iteration_binding(self):
+        paths = tuple(Value(path, origins=frozenset((path[3:],)), text_kind='str')
+                      for path in ('../c/first.txt', '../d/last.txt'))
+        for exact in (False, True):
+            with self.subTest(exact=exact):
+                analysis, value = self.evaluate_value(
+                    '{ let mut saved = "../b/original.txt"; '
+                    'for path in source { saved = path; } saved }',
+                    {'source': Value(items=paths, text_kind='iterator', exact_items=exact)})
+                if exact:
+                    self.assertEqual(value.text, '../d/last.txt')
+                    self.assertEqual(value.origins, {'d/last.txt'})
+                else:
+                    self.assertIsNone(value.text)
+                    self.assertTrue({'b/original.txt', 'c/first.txt', 'd/last.txt'}
+                                    <= value.origins)
+                    analysis.record(value, exact=True)
+                    self.assertFalse(analysis.resolved_reads)
+                    self.assertTrue(analysis.uncertainties)
+
+    def test_nested_labeled_exits_merge_outer_loop_outcomes(self):
+        for statement in ("break 'outer;", "continue 'outer;"):
+            for nested in ('loop', 'for _ in [0]', 'while flag'):
+                with self.subTest(statement=statement, nested=nested):
+                    _, value = self.evaluate_value(
+                        '{ let mut saved = "../b/original.txt"; '
+                        "'outer: for path in [\"../c/first.txt\", \"../d/last.txt\"] { "
+                        'saved = path; ' + nested + ' { if flag { ' + statement + ' } } '
+                        '} saved }')
+                    self.assertIsNone(value.text)
+                    self.assertTrue({'b/original.txt', 'c/first.txt', 'd/last.txt'}
+                                    <= value.origins)
+
+    def test_nested_labeled_exits_prevent_unconditional_truncation(self):
+        for statement in ("break 'outer;", "continue 'outer;"):
+            for nested in ('loop', 'for _ in [0]', 'while flag'):
+                with self.subTest(statement=statement, nested=nested):
+                    analysis, _ = self.evaluate_value(
+                        "{ 'outer: for path in [\"../b/first.txt\", \"../c/later.txt\"] { "
+                        + nested + ' { if flag { ' + statement + ' } } '
+                        'std::fs::read(path); break; } }')
+                    self.assertIn('c/later.txt', analysis.resolved_reads)
+                    self.assertNotIn('A loop may exit before later items', analysis.uncertainties)
+
+    def test_nested_loop_labels_and_function_boundaries_keep_exit_scope(self):
+        for nested in ("'inner: loop { continue 'inner; }",
+                       "'inner: for _ in [0] { break 'inner; }",
+                       "'inner: while flag { continue 'inner; }",
+                       "'inner: loop { loop { break 'inner; } }",
+                       "let callback = || { 'inner: loop { continue 'inner; } };",
+                       "fn helper() { 'inner: loop { break 'inner; } }"):
+            with self.subTest(nested=nested):
+                analysis, _ = self.evaluate_value(
+                    "{ 'outer: for path in [\"../b/first.txt\", \"../c/later.txt\"] { "
+                    + nested + ' std::fs::read(path); break; } }')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt'})
+                self.assertIn('A loop may exit before later items', analysis.uncertainties)
+                _, value = self.evaluate_value(
+                    '{ let mut saved = "../b/original.txt"; '
+                    "'outer: for path in [\"../c/first.txt\", \"../d/last.txt\"] { "
+                    'saved = path; ' + nested + ' } saved }')
+                self.assertEqual(value.text, '../d/last.txt')
+
+    def test_payload_merge_checks_nested_functions_and_payloads(self):
+        from dataclasses import replace
+        from rust_parser import merge_values
+
+        leaf = Value('../b/data.txt', origins=frozenset(('b/data.txt',)), text_kind='str')
+        for variant in ('Some', 'Ok', 'Err'):
+            payload = Value(function='Some', payload=leaf)
+            first = Value(function=variant, payload=payload)
+            for other in (replace(payload, function='Err'),
+                          replace(payload, payload=None),
+                          replace(payload, payload=replace(leaf, text='../c/other.txt')),
+                          replace(payload, payload=replace(leaf, function='Other'))):
+                with self.subTest(variant=variant, other=other):
+                    self.assertIsNone(merge_values((first, replace(first, payload=other))).payload)
+            equal = replace(payload, payload=replace(leaf))
+            self.assertIs(merge_values((first, replace(first, payload=equal))).payload, payload)
+
+    def test_nested_payload_equality_stops_at_eight_values(self):
+        from rust_parser import merge_values
+
+        for depth in (1, 8, 9, 1100):
+            left, right = Value('leaf'), Value('leaf')
+            for _ in range(depth - 1):
+                left = Value(function='Some', payload=left)
+                right = Value(function='Some', payload=right)
+            with self.subTest(depth=depth), patch.object(
+                    Value, '__eq__', side_effect=AssertionError('Unbounded payload equality')):
+                result = merge_values((Value(function='Ok', payload=left),
+                                       Value(function='Ok', payload=right)))
+            if depth <= 8:
+                self.assertIs(result.payload, left)
+            else:
+                self.assertIsNone(result.payload)
+
+    def test_any_and_all_stop_before_copying_after_budget_exhaustion(self):
+        import rust_parser
+
+        for method in ('any', 'all'):
+            with self.subTest(method=method):
+                analysis = Analysis('a/build.rs', 'fn main() { source.' + method
+                                    + '(callback); let unused = |item| false; }', 'a')
+                call = analysis.unit.by_kind['call_expression'][0]
+                callback = analysis.unit.by_kind['closure_expression'][0]
+                source = Value(items=(Value('first'), Value('later')), text_kind='iterator')
+
+                def exhaust_budget(*args, **kwargs):
+                    analysis.steps = rust_parser.MAX_WORK_STEPS
+                    return Value()
+
+                def copy_env(*args, **kwargs):
+                    if analysis.steps >= rust_parser.MAX_WORK_STEPS:
+                        raise AssertionError('Environment copied after budget exhaustion')
+                    return dict(*args, **kwargs)
+
+                with patch.object(analysis, 'invoke', side_effect=exhaust_budget) as invoke, \
+                        patch('rust_parser.dict', side_effect=copy_env, create=True):
+                    analysis.evaluate(analysis.unit.expr(call),
+                                      {'source': source, 'callback': Value(function=callback)})
+                self.assertEqual(invoke.call_count, 1)
+                self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+
+
+class RustSequentialPredicateAndLoopExitTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_known_predicate_results_stop_at_the_first_terminating_invocation(self):
+        for method, continuing, terminating in (('any', 'false', 'true'),
+                                                ('all', 'true', 'false')):
+            with self.subTest(method=method):
+                analysis = Analysis('a/build.rs', 'fn main() { source.' + method
+                                    + '(callback); let unused = |path| { std::fs::read(saved); '
+                                    'saved = path; let previous = result; result = ' + terminating
+                                    + '; previous }; }', 'a', cwd_relative=True)
+                call = analysis.unit.by_kind['call_expression'][0]
+                callback = analysis.unit.by_kind['closure_expression'][0]
+                paths = tuple(Value(path, origins=frozenset((path[3:],)), text_kind='str')
+                              for path in ('../c/first.txt', '../d/second.txt', '../e/unreached.txt'))
+                env = {'source': Value(items=paths, text_kind='iterator', exact_items=True),
+                       'callback': Value(function=callback),
+                       'saved': Value('../b/original.txt', origins=frozenset(('b/original.txt',)),
+                                      text_kind='str'),
+                       'result': Value(continuing, text_kind='display')}
+                analysis.evaluate(analysis.unit.expr(call), env)
+                value = env['saved']
+                self.assertIsNone(value.text)
+                self.assertEqual(value.origins, {'b/original.txt', 'c/first.txt',
+                                                 'd/second.txt'})
+                self.assertEqual(analysis.resolved_reads,
+                                 {'b/original.txt', 'c/first.txt'})
+
+    def test_unknown_predicate_result_carries_state_to_the_next_invocation(self):
+        from rust_parser import UNKNOWN
+
+        original = Value('../b/original.txt', origins=frozenset(('b/original.txt',)), text_kind='str')
+        first = Value('../c/first.txt', origins=frozenset(('c/first.txt',)), text_kind='str')
+        last = Value('../d/last.txt', origins=frozenset(('d/last.txt',)), text_kind='str')
+        for method, terminating in (('any', 'true'), ('all', 'false')):
+            for result in (UNKNOWN, Value(terminating, text_kind='str')):
+                with self.subTest(method=method, result=result):
+                    analysis = Analysis('a/build.rs', 'fn main() { source.' + method
+                                        + '(callback); let unused = |item| false; }', 'a')
+                    call = analysis.unit.by_kind['call_expression'][0]
+                    callback = analysis.unit.by_kind['closure_expression'][0]
+                    env = {'source': Value(items=(first, last), text_kind='iterator', exact_items=True),
+                           'callback': Value(function=callback), 'saved': original}
+                    reached = []
+
+                    def invoke(node, arguments, local, data=False):
+                        reached.append(local['saved'])
+                        local['saved'] = arguments[0]
+                        return result if len(reached) == 1 else Value(terminating, text_kind='display')
+
+                    with patch.object(analysis, 'invoke', side_effect=invoke):
+                        analysis.evaluate(analysis.unit.expr(call), env)
+                    self.assertEqual(len(reached), 2)
+                    self.assertIs(reached[0], original)
+                    self.assertIs(reached[1], first)
+                    self.assertEqual(env['saved'].origins,
+                                     original.origins | first.origins | last.origins)
+
+    def test_inexact_loop_with_unconditional_exit_evaluates_each_possible_item(self):
+        paths = tuple(Value(path, origins=frozenset((path[3:],)), text_kind='str')
+                      for path in ('../c/first.txt', '../d/last.txt'))
+        for statement in ('break;', 'return;', 'std::panic!();', 'std::process::exit(0);'):
+            with self.subTest(statement=statement):
+                analysis, value = self.evaluate_value(
+                    '{ let mut saved = "../b/original.txt"; for path in source { '
+                    'saved = path; std::fs::read(path); ' + statement + ' } saved }',
+                    {'source': Value(items=paths, text_kind='iterator', exact_items=False)})
+                self.assertEqual(analysis.resolved_reads, {'c/first.txt', 'd/last.txt'})
+                self.assertEqual(value.origins, {'b/original.txt', 'c/first.txt', 'd/last.txt'})
+                self.assertIsNone(value.text)
+                self.assertNotIn('A loop may exit before later items', analysis.uncertainties)
+
+    def test_exact_loop_does_not_evaluate_statements_after_top_level_exit(self):
+        for source in ('["../b/first.txt"]', '["../b/first.txt", "../c/later.txt"]'):
+            for statement in ('break;', 'return std::fs::read("../d/exit.txt");',
+                              'std::panic!();', 'std::process::exit(0);'):
+                with self.subTest(source=source, statement=statement):
+                    analysis, _ = self.evaluate_value(
+                        '{ for path in ' + source + ' { std::fs::read(path); '
+                        + statement + ' std::fs::read("../e/unreachable.txt"); } }')
+                    expected = {'b/first.txt'}
+                    if statement.startswith('return'):
+                        expected.add('d/exit.txt')
+                    self.assertEqual(analysis.resolved_reads, expected)
+                    self.assertNotIn('e/unreachable.txt', analysis.used)
+                    self.assertNotIn('e/unreachable.txt', analysis.candidates)
+
+
+class RustIteratorStateAndTraitReceiverTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_by_ref_preserves_source_and_returns_original_receiver(self):
+        path = Value('../b/data.txt', origins=frozenset(('b/data.txt',)), text_kind='str')
+        original = Value('../c', origins=frozenset(('c',)), rooted=True, verified=True,
+                         items=(path,), function='ancestors', bound='c', trusted=False,
+                         pathish=True, assumed=True, result_from=7, owned=False,
+                         parent_steps=2, fields=('path',), binding=11, query=True,
+                         text_kind='iterator', narrowable=False, payload=path,
+                         exact_items=True, exact_index_prefix=1)
+        for expression in ('source.by_ref()', '(&mut source).by_ref()'):
+            with self.subTest(expression=expression):
+                env = {'source': original}
+                _, result = self.evaluate_value(expression, env)
+                self.assertIs(result, original)
+                self.assertIs(env['source'], original)
+                analysis, _ = self.evaluate_value(
+                    expression + '.any(|p| { std::fs::read(p); false })', env)
+                self.assertEqual(analysis.resolved_reads, {'b/data.txt'})
+
+    def test_directory_iterator_consumption_preserves_binding(self):
+        for expression in ('std::fs::read_dir("../b").unwrap()',
+                           'walkdir::WalkDir::new("../b").into_iter()'):
+            _, original = self.evaluate_value(expression)
+            self.assertTrue(original.directory)
+            for operation in ('source.next()', 'source.flatten()', 'source.by_ref()',
+                              '{ for entry in source {} }', '{ for entry in &mut source {} }'):
+                with self.subTest(expression=expression, operation=operation):
+                    env = {'source': original}
+                    self.evaluate_value(operation, env)
+                    self.assertIs(env['source'], original)
+
+    def test_consuming_method_computes_result_before_invalidating_binding(self):
+        analysis = Analysis('a/build.rs',
+                            'fn main() { source.any(callback); let predicate = |_| false; }', 'a')
+        call = analysis.unit.by_kind['call_expression'][0]
+        callback = analysis.unit.by_kind['closure_expression'][0]
+        original = Value(items=(Value('item'),), text_kind='iterator', exact_items=True)
+        env = {'source': original, 'callback': Value(function=callback)}
+        observed = []
+
+        def invoke(node, arguments, local, data=False):
+            observed.append(local['source'])
+            return Value('false', text_kind='display')
+
+        with patch.object(analysis, 'invoke', side_effect=invoke):
+            analysis.evaluate(analysis.unit.expr(call), env)
+        self.assertEqual(observed, [original])
+        self.assertFalse(env['source'].items)
+        self.assertFalse(env['source'].exact_items)
+
+    def test_consuming_named_iterators_discards_items_and_preserves_origins(self):
+        paths = tuple(Value(path, origins=frozenset((path[3:],)), text_kind='str')
+                      for path in ('../b/first.txt', '../c/later.txt'))
+        operations = ('next()', 'nth(1)', 'any(|_| true)', 'all(|_| false)',
+                      'find(|_| true)', 'find_map(|p| Some(p))', 'position(|_| true)',
+                      'by_ref().next()', 'take(1)', 'skip(1)',
+                      'for_each(|_| {})', 'fold(0, |n, _| n)', 'collect::<Vec<_>>()')
+        for receiver in ('source', '(&mut source)'):
+            for operation in operations:
+                with self.subTest(receiver=receiver, operation=operation):
+                    env = {'source': Value(items=paths, text_kind='iterator', exact_items=True,
+                                           exact_index_prefix=2)}
+                    self.evaluate_value(receiver + '.' + operation, env)
+                    value = env['source']
+                    self.assertFalse(value.exact_items)
+                    self.assertFalse(value.items)
+                    self.assertIsNone(value.exact_index_prefix)
+                    self.assertEqual(value.origins, {'b/first.txt', 'c/later.txt'})
+
+    def test_repeated_predicate_call_does_not_reuse_first_item(self):
+        for method, result in (('any', 'true'), ('all', 'false')):
+            with self.subTest(method=method):
+                analysis, _ = self.evaluate_value(
+                    '{ let mut source = ["../b/first.txt", "../c/later.txt"].into_iter(); '
+                    'source.' + method + '(|p| { std::fs::read(p); ' + result + ' }); '
+                    'source.' + method + '(|p| { std::fs::read(p); ' + result + ' }) }')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt'})
+                self.assertTrue(analysis.uncertainties)
+                self.assertIn('c/later.txt', analysis.used)
+
+    def test_named_ancestor_iterator_does_not_repeat_its_initial_path(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut source = std::path::Path::new("../b/data.txt").ancestors(); '
+            'source.next(); source.next(); source }')
+        self.assertIsNone(value.text)
+        self.assertEqual(value.origins, {'b/data.txt'})
+        self.assertTrue(analysis.uncertainties)
+        _, literal = self.evaluate_value(
+            'std::path::Path::new("../b/data.txt").ancestors().next()')
+        self.assertEqual(literal.text, '../b/data.txt')
+
+    def test_loop_consumption_invalidates_named_iterator_only(self):
+        path = Value('../b/data.txt', origins=frozenset(('b/data.txt',)), text_kind='str')
+        for receiver in ('source', '&mut source', 'source.by_ref()'):
+            with self.subTest(receiver=receiver):
+                env = {'source': Value(items=(path,), text_kind='iterator', exact_items=True)}
+                analysis, _ = self.evaluate_value(
+                    '{ for p in ' + receiver + ' { std::fs::read(p); } }', env)
+                self.assertEqual(analysis.resolved_reads, {'b/data.txt'})
+                self.assertFalse(env['source'].items)
+                self.assertFalse(env['source'].exact_items)
+                self.assertEqual(env['source'].origins, {'b/data.txt'})
+        analysis, value = self.evaluate_value(
+            '{ let paths = ["../b/data.txt"]; '
+            'for p in paths.iter() { std::fs::read(p); } '
+            'for p in paths.iter() { std::fs::read(p); } paths }')
+        self.assertEqual(analysis.resolved_reads, {'b/data.txt'})
+        self.assertTrue(value.exact_items)
+        self.assertEqual(value.items[0].text, '../b/data.txt')
+        self.assertFalse(analysis.uncertainties)
+
+    def test_inexact_predicates_visit_later_items_and_merge_callback_state(self):
+        original = Value('../b/original.txt', origins=frozenset(('b/original.txt',)), text_kind='str')
+        paths = tuple(Value(path, origins=frozenset((path[3:],)), text_kind='str')
+                      for path in ('../c/first.txt', '../d/later.txt'))
+        for method, result in (('any', 'true'), ('all', 'false')):
+            with self.subTest(method=method):
+                analysis = Analysis('a/build.rs', 'fn main() { source.' + method
+                                    + '(callback); let unused = |item| false; }', 'a')
+                call = analysis.unit.by_kind['call_expression'][0]
+                callback = analysis.unit.by_kind['closure_expression'][0]
+                env = {'source': Value(items=paths, text_kind='iterator'),
+                       'callback': Value(function=callback), 'saved': original}
+                reached = []
+
+                def invoke(node, arguments, local, data=False):
+                    reached.append(local['saved'])
+                    local['saved'] = arguments[0]
+                    return Value(result, text_kind='display')
+
+                with patch.object(analysis, 'invoke', side_effect=invoke):
+                    analysis.evaluate(analysis.unit.expr(call), env)
+                self.assertEqual(len(reached), 2)
+                self.assertIs(reached[1], paths[0])
+                self.assertEqual(env['saved'].origins,
+                                 original.origins | paths[0].origins | paths[1].origins)
+                self.assertIsNone(env['saved'].text)
+
+    def test_vec_mutation_leaves_shared_values_in_other_bindings_intact(self):
+        receiver = Value(items=(Value('old'),), text_kind='collection:Vec', exact_items=True)
+        unrelated = Value('unrelated')
+        for _ in range(20):
+            unrelated = Value(items=(unrelated, unrelated))
+        alias = Value(items=(receiver, unrelated), exact_items=True)
+        env = {'source': receiver, 'alias': alias}
+        env.update({f'other_{index}': unrelated for index in range(20)})
+        analysis = Analysis('a/build.rs',
+                            'fn main() { let source = Vec::new(); source.clear(); }', 'a')
+        call = next(node for node in analysis.unit.by_kind['call_expression']
+                    if analysis.unit.text(node) == 'source.clear()')
+        with patch('rust_parser.MAX_WORK_STEPS', 128):
+            analysis.evaluate(analysis.unit.expr(call), env)
+        self.assertNotIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+        self.assertIs(env['alias'], alias)
+        self.assertTrue(env['alias'].exact_items)
+        for index in range(20):
+            self.assertIs(env[f'other_{index}'], unrelated)
+
+    def test_trait_index_excludes_associated_functions_without_self(self):
+        analysis, value = self.evaluate_value('" ../b/data.txt ".trim()')
+        self.assertEqual(value.text, '../b/data.txt')
+        self.assertFalse(analysis.uncertainties)
+        for signature, conflict in (
+                ('fn trim(p: &str);', False),
+                ('fn trim() {}', False),
+                ('fn trim(path: Self, p: &str);', False),
+                ('fn trim(self);', True),
+                ('fn trim(&self);', True),
+                ('fn trim(&mut self);', True),
+                ('fn trim(self: Box<Self>);', True),
+                ('fn trim(&self) {}', True)):
+            for imported in (False, True):
+                with self.subTest(signature=signature, imported=imported):
+                    trait = 'trait Ext { ' + signature + ' }'
+                    declarations = ('mod extension { pub ' + trait + ' } use extension::Ext;'
+                                    if imported else trait)
+                    analysis, value = self.evaluate_value(
+                        '" ../b/data.txt ".trim()',
+                        declarations=declarations)
+                    self.assertEqual(analysis.std_method('trim'), not conflict)
+                    if conflict:
+                        self.assertIsNone(value.text)
+                        self.assertIn('An unknown method may read or change a path',
+                                      analysis.uncertainties)
+                    else:
+                        self.assertEqual(value.text, '../b/data.txt')
+                        self.assertFalse(analysis.uncertainties)
+
+    def test_trait_methods_follow_the_declaring_block_scope(self):
+        trait = 'trait Ext { fn trim(&self); }'
+        call = '" ../b/data.txt ".trim()'
+        for source, conflict in (
+                ('fn unrelated() { ' + trait + ' } fn main() { ' + call + '; }', False),
+                ('fn main() { { ' + trait + ' } ' + call + '; }', False),
+                ('fn main() { { ' + trait + ' } { ' + call + '; } }', False),
+                ('fn main() { ' + trait + ' ' + call + '; }', True),
+                ('fn main() { ' + trait + ' { ' + call + '; } }', True),
+                ('fn main() { ' + call + '; ' + trait + ' }', True)):
+            with self.subTest(source=source):
+                analysis = Analysis('a/build.rs', source, 'a', cwd_relative=True)
+                node = next(node for node in analysis.unit.by_kind['call_expression']
+                            if analysis.unit.text(node) == call)
+                self.assertEqual(analysis.std_method('trim', node.start_byte), not conflict)
+                value = analysis.evaluate(analysis.unit.expr(node))
+                if conflict:
+                    self.assertIsNone(value.text)
+                    self.assertIn('An unknown method may read or change a path',
+                                  analysis.uncertainties)
+                else:
+                    self.assertEqual(value.text, '../b/data.txt')
+                    self.assertFalse(analysis.uncertainties)
+
+    def test_vec_mutation_does_not_visit_other_bindings(self):
+        visited = []
+
+        class CountingItems(tuple):
+            def __iter__(self):
+                for child in super().__iter__():
+                    visited.append(child)
+                    yield child
+
+        receiver = Value(items=(Value('old'),), text_kind='collection:Vec', exact_items=True)
+        child = Value('shared')
+        alias = Value(items=CountingItems((child,) * 1000))
+        env = {'source': receiver, 'alias': alias}
+        analysis = Analysis('a/build.rs',
+                            'fn main() { let source = Vec::new(); source.clear(); }', 'a')
+        call = next(node for node in analysis.unit.by_kind['call_expression']
+                    if analysis.unit.text(node) == 'source.clear()')
+        with patch('rust_parser.MAX_WORK_STEPS', 64):
+            analysis.evaluate(analysis.unit.expr(call), env)
+        self.assertNotIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+        self.assertEqual(visited, [])
+        self.assertIs(env['alias'], alias)
+
+
+class RustContinuePredicateConcatAndCfgTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_continue_merges_state_before_the_next_iteration_and_after_the_loop(self):
+        for statement in ('if flag { continue; }',
+                          'loop { if flag { continue \'outer; } break; }'):
+            with self.subTest(statement=statement):
+                analysis, value = self.evaluate_value(
+                    '{ let mut saved = "../b/original.txt"; '
+                    "'outer: for path in [\"../c/first.txt\", \"../d/last.txt\"] { "
+                    'std::fs::read(saved); ' + statement + ' saved = path; } '
+                    'std::fs::read(saved); saved }')
+                self.assertIsNone(value.text)
+                self.assertEqual(value.origins,
+                                 {'b/original.txt', 'c/first.txt', 'd/last.txt'})
+                self.assertEqual(analysis.resolved_reads, {'b/original.txt'})
+                self.assertIn('A filesystem path argument cannot be evaluated',
+                              analysis.uncertainties)
+
+    def test_predicates_short_circuit_only_when_every_exit_terminates(self):
+        for method, terminating, continuing in (('any', 'true', 'false'),
+                                                ('all', 'false', 'true')):
+            for early, stops in ((terminating, True), (continuing, False),
+                                 ('(' + terminating + ')', True),
+                                 ('(' + continuing + ')', False),
+                                 ('flag', False), ('', False)):
+                with self.subTest(method=method, early=early):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut saved = "../b/original.txt"; '
+                        '["../c/first.txt", "../d/last.txt"].into_iter().' + method
+                        + '(|path| { saved = path; std::fs::read(path); '
+                        'if flag { return ' + early + '; } ' + terminating + ' }); saved }')
+                    expected = {'c/first.txt'} if stops else {'c/first.txt', 'd/last.txt'}
+                    self.assertEqual(analysis.resolved_reads, expected)
+                    self.assertEqual(value.origins, {'b/original.txt'} | expected)
+
+    def test_nested_callback_returns_do_not_prevent_predicate_short_circuit(self):
+        for method, terminating, continuing in (('any', 'true', 'false'),
+                                                ('all', 'false', 'true')):
+            with self.subTest(method=method):
+                analysis, _ = self.evaluate_value(
+                    '["../b/first.txt", "../c/later.txt"].into_iter().' + method
+                    + '(|path| { let nested = || { return ' + continuing + '; }; '
+                    'fn helper() -> bool { return ' + continuing + '; } '
+                    'std::fs::read(path); ' + terminating + ' })')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt'})
+
+    def test_predicate_return_bindings_use_the_value_at_the_return_expression(self):
+        for method, terminating, continuing in (('any', 'true', 'false'),
+                                                ('all', 'false', 'true')):
+            for initial in (terminating, continuing):
+                with self.subTest(method=method, initial=initial):
+                    analysis, _ = self.evaluate_value(
+                        '["../b/first.txt", "../c/later.txt"].into_iter().' + method
+                        + '(|path| { std::fs::read(path); let mut result = ' + initial
+                        + '; if flag { return result; } result = ' + terminating + '; result })')
+                    self.assertEqual(analysis.resolved_reads,
+                                     {'b/first.txt'} if initial == terminating
+                                     else {'b/first.txt', 'c/later.txt'})
+
+    def test_inexact_items_do_not_short_circuit_a_literal_predicate(self):
+        items = tuple(Value(path, origins=frozenset((path[3:],)), text_kind='str')
+                      for path in ('../b/first.txt', '../c/later.txt'))
+        for method, result in (('any', 'true'), ('all', 'false')):
+            with self.subTest(method=method):
+                analysis, _ = self.evaluate_value(
+                    'source.' + method + '(|path| { std::fs::read(path); ' + result + ' })',
+                    env={'source': Value(items=items, text_kind='iterator', exact_items=False)})
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt', 'c/later.txt'})
+
+    def test_rooted_concat_normalized_appends_report_uncertainty(self):
+        for suffix in ('/..', '/../', '/../b/..'):
+            with self.subTest(suffix=suffix):
+                expression = 'concat!(env!("CARGO_MANIFEST_DIR"), "' + suffix + '")'
+                analysis, root = self.evaluate_value(expression)
+                self.assertEqual(root.text, {'/..': '.', '/../': './',
+                                             '/../b/..': './b/..'}[suffix])
+                self.assertTrue(root.normalized)
+                self.assertFalse(analysis.uncertainties)
+                analysis, value = self.evaluate_value(
+                    'concat!(' + expression + ', "b/data.txt")')
+                self.assertIsNone(value.text)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_normalized_rooted_text_methods_report_uncertainty(self):
+        for method in ('trim()', 'repeat(1)'):
+            with self.subTest(method=method):
+                analysis, value = self.evaluate_value(
+                    'concat!(env!("CARGO_MANIFEST_DIR"), "/..").' + method)
+                self.assertIsNone(value.text)
+                self.assertTrue(value.normalized)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_normalized_string_appends_drop_text(self):
+        from dataclasses import replace
+
+        _, root = self.evaluate_value('concat!(env!("CARGO_MANIFEST_DIR"), "/..")')
+        root = replace(root, text_kind='string')
+        for expression in ('root + "b/data.txt"',
+                           '{ root += "b/data.txt"; root }',
+                           '{ root.push_str("b/data.txt"); root }',
+                           "{ root.push('b'); root }",
+                           'format!("{}b/data.txt", root)',
+                           '{ write!(root, "b/data.txt"); root }'):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression, env={'root': root})
+                self.assertIsNone(value.text)
+                self.assertTrue(value.normalized)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_normalized_separator_and_empty_appends_remain_exact(self):
+        from dataclasses import replace
+
+        _, root = self.evaluate_value('concat!(env!("CARGO_MANIFEST_DIR"), "/..")')
+        root = replace(root, text_kind='string')
+        for suffix in ('', '/b/data.txt'):
+            for expression in ('concat!(root, "", "SUFFIX")',
+                               'root + "SUFFIX"',
+                               '{ root += "SUFFIX"; root }',
+                               '{ root.push_str("SUFFIX"); root }',
+                               'format!("{}{}SUFFIX", root, "")',
+                               '{ write!(root, "SUFFIX"); root }'):
+                expression = expression.replace('SUFFIX', suffix)
+                with self.subTest(expression=expression):
+                    analysis, value = self.evaluate_value(expression, env={'root': root})
+                    self.assertEqual(value.text, root.text + suffix)
+                    self.assertTrue(value.normalized)
+                    self.assertFalse(analysis.uncertainties)
+        analysis, value = self.evaluate_value("{ root.push('/'); root }", env={'root': root})
+        self.assertEqual(value.text, root.text + '/')
+        self.assertFalse(analysis.uncertainties)
+
+    def test_normalized_empty_appends_preserve_later_uncertainty(self):
+        from dataclasses import replace
+
+        _, root = self.evaluate_value('concat!(env!("CARGO_MANIFEST_DIR"), "/..")')
+        root = replace(root, text_kind='string')
+        for expression in ('concat!(concat!(root, ""), "b/data.txt")',
+                           '(root + "") + "b/data.txt"',
+                           '{ root += ""; root += "b/data.txt"; root }',
+                           '{ root.push_str(""); root.push_str("b/data.txt"); root }',
+                           'format!("{}b/data.txt", format!("{}", root))',
+                           '{ write!(root, ""); write!(root, "b/data.txt"); root }',
+                           '{ writeln!(root, ""); root }'):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression, env={'root': root})
+                self.assertIsNone(value.text)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_cfg_disabled_trait_methods_and_imports_do_not_conflict(self):
+        signature = 'fn join(&self, p: &str) -> std::path::PathBuf;'
+        for declarations in (
+                '#[cfg(any())] trait Ext { ' + signature + ' }',
+                'trait Ext { #[cfg(any())] ' + signature + ' }',
+                'trait Ext { #[cfg(any())] fn join(&self, p: &str) '
+                '-> std::path::PathBuf { unimplemented!() } }',
+                'mod sibling { pub trait Ext { ' + signature + ' } } '
+                '#[cfg(any())] use sibling::Ext;',
+                'mod sibling { pub trait Ext { ' + signature + ' } } '
+                '#[cfg(any())] use sibling::Ext as Alias;'):
+            with self.subTest(declarations=declarations):
+                analysis, value = self.evaluate_value(
+                    'std::path::Path::new("../b").join("data.txt")',
+                    declarations=declarations)
+                self.assertEqual(value.text, '../b/data.txt')
+                self.assertFalse(analysis.uncertainties)
+                analysis.record(value, exact=True)
+                self.assertEqual(analysis.resolved_reads, {'b/data.txt'})
+
+
+class RustNormalizedTextAndTraitCacheTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_consumed_dot_components_mark_rooted_values(self):
+        for suffix in ('/..', '/../', '/../b', '/.', '/./..', '/.././b'):
+            for template in ('concat!(env!("CARGO_MANIFEST_DIR"), "SUFFIX")',
+                             'std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("SUFFIX")'):
+                expression = template.replace('SUFFIX', suffix if template.startswith('concat')
+                                               else suffix[1:])
+                with self.subTest(expression=expression):
+                    analysis, value = self.evaluate_value(expression)
+                    self.assertTrue(value.rooted)
+                    self.assertTrue(value.normalized)
+                    self.assertIsNotNone(value.text)
+                    self.assertFalse(analysis.uncertainties)
+
+    def test_normalized_text_operations_never_evaluate_standin_text(self):
+        root = 'concat!(env!("CARGO_MANIFEST_DIR"), "/../")'
+        for expression in ('root.trim()', 'root.trim_start()', 'root.trim_end()',
+                           'root.trim_matches(".")', 'root.trim_start_matches(" ")',
+                           'root.trim_end_matches(" ")', 'root.strip_prefix("")',
+                           'root.strip_suffix("")', 'root.replace(".", "x")',
+                           'root.replacen(".", "x", 1)', 'root.split("/")',
+                           'root.rsplit("/")', 'root.split_once("/")',
+                           'root.chars().nth(0)', 'root.bytes().nth(0)',
+                           'root.as_bytes()[0]', '&root[..1]', '&root[..root.len()]',
+                           'root.repeat(0)', 'root.repeat(1)', 'root.len()',
+                           'concat!(root, "b/data.txt")',
+                           'format!("{}{}b/data.txt", root, "")'):
+            expression = '{ let root = ' + root + '; ' + expression + ' }'
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression)
+                self.assertIsNone(value.text)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_merges_keep_normalization_on_identical_text(self):
+        from dataclasses import replace
+        from rust_parser import merge_values
+
+        _, root = self.evaluate_value('concat!(env!("CARGO_MANIFEST_DIR"), "/../")')
+        plain = replace(root, normalized=False)
+        for values in ((plain, root), (root, plain)):
+            with self.subTest(values=values):
+                merged = merge_values(values)
+                self.assertEqual(merged.text, root.text)
+                self.assertTrue(merged.normalized)
+                analysis, value = self.evaluate_value('root.trim()', env={'root': merged})
+                self.assertIsNone(value.text)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_path_joins_and_pushes_keep_normalization(self):
+        root = 'concat!(env!("CARGO_MANIFEST_DIR"), "/../")'
+        for expression in ('std::path::Path::new(' + root + ').join("b/data.txt")',
+                           '{ let mut path = std::path::PathBuf::from(' + root
+                           + '); path.push("b/data.txt"); path }'):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(expression)
+                self.assertTrue(value.normalized)
+                self.assertIsNotNone(value.text)
+                self.assertFalse(analysis.uncertainties)
+                analysis.record(value, exact=True)
+                self.assertEqual(analysis.resolved_reads, {'b/data.txt'})
+
+    def test_trait_index_is_built_once_for_shared_unit(self):
+        from rust_parser import RustUnit, use_bindings
+
+        source = ('mod extension { pub trait Ext { fn join(&self, path: &str); } } '
+                  'use extension::Ext; fn main() {}')
+        parsed = RustUnit(source)
+        with patch('rust_parser.unit', return_value=parsed), patch(
+                'rust_parser.use_bindings', wraps=use_bindings) as imports:
+            first = Analysis('a/build.rs', source, 'a')
+            calls = imports.call_count
+            self.assertGreater(calls, 0)
+            for _ in range(4):
+                analysis = Analysis('a/build.rs', source, 'a')
+                self.assertFalse(analysis.std_method('join', source.index('fn main')))
+            self.assertEqual(imports.call_count, calls)
+            self.assertIs(analysis.custom_methods, first.custom_methods)
+
+    def test_format_finds_suffix_through_empty_chunks_in_linear_work(self):
+        from rust_parser import format_literal
+
+        visits = 0
+
+        class CountedChunk(str):
+            def __bool__(self):
+                nonlocal visits
+                visits += 1
+                return len(self) != 0
+
+        def literal(text):
+            result = format_literal(text)
+            return CountedChunk(result) if result is not None else None
+
+        count = 256
+        root = Value('', rooted=True, normalized=True, text_kind='str')
+        for suffix in ('', '/b/data.txt', 'b/data.txt'):
+            visits = 0
+            with self.subTest(suffix=suffix), patch('rust_parser.format_literal', side_effect=literal):
+                analysis, value = self.evaluate_value(
+                    'format!("' + '{root}' * count + suffix + '")', env={'root': root})
+                self.assertLess(visits, count * 8)
+                self.assertIsNone(value.text)
+                self.assertTrue(value.normalized)
+                self.assertTrue(analysis.uncertainties)
+
+
+class RustIntermediateExitAndDiscardTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_loop_exits_keep_intermediate_assignments(self):
+        for header, exit_statement in (
+                ('for _ in [0, 1]', 'break;'),
+                ('for _ in [0, 1]', 'continue;'),
+                ('while flag', 'break;'),
+                ('loop', 'break;'),
+                ("'outer: for _ in [0, 1]", "loop { break 'outer; }"),
+                ("'outer: for _ in [0, 1]", "loop { continue 'outer; }")):
+            with self.subTest(header=header, exit_statement=exit_statement):
+                analysis, value = self.evaluate_value(
+                    '{ let mut saved = "../b/start.txt"; ' + header + ' { '
+                    'if flag { saved = "../c/exit.txt"; std::fs::read(saved); '
+                    + exit_statement + ' } saved = "../d/end.txt"; } '
+                    'std::fs::read(saved); saved }')
+                self.assertIn('c/exit.txt', value.origins)
+                self.assertIn('d/end.txt', value.origins)
+                self.assertIsNone(value.text)
+                self.assertIn('c/exit.txt', analysis.resolved_reads)
+                self.assertNotIn('d/end.txt', analysis.resolved_reads)
+                self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+
+    def test_continue_snapshot_is_carried_to_next_iteration(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut saved = "../b/start.txt"; for _ in [0, 1] { '
+            'std::fs::read(saved); if flag { saved = "../c/exit.txt"; continue; } '
+            'saved = "../d/end.txt"; } saved }')
+        self.assertIn('c/exit.txt', value.origins)
+        self.assertEqual(analysis.resolved_reads, {'b/start.txt'})
+        self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+
+    def test_nested_unlabeled_break_does_not_exit_outer_loop(self):
+        _, value = self.evaluate_value(
+            '{ let mut saved = "../b/start.txt"; for _ in [0] { '
+            'loop { saved = "../c/inner.txt"; break; } '
+            'saved = "../d/end.txt"; } saved }')
+        self.assertEqual(value.text, '../d/end.txt')
+        self.assertEqual(value.origins, {'d/end.txt'})
+
+    def test_predicate_return_snapshot_is_carried_and_retained(self):
+        for method, result in (('any', 'false'), ('all', 'true'),
+                               ('any', 'true'), ('all', 'false'),
+                               ('any', '(false)'), ('all', '(true)'),
+                               ('any', '(true)'), ('all', '(false)')):
+            with self.subTest(method=method, result=result):
+                analysis, value = self.evaluate_value(
+                    '{ let mut saved = "../b/start.txt"; [0, 1].into_iter().' + method
+                    + '(|_| { std::fs::read(saved); if flag { '
+                    'saved = "../c/exit.txt"; return ' + result + '; } '
+                    'saved = "../d/end.txt"; ' + result + ' }); '
+                    'std::fs::read(saved); saved }')
+                self.assertEqual(value.origins, {'b/start.txt', 'c/exit.txt', 'd/end.txt'})
+                self.assertIsNone(value.text)
+                self.assertEqual(analysis.resolved_reads, {'b/start.txt'})
+                self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+
+    def test_preserving_conversions_keep_normalized_read_uncertain(self):
+        root = 'concat!(env!("CARGO_MANIFEST_DIR"), "/..")'
+        for expression in (root + '.to_owned()', root + '.to_string()', root + '.clone()',
+                           root + '.as_str()', root + '.into()', root + '.as_ref()',
+                           'String::from(' + root + ')', '&' + root):
+            with self.subTest(expression=expression):
+                _, value = self.evaluate_value(expression)
+                self.assertTrue(value.normalized)
+                analysis, _ = self.evaluate_value(
+                    'std::fs::read((' + expression + ').to_owned() + "data.txt")')
+                self.assertTrue(analysis.uncertainties)
+                self.assertNotIn('.data.txt', analysis.resolved_reads)
+                self.assertIn('A filesystem path argument cannot be evaluated', analysis.uncertainties)
+
+    def test_discarded_vector_items_are_data_without_explicit_drop(self):
+        from rust_parser import analyze
+
+        for operation in ('clear()', 'truncate(0)', 'drain(..)', 'pop()', 'remove(0)',
+                          'swap_remove(0)'):
+            with self.subTest(operation=operation):
+                analysis = analyze(
+                    'a/build.rs', 'fn main() { let mut paths = vec!["../b/data.txt"]; '
+                    'paths.' + operation + '; }', 'a', cwd_relative=True)
+                self.assertIn('b/data.txt', analysis.used)
+                self.assertFalse(analysis.reads)
+                self.assertFalse(analysis.resolved_reads)
+
+    def test_zero_repeat_operand_is_data_and_still_evaluated(self):
+        from rust_parser import analyze
+
+        for template in ('[OPERAND; 0]', 'vec![OPERAND; 0]'):
+            for operand in ('"../b/data.txt"',
+                            'std::fs::read("../c/side.txt")'):
+                with self.subTest(template=template, operand=operand):
+                    analysis = analyze(
+                        'a/build.rs', 'fn main() { let paths = '
+                        + template.replace('OPERAND', operand) + '; }', 'a', cwd_relative=True)
+                    if operand == '"../b/data.txt"':
+                        self.assertIn('b/data.txt', analysis.used)
+                    self.assertNotIn('b/data.txt', analysis.reads)
+                    self.assertEqual(analysis.resolved_reads,
+                                     {'c/side.txt'} if 'std::fs::read' in operand else set())
+
+    def test_stored_or_passed_by_ref_invalidates_source_items(self):
+        for use in ('let alias = source.by_ref(); alias.next();',
+                    'let alias = (source.by_ref()); alias.next();',
+                    'advance(source.by_ref());',
+                    'advance(({ source.by_ref() }));',
+                    'advance((&mut source).by_ref());'):
+            with self.subTest(use=use):
+                analysis, value = self.evaluate_value(
+                    '{ let mut source = ["../b/first.txt", "../c/second.txt"].into_iter(); '
+                    + use + ' source.any(|p| { std::fs::read(p); false }); source }')
+                self.assertFalse(value.exact_items)
+                self.assertFalse(value.items)
+                self.assertEqual(value.origins, {'b/first.txt', 'c/second.txt'})
+                self.assertNotIn('b/first.txt', analysis.resolved_reads)
+                self.assertNotIn('c/second.txt', analysis.resolved_reads)
+
+
+class RustRootAppendAndExitScopeTests(unittest.TestCase):
+    def expression_analysis(self, expression, directory='a'):
+        analysis = Analysis((directory + '/' if directory else '') + 'build.rs',
+                            'fn main() { let value = ' + expression + '; }',
+                            directory, cwd_relative=True)
+        binding = next(node for node in analysis.unit.by_kind['let_declaration']
+                       if analysis.unit.text(field(node, 'pattern')) == 'value')
+        return analysis, analysis.unit.expr(field(binding, 'value'))
+
+    def test_borrow_method_does_not_preserve_manifest_text(self):
+        for imports in ('', 'use dependency::Ext; '):
+            for receiver in ('env!("CARGO_MANIFEST_DIR")',
+                             'env!("CARGO_MANIFEST_DIR").to_owned()'):
+                with self.subTest(imports=imports, receiver=receiver):
+                    analysis, parsed = self.expression_analysis(
+                        '{ ' + imports + receiver + '.borrow() }')
+                    value = analysis.evaluate(parsed)
+                    self.assertIsNone(value.text)
+                    self.assertIn('An unknown method may read or change a path',
+                                  analysis.uncertainties)
+
+    def test_root_package_appends_require_a_separator_for_nonempty_suffixes(self):
+        for suffix in ('member/data', '/member/data', ''):
+            for template in (
+                    'concat!(env!("CARGO_MANIFEST_DIR"), "SUFFIX")',
+                    'format!("{}SUFFIX", env!("CARGO_MANIFEST_DIR"))',
+                    'env!("CARGO_MANIFEST_DIR").to_owned() + "SUFFIX"',
+                    '{ let mut root = env!("CARGO_MANIFEST_DIR").to_owned(); '
+                    'root += "SUFFIX"; root }',
+                    '{ let mut root = env!("CARGO_MANIFEST_DIR").to_owned(); '
+                    'root.push_str("SUFFIX"); root }',
+                    '{ let mut root = env!("CARGO_MANIFEST_DIR").to_owned(); '
+                    'root.push(\'/\'); root.push_str("SUFFIX"); root }'):
+                expression = template.replace('SUFFIX', suffix)
+                with self.subTest(expression=expression):
+                    analysis, parsed = self.expression_analysis(expression, directory='')
+                    value = analysis.evaluate(parsed)
+                    if suffix == 'member/data':
+                        self.assertIsNone(value.text)
+                        self.assertIn('A string transformation may change its rooted prefix',
+                                      analysis.uncertainties)
+                        analysis.record(value, exact=True)
+                        self.assertNotIn('member/data', analysis.resolved_reads)
+                    else:
+                        self.assertEqual(value.text, suffix.lstrip('/'))
+                        self.assertFalse(analysis.uncertainties)
+                        if suffix:
+                            analysis.record(value, exact=True)
+                            self.assertEqual(analysis.resolved_reads, {'member/data'})
+
+    def test_labeled_block_breaks_do_not_exit_the_loop(self):
+        for nested in (False, True):
+            for statement, exits_loop in (("break 'block;", False),
+                                          ('break;', not nested),
+                                          ("break 'outer;", True)):
+                with self.subTest(nested=nested, statement=statement):
+                    block = "'block: { " + statement + ' }'
+                    if nested:
+                        block = 'loop { ' + block + ' }'
+                    analysis, _ = self.expression_analysis(
+                        "{ 'outer: loop { " + block + ' } }')
+                    outer = min(analysis.unit.by_kind['loop_expression'],
+                                key=lambda node: node.start_byte)
+                    body = field(outer, 'body')
+                    exits = [analysis.unit.text(node)
+                             for node, _ in analysis.loop_exit_nodes(body)]
+                    self.assertEqual(statement.rstrip(';') in exits, exits_loop)
+                    self.assertEqual(analysis.loop_has_possible_exit(body), exits_loop)
+
+    def test_root_package_string_appends_use_repository_relative_destinations(self):
+        for expression in (
+                'concat!(env!("CARGO_MANIFEST_DIR"), "/member/data")',
+                'env!("CARGO_MANIFEST_DIR").to_owned() + "/member/data"',
+                '{ let mut root = env!("CARGO_MANIFEST_DIR").to_owned(); '
+                'root += "/member/data"; root }',
+                '{ let mut root = env!("CARGO_MANIFEST_DIR").to_owned(); '
+                'root.push_str("/member/data"); root }',
+                '{ let mut root = env!("CARGO_MANIFEST_DIR").to_owned(); '
+                'root.push(\'/\'); root.push_str("/member/data"); root }',
+                'format!("{}/member/data", env!("CARGO_MANIFEST_DIR"))',
+                'format!("{}{}{}", env!("CARGO_MANIFEST_DIR"), "/member/", "data")',
+                '{ let mut root = env!("CARGO_MANIFEST_DIR").to_owned(); '
+                'write!(root, "/member/data"); root }'):
+            with self.subTest(expression=expression):
+                analysis, parsed = self.expression_analysis(expression, directory='')
+                value = analysis.evaluate(parsed)
+                self.assertEqual(value.text, 'member/data')
+                self.assertTrue(value.rooted)
+                self.assertFalse(analysis.uncertainties)
+                analysis.record(value, exact=True)
+                self.assertEqual(analysis.resolved_reads, {'member/data'})
+
+    def test_exit_snapshots_exclude_locals_and_restore_shadowed_bindings(self):
+        for construct, statement in (('loop_expression', 'break;'),
+                                     ('loop_expression', 'continue;'),
+                                     ('closure_expression', 'return false;')):
+            for before, expected in (
+                    ('let saved = "../c/shadow.txt";', '../b/original.txt'),
+                    ('saved = "../c/updated.txt"; { let saved = "../d/shadow.txt";',
+                     '../c/updated.txt')):
+                for conditional in (False, True):
+                    with self.subTest(statement=statement, before=before, conditional=conditional):
+                        tail = '}' if '{' in before else ''
+                        exit_body = 'let hidden = "../e/local.txt"; ' + statement
+                        if conditional:
+                            exit_body = 'if flag { ' + exit_body + ' }'
+                        analysis, parsed = self.expression_analysis(
+                            '{ ' + before + exit_body + tail + ' }')
+                        env = {'saved': Value('../b/original.txt', text_kind='str')}
+                        states = []
+                        analysis.exit_states = [(construct, None, states, env)]
+                        analysis.evaluate(parsed, env)
+                        self.assertEqual(len(states), 1)
+                        self.assertEqual(set(states[0]), {'saved'})
+                        self.assertEqual(states[0]['saved'].text, expected)
+
+    def test_nested_for_iterable_exits_target_the_enclosing_loop(self):
+        for statement in ('break;', 'continue;'):
+            with self.subTest(statement=statement):
+                analysis, parsed = self.expression_analysis(
+                    '{ for path in ["../b/first.txt", "../c/later.txt"] { '
+                    'for _ in { if flag { ' + statement + ' } [0] } {} '
+                    'std::fs::read(path); break; } }')
+                outer = min(analysis.unit.by_kind['for_expression'], key=lambda node: node.start_byte)
+                exits = [(analysis.unit.text(node), nested)
+                         for node, nested in analysis.loop_exit_nodes(field(outer, 'body'))
+                         if node.type in ('break_expression', 'continue_expression')]
+                self.assertIn((statement.rstrip(';'), False), exits)
+                self.assertTrue(analysis.loop_has_possible_exit(field(outer, 'body')))
+                self.assertIsNone(analysis.loop_exit_statement(field(outer, 'body')))
+                analysis.evaluate(parsed)
+                self.assertIn('c/later.txt', analysis.resolved_reads)
+
+    def test_nested_for_body_exits_remain_in_the_nested_loop(self):
+        for statement in ('break;', 'continue;'):
+            with self.subTest(statement=statement):
+                analysis, _ = self.expression_analysis(
+                    '{ for path in ["../b/first.txt", "../c/later.txt"] { '
+                    'for _ in [0] { ' + statement + ' } '
+                    'std::fs::read(path); break; } }')
+                outer = min(analysis.unit.by_kind['for_expression'], key=lambda node: node.start_byte)
+                inner = max(analysis.unit.by_kind['for_expression'], key=lambda node: node.start_byte)
+                nodes = [node for node, _ in analysis.loop_exit_nodes(field(outer, 'body'))]
+                self.assertFalse(any(inner.start_byte <= node.start_byte < inner.end_byte
+                                     for node in nodes))
+
+    def test_nested_while_and_loop_exits_remain_in_the_nested_loop(self):
+        for statement in ('break;', 'continue;'):
+            for nested in ('loop { ' + statement + ' }',
+                           'while flag { ' + statement + ' }',
+                           'while { if flag { ' + statement + ' } false } {}'):
+                with self.subTest(statement=statement, nested=nested):
+                    analysis, parsed = self.expression_analysis(
+                        '{ for path in ["../b/first.txt", "../c/later.txt"] { '
+                        + nested + ' std::fs::read(path); break; } }')
+                    outer = analysis.unit.by_kind['for_expression'][0]
+                    inner = next(node for kind in ('while_expression', 'loop_expression')
+                                 for node in analysis.unit.by_kind.get(kind, ()))
+                    nodes = [node for node, _ in analysis.loop_exit_nodes(field(outer, 'body'))]
+                    self.assertFalse(any(inner.start_byte <= node.start_byte < inner.end_byte
+                                         for node in nodes))
+                    self.assertIsNotNone(analysis.loop_exit_statement(field(outer, 'body')))
+                    analysis.evaluate(parsed)
+                    self.assertEqual(analysis.resolved_reads, {'b/first.txt'})
+
+    def test_all_rooted_text_transformations_discard_standin_text(self):
+        for normalized in (False, True):
+            for text in ('', 'a', 'a/data.txt'):
+                root = Value(text, rooted=True, normalized=normalized, text_kind='str')
+                for operation in (
+                        'root.trim()', 'root.trim_start()', 'root.trim_end()',
+                        'root.trim_matches("")', 'root.trim_start_matches("")',
+                        'root.trim_end_matches("")', 'root.strip_prefix("")',
+                        'root.strip_suffix("")', 'root.replace("", "")',
+                        'root.replacen("", "", 0)', 'root.split("/")',
+                        'root.rsplit("/")', 'root.split_once("/")',
+                        'root.chars()', 'root.bytes()', 'root.as_bytes()',
+                        'root.len()', 'root.get(..)', '&root[..]',
+                        'root.to_lowercase()', 'root.to_uppercase()',
+                        'root.repeat(0)', 'root.repeat(1)', 'root.repeat(2)'):
+                    with self.subTest(normalized=normalized, text=text, operation=operation):
+                        analysis, parsed = self.expression_analysis(operation)
+                        value = analysis.evaluate(parsed, {'root': root})
+                        self.assertIsNone(value.text)
+                        self.assertTrue(analysis.uncertainties)
+                for operation in ('root.to_owned()', 'root.to_string()', 'root.clone()',
+                                  'root.as_str()', 'root.into()', 'root.as_ref()',
+                                  'String::from(root)'):
+                    with self.subTest(normalized=normalized, text=text, operation=operation):
+                        analysis, parsed = self.expression_analysis(operation)
+                        value = analysis.evaluate(parsed, {'root': root})
+                        self.assertEqual(value.text, text)
+                        self.assertTrue(value.rooted)
+                        self.assertFalse(analysis.uncertainties)
+
+    def test_exit_snapshot_budget_is_charged_before_copying_target_bindings(self):
+        from rust_parser import MAX_WORK_STEPS, UNKNOWN
+
+        class ObservedEnv(dict):
+            iterations = 0
+
+            def __iter__(self):
+                self.iterations += 1
+                return super().__iter__()
+
+        for statement, construct in (('break', 'loop_expression'),
+                                     ('continue', 'loop_expression'),
+                                     ('return false', 'closure_expression')):
+            for available in (2, 3):
+                with self.subTest(statement=statement, available=available):
+                    analysis, parsed = self.expression_analysis(statement)
+                    enclosing = ObservedEnv({name: Value(name) for name in ('a', 'b', 'c')})
+                    current = dict(enclosing, body_local=Value('local'))
+                    enclosing.iterations = 0
+                    states = []
+                    analysis.exit_states = [(construct, None, states, enclosing)]
+                    analysis.steps = MAX_WORK_STEPS - available
+                    with patch.object(analysis, '_evaluate', return_value=UNKNOWN), patch.object(
+                            analysis, 'charge_work', wraps=analysis.charge_work) as charge:
+                        analysis.evaluate(parsed, current)
+                    charge.assert_called_once_with(len(enclosing))
+                    if available < len(enclosing):
+                        self.assertFalse(states)
+                        self.assertEqual(enclosing.iterations, 0)
+                        self.assertIn('Rust path analysis exceeded its work budget',
+                                      analysis.uncertainties)
+                    else:
+                        self.assertEqual(states, [dict(enclosing)])
+                        self.assertEqual(analysis.steps, MAX_WORK_STEPS)
+
+
+class RustPredicateConstructorPrecedenceAndBudgetTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_value_breaks_and_labeled_blocks_prevent_predicate_short_circuit(self):
+        for method, stop, proceed in (('any', 'true', 'false'), ('all', 'false', 'true')):
+            for body in ('loop { if flag { break ' + proceed + '; } break ' + stop + '; }',
+                         'loop { if flag { break (' + proceed + '); } break (' + stop + '); }',
+                         "'done: { if flag { break 'done " + proceed + '; } ' + stop + ' }',
+                         "'done: { if flag { break 'done (" + proceed + '); } ' + stop + ' }',
+                         "{ 'done: { break 'done; } " + stop + ' }'):
+                with self.subTest(method=method, body=body):
+                    analysis, _ = self.evaluate_value(
+                        '["../b/first.txt", "../c/later.txt"].into_iter().' + method
+                        + '(|path| { std::fs::read(path); ' + body + ' })')
+                    closure = analysis.unit.by_kind['closure_expression'][0]
+                    self.assertFalse(analysis.predicate_always_returns(
+                        closure, Value(stop, text_kind='display'), {}, stop))
+                    self.assertEqual(analysis.resolved_reads, {'b/first.txt', 'c/later.txt'})
+
+    def test_nested_value_breaks_do_not_affect_predicate_exits(self):
+        for nested in ('let nested = || loop { break false; };',
+                       "fn nested() -> bool { 'done: { break 'done false; } }"):
+            with self.subTest(nested=nested):
+                analysis, _ = self.evaluate_value(
+                    '["../b/first.txt", "../c/later.txt"].into_iter().any(|path| { '
+                    + nested + ' std::fs::read(path); true })')
+                self.assertEqual(analysis.resolved_reads, {'b/first.txt'})
+
+    def test_constructor_arguments_store_mutable_text_borrows(self):
+        constructors = ('Some', 'Ok', 'Err', 'Box::new', 'Rc::new', 'Arc::new',
+                        'RefCell::new', 'Cell::new', 'Mutex::new', 'std::sync::Mutex::new',
+                        'Wrapper', 'custom::Variant', 'custom::Wrapper::<String>')
+        for constructor in constructors:
+            for source in ('"../b/data.txt".to_owned()',
+                           'std::path::PathBuf::from("../b/data.txt")'):
+                with self.subTest(constructor=constructor, source=source):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut saved = ' + source + '; let alias = '
+                        + constructor + '((&mut saved)); saved }')
+                    borrow = analysis.unit.by_kind['reference_expression'][0]
+                    self.assertTrue(analysis.borrow_is_stored(borrow))
+                    self.assertIsNone(value.text)
+                    self.assertIn('b/data.txt', value.origins)
+                    self.assertIn('An assignment destination cannot be updated', analysis.uncertainties)
+        for callee in ('inspect', 'custom::inspect', 'Widget::inspect'):
+            with self.subTest(callee=callee):
+                analysis, value = self.evaluate_value(
+                    '{ let mut saved = "../b/data.txt".to_owned(); '
+                    + callee + '(&mut saved); saved }')
+                borrow = analysis.unit.by_kind['reference_expression'][0]
+                self.assertFalse(analysis.borrow_is_stored(borrow))
+                self.assertEqual(value.text, '../b/data.txt')
+
+    def test_known_inherent_methods_override_trait_conflicts(self):
+        for expression, method, expected in (
+                ('std::path::Path::new("../b").join("data.txt")', 'join', '../b/data.txt'),
+                ('{ let mut s = "../b/".to_owned(); s.push_str("data.txt"); s }',
+                 'push_str', '../b/data.txt'),
+                ('{ let mut paths = vec!["../b/data.txt"]; paths.clear(); paths }',
+                 'clear', None)):
+            with self.subTest(method=method):
+                analysis, value = self.evaluate_value(
+                    expression, declarations='trait Ext { fn ' + method + '(&self); }')
+                self.assertEqual(value.text, expected)
+                self.assertNotIn('An unknown method may read or change a path', analysis.uncertainties)
+                if method == 'clear':
+                    self.assertFalse(value.items)
+        for kind, method in (('string', 'trim'), ('string', 'clone'),
+                             ('collection:Vec', 'iter'), ('collection:Vec', 'sort'),
+                             ('pathbuf', 'to_owned'), ('slice', 'len')):
+            with self.subTest(kind=kind, method=method):
+                analysis = Analysis('a/build.rs', 'trait Ext { fn ' + method
+                                    + '(&self); } fn main() { source.' + method + '(); }', 'a')
+                call = analysis.unit.by_kind['call_expression'][0]
+                self.assertFalse(analysis.std_method(
+                    method, call.start_byte, Value(text_kind=kind)))
+
+    def test_collection_invalidation_bounds_repeated_references_and_drops_root(self):
+        from rust_parser import MAX_WORK_STEPS
+
+        visited = []
+
+        class CountingItems(tuple):
+            def __iter__(self):
+                for item in super().__iter__():
+                    visited.append(item)
+                    yield item
+
+        leaf = Value('../b/data.txt', origins=frozenset(('b/data.txt',)), text_kind='str')
+        for payload in (False, True):
+            with self.subTest(payload=payload):
+                visited.clear()
+                repeated = Value(items=CountingItems((leaf,) * 100), text_kind='array',
+                                 exact_items=True)
+                target = Value(payload=repeated) if payload else repeated
+                root = Value(items=(target, leaf), fields=('target', 'other'), exact_items=True)
+                analysis = Analysis('a/build.rs', 'fn main() { source.target; }', 'a')
+                expression = analysis.unit.expr(analysis.unit.by_kind['field_expression'][0])
+                env = {'source': root}
+                analysis.steps = MAX_WORK_STEPS - 2
+                analysis.invalidate_collection(expression, target, env)
+                self.assertLessEqual(len(visited), 3)
+                self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+                self.assertFalse(env['source'].items)
+                self.assertFalse(env['source'].fields)
+                self.assertFalse(env['source'].exact_items)
+
+
+class RustRootedArgumentsBlockExitsAndMacroBorrowTests(unittest.TestCase):
+    expression_analysis = RustRootAppendAndExitScopeTests.expression_analysis
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_wrapper_inherent_methods_override_trait_conflicts(self):
+        methods = ('unwrap', 'expect', 'unwrap_or', 'unwrap_or_default', 'unwrap_or_else',
+                   'map', 'map_or', 'and_then', 'ok', 'err', 'as_ref', 'as_deref',
+                   'is_some', 'is_none', 'is_ok', 'is_err', 'take', 'replace',
+                   'iter', 'into_iter')
+        for method in methods:
+            analysis = Analysis('a/build.rs', 'trait Ext { fn ' + method
+                                + '(&self); } fn main() { source.' + method + '(); }', 'a')
+            call = analysis.unit.by_kind['call_expression'][0]
+            for receiver in (Value(function='Some'), Value(function='Ok'),
+                             Value(function='Err'), Value(function='None'),
+                             Value(payload=Value('data.txt'))):
+                with self.subTest(method=method, receiver=receiver):
+                    self.assertTrue(analysis.std_method(method, call.start_byte, receiver))
+            self.assertFalse(analysis.std_method(method, call.start_byte, Value()))
+        for expression, expected in (
+                ('Some("../b/data.txt").unwrap()', '../b/data.txt'),
+                ('Ok("../b/data.txt").expect("path")', '../b/data.txt'),
+                ('Some("../b/data.txt").as_ref().unwrap()', '../b/data.txt'),
+                ('Some("../b/data.txt").into_iter()', None)):
+            with self.subTest(expression=expression):
+                analysis, value = self.evaluate_value(
+                    expression, declarations='trait Ext { '
+                    + ' '.join('fn ' + method + '(&self);' for method in methods) + ' }')
+                self.assertEqual(value.text, expected)
+                self.assertNotIn('An unknown method may read or change a path', analysis.uncertainties)
+                if 'into_iter' in expression:
+                    self.assertEqual(value.items[0].text, '../b/data.txt')
+
+    def test_exact_vec_push_uses_constant_work_and_only_merges_new_metadata(self):
+        visited = []
+
+        class CountingItems(tuple):
+            def __iter__(self):
+                for item in super().__iter__():
+                    visited.append(item)
+                    yield item
+
+        costs = []
+        old = Value('../b/old.txt', origins=frozenset(('b/old.txt',)), text_kind='str')
+        added = Value('../c/new.txt', origins=frozenset(('c/new.txt',)), text_kind='str',
+                      normalized=True, changed=True, trusted=False, narrowable=False)
+        for size in (0, 64, 1024):
+            with self.subTest(size=size):
+                analysis = Analysis('a/build.rs',
+                                    'fn main() { let mut paths = Vec::new(); paths.push(added); }', 'a')
+                call = next(node for node in analysis.unit.by_kind['call_expression']
+                            if analysis.unit.text(node) == 'paths.push(added)')
+                receiver = Value(items=CountingItems((old,) * size), exact_items=True,
+                                 origins=old.origins if size else frozenset(),
+                                 text_kind='collection:Vec')
+                env = {'paths': receiver, 'added': added}
+                with patch('rust_parser.MAX_WORK_STEPS', 512), \
+                        patch.object(analysis, 'merge_values', wraps=analysis.merge_values) as merge:
+                    for _ in range(40):
+                        analysis.evaluate(analysis.unit.expr(call), env)
+                value = env['paths']
+                costs.append(analysis.steps)
+                self.assertFalse(visited)
+                self.assertTrue(merge.call_args_list)
+                for merge_call in merge.call_args_list:
+                    self.assertLessEqual(len(merge_call.args[0]), 2)
+                    self.assertFalse(any(item is old for item in merge_call.args[0]))
+                self.assertFalse(analysis.uncertainties)
+                self.assertTrue(value.exact_items)
+                self.assertEqual(len(value.items), size + 40)
+                self.assertIs(value.items[-1], added)
+                if size:
+                    self.assertIs(value.items[0], old)
+                self.assertEqual(value.origins, receiver.origins | added.origins)
+                self.assertTrue(value.normalized)
+                self.assertTrue(value.changed)
+                self.assertFalse(value.trusted)
+                self.assertFalse(value.narrowable)
+                self.assertIsNone(value.function)
+                self.assertIsNone(value.payload)
+        self.assertEqual(costs, [costs[0]] * len(costs))
+
+    def test_rooted_join_and_push_replace_the_base_and_its_metadata(self):
+        from dataclasses import replace
+
+        base = Value('a/old', origins=frozenset(('a/old',)), rooted=True,
+                     verified=True, pathish=True, text_kind='pathbuf', changed=True)
+        for argument in (
+                Value('b/data.txt', origins=frozenset(('b/data.txt',)), rooted=True,
+                      verified=True, normalized=True, assumed=True, parent_steps=2, text_kind='str'),
+                Value('', rooted=True, verified=True, text_kind='str')):
+            for expression in ('base.join(target)', '{ base.push(target); base }'):
+                with self.subTest(argument=argument, expression=expression):
+                    analysis, parsed = self.expression_analysis(expression)
+                    value = analysis.evaluate(parsed, {'base': base, 'target': argument})
+                    self.assertEqual(value, replace(argument, pathish=True, text_kind='pathbuf'))
+
+    def test_unverified_rooted_arguments_replace_the_base_metadata(self):
+        from dataclasses import replace
+
+        base = Value('a/old', origins=frozenset(('a/old',)), rooted=True,
+                     verified=True, pathish=True, text_kind='pathbuf', changed=True)
+        target = Value('b/data.txt', origins=frozenset(('b/data.txt',)), rooted=True,
+                       text_kind='str')
+        for expression in ('base.join(target)', '{ base.push(target); base }'):
+            with self.subTest(expression=expression):
+                analysis, parsed = self.expression_analysis(expression)
+                value = analysis.evaluate(parsed, {'base': base, 'target': target})
+                self.assertEqual(value, replace(target, pathish=True, text_kind='pathbuf'))
+
+    def test_rooted_join_arguments_do_not_resolve_unknown_text(self):
+        from dataclasses import replace
+
+        base = Value('a/old', origins=frozenset(('a/old',)), rooted=True,
+                     verified=True, pathish=True, text_kind='pathbuf')
+        target = Value('b/data.txt', origins=frozenset(('b/data.txt',)), rooted=True,
+                       verified=True, text_kind='str')
+        for verified in (False, True):
+            for operation in ('base.join(target)', '{ base.push(target); base }'):
+                for receiver in (base, replace(base, text=None)):
+                    with self.subTest(verified=verified, operation=operation, receiver=receiver):
+                        argument = replace(target, verified=verified)
+                        analysis, parsed = self.expression_analysis(operation)
+                        value = analysis.evaluate(parsed, {'base': receiver, 'target': argument})
+                        self.assertEqual(value, replace(argument, pathish=True, text_kind='pathbuf'))
+                        self.assertFalse(analysis.uncertainties)
+                        analysis, parsed = self.expression_analysis(operation)
+                        value = analysis.evaluate(
+                            parsed, {'base': receiver, 'target': replace(argument, text=None)})
+                        self.assertIsNone(value.text)
+                        self.assertEqual(value.origins, target.origins)
+                        self.assertTrue(value.rooted)
+                        self.assertTrue(value.pathish)
+                        self.assertEqual(value.text_kind, 'pathbuf')
+                        self.assertTrue(analysis.uncertainties)
+
+    def test_manifest_arguments_replace_relative_and_manifest_receivers(self):
+        for directory in ('', 'a', 'crates/a'):
+            for base in ('std::path::PathBuf::from("../old")',
+                         'std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))'):
+                for operation in ('base.join(target)', '{ base.push(target); base }'):
+                    with self.subTest(directory=directory, base=base, operation=operation):
+                        analysis, parsed = self.expression_analysis(
+                            '{ let mut base = ' + base + '; '
+                            'let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))'
+                            '.join("data.txt"); ' + operation + ' }', directory=directory)
+                        value = analysis.evaluate(parsed)
+                        self.assertEqual(value.text, directory + '/data.txt' if directory else 'data.txt')
+                        self.assertTrue(value.rooted)
+                        self.assertFalse(value.changed)
+
+    def test_labeled_block_merges_break_bindings_and_values(self):
+        for suffix in ('', ' "../d/value.txt"'):
+            with self.subTest(suffix=suffix):
+                analysis, value = self.evaluate_value(
+                    '{ let mut saved = "../a/original.txt"; let result = '
+                    "'done: { saved = \"../b/break.txt\"; if flag { break 'done"
+                    + suffix + '; } saved = "../c/tail.txt"; "../e/tail-value.txt" }; '
+                    'std::fs::read(saved); result }')
+                self.assertIn('b/break.txt', analysis.reads)
+                self.assertIn('c/tail.txt', analysis.reads)
+                self.assertIn('e/tail-value.txt', value.origins)
+                if suffix:
+                    self.assertIn('d/value.txt', value.origins)
+
+    def test_nested_block_breaks_target_the_named_block_and_restore_shadows(self):
+        analysis, value = self.evaluate_value(
+            '{ let mut saved = "../a/original.txt"; '
+            "'outer: { saved = \"../b/break.txt\"; 'inner: { "
+            'let saved = "../d/shadow.txt"; '
+            "break 'outer; } saved = \"../c/tail.txt\"; } saved }")
+        self.assertEqual(value.origins, frozenset(('b/break.txt', 'c/tail.txt')))
+        self.assertFalse(analysis.block_exit_values)
+        self.assertFalse(analysis.exit_states)
+
+    def test_labeled_block_merges_every_break_snapshot_and_value(self):
+        _, value = self.evaluate_value(
+            '{ let mut saved = "../a/original.txt"; let result = '
+            "'done: { saved = \"../b/first.txt\"; "
+            "if first { break 'done \"../b/value.txt\"; } "
+            'saved = "../c/second.txt"; '
+            "if second { break 'done \"../c/value.txt\"; } "
+            'saved = "../d/tail.txt"; "../d/value.txt" }; (saved, result) }')
+        self.assertEqual(value.items[0].origins,
+                         frozenset(('b/first.txt', 'c/second.txt', 'd/tail.txt')))
+        self.assertEqual(value.items[1].origins,
+                         frozenset(('b/value.txt', 'c/value.txt', 'd/value.txt')))
+
+    def test_vec_mutable_borrows_invalidate_text_and_collection_bindings(self):
+        for source in ('"../b/data.txt".to_owned()',
+                       'std::path::PathBuf::from("../b/data.txt")',
+                       'vec!["../b/data.txt"]'):
+            for stored in ('vec![&mut saved]', 'vec![(&mut saved)]',
+                           'vec![&mut saved; 1]'):
+                with self.subTest(source=source, stored=stored):
+                    analysis, value = self.evaluate_value(
+                        '{ let mut saved = ' + source + '; let alias = ' + stored + '; saved }')
+                    self.assertIsNone(value.text)
+                    self.assertFalse(value.items)
+                    self.assertIn('b/data.txt', value.origins)
+                    self.assertIn('b/data.txt', analysis.candidates)
+
+
+class RustStoredControlFlowBorrowAndRootMutationTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+    expression_analysis = RustRootAppendAndExitScopeTests.expression_analysis
+
+    def test_parenthesized_control_flow_values_resolve_paths(self):
+        for producer in (
+                'loop { break (path); }',
+                "'outer: loop { loop { break 'outer (path); } }",
+                "'done: { break 'done (path); }",
+                '{ return (path); }'):
+            with self.subTest(producer=producer):
+                analysis, value = self.evaluate_value(
+                    '{ let path = "../b/data.txt"; let v = ' + producer + '; v }')
+                self.assertEqual(value.text, '../b/data.txt')
+                self.assertEqual(value.origins, frozenset(('b/data.txt',)))
+                self.assertFalse(analysis.uncertainties)
+                self.assertFalse(analysis.exit_states)
+                self.assertFalse(analysis.loop_exit_values)
+
+    def test_parenthesized_breaks_and_returns_are_loop_exits(self):
+        for statement, exit_kind, exits in (
+                ('break (path);', 'break_expression', True),
+                ("break 'outer (path);", 'break_expression', True),
+                ('return (path);', 'return_expression', True),
+                ('loop { break (path); }', 'break_expression', False),
+                ("loop { break 'outer (path); }", 'break_expression', True),
+                ("'done: { break 'done (path); }", 'break_expression', False)):
+            with self.subTest(statement=statement):
+                analysis, _ = self.expression_analysis("'outer: loop { " + statement + ' }')
+                outer = min(analysis.unit.by_kind['loop_expression'], key=lambda node: node.start_byte)
+                body = field(outer, 'body')
+                nodes = [node for node, _ in analysis.loop_exit_nodes(body)
+                         if node.type == exit_kind]
+                self.assertEqual(bool(nodes), exits)
+                self.assertEqual(analysis.loop_has_possible_exit(body), exits)
+                if exits and statement.startswith(('break', 'return')):
+                    self.assertIsNotNone(analysis.loop_exit_statement(body))
+
+    def test_parenthesized_breaks_capture_exit_bindings_and_values(self):
+        for producer in (
+                'loop { if flag { saved = "../b/exit.txt"; break (saved); } '
+                'saved = "../c/tail.txt"; break (saved); }',
+                "'done: { if flag { saved = \"../b/exit.txt\"; break 'done (saved); } "
+                'saved = "../c/tail.txt"; saved }'):
+            with self.subTest(producer=producer):
+                _, value = self.evaluate_value(
+                    '{ let mut saved = "../a/original.txt"; let v = ' + producer + '; (saved, v) }')
+                exits = frozenset(('b/exit.txt', 'c/tail.txt'))
+                self.assertEqual(value.items[0].origins,
+                                 exits | {'a/original.txt'} if producer.startswith('loop') else exits)
+                self.assertEqual(value.items[1].origins, exits)
+
+    def test_control_flow_values_store_mutable_borrows_in_each_destination(self):
+        from rust_parser import walk
+
+        producers = (
+            'if flag { BORROW } else { fallback }',
+            'if flag { fallback } else { BORROW }',
+            'if first { fallback } else if second { BORROW } else { fallback }',
+            'match flag { true => BORROW, false => fallback }',
+            'match flag { true => { BORROW }, false => fallback }',
+            '{ { BORROW } }',
+            "'done: { BORROW }",
+            'loop { break (BORROW); }',
+            "'outer: loop { loop { break 'outer (BORROW); } }",
+            "'done: { break 'done (BORROW); }",
+            '|| BORROW',
+            '|| { BORROW }',
+            '(|| { BORROW })()',
+        )
+        destinations = (
+            'let alias = VALUE;',
+            'alias = VALUE;',
+            'let alias = Some(VALUE);',
+            'let alias = Holder { path: VALUE };',
+            'let alias = (VALUE,);',
+            'let alias = [VALUE];',
+        )
+        for producer in producers:
+            for destination in destinations:
+                with self.subTest(producer=producer, destination=destination):
+                    statement = destination.replace('VALUE', producer.replace('BORROW', '&mut saved'))
+                    analysis, value = self.evaluate_value(
+                        '{ let mut saved = "../b/data.txt".to_owned(); ' + statement + ' saved }')
+                    borrow = next(node for node in walk(analysis.unit.root)
+                                  if node.type == 'reference_expression')
+                    self.assertTrue(analysis.borrow_is_stored(borrow))
+                    self.assertIsNone(value.text)
+                    self.assertIn('b/data.txt', value.origins)
+                    self.assertIn('b/data.txt', analysis.candidates)
+                    self.assertIn('An assignment destination cannot be updated', analysis.uncertainties)
+
+    def test_control_flow_inputs_and_discarded_values_do_not_store_borrows(self):
+        from rust_parser import walk
+
+        for expression in (
+                'if (&mut saved).is_empty() { 0 } else { 1 }',
+                'match &mut saved { _ => () }',
+                'match flag { _ if (&mut saved).is_empty() => (), _ => () }',
+                '{ &mut saved; 0 }',
+                '{ if flag { &mut saved } else { fallback }; }',
+                '{ match flag { true => &mut saved, false => fallback }; }',
+                '{ loop { break (&mut saved); }; }',
+                "{ 'done: { break 'done (&mut saved); }; }",
+                '{ (|| { &mut saved })(); }',
+                'inspect(if flag { &mut saved } else { fallback })'):
+            with self.subTest(expression=expression):
+                analysis, _ = self.expression_analysis(expression)
+                borrow = next(node for node in walk(analysis.unit.root)
+                              if node.type == 'reference_expression')
+                self.assertFalse(analysis.borrow_is_stored(borrow))
+
+    def test_rooted_string_mutators_invalidate_receiver_bindings_and_paths(self):
+        mutations = (
+            'replace_range(.., "elsewhere")', 'insert(0, \'x\')',
+            'insert_str(0, "elsewhere")', 'truncate(0)', 'clear()',
+            'retain(|_| false)', 'drain(..)', 'remove(0)', 'pop()',
+            'split_off(0)', 'make_ascii_lowercase()', 'make_ascii_uppercase()',
+        )
+        for mutation in mutations:
+            for text in ('', 'a', 'a/data.txt'):
+                root = Value(text, rooted=True, text_kind='string',
+                             origins=frozenset(('b/data.txt',)))
+                for receiver, result, env in (
+                        ('saved', 'saved', {'saved': root}),
+                        ('(saved)', 'saved', {'saved': root}),
+                        ('(&mut saved)', 'saved', {'saved': root}),
+                        ('holder.path', 'holder.path',
+                         {'holder': Value(items=(root,), fields=('path',))}),
+                        ('holder.0', 'holder.0', {'holder': Value(items=(root,))})):
+                    with self.subTest(mutation=mutation, text=text, receiver=receiver):
+                        analysis, value = self.evaluate_value(
+                            '{ ' + receiver + '.' + mutation + '; ' + result + ' }', env=env)
+                        self.assertIsNone(value.text)
+                        self.assertFalse(value.items)
+                        self.assertTrue(value.changed)
+                        self.assertIn('b/data.txt', value.origins)
+                        self.assertIn('b/data.txt', analysis.candidates)
+                        self.assertIn('A string transformation may change its rooted prefix',
+                                      analysis.uncertainties)
+                with self.subTest(mutation=mutation, text=text, receiver='holder[0]'):
+                    analysis, parsed = self.expression_analysis('holder[0].' + mutation)
+                    analysis.method_receivers[id(parsed)] = root
+                    env = {'holder': Value(items=(root,), text_kind='array', exact_items=True)}
+                    analysis.evaluate(parsed, env)
+                    self.assertFalse(env['holder'].items)
+                    self.assertFalse(env['holder'].exact_items)
+                    self.assertTrue(env['holder'].changed)
+                    self.assertIn('b/data.txt', env['holder'].origins)
+                    self.assertIn('b/data.txt', analysis.candidates)
+                    self.assertIn('A string transformation may change its rooted prefix',
+                                  analysis.uncertainties)
+
+    def test_rooted_string_transformations_leave_receiver_bindings_intact(self):
+        for operation in ('replace("a", "b")', 'to_lowercase()', 'to_uppercase()',
+                          'to_ascii_lowercase()', 'to_ascii_uppercase()', 'split_once("/")'):
+            with self.subTest(operation=operation):
+                root = Value('a/data.txt', rooted=True, text_kind='string',
+                             origins=frozenset(('b/data.txt',)))
+                analysis, value = self.evaluate_value(
+                    '{ saved.' + operation + '; saved }', env={'saved': root})
+                self.assertIs(value, root)
+                self.assertIn('A string transformation may change its rooted prefix',
+                              analysis.uncertainties)
 
 
 if __name__ == '__main__':
