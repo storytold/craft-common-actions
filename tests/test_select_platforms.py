@@ -11587,6 +11587,154 @@ class RustSelectionReachabilityTests(unittest.TestCase):
     workspace = RunFromMemberReadTests.workspace
     two_members = RunFromMemberReadTests.two_members
 
+    def test_inner_platform_attributes_and_docs_precede_disabled_items(self):
+        for inner in ('#![cfg_attr(windows, windows_subsystem = "windows")]\n',
+                      '#![doc = "```rust\\n#[cfg(windows)]\\n```"]\n',
+                      '//! ```rust\n//! #[cfg(windows)]\n//! ```\n',
+                      '/*! ```rust\n#[cfg(windows)]\n``` */\n'):
+            for wrapper, expected in (('BODY', True), ('mod visible { BODY }', True),
+                                      ('#[cfg(any())] mod hidden { BODY }', False)):
+                with self.subTest(inner=inner, wrapper=wrapper):
+                    source = wrapper.replace('BODY', inner + '#[cfg(any())] struct Hidden;')
+                    self.assertEqual(has_platform_cfg(source), expected)
+
+    def test_crate_qualified_exported_macro_include_sites(self):
+        for name in ('include', 'include_str', 'include_bytes'):
+            for qualifier in ('crate', '$crate', 'external', 'self'):
+                for same_file in (False, True):
+                    with self.subTest(name=name, qualifier=qualifier, same_file=same_file):
+                        definition = ('#[macro_export] macro_rules! fixture { () => { '
+                                      + name + '!("leaf.rs") }; }')
+                        sources = {'a/src/lib.rs': definition + ' mod caller;',
+                                   'a/src/caller/mod.rs': qualifier + '::fixture!();',
+                                   'a/src/caller/leaf.rs': 'fn caller() {}',
+                                   'a/src/leaf.rs': 'fn root() {}'}
+                        if same_file:
+                            sources['a/src/lib.rs'] = definition + ' ' + qualifier + '::fixture!();'
+                            sources['a/src/caller/mod.rs'] = ''
+                        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+                        compiled = workspace.compiled_sources(sources)
+                        workspace.undeclared_reads(sources, compiled)
+                        target = 'a/src/leaf.rs' if same_file else 'a/src/caller/leaf.rs'
+                        expected = qualifier in ('crate', '$crate')
+                        if name == 'include':
+                            self.assertEqual('a' in compiled['compilers'][target], expected)
+                        else:
+                            self.assertEqual(target in workspace.resolved_reads['a/src/lib.rs', 'a'],
+                                             expected)
+
+    def test_shared_macro_include_sites_use_compilation_members(self):
+        for name in ('include', 'include_str', 'include_bytes'):
+            for definition_path in ('shared/defs.rs', 'b/src/defs.rs'):
+                with self.subTest(name=name, definition_path=definition_path):
+                    sources = {
+                        'a/src/lib.rs': '#[macro_use] #[path = "../../' + definition_path
+                                        + '"] mod defs; mod caller;',
+                        definition_path: 'macro_rules! fixture { () => { ' + name
+                                         + '!("leaf.rs") }; }',
+                        'a/src/caller/mod.rs': 'fixture!();',
+                        'a/src/caller/leaf.rs': 'fn caller() {}',
+                        'b/src/lib.rs': 'mod caller;',
+                        'b/src/caller/mod.rs': 'fixture!();',
+                        'b/src/caller/leaf.rs': 'fn unrelated() {}',
+                    }
+                    workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                                         'b': ('b', [('lib', 'b/src/lib.rs')])})
+                    compiled = workspace.compiled_sources(sources)
+                    workspace.undeclared_reads(sources, compiled)
+                    target = 'a/src/caller/leaf.rs'
+                    if name == 'include':
+                        self.assertEqual(compiled['compilers'][target], {'a'})
+                        self.assertNotIn('a', compiled['compilers']['b/src/caller/leaf.rs'])
+                    else:
+                        reads = workspace.resolved_reads[definition_path, 'a']
+                        self.assertIn(target, reads)
+                        self.assertNotIn('b/src/caller/leaf.rs', reads)
+
+    def test_macro_use_extern_imports_are_visible_before_the_declaration(self):
+        from rust_parser import macro_calls, unit
+
+        for declaration in ('#[macro_use] extern crate external;',
+                            '#[cfg_attr(feature = "x", macro_use)] extern crate external;'):
+            for name in ('include', 'include_str', 'include_bytes'):
+                with self.subTest(declaration=declaration, name=name):
+                    text = name + '!("leaf.rs"); ' + declaration
+                    self.assertEqual(list(include_paths('a/src/lib.rs', text,
+                                                        sources=name == 'include')), [])
+            text = ('macro_rules! fixture { () => { "local" }; } fixture!(); ' + declaration)
+            parsed = unit(text)
+            invocation = next(call for call, _ in macro_calls(parsed) if call.value == 'fixture')
+            self.assertIsNone(parsed.macro_definition_at(invocation))
+
+    def test_complementary_include_cycle_selects_every_platform_and_test(self):
+        sources = {'a/src/lib.rs': 'use std::include as load; mod left; mod right;',
+                   'a/src/left.rs': '#[cfg(windows)] crate::load!("right.rs");',
+                   'a/src/right.rs': '#[cfg(not(windows))] crate::load!("left.rs");'}
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+        original = workspace.module_graph
+        passes = []
+
+        def bounded_graph(*args, **kwargs):
+            passes.append(None)
+            self.assertLess(len(passes), 140, 'compilation graph did not terminate')
+            return original(*args, **kwargs)
+
+        with patch.object(workspace, 'module_graph', side_effect=bounded_graph):
+            compiled = workspace.compiled_sources(sources)
+        self.assertIn('The compilation graph did not converge', workspace.uncertainties)
+        repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+        self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+        self.assertEqual(choose_tests(['a/src/lib.rs'], (), (), workspace)[0], 'all')
+
+    def test_macro_include_sites_require_the_definition_binding(self):
+        definition = 'macro_rules! fixture { () => { include_str!("first.txt") }; }'
+        for suffix, expected in (
+                ('fixture!();', ['a/src/first.txt']),
+                ('mod other { fixture!(); }', ['a/src/first.txt']),
+                ('macro_rules! fixture { () => { "" }; } fixture!();', []),
+                ('#[cfg(feature = "x")] macro_rules! fixture { () => { "" }; } fixture!();', []),
+                ('mod other { use external::*; fixture!(); }', []),
+                ('fixture!(); #[macro_use] mod other { macro_rules! fixture { () => { "" }; } }',
+                 ['a/src/first.txt']),
+                ('#[cfg_attr(feature = "x", macro_use)] mod other { '
+                 'macro_rules! fixture { () => { "" }; } } fixture!();', []),
+                ('#[macro_use] mod other { macro_rules! fixture { () => { "" }; } } fixture!();', [])):
+            with self.subTest(suffix=suffix):
+                problems = set()
+                self.assertEqual(list(include_paths(
+                    'a/src/lib.rs', definition + suffix, uncertainties=problems,
+                    invocation_paths={'fixture': {'a/src/lib.rs'}})), expected)
+                self.assertTrue(problems)
+
+    def test_same_named_macros_in_different_crates_do_not_share_reads(self):
+        sources = {
+            'a/src/lib.rs': 'macro_rules! fixture { () => { include_str!("first.txt") }; } fixture!();',
+            'b/src/lib.rs': 'macro_rules! fixture { () => { include_str!("second.txt") }; } fixture!();'}
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                             'b': ('b', [('lib', 'b/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        workspace.undeclared_reads(sources, compiled)
+        self.assertNotIn('b/src/first.txt', workspace.resolved_reads['a/src/lib.rs', 'a'])
+        self.assertNotIn('a/src/second.txt', workspace.resolved_reads['b/src/lib.rs', 'b'])
+
+    def test_disabled_items_do_not_read_documentation(self):
+        from rust_parser import rust_platform_cfg
+
+        for source in ('#[cfg(any())] #[doc = include_str!("missing.md")] struct Item;',
+                       '#[cfg(any())] mod hidden { #![doc = include_str!("missing.md")] }'):
+            problems = set()
+            with patch('builtins.open', side_effect=AssertionError('unexpected documentation read')):
+                self.assertFalse(rust_platform_cfg(source, 'a/src/lib.rs',
+                                                  lambda path: self.fail(path), problems))
+            self.assertFalse(problems)
+
+    def test_disabled_items_do_not_scan_macro_bodies_or_doc_comments(self):
+        for source in (
+                '#[cfg(any())] macro_rules! hidden { () => { #[cfg(windows)] fn f() {} }; }',
+                '#[cfg(any())] mod hidden { //! ```rust\n//! #[cfg(windows)]\n//! ```\n}'):
+            with self.subTest(source=source):
+                self.assertFalse(has_platform_cfg(source))
+
     def test_macro_include_without_invocations_has_no_confirmed_destination(self):
         for name in ('include', 'include_str', 'include_bytes'):
             with self.subTest(name=name):
@@ -11700,6 +11848,50 @@ class RustSelectionReachabilityTests(unittest.TestCase):
 
 
 class SelectPlatformsInstallEventTests(unittest.TestCase):
+    def test_parser_install_and_selector_use_a_temporary_virtual_environment(self):
+        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
+        script = action['runs']['steps'][0]['run']
+        self.assertIn('python3 -m venv --system-site-packages "$RUNNER_TEMP/select-platforms-venv"', script)
+        self.assertIn('"$selector_python" -m pip install --only-binary=:all: --require-hashes', script)
+        self.assertIn('"$selector_python" "$SCRIPT"', script)
+
+    def test_virtual_environment_python_installs_and_runs_the_selector(self):
+        import shutil
+
+        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
+        script = action['runs']['steps'][0]['run']
+        bash = shutil.which('bash')
+        self.assertIsNotNone(bash)
+        stub = '''
+python3() {
+  if [ "$1" = "-m" ] && [ "$2" = "venv" ] && [ "$3" = "--system-site-packages" ]; then
+    printf '%s\\n' "VENV:$4"
+    return 0
+  fi
+  printf '%s\\n' 'SYSTEM_PYTHON_USED'
+  return 24
+}
+function /select-platforms-venv/bin/python {
+  if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
+    printf '%s\\n' 'ISOLATED_INSTALL'
+    return "$INSTALL_STATUS"
+  fi
+  printf '%s\\n' 'ISOLATED_SELECTOR'
+}
+'''
+        for status in ('0', '23'):
+            with self.subTest(install_status=status):
+                result = subprocess.run(
+                    [bash, '--noprofile', '--norc', '-eo', 'pipefail', '-c', stub + script],
+                    env={**os.environ, 'EVENT': 'pull_request', 'RUNNER_TEMP': '',
+                         'INSTALL_STATUS': status}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('VENV:/select-platforms-venv', result.stdout)
+                self.assertIn('ISOLATED_INSTALL', result.stdout)
+                self.assertIn('ISOLATED_SELECTOR', result.stdout)
+                self.assertNotIn('SYSTEM_PYTHON_USED', result.stdout)
+                self.assertEqual('::warning::Parser installation failed' in result.stdout, status != '0')
+
     def test_parser_install_runs_only_for_pull_requests_and_keeps_failure_warning(self):
         import shutil
 

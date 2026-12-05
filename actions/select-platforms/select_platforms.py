@@ -600,12 +600,11 @@ class Workspace:
                 path, text, code, sources=True, directory=self.dirs[member],
                 uncertainties=self.uncertainties,
                 context=(include_contexts or {}).get((path, member)),
-                invocation_paths=self.invocation_paths))
+                invocation_paths=self.invocation_paths.get(member, {})))
         if not members:
             problems = set()
             named.extend((target, False) for target in include_paths(
-                path, text, code, sources=True, uncertainties=problems,
-                invocation_paths=self.invocation_paths))
+                path, text, code, sources=True, uncertainties=problems))
             unknown = 'An include path depends on an unknown compilation member'
             if unknown in problems and deferred_includes is not None:
                 deferred_includes.add(node)
@@ -686,14 +685,37 @@ class Workspace:
         read_uncertainties = set(self.uncertainties)
         previous_edges = None
         include_contexts = {}
-        while True:
+        for resolution_pass in range(128):
             self.uncertainties = set(read_uncertainties)
             missing, retained = set(), set()
             graph = self.module_graph(sources, codes, missing, retained, include_contexts)
+            if resolution_pass == 127:
+                self.uncertainties.add('The compilation graph did not converge')
+                break
+            compilers = self.compilers(sources, graph)
+            exported_macros = {}
+            for source_path, members in compilers.items():
+                parsed = rust_unit(sources[source_path])
+                for definition in parsed.by_kind.get('macro_definition', ()):
+                    if parsed.disabled(definition) or not parsed.macro_exported(definition):
+                        continue
+                    name = parsed.path(field(definition, 'name'))
+                    for member in members:
+                        exported_macros.setdefault(member, set()).add(name)
             invocation_paths = {}
             for source_path, _ in graph:
-                for invocation, _ in macro_calls(rust_unit(sources[source_path])):
-                    invocation_paths.setdefault(invocation.value.split('::')[-1], set()).add(source_path)
+                invoking = rust_unit(sources[source_path])
+                for invocation, _ in macro_calls(invoking):
+                    if invoking.macro_definition_at(invocation) is not None:
+                        continue
+                    qualifier, separator, name = invocation.value.rpartition('::')
+                    if separator and qualifier not in ('crate', '$crate'):
+                        continue
+                    for member in compilers.get(source_path, ()):
+                        if separator and name not in exported_macros.get(member, ()):
+                            continue
+                        invocation_paths.setdefault(member, {}).setdefault(
+                            name, set()).add(source_path)
             invocations_changed = invocation_paths != self.invocation_paths
             self.invocation_paths = invocation_paths
             # A dropped file is loaded once more when a retained context names it.
@@ -713,7 +735,8 @@ class Workspace:
                     for path, member in self.member_edges:
                         source_path = path[0]
                         if (member not in self.root_members.get(source_path, ())
-                                and rust_unit(sources[source_path]).by_kind.get('macro_invocation')):
+                                and any(rust_unit(sources[source_path]).by_kind.get(kind)
+                                        for kind in ('macro_invocation', 'macro_definition'))):
                             context = self.parent_contexts(provisional, source_path, member).get(source_path)
                             if context is not None:
                                 include_contexts[source_path, member] = context
@@ -921,11 +944,12 @@ class Workspace:
             code = codes.get(path)
             include_context = None
             if (reader not in self.root_members.get(path, ())
-                    and rust_unit(text).by_kind.get('macro_invocation')):
+                    and any(rust_unit(text).by_kind.get(kind)
+                            for kind in ('macro_invocation', 'macro_definition'))):
                 include_context = self.parent_contexts(compiled, path, reader).get(path)
             found = reads[(path, reader)] | set(include_paths(
                 path, text, code, directory=self.dirs[reader], uncertainties=self.uncertainties,
-                context=include_context, invocation_paths=self.invocation_paths))
+                context=include_context, invocation_paths=self.invocation_paths.get(reader, {})))
             resolved = self.resolved_reads.setdefault((path, reader), set())
             resolved.update(found)
             # Target metadata names the crate roots; a member without it falls back to file names.

@@ -559,7 +559,10 @@ class RustUnit:
                 break
             pending.append(node.id)
             owner = node
-            if node.type in ('attribute_item', 'inner_attribute_item'):
+            if (node.type == 'inner_attribute_item'
+                    or node.type in COMMENTS and self.text(node).startswith(('//!', '/*!'))):
+                owner = node.parent
+            elif node.type == 'attribute_item':
                 owner = node.next_named_sibling
                 while owner is not None and owner.type in COMMENTS | {'attribute_item', 'inner_attribute_item'}:
                     owner = owner.next_named_sibling
@@ -1014,6 +1017,76 @@ class RustUnit:
         self.resolve_cache[key] = result
         return result
 
+    def macro_imported_bindings(self, binding, name):
+        pending = list(self.attrs(binding.node))
+        imported = False
+        while pending:
+            attribute = pending.pop()
+            if not attribute:
+                continue
+            if ident(attribute[0].value) == 'macro_use':
+                imported = True
+            if (ident(attribute[0].value) == 'cfg_attr' and len(attribute) == 2
+                    and attribute[1].kind == 'group'):
+                branches = split_tokens(attribute[1].children)
+                if branches and cfg_predicate_value(branches[0]) is not False:
+                    pending.extend(branches[1:])
+        if not imported:
+            return []
+        if binding.kind != 'module' or not isinstance(binding.target, int):
+            return [(None, True)]
+        candidates = []
+        for bindings in self.scopes[binding.target].bindings.values():
+            for child in bindings:
+                if child.kind == 'macro' and child.name == name:
+                    candidates.append((child.node.end_byte, child.node, child.conditional))
+                else:
+                    candidates.extend((child.node.end_byte, node, conditional)
+                                      for node, conditional in self.macro_imported_bindings(child, name))
+        if not candidates:
+            return []
+        latest = max(start for start, _, _ in candidates)
+        return [(node, conditional or binding.conditional)
+                for start, node, conditional in candidates if start == latest]
+
+    def macro_exported(self, definition):
+        return any(attribute and ident(attribute[0].value) == 'macro_export'
+                   for attribute in self.attrs(definition))
+
+    def macro_definition_at(self, expression):
+        name = expression.value
+        if '::' in name:
+            qualifier, _, final = name.rpartition('::')
+            if qualifier in ('crate', '$crate'):
+                definitions = [node for node in self.by_kind.get('macro_definition', ())
+                               if self.path(field(node, 'name')) == final and self.macro_exported(node)
+                               and not self.disabled(node) and not self.conditional(node)]
+                if len(definitions) == 1:
+                    return definitions[0]
+            return None
+
+        scope = self.scope_at(expression.start)
+        while scope is not None:
+            current = self.scopes[scope]
+            if current.globs:
+                return None
+            candidates = [(b.start, b.node, b.conditional or b.kind != 'macro')
+                          for b in current.bindings.get(name, ())
+                          if b.start <= expression.start < b.end and b.kind in ('macro', 'use', 'extern')]
+            for bindings in current.bindings.values():
+                for binding in bindings:
+                    if (binding.node is None
+                            or binding.kind == 'module' and binding.node.end_byte > expression.start):
+                        continue
+                    candidates.extend((binding.node.end_byte, node, conditional)
+                                      for node, conditional in self.macro_imported_bindings(binding, name))
+            if candidates:
+                latest = max(start for start, _, _ in candidates)
+                bindings = [(node, conditional) for start, node, conditional in candidates if start == latest]
+                return bindings[-1][0] if len(bindings) == 1 and not bindings[0][1] else None
+            scope = current.parent
+        return None
+
     def macro_standard(self, expression, crate_root=True):
         name = expression.value.split('::')[-1]
         resolved = self.resolve(expression.value, expression.start, crate_root, macro=True)
@@ -1026,8 +1099,10 @@ class RustUnit:
         if expression.value == name:
             scope = self.scope_at(expression.start)
             while scope is not None:
-                if any(any(a and a[0].value == 'macro_use' for a in self.attrs(b.node))
-                       for bindings in self.scopes[scope].bindings.values() for b in bindings if b.node is not None):
+                if any(self.macro_imported_bindings(b, name)
+                       for bindings in self.scopes[scope].bindings.values() for b in bindings
+                       if b.node is not None
+                       and (b.kind != 'module' or b.node.end_byte <= expression.start)):
                     return False
                 bindings = [b for b in self.scopes[scope].bindings.get(name, ())
                             if b.start <= expression.start and b.kind in ('macro', 'use')]
@@ -1528,6 +1603,8 @@ def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0, b
 def platform_cfg_text(text, path, read, uncertainties, depth, budget):
     parsed = unit(text)
     for definition in parsed.by_kind.get('macro_definition', ()):
+        if parsed.disabled(definition):
+            continue
         pending = [tokens(definition, parsed)]
         while pending:
             parts = pending.pop()
@@ -1551,6 +1628,8 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget):
                 if token.kind == 'group':
                     pending.append(token.children)
     for node in parsed.by_kind.get('attribute', ()):
+        if parsed.disabled(node):
+            continue
         parts = tokens(node, parsed)
         pending = [parts]
         while pending:
@@ -1582,6 +1661,8 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget):
     documentation_groups = []
     previous = None
     for node in parsed.nodes:
+        if parsed.disabled(node):
+            continue
         if node.type in COMMENTS and is_doc_comment(parsed.text(node)):
             comment = parsed.text(node)
             if comment.startswith('//'):
@@ -4522,9 +4603,9 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
         if ancestor is not None:
             problems.add('An include in a macro definition has an unresolved expansion context')
             macro_name = ident(parsed.text(field(ancestor, 'name')))
-            sites = set((invocation_paths or {}).get(macro_name, ()))
+            sites = {site for site in (invocation_paths or {}).get(macro_name, ()) if site != path}
             for invocation, _ in macro_calls(parsed):
-                if invocation.value.split('::')[-1] == macro_name:
+                if parsed.macro_definition_at(invocation) == ancestor:
                     sites.add(analysis.source_path(invocation.start))
         else:
             sites = {analysis.source_path(expression.start)}
