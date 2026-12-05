@@ -595,7 +595,7 @@ class RustUnit:
                     owner = owner.next_named_sibling
             for attribute in self.attrs(owner):
                 if attribute and ident(attribute[0].value) == 'cfg' and len(attribute) > 1:
-                    if token_key(attribute[1].children) == 'any()':
+                    if cfg_predicate_value(attribute[1].children) is False:
                         result = True
                         break
             if result:
@@ -1602,7 +1602,12 @@ def rust_doc_blocks(documentation, budget=None):
         yield '\n'.join(unfenced)
 
 
-def doc_expression_text(items, parsed, path=None, read=None, depth=0, budget=None):
+def doc_expression_text(items, parsed, path=None, read=None, depth=0, budget=None, directory=None):
+    value = doc_expression_value(items, parsed, path, read, depth, budget, directory)
+    return value.text if value is not None else None
+
+
+def doc_expression_value(items, parsed, path, read, depth, budget, directory):
     if budget is None:
         budget = doc_budget()
     if budget['exceeded']:
@@ -1610,7 +1615,8 @@ def doc_expression_text(items, parsed, path=None, read=None, depth=0, budget=Non
     if depth >= 64 or not items:
         return None
     if len(items) == 1 and items[0].kind == 'literal':
-        return decode_literal(items[0].value)
+        text = decode_literal(items[0].value)
+        return Value(text) if text is not None else None
     expression = parse_tokens(items)
     if expression.kind != 'macro' or not parsed.macro_standard(expression):
         return None
@@ -1620,18 +1626,24 @@ def doc_expression_text(items, parsed, path=None, read=None, depth=0, budget=Non
     if group.kind != 'group':
         return None
     if name == 'stringify':
-        return parsed.data[group.start + 1:group.end - 1].decode('utf-8')
+        return Value(parsed.data[group.start + 1:group.end - 1].decode('utf-8'))
+    if name == 'env':
+        parts = split_tokens(group.children)
+        if (directory is not None and len(parts) in (1, 2) and len(parts[0]) == 1
+                and decode_literal(parts[0][0].value) == 'CARGO_MANIFEST_DIR'):
+            return Value(directory or '.', rooted=True)
+        return None
     if name not in ('concat', 'include_str'):
         return None
     pieces = []
     length = 0
     for part in split_tokens(group.children):
-        piece = doc_expression_text(part, parsed, path, read, depth + 1, budget)
+        piece = doc_expression_value(part, parsed, path, read, depth + 1, budget, directory)
         if budget['exceeded']:
             return None
         if name == 'concat' and piece is not None:
-            length += len(piece)
-            budget['bytes'] += len(piece.encode('utf-8'))
+            length += len(piece.text)
+            budget['bytes'] += len(piece.text.encode('utf-8'))
             if length > MAX_STRING_LENGTH or budget['bytes'] > MAX_DOC_BYTES:
                 budget['exceeded'] = True
                 return None
@@ -1639,17 +1651,25 @@ def doc_expression_text(items, parsed, path=None, read=None, depth=0, budget=Non
     if any(piece is None for piece in pieces):
         return None
     if name == 'concat':
-        return ''.join(pieces)
+        if not pieces:
+            return Value('')
+        suffix = ''.join(piece.text for piece in pieces[1:])
+        if (any(piece.rooted for piece in pieces[1:])
+                or pieces[0].rooted and suffix and not suffix.startswith('/')):
+            return None
+        return Value(pieces[0].text + suffix, rooted=pieces[0].rooted)
     if len(pieces) != 1 or path is None or read is None:
         return None
-    literal = pieces[0]
+    literal = pieces[0].text
     if '\\' in literal or ':' in literal or literal.startswith('/'):
         return None
-    target = posixpath.normpath(posixpath.join(posixpath.dirname(path), literal))
+    target = posixpath.normpath(literal if pieces[0].rooted else
+                               posixpath.join(posixpath.dirname(path), literal))
     if target == '..' or target.startswith('../'):
         return None
     if target in budget['texts']:
-        return budget['texts'][target]
+        text = budget['texts'][target]
+        return Value(text) if text is not None else None
     budget['reads'] += 1
     if budget['reads'] > MAX_DOC_READS:
         budget['exceeded'] = True
@@ -1664,7 +1684,7 @@ def doc_expression_text(items, parsed, path=None, read=None, depth=0, budget=Non
             budget['exceeded'] = True
             return None
     budget['texts'][target] = text
-    return text
+    return Value(text) if text is not None else None
 
 
 def doc_budget():
@@ -1672,7 +1692,8 @@ def doc_budget():
             'results': {}}
 
 
-def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0, budget=None):
+def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0, budget=None,
+                      directory=None):
     if budget is None:
         budget = doc_budget()
     if budget['exceeded']:
@@ -1697,14 +1718,14 @@ def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0, b
         return True
     budget['active'].add(text)
     try:
-        result = platform_cfg_text(text, path, read, uncertainties, depth, budget)
+        result = platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
     finally:
         budget['active'].discard(text)
     budget['results'][text] = result
     return result
 
 
-def platform_cfg_text(text, path, read, uncertainties, depth, budget):
+def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory):
     parsed = unit(text)
     for definition in parsed.by_kind.get('macro_definition', ()):
         if parsed.disabled(definition):
@@ -1748,7 +1769,8 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget):
                     pending.extend(branches[1:])
             if (len(attribute) >= 3 and ident(attribute[0].value) == 'doc'
                     and attribute[1].value == '='):
-                documentation = doc_expression_text(attribute[2:], parsed, path, read, budget=budget)
+                documentation = doc_expression_text(attribute[2:], parsed, path, read, budget=budget,
+                                                    directory=directory)
                 if documentation is None:
                     if uncertainties is not None:
                         uncertainties.add('Rust documentation exceeded its analysis budget'
@@ -1756,7 +1778,7 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget):
                                           'A Rust expression cannot be resolved')
                     return True
                 if documentation and doc_blocks_platform(
-                        documentation, parsed, path, read, uncertainties, depth, budget):
+                        documentation, parsed, path, read, uncertainties, depth, budget, directory):
                     return True
     for expression, parts in macro_calls(parsed):
         if expression.value.split('::')[-1] == 'cfg':
@@ -1792,12 +1814,13 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget):
             else:
                 line = line.removeprefix(' ')
             lines.append(line)
-        if doc_blocks_platform('\n'.join(lines), parsed, path, read, uncertainties, depth, budget):
+        if doc_blocks_platform('\n'.join(lines), parsed, path, read, uncertainties, depth, budget,
+                               directory):
             return True
     return False
 
 
-def doc_blocks_platform(documentation, parsed, path, read, uncertainties, depth, budget):
+def doc_blocks_platform(documentation, parsed, path, read, uncertainties, depth, budget, directory):
     for code in rust_doc_blocks(documentation, budget=budget):
         if code is DOC_BUDGET_EXCEEDED:
             if uncertainties is not None:
@@ -1808,7 +1831,7 @@ def doc_blocks_platform(documentation, parsed, path, read, uncertainties, depth,
                 uncertainties.add('A documentation code fence has an ambiguous closing fence')
             return True
         if code and code != parsed.source and rust_platform_cfg(
-                code, path, read, uncertainties, depth + 1, budget):
+                code, path, read, uncertainties, depth + 1, budget, directory):
             return True
     return False
 

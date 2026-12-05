@@ -460,9 +460,10 @@ class Workspace:
             compiled = self.compiled_sources(files)
         for path, text in compiled['sources'].items():
             members = compiled['compilers'][path]
-            if not members <= found and rust_platform_cfg(
-                    text, path, read_source, self.uncertainties):
-                found |= members
+            for member in members - found:
+                if rust_platform_cfg(text, path, read_source, self.uncertainties,
+                                     directory=self.dirs[member]):
+                    found.add(member)
         return found
 
     def declares(self, name, path):

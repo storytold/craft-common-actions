@@ -12026,6 +12026,58 @@ class RustReviewRegressionTests(unittest.TestCase):
     setUp = RunFromMemberReadTests.setUp
     workspace = RunFromMemberReadTests.workspace
 
+    def test_provably_false_cfg_disables_items_and_inner_containers(self):
+        for predicate in ('not(all())', 'all(feature = "x", any())',
+                          'any(not(all()), all(feature = "x", any()))'):
+            for wrapper in ('#[cfg(PREDICATE)] mod hidden { BODY }',
+                            '#![cfg(PREDICATE)] BODY',
+                            'mod hidden { #![cfg(PREDICATE)] BODY }'):
+                with self.subTest(predicate=predicate, wrapper=wrapper):
+                    body = ('const TEXT: &str = include_str!("../../b/fixture.txt"); '
+                            '#[doc = include_str!("missing.md")] struct Hidden; '
+                            '#[cfg(windows)] fn platform() {}')
+                    source = wrapper.replace('PREDICATE', predicate).replace('BODY', body)
+                    self.assertEqual(list(include_paths('a/src/lib.rs', source, directory='a')), [])
+                    analysis = Analysis('a/src/lib.rs', source, 'a', True, True).run()
+                    self.assertFalse(analysis.resolved_reads)
+                    self.assertFalse(analysis.uncertainties)
+                    self.assertFalse(has_platform_cfg(source))
+        self.assertTrue(has_platform_cfg(
+            '#[cfg(all(feature = "x", all()))] mod visible { #[cfg(windows)] fn f() {} }'))
+
+    def test_manifest_relative_documentation_uses_each_compiling_member(self):
+        for directory in ('a', ''):
+            for documentation, expected in (('A portable library.', False),
+                                             ('```rust\n#[cfg(windows)] fn f() {}\n```', True)):
+                with self.subTest(directory=directory, documentation=documentation):
+                    source = ('#![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), '
+                              '"/README.md"))] pub fn f() {}')
+                    root = directory + '/src/lib.rs' if directory else 'src/lib.rs'
+                    readme = directory + '/README.md' if directory else 'README.md'
+                    sources = {root: source, readme: documentation}
+                    workspace = self.workspace(sources, {'a': (directory, [('lib', root)])})
+                    compiled = workspace.compiled_sources(sources)
+                    workspace.undeclared_reads(sources, compiled)
+                    self.assertEqual(workspace.platform_crates(sources, compiled),
+                                     {'a'} if expected else set())
+                    self.assertFalse(workspace.uncertainties)
+                    self.assertIn(readme, workspace.resolved_reads[root, 'a'])
+
+    def test_shared_documentation_keeps_member_platform_results_separate(self):
+        sources = {
+            'a/src/lib.rs': '#[path = "../../shared.rs"] mod shared;',
+            'b/src/lib.rs': '#[path = "../../shared.rs"] mod shared;',
+            'shared.rs': '#![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))]',
+            'a/README.md': 'A portable library.',
+            'b/README.md': '```rust\n#[cfg(windows)] fn f() {}\n```',
+        }
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                             'b': ('b', [('lib', 'b/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(compiled['compilers']['shared.rs'], {'a', 'b'})
+        self.assertEqual(workspace.platform_crates(sources, compiled), {'b'})
+        self.assertFalse(workspace.uncertainties)
+
     def test_selected_macro_arm_reports_literal_cross_crate_include(self):
         for matcher, argument in (('()', ''), ('(data)', 'data'), ('((data))', '(data)')):
             with self.subTest(matcher=matcher):
