@@ -1707,17 +1707,20 @@ def macro_calls(parsed, definitions=False, attributes=False):
 
 
 def use_bindings(node, parsed, prefix=''):
-    pending = [(node, prefix)] if node is not None else []
+    pending = [(node, prefix, 0)] if node is not None else []
     while pending:
-        node, prefix = pending.pop()
+        node, prefix, depth = pending.pop()
         if node is None:
             continue
+        if depth > 256:
+            parsed.uncertainties.add('Rust use bindings exceeded their nesting budget')
+            return
         kind = node.type
         if kind == 'scoped_use_list':
             path = parsed.path(field(node, 'path'))
-            pending.append((field(node, 'list'), prefix + path + '::'))
+            pending.append((field(node, 'list'), prefix + path + '::', depth + 1))
         elif kind == 'use_list':
-            pending.extend((child, prefix) for child in reversed(node.named_children)
+            pending.extend((child, prefix, depth + 1) for child in reversed(node.named_children)
                            if child.type not in COMMENTS)
         elif kind == 'use_as_clause':
             path, alias = field(node, 'path'), field(node, 'alias')

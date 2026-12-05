@@ -12841,6 +12841,51 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
     setUp = RunFromMemberReadTests.setUp
     workspace = RunFromMemberReadTests.workspace
 
+    def test_patch_scan_after_first_table_uses_bounded_memory(self):
+        import tracemalloc
+        from select_platforms import MANIFEST_SCAN_LIMIT, patch_tables_possible
+
+        manifest = b'[workspace]\nmetadata.values = [\n' + b'0,\n' * 330000 + b']\n'
+        self.assertLess(len(manifest), MANIFEST_SCAN_LIMIT)
+        path = self.root / 'Cargo.toml'
+        path.write_bytes(manifest)
+        tracemalloc.start()
+        try:
+            possible = patch_tables_possible(path)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertFalse(possible)
+        self.assertLess(peak, 4 * 1024 * 1024)
+
+    def test_toml_top_level_code_preserves_line_boundaries(self):
+        from select_platforms import toml_top_level_code
+
+        for separator in ('\n', '\r\n', '\r', '\v', '\f', '\x1c', '\x1d',
+                          '\x1e', '\x85', '\u2028', '\u2029'):
+            with self.subTest(separator=separator):
+                prefix = separator.join(('values = [', '  [1, 2],', ']', ''))
+                self.assertEqual(toml_top_level_code(prefix + '  [workspace]'), prefix)
+                self.assertEqual(toml_top_level_code(prefix), prefix)
+        self.assertEqual(toml_top_level_code(''), '')
+        self.assertEqual(toml_top_level_code('value = 1'), 'value = 1')
+        self.assertEqual(toml_top_level_code('[workspace]'), '')
+
+    def test_nested_scoped_use_groups_with_siblings_exceed_nesting_budget(self):
+        from rust_parser import field, unit, use_bindings
+
+        depth = 1100
+        source = ('use std::' + 'nested::{' * depth + 'fs::read as load'
+                  + ', sibling}' * depth + ';')
+        parsed = unit(source)
+        self.assertFalse(parsed.invalid)
+        declaration, = parsed.by_kind['use_declaration']
+        bindings = list(use_bindings(field(declaration, 'argument'), parsed))
+        self.assertIn('Rust use bindings exceeded their nesting budget', parsed.uncertainties)
+        self.assertLess(len(bindings), depth)
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertIn('Rust use bindings exceeded their nesting budget', analysis.uncertainties)
+
     def test_deeply_nested_use_groups_do_not_exhaust_python_stack(self):
         for depth in (1100, 1400):
             with self.subTest(depth=depth):
@@ -13070,6 +13115,51 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                 with patch('select_platforms.MANIFEST_SCAN_LIMIT', 64):
                     self.assertTrue(patch_tables_possible(path))
 
+    def test_patch_source_keys_after_multiline_arrays(self):
+        from select_platforms import patch_tables_possible
+
+        prefixes = (
+            'x = [\n  [1, 2],\n]\n',
+            'x = [\n  [\n    [1, 2],\n  ],\n]\n',
+            'x = [\n  ["[", "]", "# ]"], # [\n]\n',
+            "x = [\n  ['[', ']', '# ]'], # [\n]\n",
+        )
+        for name in ('Cargo.toml', 'config.toml', 'config'):
+            path = self.root / name
+            keys = ['replace = {}', '"replace" = {}', "'replace'.tool = {}"]
+            if name != 'Cargo.toml':
+                keys.extend(('include = []', '"include" = []', "'include' = []"))
+            for prefix in prefixes:
+                for key in keys:
+                    with self.subTest(name=name, prefix=prefix, key=key):
+                        path.write_text(prefix + key + '\n[tools]\n', encoding='utf-8')
+                        self.assertTrue(patch_tables_possible(path))
+                    for table in ('[tools]', '  [[tools]]'):
+                        with self.subTest(name=name, prefix=prefix, key=key, table=table):
+                            path.write_text(prefix + table + '\n' + key + '\n',
+                                            encoding='utf-8')
+                            self.assertFalse(patch_tables_possible(path))
+
+    def test_replace_keys_require_top_level_scope(self):
+        from select_platforms import patch_tables_possible
+
+        for name in ('Cargo.toml', 'config.toml', 'config'):
+            path = self.root / name
+            for key in ('replace = true', '"replace" = true', "'replace' = true",
+                        'replace.tool = true', '"replace".tool = true'):
+                for table in ('[workspace.metadata.tools]', '[env]', '[[tools]]'):
+                    with self.subTest(name=name, key=key, table=table):
+                        path.write_text(table + '\n' + key + '\n', encoding='utf-8')
+                        self.assertFalse(patch_tables_possible(path))
+                with self.subTest(name=name, key=key, table=None):
+                    path.write_text(key + '\n[workspace]\n', encoding='utf-8')
+                    self.assertTrue(patch_tables_possible(path))
+            for table in ('[replace]', '["replace"]', "[ 'replace' ]",
+                          '[replace."tool:1.0.0"]'):
+                with self.subTest(name=name, table=table):
+                    path.write_text('[workspace]\n' + table + '\n', encoding='utf-8')
+                    self.assertTrue(patch_tables_possible(path))
+
     def test_inline_module_attributes_are_not_runtime_reads(self):
         for attribute in ('#[path = "../b/fixture.rs"] mod child;',
                           '#![doc = "../b/fixture.rs"]'):
@@ -13237,6 +13327,35 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
 
 
 class RustSelectorCfgAndMacroRegressionTests(unittest.TestCase):
+    def test_html_comment_markers_in_code_conservatively_make_fences_ambiguous(self):
+        from rust_parser import DOC_FENCE_AMBIGUOUS, rust_doc_blocks
+
+        for prefix in ('`<!--`', '``<!--``', '``a ` <!-- b``', '`<!-- ~~~`',
+                       '`<!-- \\`', '\\`literal`<!--`', '\\``<!--`',
+                       '    <!--', '\t<!--', '     <!--',
+                       '- item\n\n      <!--'):
+            for fence in ('```', '~~~'):
+                with self.subTest(prefix=prefix, fence=fence):
+                    documentation = prefix + '\n\n' + fence + 'rust\nfn example() {}\n' + fence
+                    self.assertIn(DOC_FENCE_AMBIGUOUS, list(rust_doc_blocks(documentation)))
+                    self.assertTrue(has_platform_cfg(
+                        '#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_inline_code_cannot_close_an_html_comment_outside_the_span(self):
+        from rust_parser import DOC_FENCE_AMBIGUOUS, rust_doc_blocks
+
+        for prefix in ('`-->` <!--', '``-->`` <!--', '`<!--` <!--',
+                       '`unclosed <!--', '``mismatched ` <!--',
+                       '- item\n\n    <!--'):
+            with self.subTest(prefix=prefix):
+                documentation = prefix + '\n```text\n-->\n```rust\nfn example() {}\n```'
+                self.assertIn(DOC_FENCE_AMBIGUOUS, list(rust_doc_blocks(documentation)))
+
+    def test_block_quote_tab_html_comment_cannot_hide_rust_doctest(self):
+        documentation = ('>\t <!--\n> ```text\n> -->\n'
+                         '```rust\n#[cfg(windows)]\nfn example() {}\n```')
+        self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
     def test_html_comment_fences_cannot_hide_rust_doctests(self):
         from rust_parser import DOC_FENCE_AMBIGUOUS, rust_doc_blocks
 
@@ -13277,6 +13396,34 @@ class RustSelectorCfgAndMacroRegressionTests(unittest.TestCase):
                     self.assertTrue(has_platform_cfg(code))
                     self.assertTrue(has_platform_cfg(
                         '#![doc = ' + json.dumps('```rust\n' + code + '\n```') + ']'))
+
+    def test_backtick_heavy_doc_without_html_markers_uses_bounded_memory(self):
+        import tracemalloc
+        from rust_parser import rust_doc_blocks
+
+        documentation = '`x` ' * 100000 + '\n```rust\nfn example() {}\n```'
+        tracemalloc.start()
+        try:
+            blocks = list(rust_doc_blocks(documentation))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(blocks, ['fn example() {}'])
+        self.assertLess(peak, 4 * 1024 * 1024)
+
+    def test_backtick_heavy_doc_with_html_marker_uses_bounded_memory(self):
+        import tracemalloc
+        from rust_parser import DOC_FENCE_AMBIGUOUS, rust_doc_blocks
+
+        documentation = '`x` ' * 99998 + '<!-- ~~~'
+        tracemalloc.start()
+        try:
+            blocks = list(rust_doc_blocks(documentation))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIn(DOC_FENCE_AMBIGUOUS, blocks)
+        self.assertLess(peak, 4 * 1024 * 1024)
 
     def test_module_cfg_distinct_guards_use_bounded_search_memory(self):
         import tracemalloc

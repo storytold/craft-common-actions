@@ -334,6 +334,18 @@ def cargo_patch_sources(root):
     yield home / 'config'
 
 
+def toml_top_level_code(code):
+    depth = 0
+    for match in re.finditer(
+            r'[^\r\n\v\f\x1c-\x1e\x85\u2028\u2029]*'
+            r'(?:\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]|$)', code):
+        line = match[0]
+        if depth == 0 and line.lstrip(' \t').startswith('['):
+            return code[:match.start()]
+        depth += line.count('[') - line.count(']')
+    return code
+
+
 def patch_tables_possible(path):
     """Return whether the TOML file at `path` may define a `[patch]` table.
 
@@ -358,16 +370,18 @@ def patch_tables_possible(path):
         code = TOML_LEXEMES.sub(
             lambda match: 'include' if match[0] in ('"include"', "'include'")
             else re.sub(r'[^\r\n]', ' ', match[0]), toml_code(text))
-        top_level = re.split(r'(?m)^[ \t]*\[', code, maxsplit=1)[0]
+        top_level = toml_top_level_code(code)
         config_include = (re.search(r'(?m)^[ \t]*include[ \t]*=', top_level) is not None
                           or re.search(r'(?m)^[ \t]*\[\[[ \t]*include[ \t]*\]\]', code) is not None)
     replace_code = TOML_LEXEMES.sub(
         lambda match: 'replace' if match[0] in ('"replace"', "'replace'")
         else re.sub(r'[^\r\n]', ' ', match[0]), toml_code(text))
-    replace_key = re.search(
-        r'(?m)^[ \t]*(?:\[[ \t]*replace[ \t]*(?:\]|\.)|replace[ \t]*(?:\.|=))',
-        replace_code)
-    return ('patch' in text or replace_key is not None
+    replace_top_level = toml_top_level_code(replace_code)
+    replace_key = (re.search(r'(?m)^[ \t]*\[[ \t]*replace[ \t]*(?:\]|\.)',
+                             replace_code) is not None
+                   or re.search(r'(?m)^[ \t]*replace[ \t]*(?:\.|=)',
+                                replace_top_level) is not None)
+    return ('patch' in text or replace_key
             or config_include
             or re.search(r'\\[uU]', text) is not None)
 
