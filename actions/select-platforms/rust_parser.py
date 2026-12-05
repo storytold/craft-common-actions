@@ -1306,6 +1306,32 @@ def predicate_platform(items):
     return False
 
 
+def rust_doc_blocks(documentation):
+    if not any(line.strip().startswith('```') for line in documentation.splitlines()):
+        yield documentation
+        return
+    block = None
+    rust = False
+    for line in documentation.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('```'):
+            if block is not None:
+                if stripped == '```':
+                    if rust:
+                        yield '\n'.join(block)
+                    block = None
+            else:
+                info = stripped[3:].strip()
+                tags = [tag.strip() for tag in info.split(',')]
+                rust = not info or all(
+                    tag in ('rust', 'ignore', 'no_run', 'should_panic', 'compile_fail')
+                    or (tag.startswith('edition20') and len(tag) == 11
+                        and all(c in '0123456789' for c in tag[9:])) for tag in tags)
+                block = []
+        elif block is not None:
+            block.append(line)
+
+
 def rust_platform_cfg(text):
     parsed = unit(text)
     for definition in parsed.by_kind.get('macro_definition', ()):
@@ -1344,10 +1370,9 @@ def rust_platform_cfg(text):
                     and attribute[1].value == '=' and attribute[2].kind == 'literal'):
                 documentation = decode_literal(attribute[2].value)
                 if documentation:
-                    code = '\n'.join(line for line in documentation.splitlines()
-                                     if not line.strip().startswith('```'))
-                    if code != parsed.source and rust_platform_cfg(code):
-                        return True
+                    for code in rust_doc_blocks(documentation):
+                        if code and code != parsed.source and rust_platform_cfg(code):
+                            return True
     for expression, parts in macro_calls(parsed):
         if expression.value.split('::')[-1] == 'cfg':
             if predicate_platform(parts):
@@ -1372,9 +1397,9 @@ def rust_platform_cfg(text):
             previous = node
     for group in documentation_groups:
         lines = [line.strip().removeprefix('*').lstrip() for line in '\n'.join(group).splitlines()]
-        code = '\n'.join(line for line in lines if not line.startswith('```'))
-        if code and code != parsed.source and rust_platform_cfg(code):
-            return True
+        for code in rust_doc_blocks('\n'.join(lines)):
+            if code and code != parsed.source and rust_platform_cfg(code):
+                return True
     return False
 
 
@@ -3989,6 +4014,21 @@ class Analysis:
                 self.uncertain('An associated path method requires receiver analysis')
             if standard and resolved.startswith('::std::fs::'):
                 return self.filesystem_call(resolved, values, args, env, data)
+            path_free_modules = {
+                'thread', 'time', 'sync', 'mem', 'cmp', 'hash', 'iter', 'fmt',
+                'collections', 'string', 'vec', 'option', 'result', 'char', 'num',
+                'ops', 'convert', 'borrow', 'boxed', 'rc', 'cell', 'marker', 'any',
+                'hint', 'array', 'slice', 'str', 'primitive', 'bool', 'f32', 'f64',
+                'i8', 'i16', 'i32', 'i64', 'i128', 'isize',
+                'u8', 'u16', 'u32', 'u64', 'u128', 'usize',
+            }
+            if (not expansion and isinstance(resolved, str)
+                    and resolved.startswith(('::std::', '::core::', '::alloc::'))
+                    and len(resolved.split('::')) >= 4
+                    and resolved.split('::')[2] in path_free_modules):
+                value = self.merge_values(values)
+                self.used.update(value.origins)
+                return replace(value, text=None, changed=True, text_kind=None)
             value = self.merge_values(values)
             if value.origins and (not data or '::' in name and not standard):
                 self.record(value)

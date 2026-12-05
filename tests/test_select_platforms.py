@@ -11050,6 +11050,82 @@ class RustOperatorReturnAndAttributeTests(unittest.TestCase):
         self.assertTrue(analysis.unit.generated(analysis.unit.by_kind['function_item'][0]))
 
 
+class RustFencedDocsAndPathFreeModulesTests(unittest.TestCase):
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_doc_groups_parse_each_rust_fence_without_prose(self):
+        for info in ('', 'rust', 'ignore', 'no_run', 'should_panic', 'compile_fail',
+                     'edition2024', 'rust, no_run, edition2021'):
+            for marker in ('///', '//!', '*'):
+                with self.subTest(info=info, marker=marker):
+                    lines = ('Prose contains an unmatched quote ".',
+                             '```rust', 'let text = "unterminated', '```',
+                             'More prose: cfg!(unix)', '```' + info,
+                             '#[cfg(', 'windows', ')]', 'fn example() {}', '```')
+                    documentation = '\n'.join(marker + ' ' + line for line in lines)
+                    if marker == '*':
+                        documentation = '/**\n' + documentation + '\n*/'
+                    self.assertTrue(has_platform_cfg(documentation))
+
+    def test_prose_and_nonrust_fences_are_not_platform_code(self):
+        from rust_parser import rust_platform_cfg
+
+        for documentation in (
+                '```text\n#[cfg(windows)]\n```',
+                '```python\ncfg!(unix)\n```',
+                '```rust,unknown\n#[cfg(windows)]\n```',
+                'Prose cfg!(windows)\n```rust\nfn example() {}\n```',
+                '```text\n```rust\n#[cfg(windows)]\n```'):
+            for form in ('line', 'block', 'attribute'):
+                with self.subTest(documentation=documentation, form=form):
+                    if form == 'line':
+                        source = '\n'.join('/// ' + line for line in documentation.splitlines())
+                    elif form == 'block':
+                        source = '/**\n' + documentation + '\n*/'
+                    else:
+                        source = '#![doc = ' + json.dumps(documentation) + ']'
+                    self.assertFalse(rust_platform_cfg(source))
+
+    def test_unfenced_doc_groups_keep_platform_detection(self):
+        for documentation in ('cfg!(windows)', '#[cfg(unix)]'):
+            for source in ('/// ' + documentation, '//! ' + documentation,
+                           '/** ' + documentation + ' */', '/*! ' + documentation + ' */',
+                           '#![doc = ' + json.dumps(documentation) + ']'):
+                with self.subTest(source=source):
+                    self.assertTrue(has_platform_cfg(source))
+
+    def test_doc_attributes_parse_separate_fences(self):
+        documentation = ('An unmatched quote " in prose.\n```rust\nlet x = "open\n```\n'
+                         '```ignore,edition2024\n#[cfg(windows)]\nfn example() {}\n```')
+        for attribute in ('doc = DOC', 'cfg_attr(doc, doc = DOC)'):
+            with self.subTest(attribute=attribute):
+                self.assertTrue(has_platform_cfg(
+                    '#![' + attribute.replace('DOC', json.dumps(documentation)) + ']'))
+
+    def test_verified_standard_modules_do_not_trigger_path_read_fallback(self):
+        for call in ('std::thread::yield_now()', 'std::thread::sleep(std::time::Duration::from_secs(1))',
+                     'std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst)',
+                     'core::hint::spin_loop()', 'std::time::Instant::now()',
+                     'std::hash::DefaultHasher::new()', 'std::iter::empty::<u8>()',
+                     'alloc::rc::Rc::new(1)', 'std::primitive::u32::count_ones(1)',
+                     'std::f64::from_bits(0)', 'std::u32::from_str_radix("12", 10)'):
+            with self.subTest(call=call):
+                analysis, _ = self.evaluate_value(call)
+                self.assertNotIn('An unknown function may read a path', analysis.uncertainties)
+                self.assertFalse(analysis.reads)
+
+    def test_unresolved_and_path_accessing_modules_keep_fallback(self):
+        for call in ('std::io::unknown()', 'std::path::unknown()', 'std::env::current_dir()',
+                     'std::process::unknown()', 'std::os::unknown()', 'std::net::unknown()',
+                     'std::ffi::unknown()', 'custom::thread::yield_now()',
+                     'std::fs::unknown()'):
+            with self.subTest(call=call):
+                analysis, _ = self.evaluate_value(call)
+                self.assertIn('An unknown function may read a path', analysis.uncertainties)
+        analysis, _ = self.evaluate_value('std::thread::yield_now()', declarations='mod std {}')
+        self.assertIn('An unknown function may read a path', analysis.uncertainties)
+
+
 class SelectPlatformsInstallEventTests(unittest.TestCase):
     def test_parser_install_runs_only_for_pull_requests_and_keeps_failure_warning(self):
         import shutil
