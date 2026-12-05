@@ -63,7 +63,7 @@ runs:
       run: |
         base="$INPUT_BASE"
         head_sha=$(git -C "$WORKSPACE_DIR" rev-parse HEAD 2>/dev/null || true)
-        if [ -z "$base" ] && [ "$EVENT_NAME" = pull_request ] && [ -n "$head_sha" ] && [ -n "$PR_HEAD" ] && [ "$head_sha" != "$PR_HEAD" ] && { [ -z "$EVENT_SHA" ] || [ "$head_sha" = "$EVENT_SHA" ]; } && git -C "$WORKSPACE_DIR" rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+        if [ -z "$base" ] && [ "$EVENT_NAME" = pull_request ] && [ -n "$head_sha" ] && [ -n "$PR_HEAD" ] && [ -n "$EVENT_SHA" ] && [ "$head_sha" != "$PR_HEAD" ] && [ "$head_sha" = "$EVENT_SHA" ] && git -C "$WORKSPACE_DIR" rev-parse --verify HEAD^2 >/dev/null 2>&1; then
           base=$(git -C "$WORKSPACE_DIR" rev-parse HEAD^1)
         fi
         if [ -z "$base" ]; then

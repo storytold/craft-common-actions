@@ -294,23 +294,32 @@ class UnreachedRsActionTests(unittest.TestCase):
                                        capture_output=True, text=True, check=True).stdout.strip()
             pr_head_sha = subprocess.run(["git", "-C", str(root), "rev-parse", "pr"],
                                          capture_output=True, text=True, check=True).stdout.strip()
+            env = {
+                **os.environ,
+                "CHECK_PATH": str(ROOT / "actions/unreached-rs/unreached_rs.py"),
+                "WORKSPACE_DIR": ".",
+                "MODE": "diff",
+                "ALLOW": "",
+                "UNREACHED_RS_TOKEN": "",
+                "INPUT_BASE": "",
+                "EVENT_NAME": "pull_request",
+                "EVENT_SHA": merge_sha,
+                "PR_HEAD": pr_head_sha,
+                "PR_BASE": stale_base,
+                "PUSH_BEFORE": "",
+            }
             res = subprocess.run(
                 ["bash", "--noprofile", '--norc', "-euo", "pipefail", "-c", step["run"]],
-                cwd=root, capture_output=True, text=True,
-                env={**os.environ,
-                     "CHECK_PATH": str(ROOT / "actions/unreached-rs/unreached_rs.py"),
-                     "WORKSPACE_DIR": ".",
-                     "MODE": "diff",
-                     "ALLOW": "",
-                     "UNREACHED_RS_TOKEN": "",
-                     "INPUT_BASE": "",
-                     "EVENT_NAME": "pull_request",
-                     "EVENT_SHA": merge_sha,
-                     "PR_HEAD": pr_head_sha,
-                     "PR_BASE": stale_base,
-                     "PUSH_BEFORE": ""},
+                cwd=root, capture_output=True, text=True, env=env,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            env["EVENT_SHA"] = ""
+            without_event_sha = subprocess.run(
+                ["bash", "--noprofile", '--norc', "-euo", "pipefail", "-c", step["run"]],
+                cwd=root, capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(without_event_sha.returncode, 0, without_event_sha.stdout + without_event_sha.stderr)
+            self.assertIn("main_orphan.rs", without_event_sha.stdout + without_event_sha.stderr)
 
     def test_pr_head_merge_commit_does_not_use_head_first_parent(self):
         import os, yaml
@@ -351,7 +360,7 @@ class UnreachedRsActionTests(unittest.TestCase):
                      "UNREACHED_RS_TOKEN": "",
                      "INPUT_BASE": "",
                      "EVENT_NAME": "pull_request",
-                     "EVENT_SHA": "0000000000000000000000000000000000000000",
+                     "EVENT_SHA": "",
                      "PR_HEAD": pr_head_sha,
                      "PR_BASE": pr_base,
                      "PUSH_BEFORE": ""},
