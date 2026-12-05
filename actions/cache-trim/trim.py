@@ -13,6 +13,12 @@ the epoch) before any build runs. Restored units keep their archived mtimes, so 
 remove that holds a file newer than that was built in this job: one of the leg's build commands does
 not record its units. Keep those units and name them in a warning, while still trimming unrecorded
 units from earlier jobs. An unreadable or invalid start file leaves the target unchanged.
+
+CRAFT_CACHE_MAX_GB caps the bytes the kept units hold on disk. Over the cap, recorded executables
+that lie in a unit directory are removed, largest first: integration tests, benchmarks and examples
+before unit-test harnesses and binaries, until the units fit. Nothing depends on an executable, so
+the next run links only the ones removed. Build scripts and libraries are never removed for the cap.
+Empty means no cap; any other value must be a positive number of gigabytes (10^9 bytes).
 """
 import json
 import math
@@ -45,6 +51,105 @@ def recorded_paths(record):
             elif reason == 'build-script-executed' and message.get('out_dir'):
                 paths.append(message['out_dir'])
     return paths
+
+
+# Executables of these target kinds are linked from a test, bench or example file of their own.
+STANDALONE = {'test', 'bench', 'example'}
+
+
+def recorded_executables(record):
+    """(executable path, rank) for each recorded executable other than a build script. Rank 0 is an
+    integration test, benchmark or example; rank 1 is a unit-test harness or a binary."""
+    found = []
+    with open(record, encoding='utf-8', errors='replace') as lines:
+        for line in lines:
+            line = line.strip()
+            if not line.startswith('{'):
+                continue
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(message, dict) or message.get('reason') != 'compiler-artifact':
+                continue
+            executable = message.get('executable')
+            target = message.get('target')
+            kinds = set(target.get('kind') or []) if isinstance(target, dict) else set()
+            if not executable or 'custom-build' in kinds:
+                continue
+            found.append((executable, 0 if kinds & STANDALONE else 1))
+    return found
+
+
+def max_bytes(value):
+    """The cap CRAFT_CACHE_MAX_GB sets, in bytes, or None without one. Raises ValueError for a
+    value that is not a positive finite number."""
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        amount = float(value)
+    except ValueError:
+        raise ValueError(f'CRAFT_CACHE_MAX_GB must be a positive number of gigabytes, not {value!r}') from None
+    if not math.isfinite(amount) or amount <= 0:
+        raise ValueError(f'CRAFT_CACHE_MAX_GB must be a positive number of gigabytes, not {value!r}')
+    return int(amount * 1e9)
+
+
+def cap(found, used, record, limit, kept_bytes):
+    """Removes executable units, rank 0 first and the largest first within a rank, until the kept
+    units hold at most `limit` bytes. Returns (units removed, bytes removed, bytes still kept)."""
+    if limit is None or kept_bytes <= limit:
+        return 0, 0, kept_bytes
+    kept = {key(unit): (package, unit) for package, unit in found if key(unit) in used}
+    ranks, by_identity = {}, None
+    for path, rank in recorded_executables(record):
+        unit = unit_of(path)
+        if unit is None:
+            continue
+        if key(unit) not in kept:
+            # Another spelling of a kept unit, such as a Windows extended path.
+            if by_identity is None:
+                by_identity = {i: name for name, (_, u) in kept.items() if (i := identity(u))}
+            name = by_identity.get(identity(unit))
+            if name is None:
+                continue
+            unit = kept[name][1]
+        try:
+            # A copy linked into the profile directory would keep the bytes in the entry.
+            if os.stat(path).st_nlink > 1:
+                continue
+        except OSError:
+            continue
+        ranks[key(unit)] = min(rank, ranks.get(key(unit), rank))
+    candidates = sorted(((rank, -size(kept[name][1]), name) for name, rank in ranks.items()))
+    removed = removed_bytes = 0
+    names = []
+    for rank, negative, name in candidates:
+        if kept_bytes <= limit:
+            break
+        package, unit = kept[name]
+        shutil.rmtree(unit, ignore_errors=True)
+        freed = -negative - (size(unit) if unit.exists() else 0)
+        kept_bytes -= freed
+        removed_bytes += freed
+        if not unit.exists():
+            removed += 1
+            names.append(f'{package}/{unit.name}')
+            try:
+                unit.parent.rmdir()
+            except OSError:
+                pass
+    print(f'cache-trim: over the {gb(limit)} cap, removed {removed} executable units ({gb(removed_bytes)}); '
+          f'the kept units hold {gb(kept_bytes)}')
+    if names:
+        print('::group::executables removed for the cap')
+        print('\n'.join(names))
+        print('::endgroup::')
+    if kept_bytes > limit:
+        print(f'::warning::cache-trim: the kept units hold {gb(kept_bytes)}, over the {gb(limit)} cap, '
+              'after every recorded executable was removed; libraries and build scripts stay')
+    return removed, removed_bytes, kept_bytes
 
 
 def key(path):
@@ -161,7 +266,7 @@ def gb(n):
     return f'{n / 1e9:.2f} GB'
 
 
-def trim(target, record):
+def trim(target, record, limit=None):
     if not record or not Path(record).is_file() or Path(record).stat().st_size == 0:
         print('cache-trim: no unit record, so the target directory stays as it is (rust-cache trims by package name)')
         return 0
@@ -217,13 +322,18 @@ def trim(target, record):
         print('::group::removed units')
         print('\n'.join(details))
         print('::endgroup::')
-    return removed
+    return removed + cap(found, used, record, limit, kept_bytes)[0]
 
 
 def main():
     target = Path(os.environ.get('CARGO_TARGET_DIR') or 'target').resolve()
     try:
-        trim(target, os.environ.get('CRAFT_CACHE_UNITS', ''))
+        limit = max_bytes(os.environ.get('CRAFT_CACHE_MAX_GB', ''))
+    except ValueError as error:
+        print(f'::error::cache-trim: {error}; nothing is trimmed')
+        return 2
+    try:
+        trim(target, os.environ.get('CRAFT_CACHE_UNITS', ''), limit)
     except Exception as error:  # noqa: BLE001 - a trim failure leaves a usable cache
         print(f'::warning::cache-trim stopped: {error!r}. The entry is saved with whatever trimming completed')
         return 1
