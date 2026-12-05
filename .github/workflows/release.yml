@@ -103,6 +103,12 @@ on:
         type: boolean
         required: false
         default: false
+      stage-flatpak-oci:
+        description: >-
+          Build the Flatpak OCI layout and stage it with its signable manifest without pushing
+          tags to any registry. Requires a non-publishing run.
+        type: boolean
+        default: false
       dry-run:
         description: >-
           Build and check without releasing: no signing, no `release` environment, no macOS (its
@@ -251,6 +257,11 @@ jobs:
       # The `release` environment holds the signing keys and also trusts refs/heads/nightly-signer (the
       # nightly signer's branch). A stable build binds it only on refs/heads/release (see each job's
       # `environment:`), and a real (non-dry) stable run anywhere else stops here, before any build.
+      - name: Refuse to publish a staged release
+        if: inputs.stage-flatpak-oci && inputs.publish
+        run: |
+          echo "::error::staging the OCI layout is incompatible with automatic publication"
+          exit 1
       - name: Stable releases run only on refs/heads/release
         # Expression `==` ignores case, so the exact ref check is done in the shell, for every real run.
         if: ${{ !inputs.dry-run }}
@@ -817,8 +828,33 @@ jobs:
           tarball="${tarballs[0]}"
           packaging/linux/flatpak-bundle.sh "$tarball"
           printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
+      - name: Stage Flatpak OCI layout without registry access
+        if: github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci
+        env:
+          TARBALL: ${{ steps.flatpak_bundle.outputs.tarball }}
+        run: |
+          base="$(basename "$TARBALL" .tar.gz)"
+          layout="dist/release/$base-oci"
+          # No --push, registry credentials or registry operations in staging mode.
+          packaging/linux/flatpak-oci.sh "$TARBALL"
+          if [ ! -f "$layout/index.json" ]; then
+            echo "::error::packaging/linux/flatpak-oci.sh did not write the OCI layout $layout"
+            exit 1
+          fi
+          skopeo inspect --raw "oci:$layout" >"dist/release/$base.oci-manifest.json"
+          test -s "dist/release/$base.oci-manifest.json"
+          tar -C dist/release -cf "dist/release/$base.oci-layout.tar" "$base-oci"
+      - name: Upload staged Flatpak OCI layout
+        if: github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Keep the layout out of the release-* collection; the manifest is signed below.
+          name: staged-flatpak-oci-${{ matrix.arch }}
+          compression-level: 0
+          path: dist/release/*.oci-layout.tar
+          if-no-files-found: error
       - name: Publish Flatpak OCI layout to GHCR and Docker Hub
-        if: github.event_name != 'pull_request' && !inputs.dry-run
+        if: github.event_name != 'pull_request' && !inputs.dry-run && !inputs.stage-flatpak-oci
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
           ARCH: ${{ matrix.arch }}
