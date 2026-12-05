@@ -10929,5 +10929,155 @@ class RustStoredControlFlowBorrowAndRootMutationTests(unittest.TestCase):
                               analysis.uncertainties)
 
 
+class RustOperatorReturnAndAttributeTests(unittest.TestCase):
+    expression_analysis = RustRootAppendAndExitScopeTests.expression_analysis
+    evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def token_expression(self, source):
+        analysis, macro = self.expression_analysis('probe!(' + source + ')')
+        return analysis, macro.args[0]
+
+    def test_macro_operators_follow_rust_precedence_and_associativity(self):
+        levels = (('..', '..='), ('||',), ('&&',),
+                  ('==', '!=', '<', '>', '<=', '>='), ('|',), ('^',), ('&',),
+                  ('<<', '>>'), ('+', '-'), ('*', '/', '%'), ('as',))
+        for lower, higher in zip(levels, levels[1:]):
+            for low in lower:
+                for high in higher:
+                    for source, side in (('a LOW b HIGH c', 1), ('a HIGH b LOW c', 0)):
+                        with self.subTest(low=low, high=high, side=side):
+                            _, expression = self.token_expression(
+                                source.replace('LOW', low).replace('HIGH', high))
+                            self.assertEqual((expression.kind, expression.value), ('binary', low))
+                            self.assertEqual(expression.args[side].value, high)
+        for operators in levels[1:3] + levels[4:]:
+            for operator in operators:
+                with self.subTest(operator=operator):
+                    _, expression = self.token_expression('a OP b OP c'.replace('OP', operator))
+                    self.assertEqual(expression.args[0].value, operator)
+        _, expression = self.token_expression('!a as bool')
+        self.assertEqual(expression.value, 'as')
+        self.assertEqual(expression.args[0].kind, 'unary')
+
+    def test_macro_logical_precedence_keeps_reachable_reads(self):
+        read = 'std::fs::read("../b/data.txt").is_ok()'
+        for source, expected in (
+                ('false && false || ' + read, {'b/data.txt'}),
+                ('true || false && ' + read, set()),
+                ('!false || ' + read, set())):
+            with self.subTest(source=source):
+                analysis, expression = self.token_expression(source)
+                analysis.evaluate(expression)
+                self.assertEqual(analysis.resolved_reads, expected)
+
+    def test_uncertain_macro_sequences_evaluate_every_operand(self):
+        read = 'std::fs::read("../b/data.txt").is_ok()'
+        for source in ('false && false @ ' + read,
+                       'false && +(' + read + ')',
+                       'false && false || ' + read + ' < true < false',
+                       'true || false .. false .. ' + read):
+            with self.subTest(source=source):
+                analysis, expression = self.token_expression(source)
+                self.assertEqual(expression.kind, 'unknown')
+                analysis.evaluate(expression)
+                self.assertEqual(analysis.resolved_reads, {'b/data.txt'})
+                self.assertIn('A Rust expression cannot be resolved', analysis.uncertainties)
+
+    def test_assert_macro_evaluates_reachable_condition_operands(self):
+        read = 'std::fs::read("../b/data.txt").is_ok()'
+        for source, expected in (
+                ('false && false || ' + read, {'b/data.txt'}),
+                ('true || false && ' + read, set()),
+                ('!false || ' + read, set()),
+                ('false && false @ ' + read, {'b/data.txt'}),
+                ('false && +(' + read + ')', {'b/data.txt'}),
+                ('false && false || ' + read + ' < true < false', {'b/data.txt'}),
+                ('true || false .. false .. ' + read, {'b/data.txt'})):
+            with self.subTest(source=source):
+                analysis, expression = self.expression_analysis('assert!(' + source + ')')
+                analysis.evaluate(expression)
+                self.assertEqual(analysis.resolved_reads, expected)
+
+    def test_unknown_macro_still_makes_later_reader_uncertain(self):
+        analysis, expression = self.expression_analysis(
+            '{ probe!(); std::fs::read("../b/data.txt").is_ok() }')
+        analysis.evaluate(expression)
+        self.assertIn('b/data.txt', analysis.reads)
+        self.assertNotIn('b/data.txt', analysis.resolved_reads)
+        self.assertIn('A macro may replace a filesystem reader', analysis.uncertainties)
+
+    def test_invocation_merges_explicit_returns_with_fallthrough(self):
+        for body in (
+                'if flag { return "../b/early.txt"; } "../c/tail.txt"',
+                'if flag { return "../b/early.txt"; } return "../c/tail.txt";',
+                'if flag { return "../b/early.txt"; } '
+                'if other { return "../c/tail.txt"; } "../d/final.txt"'):
+            for closure in (False, True):
+                with self.subTest(body=body, closure=closure):
+                    declarations = '' if closure else 'fn choose() -> &\'static str { ' + body + ' }'
+                    call = '(|| { ' + body + ' })()' if closure else 'choose()'
+                    analysis, value = self.evaluate_value(call, declarations=declarations)
+                    self.assertIsNone(value.text)
+                    self.assertIn('b/early.txt', value.origins)
+                    self.assertIn('c/tail.txt', value.origins)
+                    if 'final.txt' in body:
+                        self.assertIn('d/final.txt', value.origins)
+                    analysis, _ = self.evaluate_value('std::fs::read(' + call + ')',
+                                                       declarations=declarations)
+                    self.assertIn('b/early.txt', analysis.reads)
+                    self.assertIn('c/tail.txt', analysis.reads)
+
+    def test_try_early_exits_do_not_become_returned_paths(self):
+        analysis, value = self.evaluate_value('choose()', declarations=(
+            'fn choose() -> Result<&\'static str, std::io::Error> { '
+            'std::fs::read("../b/input.txt")?; Ok("../c/result.txt") }'))
+        self.assertIn('b/input.txt', analysis.resolved_reads)
+        self.assertNotIn('b/input.txt', value.origins)
+        self.assertIn('c/result.txt', value.origins)
+
+    def test_builtin_attributes_do_not_imply_generated_items(self):
+        for attribute in ('test', 'should_panic', 'ignore', 'inline', 'allow(dead_code)',
+                          'warn(dead_code)', 'deny(dead_code)', 'forbid(dead_code)',
+                          'expect(dead_code)', 'must_use', 'deprecated', 'doc = "Help"',
+                          'cold', 'track_caller', 'non_exhaustive', 'rustfmt::skip',
+                          'clippy::anything'):
+            for wrapped in (attribute, 'cfg_attr(feature = "extra", ' + attribute + ')'):
+                with self.subTest(attribute=wrapped):
+                    analysis = Analysis('a/build.rs', '#[' + wrapped + '] fn helper() {}', 'a')
+                    function = analysis.unit.by_kind['function_item'][0]
+                    self.assertFalse(analysis.unit.generated(function))
+        analysis = Analysis('a/build.rs', '#[custom::generate] fn helper() {}', 'a')
+        self.assertTrue(analysis.unit.generated(analysis.unit.by_kind['function_item'][0]))
+
+
+class SelectPlatformsInstallEventTests(unittest.TestCase):
+    def test_parser_install_runs_only_for_pull_requests_and_keeps_failure_warning(self):
+        import shutil
+
+        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
+        script = action['runs']['steps'][0]['run']
+        bash = shutil.which('bash')
+        self.assertIsNotNone(bash)
+        stub = '''
+python3() {
+  if [ "$1" = "-m" ]; then
+    printf '%s\\n' 'INSTALL_ATTEMPT'
+    return 23
+  fi
+  printf '%s\\n' 'SELECTOR_RAN'
+}
+'''
+        for event in ('pull_request', 'push', 'workflow_dispatch', 'schedule', 'merge_group'):
+            with self.subTest(event=event):
+                result = subprocess.run(
+                    [bash, '--noprofile', '--norc', '-eo', 'pipefail', '-c', stub + script],
+                    env={**os.environ, 'EVENT': event}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('SELECTOR_RAN', result.stdout)
+                self.assertEqual('INSTALL_ATTEMPT' in result.stdout, event == 'pull_request')
+                self.assertEqual('::warning::Parser installation failed' in result.stdout,
+                                 event == 'pull_request')
+
+
 if __name__ == '__main__':
     unittest.main()

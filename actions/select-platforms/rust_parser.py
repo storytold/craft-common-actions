@@ -238,6 +238,7 @@ class TokenExpressions:
         self.items = items
         self.index = 0
         self.mutable_borrows = mutable_borrows
+        self.certain = True
 
     def take(self, value=None):
         if self.index < len(self.items) and (value is None or self.items[self.index].value == value):
@@ -246,17 +247,18 @@ class TokenExpressions:
             return result
         return None
 
-    def expression(self):
+    def expression(self, minimum=0):
         first = self.take()
         if first is None:
+            self.certain = False
             return Expr('unknown')
         if first.value in ('&', '*', '!', '-', 'mut'):
             mutable = first.value == '&' and self.take('mut') is not None
-            inner = self.expression()
-            return Expr('borrow' if first.value in ('&', '*') else 'unary',
+            inner = self.expression(12)
+            result = Expr('borrow' if first.value in ('&', '*') else 'unary',
                         '&mut' if mutable and self.mutable_borrows else first.value,
                         (inner,), first.start, inner.end)
-        if first.kind == 'literal':
+        elif first.kind == 'literal':
             result = Expr('literal', first.value, start=first.start, end=first.end)
         elif first.kind in ('integer_literal', 'float_literal', 'boolean_literal') or first.value in ('true', 'false'):
             result = Expr('number', first.value, start=first.start, end=first.end)
@@ -267,6 +269,8 @@ class TokenExpressions:
                 kind = 'tuple'
             result = Expr(kind, args=parts, start=first.start, end=first.end)
         else:
+            if first.value in TOKEN_PRECEDENCE or first.value in ('@', '#', '$', '=>', ':', ';', ','):
+                self.certain = False
             result = Expr('name', ident(first.value), start=first.start, end=first.end)
             if first.value == '::':
                 following = self.take()
@@ -318,19 +322,43 @@ class TokenExpressions:
                     result = Expr('field', name.value, (result,), result.start, name.end)
             elif self.take('?'):
                 result = Expr('borrow', args=(result,), start=result.start, end=following.end)
-            elif following.value in ('+', '==', '!=', '<', '>', '<=', '>=', '&&', '||', '='):
+            elif following.value in TOKEN_PRECEDENCE:
+                precedence = TOKEN_PRECEDENCE[following.value]
+                if precedence < minimum:
+                    break
+                if (following.value in TOKEN_NONASSOCIATIVE and result.kind == 'binary'
+                        and TOKEN_PRECEDENCE.get(result.value) == precedence):
+                    self.certain = False
                 self.index += 1
-                right = self.expression()
+                right = self.expression(precedence + (following.value != '='))
                 result = Expr('binary', following.value, (result, right), result.start, right.end)
             else:
                 break
         return result
 
 
+TOKEN_PRECEDENCE = {
+    '=': 0, '..': 1, '..=': 1, '||': 2, '&&': 3,
+    '==': 4, '!=': 4, '<': 4, '>': 4, '<=': 4, '>=': 4,
+    '|': 5, '^': 6, '&': 7, '<<': 8, '>>': 8,
+    '+': 9, '-': 9, '*': 10, '/': 10, '%': 10, 'as': 11,
+}
+TOKEN_NONASSOCIATIVE = {'..', '..=', '==', '!=', '<', '>', '<=', '>='}
+
+
 def parse_tokens(items, mutable_borrows=False):
     parser = TokenExpressions(items, mutable_borrows)
     result = parser.expression()
-    if items and parser.index != len(items):
+    if items and (parser.index != len(items) or not parser.certain):
+        operands = [result]
+        while parser.index < len(items):
+            operands.append(parser.expression())
+
+        def eager(expression):
+            return replace(expression,
+                           kind='unknown' if expression.kind == 'binary' else expression.kind,
+                           args=tuple(eager(arg) for arg in expression.args))
+
         borrows = []
         pending = [items] if mutable_borrows else []
         while pending:
@@ -340,7 +368,8 @@ def parse_tokens(items, mutable_borrows=False):
                     pending.append(token.children)
                 if token.value == '&' and index + 1 < len(group) and group[index + 1].value == 'mut':
                     borrows.append(TokenExpressions(group[index:], mutable_borrows=True).expression())
-        return Expr('unknown', args=(result, *borrows), start=items[0].start, end=items[-1].end)
+        return Expr('unknown', args=tuple(eager(arg) for arg in (*operands, *borrows)),
+                    start=items[0].start, end=items[-1].end)
     return result
 
 
@@ -548,7 +577,8 @@ class RustUnit:
 
     def generated(self, node):
         known = {'cfg', 'cfg_attr', 'path', 'doc', 'allow', 'warn', 'deny', 'forbid',
-                 'expect', 'test', 'inline', 'cold', 'must_use', 'repr', 'non_exhaustive'}
+                 'expect', 'test', 'should_panic', 'ignore', 'inline', 'cold', 'must_use',
+                 'deprecated', 'track_caller', 'repr', 'non_exhaustive'}
         pending = list(self.attrs(node))
         while pending:
             attribute = pending.pop()
@@ -1019,10 +1049,10 @@ class RustUnit:
                     continue
                 if expression.value.split('::')[-1] == 'include' or not self.macro_standard(expression):
                     scope = self.scope_of.get(node.id)
-                    self.expansion_scopes.setdefault(scope, []).append(node.start_byte)
+                    self.expansion_scopes.setdefault(scope, []).append(node.end_byte)
         scope = self.scope_at(position)
         while scope is not None:
-            if any(start < position for start in self.expansion_scopes.get(scope, ())):
+            if any(end <= position for end in self.expansion_scopes.get(scope, ())):
                 return True
             if self.scopes[scope].node.type == 'declaration_list' and self.scopes[scope].node.parent.type == 'mod_item':
                 break
@@ -2598,6 +2628,8 @@ class Analysis:
             local[name] = self.merge_binding(original, (original, *(state.get(name, original)
                                                                    for state in states)))
         self.last_invocation_returns = returns
+        if returns:
+            result = self.merge_binding(result, (result, *returns.values()))
         if node.type == 'closure_expression':
             parameter_names = {name for pattern in patterns for name in self.unit.pattern_names(pattern)}
             for name in env.keys() & local.keys():
