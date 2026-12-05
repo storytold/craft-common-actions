@@ -311,7 +311,6 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
         "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
         "freebsd-architectures", "has-server", "dry-run", "publish", "macos-runner", "macos-split-build",
         "save-cargo-cache",
-        "msi-require-allow-downgrades",  # Only the Windows job reads it.
     }
 
     def test_release_cache_key_names_every_input_that_changes_the_freebsd_build(self):

@@ -1,7 +1,6 @@
 <#
 .SYNOPSIS
-  Fail when an MSI's custom actions can start a script host, or, with -RequireAllowDowngrades,
-  when the MSI blocks downgrades.
+  Fail when an MSI's custom actions can start a script host.
 .DESCRIPTION
   Reads the tables only (OpenDatabase read-only); nothing in the package runs.
   A script custom action (JScript or VBScript) fails whatever it contains. Any other action's
@@ -12,8 +11,7 @@
   file a host would open, or %ComSpec%.
 #>
 param(
-  [Parameter(Mandatory = $true)] [string] $MsiPath,
-  [switch] $RequireAllowDowngrades
+  [Parameter(Mandatory = $true)] [string] $MsiPath
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -77,15 +75,8 @@ foreach ($search in @(Read-Rows $database 'RegLocator' @('Signature_', 'Key', 'N
 foreach ($property in $properties.Keys) {
   if ($properties[$property] -match $scriptHost) { $problems += "property $property names a script host: $($properties[$property])" }
 }
-if ($RequireAllowDowngrades) {
-  $upgrades = @(Read-Rows $database 'Upgrade' @('ActionProperty'))
-  if ($upgrades.Count -eq 0) { $problems += 'no major upgrade, so an older version cannot replace a newer one' }
-  if (@($upgrades | Where-Object { $_[0] -eq 'WIX_DOWNGRADE_DETECTED' }).Count) {
-    $problems += 'blocks downgrades: set AllowDowngrades="yes" on MajorUpgrade'
-  }
-}
 if ($problems.Count) {
   foreach ($problem in $problems) { Write-Output "::error title=MSI lint::${name}: $problem" }
   throw "$name failed the MSI lint ($($problems.Count) problem(s))."
 }
-Write-Output "PASS ${name}: no script-host custom action$(if ($RequireAllowDowngrades) { '; allows downgrades' })."
+Write-Output "PASS ${name}: no script-host custom action."

@@ -5,11 +5,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="Craft MSI lint fixture" Manufacturer="Craft test fixture" Version="1.0.0"
       UpgradeCode="5B7C7C0E-3A3E-4D0B-9F43-0B3C2A6E1D41">
-    <?if $(var.Case) = "blocks-downgrades" ?>
     <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
-    <?else?>
-    <MajorUpgrade AllowDowngrades="yes" />
-    <?endif?>
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="CraftMsiLintFixture">
         <Component Id="Payload">

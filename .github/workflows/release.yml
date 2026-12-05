@@ -75,14 +75,6 @@ on:
         type: string
         required: false
         default: "5.0.2"
-      msi-require-allow-downgrades:
-        description: >-
-          Also fail the Windows build when its MSI blocks downgrades (WiX MajorUpgrade without
-          AllowDowngrades="yes"), so WinGet can install an older version. Off until each app's MSI
-          allows downgrades; the script-host check always runs.
-        type: boolean
-        required: false
-        default: false
       nfpm-version:
         description: "Version of nfpm tool to install"
         type: string
@@ -665,8 +657,6 @@ jobs:
         # standards/processes.md: no custom action may start PowerShell or another script host
         # (PdfCraft 0.23.0's did, and Defender blocked it).
         uses: $/actions/msi-lint
-        with:
-          require-allow-downgrades: ${{ inputs.msi-require-allow-downgrades }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-${{ matrix.arch }}

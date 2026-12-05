@@ -46,19 +46,14 @@ jobs:
         working-directory: tests/fixtures/msi-lint
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($case in 'clean', 'blocks-downgrades', 'script', 'exe-in-directory', 'exe-from-property', 'set-property', 'cmd-after-folder', 'batch-file', 'registry-search') {
+          foreach ($case in 'clean', 'script', 'exe-in-directory', 'exe-from-property', 'set-property', 'cmd-after-folder', 'batch-file', 'registry-search') {
             wix build fixture.wxs -arch x64 -ext WixToolset.Util.wixext -d "Case=$case" -o (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi")
             if ($LASTEXITCODE -ne 0) { throw "WiX could not build the $case fixture." }
           }
-      - name: A clean MSI that allows downgrades passes
+      - name: A clean MSI passes
         uses: ./actions/msi-lint
         with:
           msi-glob: ${{ runner.temp }}/msi-lint/clean.msi
-          require-allow-downgrades: "true"
-      - name: An MSI that blocks downgrades passes while the downgrade check is off
-        uses: ./actions/msi-lint
-        with:
-          msi-glob: ${{ runner.temp }}/msi-lint/blocks-downgrades.msi
       - name: Every bad MSI fails, for its own reason
         shell: pwsh
         run: |
@@ -71,11 +66,9 @@ jobs:
             'cmd-after-folder' = 'custom action LintExe starts a script host'
             'batch-file' = 'custom action LintExe starts a script host'
             'registry-search' = 'looks for a script host'
-            'blocks-downgrades' = 'blocks downgrades'
           }
           foreach ($case in $cases.Keys) {
             $arguments = @('-NoProfile', '-File', './actions/msi-lint/check-msi.ps1', '-MsiPath', (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi"))
-            if ($case -eq 'blocks-downgrades') { $arguments += '-RequireAllowDowngrades' }
             $output = & pwsh @arguments 2>&1 | Out-String
             if ($LASTEXITCODE -eq 0) { throw "The $case fixture passed the lint:`n$output" }
             if ($output -notlike "*$($cases[$case])*") { throw "The $case fixture failed for another reason:`n$output" }
