@@ -12745,5 +12745,81 @@ class RustSelectorReviewRegressionTests(unittest.TestCase):
         self.assertLessEqual(len(visits) + in_file.call_count, 4 * len(parsed.nodes))
 
 
+class RustNestedMacroCaptureRegressionTests(unittest.TestCase):
+    def test_nested_matcher_groups_keep_only_used_captures(self):
+        for pattern, invocation in (
+                ('(($used:expr), $ignored:expr)', 'choose!((KEEP), DROP)'),
+                ('($ignored:expr; [$used:expr])', 'choose!(DROP; [KEEP])')):
+            with self.subTest(pattern=pattern):
+                source = ('macro_rules! choose { ' + pattern + ' => { $used }; } '
+                          'fn example() { ' + invocation.replace(
+                              'KEEP', 'include_str!("../b/kept.txt")').replace(
+                              'DROP', 'include_str!("../b/dropped.txt")') + '; }')
+                self.assertEqual(list(include_paths('a/lib.rs', source)), ['b/kept.txt'])
+                analysis = Analysis('a/lib.rs', source, 'a').run()
+                self.assertIn('b/kept.txt', analysis.resolved_reads)
+                self.assertNotIn('b/dropped.txt', analysis.resolved_reads)
+
+
+class RustContainerAndMacroArgumentRegressionTests(unittest.TestCase):
+    def test_quote_end_closes_fence_before_following_doctest(self):
+        for quote, outside in (('> ', ''), ('> > ', '> ')):
+            for fence in ('```', '~~~'):
+                with self.subTest(quote=quote, outside=outside, fence=fence):
+                    documentation = '\n'.join((
+                        quote + fence + 'text', quote + 'plain text',
+                        outside + fence + 'rust', outside + '#[cfg(windows)]',
+                        outside + 'fn example() {}', outside + fence))
+                    self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_true_cfg_attr_disables_nested_false_cfg(self):
+        for attribute in ('cfg_attr(all(), cfg(any()))',
+                          'cfg_attr(all(), cfg_attr(not(any()), cfg(any())))'):
+            with self.subTest(attribute=attribute):
+                source = ('#[' + attribute + '] fn example() { '
+                          'include_str!("../b/data.txt"); }')
+                self.assertEqual(list(include_paths('a/lib.rs', source)), [])
+                self.assertNotIn('b/data.txt', Analysis('a/lib.rs', source, 'a').run().resolved_reads)
+
+    def test_local_macro_scans_only_transcribed_arguments(self):
+        for wrapper in ('choose!(KEEP, DROP)', 'external!(choose!(KEEP, DROP))'):
+            for macro in ('include', 'include_str', 'include_bytes'):
+                with self.subTest(wrapper=wrapper, macro=macro):
+                    source = ('macro_rules! choose { ($used:expr, $ignored:expr) => { $used }; } '
+                              'fn example() { ' + wrapper.replace(
+                                  'KEEP', macro + '!("../b/kept.txt")').replace(
+                                  'DROP', macro + '!("../b/dropped.txt")') + '; }')
+                    self.assertEqual(list(include_paths('a/lib.rs', source, sources=macro == 'include')),
+                                     ['b/kept.txt'])
+                    if macro != 'include':
+                        analysis = Analysis('a/lib.rs', source, 'a').run()
+                        self.assertIn('b/kept.txt', analysis.resolved_reads)
+                        self.assertNotIn('b/dropped.txt', analysis.resolved_reads)
+
+    def test_unmapped_local_macro_include_is_uncertain(self):
+        source = ('macro_rules! choose { ($($value:expr),*) => { first!($($value),*) }; } '
+                  'fn example() { choose!(include_str!("../b/data.txt")); }')
+        problems = set()
+        self.assertEqual(list(include_paths('a/lib.rs', source, uncertainties=problems)), [])
+        self.assertTrue(problems)
+        analysis = Analysis('a/lib.rs', source, 'a').run()
+        self.assertNotIn('b/data.txt', analysis.resolved_reads)
+        self.assertTrue(analysis.uncertainties)
+
+    def test_include_named_parent_is_not_a_confirmed_lexical_path(self):
+        for macro in ('include', 'include_str', 'include_bytes'):
+            with self.subTest(macro=macro):
+                source = 'fn example() { ' + macro + '!("../../b/link/../fixture.txt"); }'
+                problems = set()
+                self.assertEqual(list(include_paths('a/src/lib.rs', source,
+                                                    sources=macro == 'include',
+                                                    uncertainties=problems)), [])
+                self.assertTrue(problems)
+                if macro != 'include':
+                    analysis = Analysis('a/src/lib.rs', source, 'a').run()
+                    self.assertNotIn('b/fixture.txt', analysis.resolved_reads)
+                    self.assertTrue(analysis.uncertainties)
+
+
 if __name__ == '__main__':
     unittest.main()

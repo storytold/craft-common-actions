@@ -639,11 +639,19 @@ class RustUnit:
                 owner = node.next_named_sibling
                 while owner is not None and owner.type in COMMENTS | {'attribute_item', 'inner_attribute_item'}:
                     owner = owner.next_named_sibling
-            for attribute in self.attrs(owner):
-                if attribute and ident(attribute[0].value) == 'cfg' and len(attribute) > 1:
+            attributes = list(self.attrs(owner))
+            while attributes:
+                attribute = attributes.pop()
+                if len(attribute) != 2 or attribute[1].kind != 'group':
+                    continue
+                if ident(attribute[0].value) == 'cfg':
                     if cfg_predicate_value(attribute[1].children) is False:
                         result = True
                         break
+                elif ident(attribute[0].value) == 'cfg_attr':
+                    branches = split_tokens(attribute[1].children)
+                    if branches and cfg_predicate_value(branches[0]) is True:
+                        attributes.extend(branches[1:])
             if result:
                 break
             node = node.parent
@@ -1446,6 +1454,90 @@ def macro_tokens_opaque(parsed, expression, arguments):
             or name == 'concat' and all(arg.kind in ('literal', 'number') for arg in expression.args))
 
 
+def macro_argument_tokens(parsed, expression, arguments):
+    definition = parsed.macro_definition_at(expression)
+    if definition is None:
+        return None
+    if macro_discards_arguments(parsed, expression, arguments):
+        return ()
+
+    def match(pattern, actual, depth=0):
+        if depth >= 64:
+            return None
+        captures = {}
+        index = cursor = 0
+        while index < len(pattern):
+            expected = pattern[index]
+            if expected.value.startswith('$'):
+                if (expected.value == '$' or index + 2 >= len(pattern)
+                        or pattern[index + 1].value != ':'):
+                    return None
+                fragment = pattern[index + 2].value
+                if fragment in ('tt', 'ident', 'literal'):
+                    end = cursor + 1
+                    if cursor >= len(actual):
+                        return False
+                    if fragment == 'ident' and actual[cursor].kind != 'identifier':
+                        return False
+                    if fragment == 'literal' and actual[cursor].kind != 'literal':
+                        return None
+                elif fragment in ('expr', 'expr_2021'):
+                    if index + 3 == len(pattern):
+                        end = len(actual)
+                    elif pattern[index + 3].value in (',', ';', '=>'):
+                        separator = pattern[index + 3].value
+                        parts = split_tokens(actual[cursor:], separator)
+                        end = cursor + len(parts[0]) if parts else cursor
+                    else:
+                        return None
+                    if end == cursor or parse_tokens(actual[cursor:end]).kind in ('unknown', 'budget'):
+                        return None
+                else:
+                    return None
+                if expected.value in captures:
+                    return None
+                captures[expected.value] = tuple(actual[cursor:end])
+                index += 3
+                cursor = end
+                continue
+            if cursor >= len(actual):
+                return False
+            received = actual[cursor]
+            if expected.value != received.value or (expected.kind == 'group') != (received.kind == 'group'):
+                return False
+            if expected.kind == 'group':
+                nested = match(expected.children, received.children, depth + 1)
+                if nested is None or nested is False:
+                    return nested
+                if captures.keys() & nested.keys():
+                    return None
+                captures.update(nested)
+            index += 1
+            cursor += 1
+        return captures if cursor == len(actual) else False
+
+    for rule in definition.named_children:
+        if rule.type != 'macro_rule':
+            continue
+        matcher, transcriber = field(rule, 'left'), field(rule, 'right')
+        if matcher is None or transcriber is None or matcher.has_error or transcriber.has_error:
+            return None
+        captures = match(tokens(matcher, parsed), arguments)
+        if captures is None:
+            return None
+        if captures is False:
+            continue
+        used = set()
+        pending = list(tokens(transcriber, parsed))
+        while pending:
+            token = pending.pop()
+            if token.value.startswith('$'):
+                used.add(token.value)
+            pending.extend(token.children)
+        return tuple(capture for name, capture in captures.items() if name in used)
+    return None
+
+
 def macro_calls(parsed, definitions=False):
     inactive = []
     for attribute in parsed.by_kind.get('attribute', ()):
@@ -1478,16 +1570,35 @@ def macro_calls(parsed, definitions=False):
         body = node if attribute else next((n for n in node.named_children if n.type == 'token_tree'), None)
         if body is None:
             continue
+        restrictions = {}
+
+        def restrict(expression, arguments, group):
+            if parsed.macro_definition_at(expression) is None:
+                return
+            captures = macro_argument_tokens(parsed, expression, arguments)
+            if captures is None:
+                parsed.uncertainties.add('An unknown macro may read paths or generate bindings')
+                captures = ()
+            restrictions[group.id] = tuple((part[0].start, part[-1].end)
+                                           for part in captures if part)
+
         if not attribute:
             invocation = parsed.expr(node)
             arguments = tokens(body, parsed)
             yield invocation, arguments
             if macro_tokens_opaque(parsed, invocation, arguments):
                 continue
-        pending = [body]
+            restrict(invocation, arguments, body)
+        pending = [(body, None)]
         while pending:
-            group = pending.pop()
+            group, inherited = pending.pop()
+            ranges = restrictions.get(group.id, inherited)
             children = [n for n in group.children if n.type not in COMMENTS and not disabled(n)]
+            if ranges is not None:
+                children = [n for n in children if any(
+                    low <= n.start_byte and n.end_byte <= high
+                    or n.type == 'token_tree' and n.start_byte <= low and high <= n.end_byte
+                    for low, high in ranges)]
             opaque = set()
             for index in range(len(children) - 2):
                 name, bang, arguments = children[index:index + 3]
@@ -1506,7 +1617,10 @@ def macro_calls(parsed, definitions=False):
                 yield expression, parts
                 if macro_tokens_opaque(parsed, expression, parts):
                     opaque.add(arguments.id)
-            pending.extend(n for n in children if n.type == 'token_tree' and n.id not in opaque)
+                else:
+                    restrict(expression, parts, arguments)
+            pending.extend((n, ranges) for n in children
+                           if n.type == 'token_tree' and n.id not in opaque)
 
 
 def use_bindings(node, parsed, prefix=''):
@@ -1614,13 +1728,15 @@ def rust_doc_blocks(documentation, budget=None):
             return
     lines = []
     for line in documentation.splitlines():
+        quote_depth = 0
         while True:
             marker = len(line) - len(line.lstrip(' '))
             if marker > 3 or line[marker:marker + 1] != '>':
                 break
             line = line[marker + 1:].removeprefix(' ')
-        lines.append(line)
-    if not any('```' in line or '~~~' in line for line in lines):
+            quote_depth += 1
+        lines.append((line, quote_depth))
+    if not any('```' in line or '~~~' in line for line, _ in lines):
         yield documentation
         return
     block = None
@@ -1628,7 +1744,12 @@ def rust_doc_blocks(documentation, budget=None):
     fallback = False
     unfenced = []
     indented = []
-    for line in lines:
+    for line, quote_depth in lines:
+        if block is not None and quote_depth < block_quote_depth:
+            if rust:
+                yield '\n'.join(block)
+                fallback = True
+            block = None
         match = opening(line)
         looks_like_fence = '```' in line or '~~~' in line
         if looks_like_fence and (match is None or
@@ -1672,6 +1793,7 @@ def rust_doc_blocks(documentation, budget=None):
                 'text', 'sh', 'bash', 'toml', 'json', 'yaml', 'console', 'markdown',
                 'md', 'python', 'c', 'cpp', 'html', 'xml') for tag in tags)
             block = []
+            block_quote_depth = quote_depth
     if block is not None and rust:
         yield '\n'.join(block)
     if indented:
@@ -4651,6 +4773,10 @@ class Analysis:
             if '\\' in value.text or len(value.text) > 1 and value.text[1] == ':':
                 self.destination(value)
                 return UNKNOWN
+            if traverses_named_parent(value.text):
+                self.uncertain('A parent component may traverse a symbolic link')
+                self.record(value, exact=False)
+                return UNKNOWN
             self.used.update(value.origins)
             if not value.text.startswith('/'):
                 resolved_path = value.text if value.rooted else posixpath.join(
@@ -4777,11 +4903,18 @@ class Analysis:
                           and child.end_byte == expression.end), None))
         discarded = (not standard and body is not None
                      and macro_discards_arguments(self.unit, expression, tokens(body, self.unit)))
+        arguments = expression.args
+        if not standard and body is not None and self.unit.macro_definition_at(expression) is not None:
+            captures = macro_argument_tokens(self.unit, expression, tokens(body, self.unit))
+            if captures is None:
+                discarded = True
+            elif not discarded:
+                arguments = tuple(parse_tokens(part) for part in captures)
         previous_discarded = self.discarded_macro_arguments
         self.discarded_macro_arguments |= discarded
         try:
             values = [self.evaluate(arg, env, data or name in DATA_MACROS and standard)
-                      for arg in expression.args]
+                      for arg in arguments]
         finally:
             self.discarded_macro_arguments = previous_discarded
         if standard and name in DATA_MACROS:
@@ -4795,7 +4928,7 @@ class Analysis:
             self.uncertain('An unknown macro may read paths or generate bindings')
             for path in tuple(self.reads - previous_reads):
                 self.record(Value(origins=self.read_origins.get(path, frozenset((path,)))))
-            for argument in expression.args:
+            for argument in arguments:
                 if argument.kind == 'literal':
                     for capture, _, _ in format_fields(decode_literal(argument.value) or ''):
                         if capture and capture.isidentifier():
@@ -5028,6 +5161,9 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
             continue
         if value.text.startswith('/'):
             problems.add('An include path is outside the source graph')
+            continue
+        if traverses_named_parent(value.text):
+            problems.add('A parent component may traverse a symbolic link')
             continue
         for site in sites:
             resolved = posixpath.normpath(value.text if value.rooted else
