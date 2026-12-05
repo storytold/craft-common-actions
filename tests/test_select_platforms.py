@@ -11164,8 +11164,7 @@ class RustFencedDocsAndPathFreeModulesTests(unittest.TestCase):
 
         for opening, invalid in (('````rust', '```'), ('~~~~rust', '~~~'),
                                  ('```rust', '~~~'), ('~~~rust', '```'),
-                                 ('```rust', '```text'), ('~~~rust', '~~~rust'),
-                                 ('```rust', '    ```')):
+                                 ('```rust', '```text'), ('~~~rust', '~~~rust')):
             with self.subTest(opening=opening, invalid=invalid):
                 code = 'fn first() {}\n' + invalid + '\n#[cfg(windows)]\nfn second() {}'
                 documentation = opening + '\n' + code + '\n' + opening[0] * 8
@@ -11184,21 +11183,24 @@ class RustFencedDocsAndPathFreeModulesTests(unittest.TestCase):
     def test_invalid_openers_and_unclosed_rust_fences(self):
         from rust_parser import rust_doc_blocks
 
-        for invalid in ('    ```rust', '\t~~~rust', '```rust`tag'):
-            with self.subTest(invalid=invalid):
-                documentation = invalid + '\nignored\n~~~rust\nfn valid() {}\n~~~'
+        for indent in ('    ', '\t'):
+            with self.subTest(indent=indent):
+                documentation = indent + '```rust\n' + indent + 'fn valid() {}\n' + indent + '```'
                 self.assertEqual(list(rust_doc_blocks(documentation)), ['fn valid() {}'])
+        documentation = '```rust`tag\nignored\n~~~rust\nfn valid() {}\n~~~'
+        self.assertEqual(list(rust_doc_blocks(documentation)),
+                         ['fn valid() {}', 'ignored\nfn valid() {}'])
         self.assertEqual(list(rust_doc_blocks('~~~~rust\n#[cfg(windows)]')),
                          ['#[cfg(windows)]'])
 
-    def test_doc_comment_indentation_keeps_deep_fences_inside_nonrust_blocks(self):
+    def test_doc_comment_indentation_allows_deep_fences_to_close_nonrust_blocks(self):
         for marker in ('///', '//!', '*'):
             with self.subTest(marker=marker):
                 lines = ('~~~text', '    ~~~', '```rust', '#[cfg(windows)]', '```', '~~~')
                 documentation = '\n'.join(marker + ' ' + line for line in lines)
                 if marker == '*':
                     documentation = '/**\n' + documentation + '\n*/'
-                self.assertFalse(has_platform_cfg(documentation))
+                self.assertTrue(has_platform_cfg(documentation))
 
     def test_doc_groups_parse_each_rust_fence_without_prose(self):
         for info in ('', 'rust', 'ignore', 'no_run', 'should_panic', 'compile_fail',
@@ -11383,8 +11385,9 @@ class RustDocAndIncludeResolutionTests(unittest.TestCase):
         self.assertFalse(workspace.uncertainties)
         sources['shared/orphan.rs'] = sources['shared/body.rs']
         Path('shared/orphan.rs').write_text(sources['shared/orphan.rs'])
-        workspace.compiled_sources(sources)
-        self.assertIn('An include path depends on an unknown compilation member', workspace.uncertainties)
+        compiled = workspace.compiled_sources(sources)
+        self.assertFalse(compiled['compilers']['shared/orphan.rs'])
+        self.assertFalse(workspace.uncertainties)
 
     def test_non_pull_request_events_keep_their_reason_without_a_parser(self):
         import select_platforms
@@ -11401,6 +11404,123 @@ class RustDocAndIncludeResolutionTests(unittest.TestCase):
                 self.assertEqual(result['tests_reason'], 'event ' + event)
                 self.assertIsNone(result['selected'])
                 warning.assert_not_called()
+
+
+class RustSelectionReachabilityTests(unittest.TestCase):
+    setUp = RunFromMemberReadTests.setUp
+    workspace = RunFromMemberReadTests.workspace
+    two_members = RunFromMemberReadTests.two_members
+
+    def test_macro_include_without_invocations_has_no_confirmed_destination(self):
+        for name in ('include', 'include_str', 'include_bytes'):
+            with self.subTest(name=name):
+                problems = set()
+                text = 'macro_rules! fixture { () => { ' + name + '!("leaf.rs") }; }'
+                self.assertEqual(list(include_paths(
+                    'a/src/defs.rs', text, sources=name == 'include',
+                    directory='a', uncertainties=problems)), [])
+                self.assertIn('An include in a macro definition has an unresolved expansion context', problems)
+                sources = {'a/src/lib.rs': 'mod defs;', 'a/src/defs.rs': text,
+                           'a/src/leaf.rs': 'fn definition_relative() {}'}
+                workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                self.assertFalse(compiled['compilers']['a/src/leaf.rs'])
+                self.assertNotIn('a/src/leaf.rs', workspace.resolved_reads['a/src/defs.rs', 'a'])
+
+    def test_macro_include_uses_each_invocation_file(self):
+        for name in ('include', 'include_str', 'include_bytes'):
+            with self.subTest(name=name):
+                sources = {
+                    'a/src/lib.rs': '#[macro_use] mod defs; mod first; mod second;',
+                    'a/src/defs.rs': 'macro_rules! fixture { () => { ' + name + '!("leaf.rs") }; }',
+                    'a/src/first/mod.rs': 'fixture!();',
+                    'a/src/second/mod.rs': 'fixture!();',
+                    'a/src/first/leaf.rs': 'fn first() {}',
+                    'a/src/second/leaf.rs': 'fn second() {}',
+                    'a/src/leaf.rs': 'fn definition_relative() {}',
+                }
+                workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                workspace.undeclared_reads(sources, compiled)
+                expected = {'a/src/first/leaf.rs', 'a/src/second/leaf.rs'}
+                if name == 'include':
+                    self.assertTrue(all(compiled['compilers'][path] == {'a'} for path in expected))
+                else:
+                    self.assertTrue(expected <= workspace.resolved_reads['a/src/defs.rs', 'a'])
+                self.assertFalse(compiled['compilers']['a/src/leaf.rs'])
+                self.assertNotIn('a/src/leaf.rs', workspace.resolved_reads['a/src/defs.rs', 'a'])
+
+    def test_deeply_indented_doc_fences_strip_the_opening_indentation(self):
+        from rust_parser import rust_doc_blocks
+
+        code = '#[cfg(windows)]\nfn example() {}'
+        for indent in ('    ', '        ', '\t'):
+            for fence in ('```', '~~~'):
+                with self.subTest(indent=indent, fence=fence):
+                    documentation = ('A list item:\n' + indent + fence + 'rust\n'
+                                     + '\n'.join(indent + line for line in code.splitlines())
+                                     + '\n' + indent + fence)
+                    self.assertEqual(list(rust_doc_blocks(documentation)), [code])
+                    self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_unclassified_doc_fences_keep_the_whole_group_fallback(self):
+        from rust_parser import rust_doc_blocks
+
+        documentation = ('```text\nExample\n```\n> ```rust\n'
+                         '#[cfg(windows)]\nfn example() {}\n> ```')
+        blocks = list(rust_doc_blocks(documentation))
+        self.assertTrue(any('#[cfg(windows)]' in block for block in blocks))
+        self.assertTrue(all('```' not in block for block in blocks))
+        self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_unreachable_rust_fixtures_do_not_add_uncertainty(self):
+        for fixture in ('fn broken( {', 'mod missing;', 'include!(unknown!());',
+                        '#![doc = unknown!()]'):
+            with self.subTest(fixture=fixture):
+                sources = {'a/src/lib.rs': 'fn ordinary() {}', 'a/fixtures/bad.rs': fixture}
+                workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertFalse(compiled['compilers']['a/fixtures/bad.rs'])
+                self.assertFalse(any(path == 'a/fixtures/bad.rs' for path, _, _ in compiled['contexts']))
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertFalse(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+                self.assertFalse(workspace.uncertainties)
+
+    def test_reachable_parse_failures_keep_platform_fallback(self):
+        for declaration in ('#[path = "../fixtures/bad.rs"] mod bad;',
+                            'include!("../fixtures/bad.rs");'):
+            with self.subTest(declaration=declaration):
+                sources = {'a/src/lib.rs': declaration, 'a/fixtures/bad.rs': 'fn broken( {'}
+                workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(compiled['compilers']['a/fixtures/bad.rs'], {'a'})
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+                self.assertTrue(workspace.uncertainties)
+
+    def test_runtime_read_uncertainty_selects_every_platform_and_test(self):
+        for body in ('value.unknown();', 'std::fs::read(value);',
+                     'items.iter().for_each(callback);'):
+            for reads_first in (False, True):
+                with self.subTest(body=body, reads_first=reads_first):
+                    workspace, sources = self.two_members(
+                        'a/src/lib.rs', 'fn example(value: &str, items: Vec<String>, '
+                        'callback: fn(&String)) { ' + body + ' }')
+                    compiled = workspace.compiled_sources(sources)
+                    if reads_first:
+                        workspace.undeclared_reads(sources, compiled)
+                    repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                    self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+                    self.assertTrue(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['a/src/lib.rs'], (), (), workspace)[0], 'all')
+
+    def test_macro_expansion_uncertainty_still_selects_platforms(self):
+        workspace, sources = self.two_members('a/src/lib.rs', 'unknown!();')
+        compiled = workspace.compiled_sources(sources)
+        repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+        self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+        self.assertTrue(workspace.uncertainties)
 
 
 class SelectPlatformsInstallEventTests(unittest.TestCase):

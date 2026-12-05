@@ -43,7 +43,7 @@ from rust_parser import (
     IMPORT_ERROR, Binding, READERS, STANDARD_MACROS,
     analyze, blank_literals, decode_literal as path_literal, field, format_fields,
     has_test_attribute, include_paths, is_crate_root as _is_crate_root,
-    module_paths, rust_platform_cfg, test_module_targets,
+    macro_calls, module_paths, rust_platform_cfg, test_module_targets,
     unit as rust_unit, use_bindings, walk,
 )
 
@@ -327,6 +327,7 @@ class Workspace:
     def __init__(self, root, metadata):
         root = Path(root).resolve()
         self.uncertainties = set()
+        self.invocation_paths = {}
         self.resolved_reads = {}
         members = set(metadata['workspace_members'])
         packages = [p for p in metadata['packages'] if p['id'] in members]
@@ -338,6 +339,7 @@ class Workspace:
         # declaring member's directory.
         self.root_members = {}
         self.legacy_roots = set()
+        self.target_members = {p['name'] for p in packages if 'targets' in p}
         # Build script, test and bench roots: Cargo runs these from their member's directory.
         self.run_roots = set()
         for p in packages:
@@ -499,7 +501,7 @@ class Workspace:
     def own_directory(self, path):
         """Whether `path` resolves its module declarations from its own directory when it compiles
         as an ordinary module or crate root: crate roots and mod.rs (see module_paths)."""
-        if self.legacy_roots and self.owner(path) in self.legacy_roots:
+        if self.owner(path) in self.dirs.keys() - self.target_members:
             return _is_crate_root(path)
         return path in self.crate_roots or posixpath.basename(path) == 'mod.rs'
 
@@ -522,7 +524,9 @@ class Workspace:
         roots = {path for path in sources if path in self.crate_roots
                  or (self.own_directory(path) and posixpath.basename(path) != 'mod.rs')}
         others = set(sources) - roots
-        rust = sorted(path for path in others if path.endswith('.rs'))
+        rust = sorted(path for path in others if path.endswith('.rs')
+                      and self.owner(path) in self.dirs.keys() - self.target_members)
+        others = {path for path in others if self.owner(path) in self.dirs.keys() - self.target_members}
         stack = []
         for index, start in enumerate(sorted(roots) + rust + sorted(others - set(rust)) + [None]):
             if index == len(roots) + len(rust):
@@ -595,11 +599,13 @@ class Workspace:
             named.extend((target, False) for target in include_paths(
                 path, text, code, sources=True, directory=self.dirs[member],
                 uncertainties=self.uncertainties,
-                context=(include_contexts or {}).get((path, member))))
+                context=(include_contexts or {}).get((path, member)),
+                invocation_paths=self.invocation_paths))
         if not members:
             problems = set()
             named.extend((target, False) for target in include_paths(
-                path, text, code, sources=True, uncertainties=problems))
+                path, text, code, sources=True, uncertainties=problems,
+                invocation_paths=self.invocation_paths))
             unknown = 'An include path depends on an unknown compilation member'
             if unknown in problems and deferred_includes is not None:
                 deferred_includes.add(node)
@@ -653,7 +659,7 @@ class Workspace:
 
     def module_paths(self, path, text, sources=None, path_module=False, code=None,
                      ordinary_modules=None, edges=None):
-        roots = (None if self.legacy_roots and self.owner(path) in self.legacy_roots
+        roots = (None if self.owner(path) in self.dirs.keys() - self.target_members
                  else self.crate_roots)
         return module_paths(path, text, roots, sources, path_module, code, ordinary_modules, edges)
 
@@ -663,6 +669,7 @@ class Workspace:
         to any depth, in every context), `codes` (blanked sources), `graph` (see module_graph),
         `nodes` (see node_compilers) and `compilers` ({file: the members that compile it})."""
         self.uncertainties = set()
+        self.invocation_paths = {}
         self.resolved_reads = {}
         files = set(files)
         sources = {}
@@ -671,7 +678,8 @@ class Workspace:
                 try:
                     sources[path] = read_source(path)
                 except OSError:
-                    self.uncertainties.add(f'Cannot read source {path}')
+                    if path in self.crate_roots:
+                        self.uncertainties.add(f'Cannot read source {path}')
                     continue
         codes = {path: blank_literals(text) for path, text in sources.items()}
         attempted, dropped, reloaded = set(sources), set(), set()
@@ -682,6 +690,12 @@ class Workspace:
             self.uncertainties = set(read_uncertainties)
             missing, retained = set(), set()
             graph = self.module_graph(sources, codes, missing, retained, include_contexts)
+            invocation_paths = {}
+            for source_path, _ in graph:
+                for invocation, _ in macro_calls(rust_unit(sources[source_path])):
+                    invocation_paths.setdefault(invocation.value.split('::')[-1], set()).add(source_path)
+            invocations_changed = invocation_paths != self.invocation_paths
+            self.invocation_paths = invocation_paths
             # A dropped file is loaded once more when a retained context names it.
             pending = (missing & files - attempted) | (missing & dropped - reloaded)
             reloaded |= pending & dropped
@@ -691,7 +705,7 @@ class Workspace:
                 stray = {path for path in sources
                          if not path.endswith('.rs') and path not in self.crate_roots and path not in retained}
                 if not stray:
-                    if self.member_edges == previous_edges:
+                    if self.member_edges == previous_edges and not invocations_changed:
                         break
                     previous_edges = {key: list(children) for key, children in self.member_edges.items()}
                     provisional = {'sources': sources}
@@ -755,8 +769,8 @@ class Workspace:
                            for child in self.member_edges.get((node, member), graph.get(node, ())))
         for node, members in nodes.items():
             for member in members:
-                if (node[0], member) not in pairs:
-                    contexts.add((node[0], member, member in self.legacy_roots and _is_crate_root(node[0])))
+                if member not in self.target_members and (node[0], member) not in pairs:
+                    contexts.add((node[0], member, _is_crate_root(node[0])))
                     pairs.add((node[0], member))
         return contexts
 
@@ -911,7 +925,7 @@ class Workspace:
                 include_context = self.parent_contexts(compiled, path, reader).get(path)
             found = reads[(path, reader)] | set(include_paths(
                 path, text, code, directory=self.dirs[reader], uncertainties=self.uncertainties,
-                context=include_context))
+                context=include_context, invocation_paths=self.invocation_paths))
             resolved = self.resolved_reads.setdefault((path, reader), set())
             resolved.update(found)
             # Target metadata names the crate roots; a member without it falls back to file names.

@@ -1350,7 +1350,7 @@ def predicate_platform(items):
 def rust_doc_blocks(documentation):
     def opening(line):
         start = 0
-        while start < len(line) and start < 3 and line[start] == ' ':
+        while start < len(line) and line[start] in ' \t':
             start += 1
         if start == len(line) or line[start] not in ('`', '~'):
             return None
@@ -1359,17 +1359,24 @@ def rust_doc_blocks(documentation):
             end += 1
         if end - start < 3:
             return None
-        return line[start:end], line[end:]
+        return line[start:end], line[end:], start
 
-    if not any((match := opening(line)) and
-               (match[0][0] != '`' or '`' not in match[1])
-               for line in documentation.splitlines()):
+    if not any('```' in line or '~~~' in line for line in documentation.splitlines()):
         yield documentation
         return
     block = None
     rust = False
-    for line in documentation.splitlines():
+    fallback = False
+    lines = documentation.splitlines()
+    unfenced = []
+    for line in lines:
         match = opening(line)
+        looks_like_fence = '```' in line or '~~~' in line
+        if looks_like_fence and (match is None or
+                                 block is None and match[0][0] == '`' and '`' in match[1]):
+            fallback = True
+        if not looks_like_fence:
+            unfenced.append(line)
         if block is not None:
             if (match and match[0][0] == fence[0] and len(match[0]) >= len(fence)
                     and not match[1].strip()):
@@ -1377,9 +1384,10 @@ def rust_doc_blocks(documentation):
                     yield '\n'.join(block)
                 block = None
             else:
-                block.append(line)
+                block.append(line[indent:] if line[:indent].isspace() else line)
         elif match and (match[0][0] != '`' or '`' not in match[1]):
             fence, info = match[0], match[1].strip()
+            indent = match[2]
             tags = [tag.strip() for tag in info.split(',')]
             rust = not info or not any(tag in (
                 'text', 'sh', 'bash', 'toml', 'json', 'yaml', 'console', 'markdown',
@@ -1387,6 +1395,8 @@ def rust_doc_blocks(documentation):
             block = []
     if block is not None and rust:
         yield '\n'.join(block)
+    if fallback:
+        yield '\n'.join(unfenced)
 
 
 def doc_expression_text(items, parsed, path=None, read=None, depth=0):
@@ -4392,7 +4402,7 @@ def analyze(path, text, directory, cwd_relative=False, crate_root=None, context=
 
 
 def include_paths(path, text, code=None, sources=False, directory=None, uncertainties=None,
-                  context=None):
+                  context=None, invocation_paths=None):
     analysis = Analysis(path, text, directory or '', True, True, context=context)
     parsed = analysis.unit
     problems = set(parsed.uncertainties)
@@ -4412,6 +4422,13 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
             ancestor = ancestor.parent
         if ancestor is not None:
             problems.add('An include in a macro definition has an unresolved expansion context')
+            macro_name = ident(parsed.text(field(ancestor, 'name')))
+            sites = set((invocation_paths or {}).get(macro_name, ()))
+            for invocation, _ in macro_calls(parsed):
+                if invocation.value.split('::')[-1] == macro_name:
+                    sites.add(analysis.source_path(invocation.start))
+        else:
+            sites = {analysis.source_path(expression.start)}
         if not expression.args:
             problems.add('An include path has no argument')
             continue
@@ -4428,12 +4445,13 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
         if value.text.startswith('/'):
             problems.add('An include path is outside the source graph')
             continue
-        resolved = posixpath.normpath(value.text if value.rooted else
-                                     posixpath.join(posixpath.dirname(analysis.source_path(expression.start)), value.text))
-        if resolved != '..' and not resolved.startswith('../'):
-            yield resolved
-        else:
-            problems.add('An include path is outside the source graph')
+        for site in sites:
+            resolved = posixpath.normpath(value.text if value.rooted else
+                                         posixpath.join(posixpath.dirname(site), value.text))
+            if resolved != '..' and not resolved.startswith('../'):
+                yield resolved
+            else:
+                problems.add('An include path is outside the source graph')
     if uncertainties is not None:
         uncertainties.update(problems)
 
