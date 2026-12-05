@@ -16,7 +16,7 @@ if [[ -z "$mysqld" ]] || ! command -v mysql >/dev/null; then
   exit 1
 fi
 root="$(mktemp -d "${RUNNER_TEMP:?}/mysql-fixture.XXXXXXXX")"
-mkdir -p "$root/data"
+# mysqld initializes and creates its own data directory.
 log="$root/mysqld.log"
 if ! timeout 60s "$mysqld" --no-defaults --initialize-insecure --datadir="$root/data" \
     --log-error="$log"; then
