@@ -3,6 +3,14 @@ name: "Release"
 on:
   workflow_call:
     inputs:
+      photocraft-024-draft-id:
+        description: "Nonempty only for frozen PhotoCraft 0.24.0 Flatpak promotion."
+        type: string
+        default: ""
+      photocraft-024-publish:
+        description: "Explicitly publish the frozen PhotoCraft Flatpak images after verification."
+        type: boolean
+        default: false
       app-name:
         description: "Application repository name (e.g. photocraft, cadcraft)"
         type: string
@@ -264,6 +272,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Validate frozen PhotoCraft promotion before protected jobs
+        if: inputs.photocraft-024-draft-id != ''
+        env:
+          DRAFT_ID: ${{ inputs.photocraft-024-draft-id }}
+          REQUEST_REPOSITORY: ${{ github.repository }}
+          REQUEST_REF: ${{ github.ref }}
+          REQUEST_EVENT: ${{ github.event_name }}
+          REQUEST_WORKFLOW: ${{ github.workflow_ref }}
+          REQUEST_ACTOR: ${{ github.actor }}
+          REQUEST_TRIGGER: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          [[ "$DRAFT_ID" =~ ^[1-9][0-9]{0,15}$ ]]
+          [[ "$REQUEST_REPOSITORY" == 'storytold/photocraft' ]]
+          [[ "$REQUEST_REF" == 'refs/heads/release' ]]
+          [[ "$REQUEST_EVENT" == 'workflow_dispatch' ]]
+          [[ "$REQUEST_WORKFLOW" == 'storytold/photocraft/.github/workflows/release.yml@refs/heads/release' ]]
+          [[ "$REQUEST_ACTOR" == 'FredApps' && "$REQUEST_TRIGGER" == 'FredApps' ]]
       - id: v
         name: Resolve version
         uses: storytold/craft-common-actions/actions/resolve-version@main
@@ -273,7 +299,7 @@ jobs:
 
   macos-build:
     name: macOS compile (${{ matrix.target }})
-    if: ${{ !inputs.dry-run && inputs.macos-split-build }}
+    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && inputs.macos-split-build) }}
     needs: [version]
     runs-on: ${{ inputs.macos-runner }}
     timeout-minutes: 300
@@ -349,7 +375,7 @@ jobs:
     # Universal builds compile both architectures on standard runners before notarization.
     timeout-minutes: 300
     name: macOS universal
-    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') }}
+    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && inputs.photocraft-024-draft-id == '' }}
     needs: [version, macos-build]
     runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
@@ -507,6 +533,7 @@ jobs:
           if [ -n "${MACOS_KEYCHAIN:-}" ]; then security delete-keychain "$MACOS_KEYCHAIN" || true; fi
 
   windows:
+    if: inputs.photocraft-024-draft-id == ''
     # VectorCraft 0.25.1 took 81 minutes; 0.25.2 hit the previous 90-minute cap twice.
     timeout-minutes: 180
     name: Windows ${{ matrix.arch }}
@@ -633,6 +660,7 @@ jobs:
           if-no-files-found: error
 
   linux:
+    if: inputs.photocraft-024-draft-id == ''
     timeout-minutes: 90
     name: Linux ${{ matrix.arch }}
     needs: [version]
@@ -737,21 +765,20 @@ jobs:
           if-no-files-found: error
 
   flatpak:
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.linux.result == 'success' || (inputs.photocraft-024-draft-id != '' && needs.linux.result == 'skipped')) }}
     timeout-minutes: 90
     name: Flatpak ${{ matrix.arch }}
     needs: [version, linux]
     runs-on: ${{ matrix.runner }}
     # LINUX_SIGNING_KEY comes from the repo's release environment, as the macOS secrets do.
-    environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
+    environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && (inputs.photocraft-024-draft-id == '' || inputs.photocraft-024-publish) && 'release' || '' }}
     permissions:
       contents: read
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: ubuntu-24.04 }
-          - { arch: aarch64, runner: ubuntu-24.04-arm }
+      matrix: >-
+        ${{ fromJSON(inputs.photocraft-024-draft-id != '' && '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04"}]}' || '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04"},{"arch":"aarch64","runner":"ubuntu-24.04-arm"}]}') }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -769,6 +796,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Export the app's build variables
+        if: inputs.photocraft-024-draft-id == ''
         id: app-env
         # <PREFIX>_VERSION, _BUILD_DATE and _BUILD_SHA, with the prefix the app's packaging/env.sh
         # reads, so this workflow lists no apps and a new app needs no change here.
@@ -777,13 +805,34 @@ jobs:
           app-name: ${{ inputs.app-name }}
           version: ${{ needs.version.outputs.version }}
           date: ${{ needs.version.outputs.date }}
+      - name: Load frozen OCI inputs staged in this run
+        if: inputs.photocraft-024-draft-id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: photocraft-024-frozen-oci-input
+          path: frozen-oci
+      - name: Install tools for frozen OCI promotion
+        if: inputs.photocraft-024-draft-id != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo gnupg
+      - name: Verify the signed draft and exact producer, then promote verified layouts
+        if: inputs.photocraft-024-draft-id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.photocraft-024-draft-id }}
+          PUBLISH: ${{ !inputs.dry-run && inputs.photocraft-024-publish }}
+        run: python3 packaging/linux/promote-024-oci.py
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.photocraft-024-draft-id == ''
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/linux
       - name: Configure apt mirrors
+        if: inputs.photocraft-024-draft-id == ''
         uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
       - name: Install flatpak-builder
+        if: inputs.photocraft-024-draft-id == ''
         run: |
           sudo apt-get update
           # elfutils is only a Recommends of flatpak-builder, but flatpak-builder runs its eu-strip
@@ -791,12 +840,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils librsvg2-common skopeo
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Import the Linux signing key
-        if: github.ref == 'refs/heads/release'
+        if: ${{ inputs.photocraft-024-draft-id == '' && (github.ref == 'refs/heads/release') }}
         # flatpak-bundle.sh signs the commit and embeds the public key when SIGNING_FPR is set.
         uses: storytold/craft-common-actions/actions/import-signing-key@main
         with:
           key: ${{ secrets.LINUX_SIGNING_KEY }}
       - name: Build the Flatpak bundle
+        if: inputs.photocraft-024-draft-id == ''
         id: flatpak_bundle
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
@@ -818,7 +868,7 @@ jobs:
           packaging/linux/flatpak-bundle.sh "$tarball"
           printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
       - name: Publish Flatpak OCI layout to GHCR and Docker Hub
-        if: github.event_name != 'pull_request' && !inputs.dry-run
+        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run) }}
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
           ARCH: ${{ matrix.arch }}
@@ -878,6 +928,7 @@ jobs:
             fi
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.photocraft-024-draft-id == ''
         with:
           name: release-flatpak-${{ matrix.arch }}
           path: |
@@ -887,7 +938,7 @@ jobs:
 
   arch:
     name: Arch Linux ${{ matrix.arch }}
-    if: inputs.has-arch
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-arch) }}
     needs: [version, linux]
     runs-on: ubuntu-24.04
     strategy:
@@ -938,7 +989,7 @@ jobs:
 
   freebsd:
     name: FreeBSD ${{ matrix.arch }}
-    if: inputs.has-freebsd
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-freebsd) }}
     needs: [version]
     runs-on: ubuntu-latest
     timeout-minutes: 300
@@ -1379,7 +1430,7 @@ jobs:
   web:
     timeout-minutes: 90
     name: Web (wasm)
-    if: inputs.has-web
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-web) }}
     needs: [version]
     runs-on: ubuntu-latest
     env:
@@ -1459,7 +1510,7 @@ jobs:
   linux-riscv64:
     timeout-minutes: 90
     name: Linux riscv64
-    if: inputs.has-riscv64
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-riscv64) }}
     needs: [version]
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     # Not 22.04 like the other Linux jobs: Ubuntu never built jammy's ncurses security update for
@@ -1568,7 +1619,7 @@ jobs:
   server:
     timeout-minutes: 90
     name: Server Linux ${{ matrix.arch }}
-    if: inputs.has-server
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-server) }}
     needs: [version]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -1642,7 +1693,7 @@ jobs:
   release:
     timeout-minutes: 10
     name: Draft GitHub Release
-    if: "!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')"
+    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) }}
     needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
