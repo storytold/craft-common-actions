@@ -11202,6 +11202,182 @@ class RustFencedDocsAndPathFreeModulesTests(unittest.TestCase):
                     documentation = '/**\n' + documentation + '\n*/'
                 self.assertTrue(has_platform_cfg(documentation))
 
+    def test_deeply_indented_fence_does_not_close_a_rust_block(self):
+        from rust_parser import rust_doc_blocks
+
+        for indent in ('    ', '        ', '\t', '  \t'):
+            for marker in ('///', '//!'):
+                with self.subTest(indent=indent, marker=marker):
+                    lines = ('```rust', 'fn first() {}', indent + '```', '#[cfg(windows)]',
+                             'fn second() {}', '```')
+                    documentation = '\n'.join(marker + ' ' + line for line in lines)
+                    self.assertTrue(has_platform_cfg(documentation))
+        blocks = list(rust_doc_blocks('```rust\nfn first() {}\n        ```\n#[cfg(windows)]\n```'))
+        self.assertIn('fn first() {}\n        ```\n#[cfg(windows)]', blocks)
+        for indent in ('', ' ', '   '):
+            with self.subTest(closer=indent):
+                self.assertEqual(list(rust_doc_blocks('```rust\nfn first() {}\n' + indent + '```')),
+                                 ['fn first() {}'])
+
+    def test_self_and_mutually_including_docs_stay_within_a_read_budget(self):
+        from rust_parser import rust_platform_cfg
+
+        def fence(target):
+            return '```rust\n#![doc = include_str!("' + target + '")]\nfn f() {}\n```\n'
+
+        for files in ({'a/src/A.md': fence('A.md') + fence('A.md')},
+                      {'a/src/A.md': fence('B.md') + fence('A.md'),
+                       'a/src/B.md': fence('A.md') + fence('B.md')}):
+            with self.subTest(files=sorted(files)):
+                reads = []
+
+                def read(target, files=files, reads=reads):
+                    reads.append(target)
+                    return files[target]
+
+                problems = set()
+                source = '#![doc = include_str!("A.md")]\nfn main() {}\n'
+                self.assertFalse(rust_platform_cfg(source, 'a/src/lib.rs', read, problems))
+                self.assertEqual(problems, set())
+                self.assertEqual(sorted(reads), sorted(files))
+
+    def test_doc_reads_past_the_budget_select_every_platform(self):
+        from rust_parser import MAX_DOC_READS, rust_platform_cfg
+
+        reads = []
+
+        def read(target):
+            reads.append(target)
+            return ''
+
+        pieces = ', '.join('include_str!("d' + str(n) + '.md")' for n in range(MAX_DOC_READS + 8))
+        problems = set()
+        source = '#![doc = concat!(' + pieces + ')]\nfn main() {}\n'
+        self.assertTrue(rust_platform_cfg(source, 'a/src/lib.rs', read, problems))
+        self.assertIn('Rust documentation exceeded its analysis budget', problems)
+        self.assertEqual(len(reads), MAX_DOC_READS)
+
+    def test_doc_bytes_past_the_budget_select_every_platform(self):
+        from unittest import mock
+
+        import rust_parser
+
+        reads = []
+
+        def read(target):
+            reads.append(target)
+            return 'x' * len(source)
+
+        problems = set()
+        source = ('#![doc = concat!(include_str!("a.md"), include_str!("b.md"), '
+                  'include_str!("c.md"))]\nfn main() {}\n')
+        # A read and the concat! piece that keeps it are both charged.
+        with mock.patch.object(rust_parser, 'MAX_DOC_BYTES', 2 * len(source.encode('utf-8')) + 4):
+            self.assertTrue(rust_parser.rust_platform_cfg(
+                source, 'a/src/lib.rs', read, problems))
+        self.assertIn('Rust documentation exceeded its analysis budget', problems)
+        self.assertEqual(reads, ['a/src/a.md', 'a/src/b.md'])
+
+    def test_repeated_nonrust_docs_spend_the_shared_scan_budget(self):
+        from unittest import mock
+
+        import rust_parser
+
+        reads = []
+        documentation = '```text\n' + 'x' * 256 + '\n```\n'
+
+        def read(target):
+            reads.append(target)
+            return documentation
+
+        source = '#![doc = include_str!("a.md")]\n' * 3 + 'fn main() {}\n'
+        limit = len(source.encode('utf-8')) + 2 * len(documentation.encode('utf-8')) + 10
+        problems = set()
+        with mock.patch.object(rust_parser, 'MAX_DOC_BYTES', limit):
+            self.assertTrue(rust_parser.rust_platform_cfg(
+                source, 'a/src/lib.rs', read, problems))
+        self.assertIn('Rust documentation exceeded its analysis budget', problems)
+        self.assertEqual(reads, ['a/src/a.md'])
+
+    def test_doc_concat_stops_reading_after_utf8_bytes_exceed_the_budget(self):
+        from unittest import mock
+
+        import rust_parser
+
+        reads = []
+        source = ('#![doc = concat!(concat!(include_str!("a.md"), include_str!("b.md")), '
+                  'include_str!("c.md"))]\nfn main() {}\n')
+
+        def read(target):
+            reads.append(target)
+            return '\u00e9' * len(source)
+
+        problems = set()
+        with mock.patch.object(rust_parser, 'MAX_DOC_BYTES', len(source.encode('utf-8')) + 4):
+            self.assertTrue(rust_parser.rust_platform_cfg(
+                source, 'a/src/lib.rs', read, problems))
+        self.assertIn('Rust documentation exceeded its analysis budget', problems)
+        self.assertEqual(reads, ['a/src/a.md'])
+
+    def test_doc_nested_concat_charges_cached_includes_before_retaining_pieces(self):
+        from unittest import mock
+
+        import rust_parser
+
+        inner = 'concat!(include_str!("a.md"), include_str!("a.md"))'
+        source = ('#![doc = concat!(' + ', '.join([inner] * 3) +
+                  ', include_str!("b.md"))]\nfn main() {}\n')
+        for byte_limit, string_limit in ((2000, 1024), (10000, 300)):
+            with self.subTest(byte_limit=byte_limit, string_limit=string_limit):
+                reads = []
+
+                def read(target):
+                    reads.append(target)
+                    return '\u00e9' * 128
+
+                problems = set()
+                with mock.patch.object(rust_parser, 'MAX_DOC_BYTES', byte_limit), \
+                        mock.patch.object(rust_parser, 'MAX_STRING_LENGTH', string_limit):
+                    self.assertTrue(rust_parser.rust_platform_cfg(
+                        source, 'a/src/lib.rs', read, problems))
+                self.assertIn('Rust documentation exceeded its analysis budget', problems)
+                self.assertEqual(reads, ['a/src/a.md'])
+
+    def test_doc_scan_budget_counts_utf8_bytes(self):
+        from unittest import mock
+
+        import rust_parser
+
+        source = '// ' + '\u00e9' * 100 + '\nfn main() {}\n'
+        problems = set()
+        with mock.patch.object(rust_parser, 'MAX_DOC_BYTES', len(source) + 4):
+            self.assertTrue(rust_parser.rust_platform_cfg(source, uncertainties=problems))
+        self.assertIn('Rust documentation exceeded its analysis budget', problems)
+
+    def test_ambiguous_deep_fence_selects_every_platform(self):
+        from rust_parser import rust_platform_cfg
+
+        for lines in (('~~~text', 'Example.', '    ~~~', 'Prose "quoted.', '```rust',
+                       '#[cfg(windows)]', 'fn f() {}', '```', '~~~'),
+                      ('```rust', 'fn first() {}', '        ```', 'fn second() {}', '```')):
+            with self.subTest(lines=lines):
+                problems = set()
+                source = '\n'.join('/// ' + line for line in lines) + '\nfn main() {}\n'
+                self.assertTrue(rust_platform_cfg(source, uncertainties=problems))
+                self.assertEqual(problems, {'A documentation code fence has an ambiguous closing fence'})
+
+
+    def test_doc_snippets_past_the_byte_budget_select_every_platform(self):
+        from unittest import mock
+
+        import rust_parser
+
+        problems = set()
+        source = '/// ```rust\n/// fn example() {}\n/// ```\nfn main() {}\n'
+        with mock.patch.object(rust_parser, 'MAX_DOC_BYTES', len(source) + 4):
+            self.assertTrue(rust_parser.rust_platform_cfg(source, uncertainties=problems))
+        self.assertIn('Rust documentation exceeded its analysis budget', problems)
+
     def test_doc_groups_parse_each_rust_fence_without_prose(self):
         for info in ('', 'rust', 'ignore', 'no_run', 'should_panic', 'compile_fail',
                      'edition2024', 'rust, no_run, edition2021'):

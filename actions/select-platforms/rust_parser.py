@@ -19,6 +19,9 @@ except Exception as error:
 LITERALS = frozenset(('string_literal', 'raw_string_literal', 'char_literal'))
 MAX_STRING_LENGTH = 1024 * 1024
 MAX_WORK_STEPS = 200000
+MAX_DOC_READS = 256
+MAX_DOC_SCANS = 4096
+MAX_DOC_BYTES = 64 * 1024 * 1024
 COMMENTS = frozenset(('line_comment', 'block_comment'))
 READERS = frozenset(('read', 'read_dir', 'read_to_string', 'open', 'metadata',
                      'symlink_metadata', 'canonicalize', 'read_link'))
@@ -1347,7 +1350,14 @@ def predicate_platform(items):
     return False
 
 
-def rust_doc_blocks(documentation):
+DOC_BUDGET_EXCEEDED = object()
+DOC_FENCE_AMBIGUOUS = object()
+
+
+def rust_doc_blocks(documentation, budget=None):
+    """The Rust code blocks of `documentation`. Yields DOC_BUDGET_EXCEEDED when the scan
+    exceeds the byte budget in `budget`, and DOC_FENCE_AMBIGUOUS for a fence-shaped line
+    indented too deeply to close its block."""
     def opening(line):
         start = 0
         while start < len(line) and line[start] in ' \t':
@@ -1361,13 +1371,19 @@ def rust_doc_blocks(documentation):
             return None
         return line[start:end], line[end:], start
 
-    if not any('```' in line or '~~~' in line for line in documentation.splitlines()):
+    if budget is not None:
+        budget['scanned'] += len(documentation.encode('utf-8'))
+        if budget['scanned'] > MAX_DOC_BYTES:
+            budget['exceeded'] = True
+            yield DOC_BUDGET_EXCEEDED
+            return
+    lines = documentation.splitlines()
+    if not any('```' in line or '~~~' in line for line in lines):
         yield documentation
         return
     block = None
     rust = False
     fallback = False
-    lines = documentation.splitlines()
     unfenced = []
     for line in lines:
         match = opening(line)
@@ -1378,8 +1394,15 @@ def rust_doc_blocks(documentation):
         if not looks_like_fence:
             unfenced.append(line)
         if block is not None:
-            if (match and match[0][0] == fence[0] and len(match[0]) >= len(fence)
-                    and not match[1].strip()):
+            closer = (match and match[0][0] == fence[0] and len(match[0]) >= len(fence)
+                      and not match[1].strip())
+            if closer and len(line[:match[2]].expandtabs(4)) > opener_columns + 3:
+                # A closing fence is indented at most three columns past its opening fence, so
+                # a deeper fence stays in the block. Container indentation can change that
+                # reading, so the scan reports the fence as ambiguous.
+                closer = False
+                yield DOC_FENCE_AMBIGUOUS
+            if closer:
                 if rust:
                     yield '\n'.join(block)
                 block = None
@@ -1388,6 +1411,7 @@ def rust_doc_blocks(documentation):
         elif match and (match[0][0] != '`' or '`' not in match[1]):
             fence, info = match[0], match[1].strip()
             indent = match[2]
+            opener_columns = len(line[:indent].expandtabs(4))
             tags = [tag.strip() for tag in info.split(',')]
             rust = not info or not any(tag in (
                 'text', 'sh', 'bash', 'toml', 'json', 'yaml', 'console', 'markdown',
@@ -1399,7 +1423,11 @@ def rust_doc_blocks(documentation):
         yield '\n'.join(unfenced)
 
 
-def doc_expression_text(items, parsed, path=None, read=None, depth=0):
+def doc_expression_text(items, parsed, path=None, read=None, depth=0, budget=None):
+    if budget is None:
+        budget = doc_budget()
+    if budget['exceeded']:
+        return None
     if depth >= 64 or not items:
         return None
     if len(items) == 1 and items[0].kind == 'literal':
@@ -1416,12 +1444,23 @@ def doc_expression_text(items, parsed, path=None, read=None, depth=0):
         return parsed.data[group.start + 1:group.end - 1].decode('utf-8')
     if name not in ('concat', 'include_str'):
         return None
-    pieces = [doc_expression_text(part, parsed, path, read, depth + 1)
-              for part in split_tokens(group.children)]
+    pieces = []
+    length = 0
+    for part in split_tokens(group.children):
+        piece = doc_expression_text(part, parsed, path, read, depth + 1, budget)
+        if budget['exceeded']:
+            return None
+        if name == 'concat' and piece is not None:
+            length += len(piece)
+            budget['bytes'] += len(piece.encode('utf-8'))
+            if length > MAX_STRING_LENGTH or budget['bytes'] > MAX_DOC_BYTES:
+                budget['exceeded'] = True
+                return None
+        pieces.append(piece)
     if any(piece is None for piece in pieces):
         return None
     if name == 'concat':
-        return ''.join(pieces) if sum(map(len, pieces)) <= MAX_STRING_LENGTH else None
+        return ''.join(pieces)
     if len(pieces) != 1 or path is None or read is None:
         return None
     literal = pieces[0]
@@ -1430,18 +1469,64 @@ def doc_expression_text(items, parsed, path=None, read=None, depth=0):
     target = posixpath.normpath(posixpath.join(posixpath.dirname(path), literal))
     if target == '..' or target.startswith('../'):
         return None
-    try:
-        return read(target)
-    except (OSError, UnicodeError):
+    if target in budget['texts']:
+        return budget['texts'][target]
+    budget['reads'] += 1
+    if budget['reads'] > MAX_DOC_READS:
+        budget['exceeded'] = True
         return None
+    try:
+        text = read(target)
+    except (OSError, UnicodeError):
+        text = None
+    if text is not None:
+        budget['bytes'] += len(text.encode('utf-8'))
+        if budget['bytes'] > MAX_DOC_BYTES:
+            budget['exceeded'] = True
+            return None
+    budget['texts'][target] = text
+    return text
 
 
-def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0):
-    parsed = unit(text)
+def doc_budget():
+    return {'reads': 0, 'scans': 0, 'bytes': 0, 'scanned': 0, 'exceeded': False, 'texts': {}, 'active': set(),
+            'results': {}}
+
+
+def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0, budget=None):
+    if budget is None:
+        budget = doc_budget()
+    if budget['exceeded']:
+        if uncertainties is not None:
+            uncertainties.add('Rust documentation exceeded its analysis budget')
+        return True
+    if text in budget['results']:
+        return budget['results'][text]
+    if text in budget['active']:
+        # An enclosing scan already reads this text.
+        return False
+    budget['scans'] += 1
+    budget['scanned'] += len(text.encode('utf-8'))
     if depth >= 64:
         if uncertainties is not None:
             uncertainties.add('A Rust expression cannot be resolved')
         return True
+    if budget['scans'] > MAX_DOC_SCANS or budget['scanned'] > MAX_DOC_BYTES:
+        budget['exceeded'] = True
+        if uncertainties is not None:
+            uncertainties.add('Rust documentation exceeded its analysis budget')
+        return True
+    budget['active'].add(text)
+    try:
+        result = platform_cfg_text(text, path, read, uncertainties, depth, budget)
+    finally:
+        budget['active'].discard(text)
+    budget['results'][text] = result
+    return result
+
+
+def platform_cfg_text(text, path, read, uncertainties, depth, budget):
+    parsed = unit(text)
     for definition in parsed.by_kind.get('macro_definition', ()):
         pending = [tokens(definition, parsed)]
         while pending:
@@ -1480,16 +1565,16 @@ def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0):
                     pending.extend(branches[1:])
             if (len(attribute) >= 3 and ident(attribute[0].value) == 'doc'
                     and attribute[1].value == '='):
-                documentation = doc_expression_text(attribute[2:], parsed, path, read)
+                documentation = doc_expression_text(attribute[2:], parsed, path, read, budget=budget)
                 if documentation is None:
                     if uncertainties is not None:
-                        uncertainties.add('A Rust expression cannot be resolved')
+                        uncertainties.add('Rust documentation exceeded its analysis budget'
+                                          if budget['exceeded'] else
+                                          'A Rust expression cannot be resolved')
                     return True
-                if documentation:
-                    for code in rust_doc_blocks(documentation):
-                        if code and code != parsed.source and rust_platform_cfg(
-                                code, path, read, uncertainties, depth + 1):
-                            return True
+                if documentation and doc_blocks_platform(
+                        documentation, parsed, path, read, uncertainties, depth, budget):
+                    return True
     for expression, parts in macro_calls(parsed):
         if expression.value.split('::')[-1] == 'cfg':
             if predicate_platform(parts):
@@ -1522,10 +1607,24 @@ def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0):
             else:
                 line = line.removeprefix(' ')
             lines.append(line)
-        for code in rust_doc_blocks('\n'.join(lines)):
-            if code and code != parsed.source and rust_platform_cfg(
-                    code, path, read, uncertainties, depth + 1):
-                return True
+        if doc_blocks_platform('\n'.join(lines), parsed, path, read, uncertainties, depth, budget):
+            return True
+    return False
+
+
+def doc_blocks_platform(documentation, parsed, path, read, uncertainties, depth, budget):
+    for code in rust_doc_blocks(documentation, budget=budget):
+        if code is DOC_BUDGET_EXCEEDED:
+            if uncertainties is not None:
+                uncertainties.add('Rust documentation exceeded its analysis budget')
+            return True
+        if code is DOC_FENCE_AMBIGUOUS:
+            if uncertainties is not None:
+                uncertainties.add('A documentation code fence has an ambiguous closing fence')
+            return True
+        if code and code != parsed.source and rust_platform_cfg(
+                code, path, read, uncertainties, depth + 1, budget):
+            return True
     return False
 
 
