@@ -12821,5 +12821,88 @@ class RustContainerAndMacroArgumentRegressionTests(unittest.TestCase):
                     self.assertTrue(analysis.uncertainties)
 
 
+class RustSelectorResourceRegressionTests(unittest.TestCase):
+    setUp = RunFromMemberReadTests.setUp
+    workspace = RunFromMemberReadTests.workspace
+
+    def test_external_dependency_with_member_name_keeps_external_macros(self):
+        sources = {
+            'a/src/lib.rs': '#[macro_export] macro_rules! fixture { () => { '
+                            'include_str!("../../c/wrong.txt") }; }',
+            'b/src/lib.rs': 'a::fixture!(include_str!("../../c/confirmed.txt"));',
+            'c/src/lib.rs': '', 'c/wrong.txt': '', 'c/confirmed.txt': '',
+        }
+        self.workspace(sources, {})
+        for dependency in (
+                {'source': 'registry+https://example.com/index'},
+                {'source': 'git+https://example.com/library'},
+                {'source': None, 'path': str(self.root / 'elsewhere')},
+                {'source': None, 'path': str(self.root / 'a')},
+                {'source': None}):
+            with self.subTest(dependency=dependency):
+                packages = [
+                    {'name': name, 'id': name,
+                     'manifest_path': str(self.root / name / 'Cargo.toml'),
+                     'dependencies': ([{'name': 'a', **dependency}] if name == 'b' else []),
+                     'targets': [{'name': name, 'kind': ['lib'],
+                                  'src_path': str(self.root / name / 'src/lib.rs')}]}
+                    for name in ('a', 'b', 'c')]
+                workspace = Workspace(self.root, {
+                    'packages': packages, 'workspace_members': ['a', 'b', 'c']})
+                local = dependency.get('source') is None and (
+                    'path' not in dependency or Path(dependency['path']) == self.root / 'a')
+                self.assertEqual('a' in workspace.dependency_libraries.get('b', {}), local)
+                self.assertEqual('b' in workspace.dependents['a'], local)
+                if not local:
+                    compiled = workspace.compiled_sources(sources)
+                    reads = workspace.undeclared_reads(sources, compiled)
+                    self.assertIn(('b/src/lib.rs', 'c/confirmed.txt', 'b'), reads)
+                    self.assertNotIn(('b/src/lib.rs', 'c/wrong.txt', 'b'), reads)
+
+    def test_unclosed_nonrust_fence_cannot_swallow_next_list_item(self):
+        for marker in ('- ', '* ', '+ ', '1. ', '12) '):
+            with self.subTest(marker=marker):
+                indent = ' ' * len(marker)
+                documentation = '\n'.join((
+                    marker + 'first', indent + '```text', indent + 'plain text',
+                    marker + 'second', indent + '```rust', indent + '#[cfg(windows)]',
+                    indent + 'fn example() {}', indent + '```'))
+                self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_workspace_passes_reuse_more_than_32_parsed_sources(self):
+        import rust_parser
+        sources = {'a/src/lib.rs': ''.join(f'mod child{index};' for index in range(70))}
+        sources.update({f'a/src/child{index}.rs': f'pub fn child{index}() {{}}'
+                        for index in range(70)})
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+        rust_parser._unit.cache_clear()
+        self.addCleanup(rust_parser._unit.cache_clear)
+        with patch('rust_parser.Parser', wraps=rust_parser.Parser) as parser:
+            compiled = workspace.compiled_sources(sources)
+            workspace.undeclared_reads(sources, compiled)
+            repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+            self.assertFalse(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+        self.assertLessEqual(parser.call_count, 2 * len(sources))
+
+    def test_macro_definition_includes_index_invocations_once(self):
+        import rust_parser
+        count = 60
+        source = ('macro_rules! load { () => { (' + ','.join(
+            f'include_str!("data{index}.txt")' for index in range(count))
+            + ') }; } fn example() { ' + 'load!();' * 10 + ' }')
+        visits = []
+        original = rust_parser.macro_calls
+
+        def counted(*args, **kwargs):
+            for call in original(*args, **kwargs):
+                visits.append(call[0].start)
+                yield call
+
+        with patch.object(rust_parser, 'macro_calls', side_effect=counted):
+            self.assertEqual(set(include_paths('a/lib.rs', source)),
+                             {f'a/data{index}.txt' for index in range(count)})
+        self.assertLessEqual(len(visits), 4 * count)
+
+
 if __name__ == '__main__':
     unittest.main()

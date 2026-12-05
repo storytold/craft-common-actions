@@ -3,6 +3,7 @@
 import bisect
 import functools
 import posixpath
+from collections import OrderedDict, namedtuple
 from dataclasses import dataclass, replace
 
 try:
@@ -1402,9 +1403,41 @@ def unit(source):
     return _unit(str(getattr(source, 'original', source)))
 
 
-@functools.lru_cache(maxsize=32)
-def _unit(source):
-    return RustUnit(source)
+class ParseCache:
+    def __init__(self, maxsize=1024, maxbytes=16 * 1024 * 1024):
+        self.maxsize = maxsize
+        self.maxbytes = maxbytes
+        self.cache_clear()
+
+    def cache_clear(self):
+        self.entries = OrderedDict()
+        self.source_bytes = 0
+        self.hits = 0
+        self.misses = 0
+
+    def cache_info(self):
+        return ParseCacheInfo(self.hits, self.misses, self.maxsize, len(self.entries))
+
+    def __call__(self, source):
+        if source in self.entries:
+            self.hits += 1
+            self.entries.move_to_end(source)
+            return self.entries[source]
+        self.misses += 1
+        parsed = RustUnit(source)
+        size = len(parsed.data)
+        if size <= self.maxbytes:
+            while self.entries and (len(self.entries) >= self.maxsize
+                                    or self.source_bytes + size > self.maxbytes):
+                _, previous = self.entries.popitem(last=False)
+                self.source_bytes -= len(previous.data)
+            self.entries[source] = parsed
+            self.source_bytes += size
+        return parsed
+
+
+ParseCacheInfo = namedtuple('ParseCacheInfo', 'hits misses maxsize currsize')
+_unit = ParseCache()
 
 
 def cfg_predicate_value(items):
@@ -1720,6 +1753,22 @@ def rust_doc_blocks(documentation, budget=None):
             return None
         return line[start:end], line[end:], start
 
+    def list_content_column(line, start):
+        end = start
+        if line[start:start + 1] in ('-', '+', '*'):
+            end += 1
+        else:
+            while end < len(line) and '0' <= line[end] <= '9' and end - start < 9:
+                end += 1
+            if end == start or line[end:end + 1] not in ('.', ')'):
+                return None
+            end += 1
+        if line[end:end + 1] != ' ':
+            return None
+        while end < len(line) and line[end] == ' ':
+            end += 1
+        return end
+
     if budget is not None:
         budget['scanned'] += len(documentation.encode('utf-8'))
         if budget['scanned'] > MAX_DOC_BYTES:
@@ -1744,12 +1793,31 @@ def rust_doc_blocks(documentation, budget=None):
     fallback = False
     unfenced = []
     indented = []
+    list_indents = []
+    previous_quote_depth = 0
     for line, quote_depth in lines:
+        if quote_depth != previous_quote_depth:
+            list_indents = []
+        previous_quote_depth = quote_depth
+        expanded = line.expandtabs(4)
+        columns = len(expanded) - len(expanded.lstrip(' '))
+        if (block is not None and block_list_indent is not None
+                and line.strip() and columns < block_list_indent):
+            if rust:
+                yield '\n'.join(block)
+            block = None
         if block is not None and quote_depth < block_quote_depth:
             if rust:
                 yield '\n'.join(block)
                 fallback = True
             block = None
+        if block is None and line.strip():
+            while list_indents and columns < list_indents[-1]:
+                list_indents.pop()
+            content_column = list_content_column(expanded, columns)
+            if content_column is not None:
+                list_indents.append(content_column)
+                line = ' ' * content_column + expanded[content_column:]
         match = opening(line)
         looks_like_fence = '```' in line or '~~~' in line
         if looks_like_fence and (match is None or
@@ -1794,6 +1862,7 @@ def rust_doc_blocks(documentation, budget=None):
                 'md', 'python', 'c', 'cpp', 'html', 'xml') for tag in tags)
             block = []
             block_quote_depth = quote_depth
+            block_list_indent = list_indents[-1] if list_indents else None
     if block is not None and rust:
         yield '\n'.join(block)
     if indented:
@@ -5105,6 +5174,7 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
     analysis = Analysis(path, text, directory or '', True, True, context=context)
     parsed = analysis.unit
     problems = set(parsed.uncertainties)
+    invocation_sites = None
     for expression, _ in macro_calls(parsed, definitions=True):
         if not analysis.span[0] <= expression.start < analysis.span[1]:
             continue
@@ -5136,14 +5206,23 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
             sites = ({site for site in external_sites if site != path}
                      if len(rules) == 1 or (selected is not None
                          and selected.start_byte <= expression.start < selected.end_byte) else set())
-            for invocation, arguments in macro_calls(parsed):
-                if exported_definition is not None:
-                    continue
-                if parsed.macro_definition_at(invocation) == ancestor:
-                    selected = macro_matching_rule(parsed, ancestor, arguments)
-                    if len(rules) == 1 or (selected is not None
-                            and selected.start_byte <= expression.start < selected.end_byte):
-                        sites.add(analysis.source_path(invocation.start))
+            if exported_definition is None:
+                if invocation_sites is None:
+                    invocation_sites = {}
+                    for invocation, arguments in macro_calls(parsed):
+                        definition = parsed.macro_definition_at(invocation)
+                        if definition is None:
+                            continue
+                        definition_rules = [child for child in definition.named_children
+                                            if child.type == 'macro_rule']
+                        selected_rule = (macro_matching_rule(parsed, definition, arguments)
+                                         if len(definition_rules) != 1 else definition_rules[0])
+                        if selected_rule is not None:
+                            invocation_sites.setdefault(definition.id, {}).setdefault(
+                                selected_rule.id, set()).add(analysis.source_path(invocation.start))
+                for rule in rules:
+                    if rule.start_byte <= expression.start < rule.end_byte:
+                        sites.update(invocation_sites.get(ancestor.id, {}).get(rule.id, ()))
         else:
             sites = {analysis.source_path(expression.start)}
         if not expression.args:

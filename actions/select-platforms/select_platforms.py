@@ -379,6 +379,13 @@ class Workspace:
         for p in packages:
             for dep in p['dependencies']:
                 if dep['name'] in self.dirs and dep['name'] != p['name']:
+                    member_directory = (root / self.dirs[dep['name']]).resolve()
+                    dependency_path = dep.get('path')
+                    if dependency_path is not None:
+                        if Path(dependency_path).resolve() != member_directory:
+                            continue
+                    elif dep.get('source') is not None:
+                        continue
                     self.dependents[dep['name']].add(p['name'])
                     alias = (dep.get('rename') or dep['name']).replace('-', '_')
                     roots = set(self.library_roots.get(dep['name'], {}).values())
