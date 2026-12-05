@@ -1778,14 +1778,16 @@ def rust_doc_blocks(documentation, budget=None):
     lines = []
     for line in documentation.splitlines():
         quote_depth = 0
+        quote_lines = [line]
         while True:
             marker = len(line) - len(line.lstrip(' '))
             if marker > 3 or line[marker:marker + 1] != '>':
                 break
             line = line[marker + 1:].removeprefix(' ')
             quote_depth += 1
-        lines.append((line, quote_depth))
-    if not any('```' in line or '~~~' in line for line, _ in lines):
+            quote_lines.append(line)
+        lines.append((line, quote_depth, quote_lines))
+    if not any('```' in line or '~~~' in line for line, _, _ in lines):
         yield documentation
         return
     block = None
@@ -1795,7 +1797,10 @@ def rust_doc_blocks(documentation, budget=None):
     indented = []
     list_indents = []
     previous_quote_depth = 0
-    for line, quote_depth in lines:
+    for line, quote_depth, quote_lines in lines:
+        if block is not None and quote_depth > block_quote_depth:
+            line = quote_lines[block_quote_depth]
+            quote_depth = block_quote_depth
         if quote_depth != previous_quote_depth:
             list_indents = []
         previous_quote_depth = quote_depth

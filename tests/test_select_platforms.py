@@ -12914,5 +12914,35 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
         self.assertLessEqual(len(visits), 4 * count)
 
 
+class FailClosedSelectionTests(unittest.TestCase):
+    def test_unmatched_macro_context_records_an_uncertain_binding(self):
+        import select_platforms
+        source = 'fn example() { reader!(); }'
+        invocation = next(call for call, _ in select_platforms.macro_calls(select_platforms.rust_unit(source))
+                          if call.value == 'reader')
+        workspace = object.__new__(Workspace)
+        context = (select_platforms.rust_unit('fn other() {}'), 0, 0, [])
+        with patch.object(Workspace, 'parent_contexts', return_value={'a/lib.rs': context}):
+            binding = workspace.library_macro_binding(
+                'a/lib.rs', 'a', invocation, 'library', {'sources': {'a/lib.rs': source}})
+        self.assertEqual(binding, ('reader', False))
+
+    def test_deeper_quoted_fence_stays_inside_open_fence(self):
+        for fence in ('```', '~~~'):
+            with self.subTest(fence=fence):
+                documentation = '\n'.join((
+                    '> ' + fence + 'rust', '> > ' + fence, '> #[cfg(windows)]',
+                    '> fn example() {}', '> ' + fence))
+                self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_quoted_prose_inside_fence_is_not_ambiguous(self):
+        for quote in ('', '> '):
+            for inner in ('> An example quote', '> ```rust'):
+                with self.subTest(quote=quote, inner=inner):
+                    documentation = '\n'.join((
+                        quote + '```markdown', quote + inner, quote + '```'))
+                    self.assertFalse(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
+
 if __name__ == '__main__':
     unittest.main()

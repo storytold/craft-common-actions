@@ -906,7 +906,7 @@ class Workspace:
                         if low <= call.start < high and parsed.source_owner(call.start) == path
                         and call.value == invocation.value]
             if index is None or index >= len(expanded):
-                return None
+                return invocation.value, False
             invocation = expanded[index]
         if parsed.macro_definition_at(invocation) is not None:
             return None
