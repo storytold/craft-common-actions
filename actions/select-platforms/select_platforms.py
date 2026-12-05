@@ -345,6 +345,8 @@ class Workspace:
         # Build script, test and bench roots: Cargo runs these from their member's directory.
         self.run_roots = set()
         self.library_roots = {}
+        self.dependency_libraries = {}
+        self.dependency_macro_calls = {}
         for p in packages:
             directory = Path(p['manifest_path']).resolve().parent
             relative = directory.relative_to(root).as_posix()
@@ -378,6 +380,10 @@ class Workspace:
             for dep in p['dependencies']:
                 if dep['name'] in self.dirs and dep['name'] != p['name']:
                     self.dependents[dep['name']].add(p['name'])
+                    alias = (dep.get('rename') or dep['name']).replace('-', '_')
+                    roots = set(self.library_roots.get(dep['name'], {}).values())
+                    if len(roots) == 1:
+                        self.dependency_libraries.setdefault(p['name'], {})[alias] = (dep['name'], roots.pop())
 
     def manifest(self, name):
         return posixpath.join(self.dirs.get(name, ''), 'Cargo.toml')
@@ -618,6 +624,8 @@ class Workspace:
                 uncertainties=self.uncertainties,
                 context=(include_contexts or {}).get((path, member)),
                 invocation_paths=self.macro_invocation_paths(path, member)))
+            named.extend((target, False) for target in self.dependency_macro_reads(
+                path, member, sources, sources_only=True))
         if not members:
             problems = set()
             named.extend((target, False) for target in include_paths(
@@ -689,6 +697,7 @@ class Workspace:
         self.invocation_targets = {}
         self.merged_invocation_paths = {}
         self.resolved_reads = {}
+        self.dependency_macro_calls = {}
         files = set(files)
         sources = {}
         for path in files:
@@ -746,6 +755,8 @@ class Workspace:
                                 exported_macros.setdefault((member, root), {}).setdefault(name, set()).add(
                                     (source_path, definition.start_byte))
             invocation_paths = {}
+            dependency_calls = {}
+            visibility_context = {'sources': sources}
             for source_path, _ in graph:
                 invoking = rust_unit(sources[source_path])
                 for invocation, _ in macro_calls(invoking):
@@ -765,12 +776,29 @@ class Workspace:
                                                if separator else macro_definitions.get((member, root, name), ()))
                                 if len(definitions) > 1:
                                     continue
+                                if not separator and definitions and not self.macro_visible(
+                                        source_path, member, invocation, next(iter(definitions)),
+                                        visibility_context):
+                                    continue
                                 key = (('export', name) if separator and
                                        len(macro_definitions.get((member, root, name), ())) > 1 else name)
                                 invocation_paths.setdefault((member, root), {}).setdefault(
                                     key, set()).add(source_path)
                         if separator and qualifier in ('crate', '$crate'):
                             continue
+                        dependency = self.dependency_libraries.get(member, {}).get(library_qualifier)
+                        if library_separator and dependency is not None:
+                            dependency_member, dependency_root = dependency
+                            definitions = exported_macros.get((dependency_member, dependency_root), {}).get(
+                                library_name, ())
+                            if len(definitions) == 1:
+                                definition_path, definition_offset = next(iter(definitions))
+                                definition_unit = rust_unit(sources[definition_path])
+                                definition = next(node for node in definition_unit.by_kind['macro_definition']
+                                                  if node.start_byte == definition_offset)
+                                if not definition_unit.conditional(definition) and not definition_unit.generated(definition):
+                                    dependency_calls.setdefault((source_path, member), set()).add(
+                                        (definition_path, library_name))
                         for crate_name, root in self.library_roots.get(member, {}).items():
                             if library_separator and library_qualifier == crate_name:
                                 exported_name = library_name
@@ -790,8 +818,10 @@ class Workspace:
                                    else exported_name)
                             invocation_paths.setdefault((member, root), {}).setdefault(
                                 key, set()).add(source_path)
-            invocations_changed = invocation_paths != self.invocation_paths
+            invocations_changed = (invocation_paths != self.invocation_paths
+                                   or dependency_calls != self.dependency_macro_calls)
             self.invocation_paths = invocation_paths
+            self.dependency_macro_calls = dependency_calls
             if invocations_changed or targets_changed:
                 self.merged_invocation_paths.clear()
             # A dropped file is loaded once more when a retained context names it.
@@ -847,6 +877,50 @@ class Workspace:
             self.uncertainties.update(rust_unit(sources[path]).uncertainties)
         return {'sources': sources, 'codes': codes, 'graph': graph, 'nodes': nodes,
                 'compilers': compilers, 'contexts': contexts, 'context_index': context_index}
+
+    def macro_visible(self, path, member, invocation, definition, compiled):
+        definition_path, offset = definition
+        if definition_path == path:
+            parsed = rust_unit(compiled['sources'][path])
+            visible = parsed.macro_definition_at(invocation)
+            return visible is not None and visible.start_byte == offset
+        context = self.parent_contexts(compiled, path, member).get(path)
+        if context is None:
+            context = self.parent_contexts(compiled, definition_path, member).get(path)
+        if context is None:
+            return False
+        parsed, low, high, spans = context
+
+        def source_at(position):
+            candidates = [(end - start, source) for start, end, source in spans
+                          if start <= position < end]
+            return min(candidates)[1] if candidates else None
+
+        original = rust_unit(compiled['sources'][path])
+        calls = [call for call, _ in macro_calls(original) if call.value == invocation.value]
+        index = next((i for i, call in enumerate(calls) if call.start == invocation.start), None)
+        expanded = [call for call, _ in macro_calls(parsed)
+                    if low <= call.start < high and source_at(call.start) == path
+                    and call.value == invocation.value]
+        if index is None or index >= len(expanded):
+            return False
+        visible = parsed.macro_definition_at(expanded[index])
+        definition_unit = rust_unit(compiled['sources'][definition_path])
+        expected = next((node for node in definition_unit.by_kind.get('macro_definition', ())
+                         if node.start_byte == offset), None)
+        return (visible is not None and expected is not None
+                and source_at(visible.start_byte) == definition_path
+                and parsed.text(visible) == definition_unit.text(expected))
+
+    def dependency_macro_reads(self, path, member, sources, sources_only=False):
+        for definition_path, name in self.dependency_macro_calls.get((path, member), ()):
+            if definition_path not in sources:
+                self.uncertainties.add('A dependency macro definition is unavailable for analysis')
+                continue
+            yield from include_paths(
+                definition_path, sources[definition_path], sources=sources_only,
+                directory=self.dirs[member], uncertainties=self.uncertainties,
+                invocation_paths={('export', name): {path}}, exported_definition=name)
 
     def macro_invocation_paths(self, path, member):
         roots = frozenset(self.invocation_targets.get((path, member), ()))
@@ -1040,6 +1114,7 @@ class Workspace:
             found = reads[(path, reader)] | set(include_paths(
                 path, text, code, directory=self.dirs[reader], uncertainties=self.uncertainties,
                 context=include_context, invocation_paths=self.macro_invocation_paths(path, reader)))
+            found.update(self.dependency_macro_reads(path, reader, sources))
             resolved = self.resolved_reads.setdefault((path, reader), set())
             resolved.update(found)
             # Target metadata names the crate roots; a member without it falls back to file names.
@@ -1173,6 +1248,9 @@ def platform_change(changed, paths, crates, docs, repo):
         compilers = sorted(repo.compiled['compilers'].get(path, set()) & affected)
         if compilers:
             return True, f'{path} compiles in {compilers[0]}, which has platform code or depends on a crate that does'
+        readers = sorted(workspace.readers(path) & affected)
+        if readers:
+            return True, f'{path} is read by {readers[0]}, which has platform code or depends on a crate that does'
     return False, f'none of the {len(changed)} changed files can change platform behaviour'
 
 

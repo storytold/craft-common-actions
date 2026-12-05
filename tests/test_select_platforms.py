@@ -12159,6 +12159,161 @@ class RustReviewRegressionTests(unittest.TestCase):
                 self.assertTrue(active.uncertainties)
 
 
+class RustReviewReadResolutionTests(unittest.TestCase):
+    setUp = RunFromMemberReadTests.setUp
+    workspace = RunFromMemberReadTests.workspace
+
+    def test_macro_use_is_a_builtin_attribute_for_parent_scope_expansion(self):
+        from rust_parser import unit
+
+        for attribute in ('macro_use', 'cfg_attr(all(), macro_use)'):
+            parsed = unit('#[' + attribute + '] mod definitions;')
+            self.assertFalse(parsed.generated(parsed.by_kind['mod_item'][0]))
+
+    def test_dependency_glob_does_not_call_an_unrelated_private_macro(self):
+        for definitions in (
+                'mod hidden { macro_rules! load { () => { include_str!("../../b/data.txt") }; } }',
+                'mod hidden;',
+                'macro_rules! load { () => { include_str!("../../b/data.txt") }; }'):
+            with self.subTest(definitions=definitions):
+                sources = {
+                    'a/src/lib.rs': 'use external::*; load!(); ' + definitions,
+                    'a/src/hidden.rs': 'macro_rules! load { () => { include_str!("../../b/data.txt") }; }',
+                    'b/src/lib.rs': '', 'b/data.txt': '',
+                }
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertTrue(workspace.uncertainties)
+                self.assertFalse(any('b/data.txt' in reads for reads in workspace.resolved_reads.values()))
+
+    def test_filesystem_branch_literals_require_each_destination(self):
+        for expression in (
+                'if flag { "../b/file.txt" } else { "../c/file.txt" }',
+                'match flag { true => "../b/file.txt", false => "../c/file.txt" }'):
+            with self.subTest(expression=expression):
+                sources = {
+                    'a/tests/read.rs': 'fn check(flag: bool) { std::fs::read(' + expression + ').unwrap(); }',
+                    'b/src/lib.rs': '', 'b/file.txt': '',
+                    'c/src/lib.rs': '', 'c/file.txt': '',
+                }
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('test', 'a/tests/read.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')]),
+                    'c': ('c', [('lib', 'c/src/lib.rs')])}, reads={'a': ['b/file.txt']})
+                compiled = workspace.compiled_sources(sources)
+                self.assertIn(('a/tests/read.rs', 'c/file.txt', 'a'),
+                              workspace.undeclared_reads(sources, compiled))
+                self.assertTrue({'b/file.txt', 'c/file.txt'} <=
+                                workspace.resolved_reads['a/tests/read.rs', 'a'])
+
+    def test_documentation_change_selects_platform_sensitive_reader(self):
+        sources = {
+            'a/src/lib.rs': '#![doc = include_str!("../../docs/guide.md")]',
+            'docs/guide.md': '```rust\n#[cfg(windows)] fn example() {}\n```',
+        }
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])},
+                                   reads={'a': ['docs/guide.md']})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+        repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+        self.assertTrue(platform_change(['docs/guide.md'], (), (), (), repo)[0])
+
+    def test_filesystem_branch_literals_survive_a_local_binding(self):
+        sources = {
+            'a/tests/read.rs': 'fn check(flag: bool) { let path = if flag { "../b/file.txt" } '
+                               'else { "../c/file.txt" }; std::fs::read(path).unwrap(); }',
+            'b/src/lib.rs': '', 'b/file.txt': '', 'c/src/lib.rs': '', 'c/file.txt': '',
+        }
+        workspace = self.workspace(sources, {
+            'a': ('a', [('test', 'a/tests/read.rs')]),
+            'b': ('b', [('lib', 'b/src/lib.rs')]),
+            'c': ('c', [('lib', 'c/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        workspace.undeclared_reads(sources, compiled)
+        self.assertTrue({'b/file.txt', 'c/file.txt'} <= workspace.resolved_reads['a/tests/read.rs', 'a'])
+
+    def test_parent_macro_visibility_depends_on_the_module_declaration_order(self):
+        definition = 'macro_rules! load { () => { include_str!("../../b/data.txt") }; }'
+        for root, visible in ((definition + ' mod caller;', True),
+                              ('mod caller; ' + definition, False)):
+            with self.subTest(visible=visible):
+                sources = {'a/src/lib.rs': root, 'a/src/caller.rs': 'load!();',
+                           'b/src/lib.rs': '', 'b/data.txt': ''}
+                workspace = self.workspace(sources, {
+                    'a': ('a', [('lib', 'a/src/lib.rs')]),
+                    'b': ('b', [('lib', 'b/src/lib.rs')])})
+                compiled = workspace.compiled_sources(sources)
+                problems = workspace.undeclared_reads(sources, compiled)
+                self.assertEqual(('a/src/lib.rs', 'b/data.txt', 'a') in problems, visible)
+
+    def test_conditional_dependency_macro_does_not_resolve_a_read(self):
+        sources = {
+            'a/src/lib.rs': '#[cfg(feature = "alternate")] #[macro_export] macro_rules! fixture '
+                            '{ () => { include_str!("../../c/file.txt") }; }',
+            'b/src/lib.rs': 'a::fixture!();', 'c/src/lib.rs': '', 'c/file.txt': '',
+        }
+        self.workspace(sources, {})
+        packages = [
+            {'name': name, 'id': name, 'manifest_path': str(self.root / name / 'Cargo.toml'),
+             'dependencies': ([{'name': 'a'}] if name == 'b' else []),
+             'targets': [{'name': name, 'kind': ['lib'],
+                          'src_path': str(self.root / name / 'src/lib.rs')}]}
+            for name in ('a', 'b', 'c')]
+        workspace = Workspace(self.root, {'packages': packages, 'workspace_members': ['a', 'b', 'c']})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+        self.assertTrue(workspace.uncertainties)
+
+    def test_dependency_macro_does_not_attribute_the_librarys_local_calls_to_its_caller(self):
+        sources = {
+            'a/src/lib.rs': '#[macro_export] macro_rules! fixture { () => { include_str!("data.txt") }; } '
+                            'fixture!();',
+            'a/src/data.txt': '', 'b/src/lib.rs': 'a::fixture!();', 'b/src/data.txt': '',
+        }
+        self.workspace(sources, {})
+        packages = [
+            {'name': name, 'id': name, 'manifest_path': str(self.root / name / 'Cargo.toml'),
+             'dependencies': ([{'name': 'a'}] if name == 'b' else []),
+             'targets': [{'name': name, 'kind': ['lib'],
+                          'src_path': str(self.root / name / 'src/lib.rs')}]}
+            for name in ('a', 'b')]
+        workspace = Workspace(self.root, {'packages': packages, 'workspace_members': ['a', 'b']})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+        self.assertEqual(workspace.resolved_reads['b/src/lib.rs', 'b'], {'b/src/data.txt'})
+
+    def test_dependency_macro_reads_use_the_invocation_member_and_file(self):
+        for qualifier, rename in (('a', None), ('renamed', 'renamed')):
+            for argument, destination in (
+                    ('"../../c/file.txt"', 'c/file.txt'),
+                    ('concat!(env!("CARGO_MANIFEST_DIR"), "/../c/file.txt")', 'c/file.txt')):
+                with self.subTest(qualifier=qualifier, argument=argument):
+                    sources = {
+                        'a/src/lib.rs': '#[macro_export] macro_rules! fixture { () => { include_str!('
+                                        + argument + ') }; }',
+                        'b/src/lib.rs': 'mod caller;',
+                        'b/src/caller.rs': qualifier + '::fixture!();',
+                        'c/src/lib.rs': '', 'c/file.txt': '',
+                    }
+                    self.workspace(sources, {})
+                    packages = [
+                        {'name': name, 'id': name,
+                         'manifest_path': str(self.root / name / 'Cargo.toml'),
+                         'dependencies': ([{'name': 'a', 'rename': rename}] if name == 'b' else []),
+                         'targets': [{'name': name, 'kind': ['lib'],
+                                      'src_path': str(self.root / name / 'src/lib.rs')}]}
+                        for name in ('a', 'b', 'c')]
+                    workspace = Workspace(self.root, {'packages': packages, 'workspace_members': ['a', 'b', 'c']})
+                    compiled = workspace.compiled_sources(sources)
+                    problems = workspace.undeclared_reads(sources, compiled)
+                    self.assertTrue(any(read == destination and reader == 'b'
+                                        for _, read, reader in problems), problems)
+                    self.assertFalse(any(reader == 'a' for _, _, reader in problems), problems)
+
+
 class SelectPlatformsInstallEventTests(unittest.TestCase):
     def test_parser_install_and_selector_use_a_temporary_virtual_environment(self):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)

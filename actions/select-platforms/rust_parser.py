@@ -593,7 +593,7 @@ class RustUnit:
             if not attribute:
                 continue
             name = ident(attribute[0].value)
-            if name == 'macro_export' and (len(attribute) == 1 or (
+            if name in ('macro_export', 'macro_use') and (len(attribute) == 1 or (
                     len(attribute) == 2 and attribute[1].kind == 'group'
                     and attribute[1].value == '(')):
                 continue
@@ -1900,6 +1900,14 @@ class Value:
     exact_items: bool = False
     exact_index_prefix: int = None
     normalized: bool = False
+    alternatives: tuple = ()
+
+    def path_alternatives(self):
+        if self.alternatives:
+            baseline, choices = self.alternatives
+            if replace(self, alternatives=(), binding=baseline.binding) == baseline:
+                return choices
+        return ()
 
 
 UNKNOWN = Value()
@@ -1974,7 +1982,8 @@ def merge_values(values, *, merge_items=True, charge_work=None):
                  all(v.exact_items and len(v.items) == len(first.items) for v in values)
                  and len(items) == len(first.items),
                  min((v.exact_index_prefix for v in values if v.exact_index_prefix is not None),
-                     default=None), any(v.normalized for v in values))
+                     default=None), any(v.normalized for v in values),
+                 first.alternatives if len(values) == 1 else ())
 
 
 def format_fields(template):
@@ -2193,6 +2202,19 @@ class Analysis:
 
     def merge_values(self, values, *, merge_items=True):
         return merge_values(values, merge_items=merge_items, charge_work=self.charge_work)
+
+    def merge_alternatives(self, values):
+        values = tuple(values)
+        merged = self.merge_values(values)
+        choices = []
+        for value in values:
+            if value.path_alternatives():
+                choices.extend(value.path_alternatives())
+            else:
+                choices.append(value)
+        if merged.text is None and self.charge_work(len(choices)):
+            return replace(merged, alternatives=(merged, tuple(choices)))
+        return merged
 
     def appended_text(self, receiver, suffix):
         if (receiver.rooted and (receiver.normalized or receiver.text == '') and suffix != ''
@@ -2671,6 +2693,10 @@ class Analysis:
         return posixpath.normpath(posixpath.join(self.directory, text))
 
     def record(self, value, exact=False):
+        if exact and value.path_alternatives():
+            for alternative in value.path_alternatives():
+                self.record(alternative, exact=True)
+            return
         requested_exact = exact
         if exact and value.text is not None and ('\\' in value.text or len(value.text) > 1 and value.text[1] == ':'):
             self.destination(value)
@@ -3400,7 +3426,7 @@ class Analysis:
                     if kind == 'while_expression' and any(
                             v.origins or self.relative(v.text) is not None for v in alternatives):
                         self.uncertain('A loop may change an outer path binding across iterations')
-            return self.merge_values((yes, no))
+            return self.merge_alternatives((yes, no)) if kind == 'if_expression' else self.merge_values((yes, no))
         if kind == 'match_expression':
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
             body = field(node, 'body')
@@ -3420,7 +3446,7 @@ class Analysis:
                 branches.append({key: local.get(key, UNKNOWN) for key in env if key not in pattern_names})
             for key in env:
                 env[key] = self.merge_binding(env[key], (branch.get(key, env[key]) for branch in branches))
-            return self.merge_values(results)
+            return self.merge_alternatives(results)
         if kind == 'loop_expression':
             values = []
             local = dict(env)
@@ -4637,7 +4663,7 @@ def macro_matching_rule(parsed, definition, arguments):
 
 
 def include_paths(path, text, code=None, sources=False, directory=None, uncertainties=None,
-                  context=None, invocation_paths=None):
+                  context=None, invocation_paths=None, exported_definition=None):
     analysis = Analysis(path, text, directory or '', True, True, context=context)
     parsed = analysis.unit
     problems = set(parsed.uncertainties)
@@ -4655,6 +4681,10 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
         ancestor = expression.node
         while ancestor is not None and ancestor.type != 'macro_definition':
             ancestor = ancestor.parent
+        if exported_definition is not None and (
+                ancestor is None or not parsed.macro_exported(ancestor)
+                or parsed.path(field(ancestor, 'name')) != exported_definition):
+            continue
         if ancestor is not None:
             problems.add('An include in a macro definition has an unresolved expansion context')
             rules = [child for child in ancestor.named_children if child.type == 'macro_rule']
@@ -4665,6 +4695,8 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
             sites = ({site for site in external_sites if site != path}
                      if len(rules) == 1 else set())
             for invocation, arguments in macro_calls(parsed):
+                if exported_definition is not None:
+                    continue
                 if parsed.macro_definition_at(invocation) == ancestor:
                     selected = macro_matching_rule(parsed, ancestor, arguments)
                     if len(rules) == 1 or (selected is not None
