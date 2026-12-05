@@ -12900,7 +12900,10 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                     '({ |_: &mut ' + path_type + '| {} })',
                     '(if true { |_: &mut ' + path_type + '| {} } else { |_: &mut ' + path_type + '| {} })',
                     'Box::new(|_: &mut ' + path_type + '| {})'):
-                for argument in ('&mut p', '((&mut ((p))))'):
+                for argument in ('&mut p', '((&mut ((p))))',
+                                 '&mut *(&mut p)', '&mut *&mut p', '&mut *(&mut (p))',
+                                 '&mut *(&mut *(&mut p))', '&mut *(&mut *&mut (p))',
+                                 '((&mut *((&mut ((p))))))'):
                     for reads_first in (False, True):
                         with self.subTest(path_type=path_type, callee=callee,
                                           argument=argument, reads_first=reads_first):

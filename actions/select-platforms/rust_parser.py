@@ -4789,6 +4789,19 @@ class Analysis:
                                 place.value == '*' or place.node is not None
                                 and place.node.type == 'parenthesized_expression')
                             or place.node is not None and place.node.type == 'index_expression'):
+                        if place.kind == 'borrow' and place.value == '*':
+                            referent = place.args[0]
+                            while referent.args and (referent.kind == 'group' or (
+                                    referent.node is not None
+                                    and referent.node.type == 'parenthesized_expression')):
+                                referent = referent.args[0]
+                            if referent.args and referent.kind == 'borrow' and (
+                                    referent.value == '&mut' or referent.node is not None
+                                    and referent.node.type == 'reference_expression'
+                                    and any(child.type == 'mutable_specifier'
+                                            for child in referent.node.named_children)):
+                                place = referent.args[0]
+                                continue
                         place = place.args[0]
                     if mutable and place.kind == 'name':
                         self.invalidate_collection(base, argument_value, env)
