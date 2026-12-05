@@ -335,9 +335,11 @@ def cargo_patch_sources(root):
 
 
 def patch_tables_possible(path):
-    """Whether the TOML file at `path` may define a `[patch]` table. A file over
-    MANIFEST_SCAN_LIMIT or one that cannot be decoded counts as one that may, and so does any
-    Unicode escape, which can spell a quoted `patch` key."""
+    """Return whether the TOML file at `path` may define a `[patch]` table.
+
+    Files over MANIFEST_SCAN_LIMIT, undecodable files, and files containing Unicode escapes
+    count as possible patch sources. Cargo configuration files containing `include` also count.
+    """
     try:
         with open(path, 'rb') as file:
             data = file.read(MANIFEST_SCAN_LIMIT + 1)
@@ -351,7 +353,9 @@ def patch_tables_possible(path):
         text = data.decode('utf-8')
     except UnicodeDecodeError:
         return True
-    return 'patch' in text or re.search(r'\\[uU]', text) is not None
+    return ('patch' in text
+            or path.name in ('config.toml', 'config') and 'include' in text
+            or re.search(r'\\[uU]', text) is not None)
 
 
 class Workspace:

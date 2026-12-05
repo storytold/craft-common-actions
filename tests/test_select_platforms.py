@@ -12841,6 +12841,41 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
     setUp = RunFromMemberReadTests.setUp
     workspace = RunFromMemberReadTests.workspace
 
+    def test_computed_call_result_does_not_invoke_argument_closure(self):
+        source = ('fn example() { let f = ({ |g: fn(&str)| |_: &str| () })'
+                  '(|p: &str| { std::fs::read(p); }); f("../b/fixture.txt"); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertNotIn('b/fixture.txt', analysis.resolved_reads)
+        self.assertTrue(analysis.uncertainties)
+
+    def test_package_include_does_not_add_registry_dependent_edge(self):
+        self.workspace({'a/src/lib.rs': '', 'b/src/lib.rs': '',
+                        'Cargo.toml': '[package]\ninclude = ["src/**"]\n[workspace]\n'}, {})
+        packages = [
+            {'name': name, 'id': name,
+             'manifest_path': str(self.root / name / 'Cargo.toml'),
+             'dependencies': ([{'name': 'a', 'source': 'registry+https://example.com/index'}]
+                              if name == 'b' else []),
+             'targets': [{'name': name, 'kind': ['lib'],
+                          'src_path': str(self.root / name / 'src/lib.rs')}]}
+            for name in ('a', 'b')]
+        with patch.dict(os.environ, {'CARGO_HOME': str(self.root / 'home')}), \
+                patch('select_platforms.cargo_patch_sources', return_value=[self.root / 'Cargo.toml']):
+            workspace = Workspace(self.root, {'packages': packages, 'workspace_members': ['a', 'b']})
+        self.assertNotIn('b', workspace.dependents['a'])
+
+    def test_computed_callee_arguments_are_not_confirmed_reads(self):
+        for callee in ('({ |_: &str| {} })',
+                       '(if true { |_: &str| {} } else { |_: &str| {} })',
+                       'Box::new(|_: &str| {})'):
+            for argument in ('"../b/fixture.txt"', 'path'):
+                with self.subTest(callee=callee, argument=argument):
+                    source = ('fn example() { let path = "../b/fixture.txt"; '
+                              + callee + '(' + argument + '); }')
+                    analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                    self.assertNotIn('b/fixture.txt', analysis.resolved_reads)
+                    self.assertTrue(analysis.uncertainties)
+
     def test_inline_module_attributes_are_not_runtime_reads(self):
         for attribute in ('#[path = "../b/fixture.rs"] mod child;',
                           '#![doc = "../b/fixture.rs"]'):
@@ -12918,6 +12953,12 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                 ('Cargo.toml', '[workspace]\n["p\\u0061tch".crates-io]\na = { path = "a" }\n'),
                 ('../.cargo/config.toml', '[patch.crates-io]\na = { path = "ws/a" }\n'),
                 ('../home/config.toml', '[patch.crates-io]\na = { path = "ws/a" }\n'),
+                ('.cargo/config.toml', 'include = "extra.toml"\n'),
+                ('.cargo/config', 'include = ["extra.toml"]\n'),
+                ('../.cargo/config.toml', 'include = "extra.toml"\n'),
+                ('../.cargo/config', 'include = ["extra.toml"]\n'),
+                ('../home/config.toml', '"include" = "extra.toml"\n'),
+                ('../home/config', "'include' = ['extra.toml']\n"),
                 ('Cargo.toml', '[workspace]\n' + ' ' * 64)):
             with self.subTest(manifest=manifest, text=text):
                 self.setUp()

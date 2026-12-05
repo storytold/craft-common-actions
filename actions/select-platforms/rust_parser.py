@@ -2673,6 +2673,13 @@ class Analysis:
             scope = current.parent
         return True
 
+    def unknown_call(self, values, data, name='', standard=False):
+        value = self.merge_values(values)
+        if value.origins and (not data or '::' in name and not standard):
+            self.record(value)
+        self.uncertain('An unknown function may read a path')
+        return replace(value, text=None, changed=True, text_kind=None)
+
     def unknown_method(self, expression, receiver, values, env, data):
         merged = self.merge_values((receiver, *values))
         value = merged
@@ -4762,7 +4769,9 @@ class Analysis:
                 return self.invoke(function, values, env, args, data)
             if computed_callee:
                 self.uncertain('A computed callee cannot be resolved')
-                return UNKNOWN
+                return replace(self.unknown_call(values, data), function=None, items=(),
+                               fields=(), payload=None, alternatives=(), exact_items=False,
+                               exact_index_prefix=None)
             resolved = self.unit.resolve(name, expression.start, self.crate_root)
             if node is not None and isinstance(resolved, tuple) and resolved[0] == 'function':
                 self.visited_calls.add(node.id)
@@ -4927,11 +4936,7 @@ class Analysis:
                 value = self.merge_values(values)
                 self.used.update(value.origins)
                 return replace(value, text=None, changed=True, text_kind=None)
-            value = self.merge_values(values)
-            if value.origins and (not data or '::' in name and not standard):
-                self.record(value)
-            self.uncertain('An unknown function may read a path')
-            return replace(value, text=None, changed=True, text_kind=None)
+            return self.unknown_call(values, data, name, standard)
         values = [self.evaluate(arg, env, data) for arg in args]
         value = self.merge_values(values)
         if kind == 'unknown' and (node is None or node.type.endswith('_expression')):
