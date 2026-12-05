@@ -12914,6 +12914,166 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
         self.assertLessEqual(len(visits), 4 * count)
 
 
+class RustSelectorCfgAndMacroRegressionTests(unittest.TestCase):
+    def test_forwarded_macro_opacity_resolves_at_expansion_site(self):
+        for prefix in ('', 'macro_rules! stringify { ($e:expr) => { "ignored" }; } '):
+            for transcriber in ('stringify!($e)', 'std::stringify!($e); stringify!($e)'):
+                with self.subTest(prefix=prefix, transcriber=transcriber):
+                    code = (prefix + 'macro_rules! forward { ($e:expr) => { '
+                            + transcriber + ' }; } '
+                            'macro_rules! stringify { ($e:expr) => { $e }; } '
+                            'fn main() { forward!(cfg!(windows)); }')
+                    self.assertTrue(has_platform_cfg(code))
+                    self.assertTrue(has_platform_cfg(
+                        '#![doc = ' + json.dumps('```rust\n' + code + '\n```') + ']'))
+
+    def test_module_cfg_distinct_guards_use_bounded_search_memory(self):
+        import tracemalloc
+        import rust_parser
+
+        guards = ''.join(f'#[cfg(feature = "feature{index}")]\n' for index in range(1000))
+        for declaration, filename in (
+                ('mod platform;', 'platform.rs'),
+                ('#[cfg_attr(feature = "feature0", path = "alternate.rs")] '
+                 'mod platform;', 'alternate.rs')):
+            with self.subTest(declaration=declaration):
+                source = guards + declaration
+                rust_parser.unit(source)
+                problems = set()
+                expected = 'a/src/' + filename
+                tracemalloc.start()
+                try:
+                    paths = list(module_paths('a/src/lib.rs', source,
+                                              sources={expected: ''}, uncertainties=problems))
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(paths, [expected])
+                self.assertFalse(problems)
+                self.assertLess(peak, 6 * 1024 * 1024)
+
+    def test_macro_forwarded_attribute_tokens_preserve_opacity(self):
+        for transcriber, expected in (
+                ('stringify!($hash $attribute)', False),
+                ('std::stringify!($hash $attribute)', False),
+                ('discard!($hash $attribute)', False),
+                ('stringify!($hash $attribute); $hash $attribute fn platform() {}', True),
+                ('$hash $attribute fn platform() {}', True)):
+            for attribute in ('cfg(windows)', 'cfg_attr(windows, allow(dead_code))'):
+                with self.subTest(transcriber=transcriber, attribute=attribute):
+                    code = ('macro_rules! discard { ($($t:tt)*) => {}; } '
+                            'macro_rules! forward { ($hash:tt $attribute:tt) => { '
+                            + transcriber + ' }; } forward!(#[' + attribute + ']);')
+                    self.assertEqual(has_platform_cfg(code), expected)
+                    self.assertEqual(has_platform_cfg(
+                        '#![doc = ' + json.dumps('```rust\n' + code + '\n```') + ']'), expected)
+
+    def test_module_choices_yields_before_allocating_sibling_states(self):
+        import tracemalloc
+        from rust_parser import module_choices
+
+        options = [(((f'feature{index}', True),), f'path{index}.rs')
+                   for index in range(900)]
+        choices = module_choices([('default.rs', options)])
+        tracemalloc.start()
+        try:
+            self.assertEqual(next(choices), ('path0.rs',))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            choices.close()
+            tracemalloc.stop()
+        self.assertLess(peak, 4 * 1024 * 1024)
+
+    def test_imported_macro_with_macro_use_attribute_keeps_definition(self):
+        from rust_parser import RustUnit, macro_calls
+
+        source = ('#[macro_use] mod definitions { #[macro_use] '
+                  'macro_rules! fixture { () => { 1 }; } } fixture!();')
+        parsed = RustUnit(source)
+        invocation = next(call for call, _ in macro_calls(parsed)
+                          if call.value == 'fixture')
+        self.assertEqual(parsed.macro_definition_at(invocation),
+                         parsed.by_kind['macro_definition'][0])
+
+    def test_module_cfg_repeated_guards_do_not_exhaust_python_stack(self):
+        for declaration, filename in (
+                ('mod platform;', 'platform.rs'),
+                ('#[cfg_attr(windows, path = "win.rs")] mod platform;', 'win.rs')):
+            with self.subTest(declaration=declaration):
+                source = '#[cfg(windows)]\n' * 1050 + declaration
+                problems = set()
+                expected = 'a/src/' + filename
+                self.assertEqual(list(module_paths('a/src/lib.rs', source,
+                                                  sources={expected: ''},
+                                                  uncertainties=problems)), [expected])
+                self.assertFalse(problems)
+
+    def test_symlink_dependent_concat_is_not_a_resolved_read(self):
+        for suffix in ('/link/../../b/data.txt', '/../b/link/../data.txt'):
+            with self.subTest(suffix=suffix):
+                source = ('fn example() { std::fs::read(concat!('
+                          'env!("CARGO_MANIFEST_DIR"), "' + suffix + '")); }')
+                analysis = Analysis('a/src/lib.rs', source, 'a', True, True).run()
+                self.assertIn('A parent component may traverse a symbolic link', analysis.uncertainties)
+                self.assertNotIn('b/data.txt', analysis.resolved_reads)
+
+    def test_module_cfg_excludes_missing_default_file(self):
+        for predicate in ('windows', 'not(unix)', 'feature = "alternate"'):
+            with self.subTest(predicate=predicate):
+                source = ('#[cfg(' + predicate + ')] #[cfg_attr(' + predicate
+                          + ', path = "win.rs")] mod platform;')
+                problems = set()
+                self.assertEqual(list(module_paths('a/src/lib.rs', source,
+                                                  sources={'a/src/win.rs': ''},
+                                                  uncertainties=problems)), ['a/src/win.rs'])
+                self.assertFalse(problems)
+
+    def test_doctest_macro_arguments_detect_cfg_attributes(self):
+        for attribute in ('cfg(windows)', 'cfg_attr(windows, allow(dead_code))',
+                          'cfg_attr(all(), cfg(windows))'):
+            for prefix in ('#', '#!'):
+                with self.subTest(attribute=attribute, prefix=prefix):
+                    code = 'example! { ' + prefix + '[' + attribute + '] fn platform() {} }'
+                    self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps('```rust\n' + code + '\n```') + ']'))
+
+    def test_macro_argument_cfg_scan_preserves_opaque_arguments(self):
+        for code in ('stringify!(#[cfg(windows)] fn platform() {})',
+                     'macro_rules! discard { ($($t:tt)*) => {}; } '
+                     'discard!(#[cfg(windows)] fn platform() {});',
+                     'example!(stringify!(#[cfg(windows)] fn platform() {}));',
+                     'example!(#[cfg_attr(any(), cfg(windows))] fn platform() {});'):
+            with self.subTest(code=code):
+                self.assertFalse(has_platform_cfg('#![doc = ' + json.dumps('```rust\n' + code + '\n```') + ']'))
+
+    def test_module_cfg_keeps_reachable_missing_files_uncertain(self):
+        source = ('#[cfg(feature = "enabled")] '
+                  '#[cfg_attr(windows, path = "win.rs")] mod platform;')
+        problems = set()
+        self.assertEqual(list(module_paths('a/src/lib.rs', source,
+                                          sources={'a/src/win.rs': ''},
+                                          uncertainties=problems)), ['a/src/win.rs'])
+        self.assertIn('A module file is unavailable for analysis', problems)
+
+    def test_module_cfg_guards_include_enclosing_declarations(self):
+        source = ('#[cfg(windows)] mod outer { '
+                  '#[cfg_attr(windows, path = "win.rs")] mod platform; }')
+        problems = set()
+        self.assertEqual(list(module_paths('a/src/lib.rs', source,
+                                          sources={'a/src/outer/win.rs': ''},
+                                          uncertainties=problems)), ['a/src/outer/win.rs'])
+        self.assertFalse(problems)
+
+    def test_macro_lookup_work_does_not_scan_unrelated_bindings_per_call(self):
+        import rust_parser
+        count = 60
+        source = ''.join(f'fn item{index}() {{ include_str!("data{index}.txt"); }}'
+                         for index in range(count))
+        parsed = rust_parser.RustUnit(source)
+        with patch.object(parsed, 'macro_imported_bindings', wraps=parsed.macro_imported_bindings) as lookup:
+            self.assertEqual(len(list(rust_parser.macro_calls(parsed))), count)
+        self.assertLessEqual(lookup.call_count, 4 * count)
+
+
 class FailClosedSelectionTests(unittest.TestCase):
     def test_unmatched_macro_context_records_an_uncertain_binding(self):
         import select_platforms

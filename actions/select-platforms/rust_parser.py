@@ -717,7 +717,7 @@ class RustUnit:
                        for binding in self.scopes[scope].globs):
                     return False
                 if any(self.macro_imported_bindings(binding, name)
-                       for bindings in self.scopes[scope].bindings.values() for binding in bindings
+                       for binding in self.macro_imports.get(scope, ())
                        if binding.node is not None and binding.node.start_byte != position
                        and (binding.kind != 'module' or binding.node.end_byte <= position)):
                     return False
@@ -1161,7 +1161,17 @@ class RustUnit:
         self.resolve_cache[key] = result
         return result
 
-    def macro_imported_bindings(self, binding, name):
+    @functools.cached_property
+    def macro_imports(self):
+        imports = {}
+        for index, scope in enumerate(self.scopes):
+            for bindings in scope.bindings.values():
+                for binding in bindings:
+                    if self.has_macro_use(binding):
+                        imports.setdefault(index, []).append(binding)
+        return imports
+
+    def has_macro_use(self, binding):
         pending = list(self.attrs(binding.node))
         imported = False
         while pending:
@@ -1175,18 +1185,20 @@ class RustUnit:
                 branches = split_tokens(attribute[1].children)
                 if branches and cfg_predicate_value(branches[0]) is not False:
                     pending.extend(branches[1:])
-        if not imported:
-            return []
+        return imported
+
+    def macro_imported_bindings(self, binding, name):
         if binding.kind != 'module' or not isinstance(binding.target, int):
             return [(None, True)]
         candidates = []
-        for bindings in self.scopes[binding.target].bindings.values():
-            for child in bindings:
-                if child.kind == 'macro' and child.name == name:
-                    candidates.append((child.node.end_byte, child.node, child.conditional))
-                else:
-                    candidates.extend((child.node.end_byte, node, conditional)
-                                      for node, conditional in self.macro_imported_bindings(child, name))
+        for child in self.scopes[binding.target].bindings.get(name, ()):
+            if child.kind == 'macro':
+                candidates.append((child.node.end_byte, child.node, child.conditional))
+        for child in self.macro_imports.get(binding.target, ()):
+            if child.kind == 'macro' and child.name == name:
+                continue
+            candidates.extend((child.node.end_byte, node, conditional)
+                              for node, conditional in self.macro_imported_bindings(child, name))
         if not candidates:
             return []
         latest = max(start for start, _, _ in candidates)
@@ -1217,13 +1229,12 @@ class RustUnit:
             candidates = [(b.start, b.node, b.conditional or b.kind != 'macro')
                           for b in current.bindings.get(name, ())
                           if b.start <= expression.start < b.end and b.kind in ('macro', 'use', 'extern')]
-            for bindings in current.bindings.values():
-                for binding in bindings:
-                    if (binding.node is None
-                            or binding.kind == 'module' and binding.node.end_byte > expression.start):
-                        continue
-                    candidates.extend((binding.node.end_byte, node, conditional)
-                                      for node, conditional in self.macro_imported_bindings(binding, name))
+            for binding in self.macro_imports.get(scope, ()):
+                if (binding.node is None
+                        or binding.kind == 'module' and binding.node.end_byte > expression.start):
+                    continue
+                candidates.extend((binding.node.end_byte, node, conditional)
+                                  for node, conditional in self.macro_imported_bindings(binding, name))
             if candidates:
                 latest = max(start for start, _, _ in candidates)
                 bindings = [(node, conditional) for start, node, conditional in candidates if start == latest]
@@ -1244,7 +1255,7 @@ class RustUnit:
             scope = self.scope_at(expression.start)
             while scope is not None:
                 if any(self.macro_imported_bindings(b, name)
-                       for bindings in self.scopes[scope].bindings.values() for b in bindings
+                       for b in self.macro_imports.get(scope, ())
                        if b.node is not None
                        and (b.kind != 'module' or b.node.end_byte <= expression.start)):
                     return False
@@ -1561,17 +1572,41 @@ def macro_argument_tokens(parsed, expression, arguments):
         if captures is False:
             continue
         used = set()
-        pending = list(tokens(transcriber, parsed))
+        pending = [tokens(transcriber, parsed)]
         while pending:
-            token = pending.pop()
-            if token.value.startswith('$'):
-                used.add(token.value)
-            pending.extend(token.children)
+            group = pending.pop()
+            for index, token in enumerate(group):
+                if token.value.startswith('$'):
+                    used.add(token.value)
+                if not token.children:
+                    continue
+                if index >= 2 and group[index - 1].value == '!':
+                    start = index - 2
+                    while start >= 2 and group[start - 1].value == '::':
+                        start -= 2
+                    if start and group[start - 1].value == '::':
+                        start -= 1
+                    name = token_key(group[start:index - 1])
+                    nested = Expr('macro', name, macro_arguments(name, token.children),
+                                  group[start].start, token.end)
+                    invocation = Expr('macro', name, nested.args, expression.start, expression.end)
+                    if macro_tokens_opaque(parsed, nested, token.children):
+                        nested_definition = parsed.macro_definition_at(nested)
+                        if nested_definition is not None:
+                            if nested_definition == parsed.macro_definition_at(invocation):
+                                continue
+                        elif parsed.macro_standard(nested) and parsed.macro_standard(invocation):
+                            source_name = parsed.resolve(name, nested.start, True, macro=True)
+                            invocation_name = parsed.resolve(name, invocation.start, True, macro=True)
+                            if (isinstance(source_name, str) and isinstance(invocation_name, str)
+                                    and source_name.split('::')[-1] == invocation_name.split('::')[-1]):
+                                continue
+                pending.append(token.children)
         return tuple(capture for name, capture in captures.items() if name in used)
     return None
 
 
-def macro_calls(parsed, definitions=False):
+def macro_calls(parsed, definitions=False, attributes=False):
     inactive = []
     for attribute in parsed.by_kind.get('attribute', ()):
         pending = [tokens(attribute, parsed)]
@@ -1652,6 +1687,20 @@ def macro_calls(parsed, definitions=False):
                     opaque.add(arguments.id)
                 else:
                     restrict(expression, parts, arguments)
+            if attributes:
+                for index, child in enumerate(children[:-1]):
+                    if parsed.text(child) != '#':
+                        continue
+                    offset = index + 1
+                    if parsed.text(children[offset]) == '!':
+                        offset += 1
+                    if offset >= len(children):
+                        continue
+                    attribute = children[offset]
+                    if (attribute.type == 'token_tree' and attribute.id not in opaque
+                            and parsed.text(attribute).startswith('[')):
+                        yield (Expr('attribute', start=child.start_byte, end=attribute.end_byte),
+                               tokens(attribute, parsed))
             pending.extend((n, ranges) for n in children
                            if n.type == 'token_tree' and n.id not in opaque)
 
@@ -2075,7 +2124,22 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
                                           'A Rust expression cannot be resolved')
                     return True
                 add_documentation(node.parent, documentation, conditions)
-    for expression, parts in macro_calls(parsed):
+    for expression, parts in macro_calls(parsed, attributes=True):
+        if expression.kind == 'attribute':
+            pending = [parts]
+            while pending:
+                attribute = pending.pop()
+                if len(attribute) != 2 or attribute[1].kind != 'group':
+                    continue
+                name = ident(attribute[0].value)
+                if name == 'cfg' and predicate_platform(attribute[1].children):
+                    return True
+                if name == 'cfg_attr':
+                    branches = split_tokens(attribute[1].children)
+                    if branches and cfg_predicate_value(branches[0]) is not False:
+                        if predicate_platform(branches[0]):
+                            return True
+                        pending.extend(branches[1:])
         if expression.value.split('::')[-1] == 'cfg':
             if predicate_platform(parts):
                 return True
@@ -2207,8 +2271,29 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
                 choices.append((default, options))
         if any(value is False for _, value in fixed):
             continue
+        active, guards = {}, set()
+        if choices:
+            owner = node
+            while owner is not None:
+                for attribute in parsed.attrs(owner):
+                    for _, options in module_cfg_guards(attribute):
+                        guards.update(keys for keys, _ in options)
+                owner = owner.parent
+            contradictory = False
+            for keys in guards:
+                if len(keys) == 1:
+                    key, positive = keys[0]
+                    if key in active and active[key] == positive:
+                        contradictory = True
+                        break
+                    active[key] = not positive
+            guards = tuple(keys for keys in guards if len(keys) != 1)
+            if contradictory or any(all(active.get(key) == positive for key, positive in keys)
+                                    for keys in guards):
+                continue
         seen = set()
-        for choice in module_choices(choices):
+        alternatives = module_choices(choices, active=active, inactive=guards) if choices else ((),)
+        for choice in alternatives:
             choice = list(choice)
             for index, value in fixed:
                 choice.insert(index, value)
@@ -2242,6 +2327,31 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
                 yield target
 
 
+def module_cfg_guards(attribute, conditions=()):
+    if len(attribute) != 2 or attribute[1].kind != 'group':
+        return
+    name = ident(attribute[0].value)
+    if name not in ('cfg', 'cfg_attr'):
+        return
+    parts = split_tokens(attribute[1].children)
+    predicate = attribute[1].children if name == 'cfg' else parts[0] if parts else ()
+    positive = name == 'cfg_attr'
+    while (len(predicate) == 2 and ident(predicate[0].value) == 'not'
+           and predicate[1].kind == 'group'
+           and len(split_tokens(predicate[1].children)) == 1):
+        predicate = split_tokens(predicate[1].children)[0]
+        positive = not positive
+    key = token_key(predicate)
+    if key == ('any()' if positive else 'all()'):
+        return
+    conditions += (() if key == ('all()' if positive else 'any()') else ((key, positive),))
+    if name == 'cfg':
+        yield True, [(conditions, False)]
+    else:
+        for part in parts[1:]:
+            yield from module_cfg_guards(part, conditions)
+
+
 def choice_key(value, tagged=False):
     if isinstance(value, str):
         return posixpath.normpath(value)
@@ -2253,12 +2363,19 @@ def choice_key(value, tagged=False):
 
 
 def module_choices(levels, index=0, active=None, inactive=(), choice=()):
-    if index == len(levels):
-        yield choice
-        return
-    active = {} if active is None else active
-    default, options = levels[index]
-    for offset, (keys, value) in enumerate([*options, ((), default)]):
+    pending = [(index, {} if active is None else active, inactive, choice, 0)]
+    while pending:
+        index, active, inactive, choice, offset = pending[-1]
+        if index == len(levels):
+            pending.pop()
+            yield choice
+            continue
+        default, options = levels[index]
+        if offset > len(options):
+            pending.pop()
+            continue
+        pending[-1] = (index, active, inactive, choice, offset + 1)
+        keys, value = options[offset] if offset < len(options) else ((), default)
         if value is False or any(key in active and active[key] != positive for key, positive in keys):
             continue
         assigned = dict(active)
@@ -2273,7 +2390,7 @@ def module_choices(levels, index=0, active=None, inactive=(), choice=()):
                     break
                 assigned[key] = not positive
         else:
-            yield from module_choices(levels, index + 1, assigned, excluded, choice + (value,))
+            pending.append((index + 1, assigned, excluded, choice + (value,), 0))
 
 
 @dataclass(frozen=True)
@@ -4883,7 +5000,8 @@ class Analysis:
                         intermediate = posixpath.normpath(value.text) if value.rooted else self.relative(value.text)
                         if intermediate is not None:
                             self.candidates.discard(intermediate)
-                    self.candidates.add(origin)
+                    if not traverses_named_parent(text):
+                        self.candidates.add(origin)
                 return Value(text,
                              frozenset().union(*(v.origins for v in values)),
                              values[0].rooted, all(v.verified for v in values),
