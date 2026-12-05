@@ -81,6 +81,14 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(Decide()((run(90, 'a', minutes_ago=stale_minutes), cancelled)), 'run')
         turned = [turn_job(minutes_ago=stale_minutes), leg('corpus', status='completed', minutes_ago=stale_minutes, prefix='turn / ')]
         self.assertEqual(Decide(interval=15)((run(90, 'a', minutes_ago=stale_minutes), turned)), 'run')
+        # A run without a turn job that tested its commit still counts as testing it after it stops blocking.
+        tested = (run(101, 'd', minutes_ago=stale_minutes),
+                  [leg('build', status='completed', minutes_ago=stale_minutes, prefix='')])
+        self.assertEqual(Decide(tip='d')(tested), 'superseded')
+        same = (run(99, 'c', minutes_ago=stale_minutes), [leg('build', status='completed', minutes_ago=stale_minutes, prefix='')])
+        self.assertEqual(Decide()(same), 'superseded')
+        canceled = (run(101, 'd', minutes_ago=stale_minutes), cancelled)
+        self.assertEqual(Decide(tip='d')(canceled), 'run')
         # Between two jobs of a working run, every listed job can be complete for a moment.
         between = [turn_job(minutes_ago=40), leg('corpus', status='completed', minutes_ago=1, prefix='turn / ')]
         self.assertEqual(Decide()((run(90, 'a'), between)), 'wait')

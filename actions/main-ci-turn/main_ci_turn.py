@@ -96,6 +96,14 @@ def stale(jobs, now):
     return all(ends) and now - max(ends) > dt.timedelta(minutes=STALE_MINUTES)
 
 
+def tested_without_turn(jobs):
+    """True when the run has no turn job and one of its jobs ended with a result other than
+    `cancelled` or `skipped`: the run tested its commit, although no turn job records when."""
+    if any(is_turn_job(j.get('name', '')) and j.get('conclusion') != 'skipped' for j in jobs):
+        return False
+    return any(j.get('status') == 'completed' and j.get('conclusion') not in (None, 'cancelled', 'skipped') for j in jobs)
+
+
 def classify(run, jobs, now=None):
     """(state, start): state is `running` (its work started and the run has not ended), `waiting`
     (a turn job is still deciding), `idle` (no job yet), `ended` (every turn ended without starting
@@ -140,8 +148,9 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
     behind = ''
     if not rerun and tip != own['head_sha']:
         for run in sorted((r for r in others if r['id'] > own['id']), key=lambda r: -r['id']):
-            state, start = classify(run, jobs_of(run), now)
-            if state in ('running', 'waiting', 'idle') or start:
+            jobs = jobs_of(run)
+            state, start = classify(run, jobs, now)
+            if state in ('running', 'waiting', 'idle') or start or tested_without_turn(jobs):
                 return 'superseded', (f'{short(own["head_sha"])} is no longer the tip of {branch} (the tip is '
                                       f'{short(tip)}), and run {run["id"]} tests a newer commit')
         behind = f'; the tip {short(tip)} has no run of this workflow that will test it, so this run tests {short(own["head_sha"])}'
@@ -149,8 +158,9 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
         for run in sorted(others, key=lambda r: r['id']):
             if run['id'] > own['id'] or run['head_sha'] != own['head_sha']:
                 continue
-            state, start = classify(run, jobs_of(run), now)
-            if state in ('running', 'waiting') or (start and run.get('conclusion') != 'cancelled'):
+            jobs = jobs_of(run)
+            state, start = classify(run, jobs, now)
+            if state in ('running', 'waiting') or ((start or tested_without_turn(jobs)) and run.get('conclusion') != 'cancelled'):
                 return 'superseded', f'run {run["id"]} already tests {short(own["head_sha"])}'
     for run in sorted((r for r in others if r.get('status') != 'completed'), key=lambda r: r['id']):
         state, _ = classify(run, jobs_of(run), now)
