@@ -12876,6 +12876,56 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                     self.assertNotIn('b/fixture.txt', analysis.resolved_reads)
                     self.assertTrue(analysis.uncertainties)
 
+    def test_computed_callee_arguments_preserve_explicit_reads(self):
+        for callee in ('({ |_: &str| {} })',
+                       '(if true { |_: &str| {} } else { |_: &str| {} })',
+                       'Box::new(|_: &str| {})'):
+            for reads_first in (False, True):
+                with self.subTest(callee=callee, reads_first=reads_first):
+                    call = callee + '(p);'
+                    read = 'std::fs::read(p);'
+                    source = ('fn example() { let p = "../b/fixture.txt"; '
+                              + (read + call if reads_first else call + read) + ' }')
+                    analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                    self.assertIn('b/fixture.txt', analysis.resolved_reads)
+                    self.assertIn('b/fixture.txt', analysis.reads)
+                    self.assertTrue(analysis.uncertainties)
+
+    def test_cargo_config_include_requires_top_level_key(self):
+        from select_platforms import patch_tables_possible
+
+        cases = (
+            ('include = "extra.toml"\n', True),
+            ('  "include" = ["extra.toml"]\n[env]\n', True),
+            ("# comment\n'include' = ['extra.toml']\n", True),
+            ('[env]\nC_INCLUDE_PATH = "/usr/include"\n', False),
+            ('C_INCLUDE_PATH = "/usr/include"\n', False),
+            ('# include = "extra.toml"\n', False),
+            ('[env]\ninclude = "extra.toml"\n', False),
+            ('[env]\n"include" = "extra.toml"\n', False),
+            ("[env]\n'include' = 'extra.toml'\n", False),
+            ('include.extra = "extra.toml"\n', False),
+            ('include_path = "extra.toml"\n', False),
+            ('value = "include"\n', False),
+            ('value = """\ninclude = "extra.toml"\n"""\n', False),
+            ("value = '''\ninclude = 'extra.toml'\n'''\n", False),
+            ('value = """\n[env]\n"""\ninclude = "extra.toml"\n', True),
+            ('# [env]\ninclude = "extra.toml"\n', True),
+        )
+        for name in ('config.toml', 'config'):
+            path = self.root / name
+            for text, expected in cases:
+                with self.subTest(name=name, text=text):
+                    path.write_text(text, encoding='utf-8')
+                    self.assertEqual(patch_tables_possible(path), expected)
+            with self.subTest(name=name, fallback='undecodable'):
+                path.write_bytes(b'\xff')
+                self.assertTrue(patch_tables_possible(path))
+            with self.subTest(name=name, fallback='oversized'):
+                path.write_text(' ' * 65, encoding='utf-8')
+                with patch('select_platforms.MANIFEST_SCAN_LIMIT', 64):
+                    self.assertTrue(patch_tables_possible(path))
+
     def test_inline_module_attributes_are_not_runtime_reads(self):
         for attribute in ('#[path = "../b/fixture.rs"] mod child;',
                           '#![doc = "../b/fixture.rs"]'):

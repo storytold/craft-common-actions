@@ -353,8 +353,15 @@ def patch_tables_possible(path):
         text = data.decode('utf-8')
     except UnicodeDecodeError:
         return True
+    config_include = False
+    if path.name in ('config.toml', 'config'):
+        code = TOML_LEXEMES.sub(
+            lambda match: 'include' if match[0] in ('"include"', "'include'")
+            else re.sub(r'[^\r\n]', ' ', match[0]), toml_code(text))
+        top_level = re.split(r'(?m)^[ \t]*\[', code, maxsplit=1)[0]
+        config_include = re.search(r'(?m)^[ \t]*include[ \t]*=', top_level) is not None
     return ('patch' in text
-            or path.name in ('config.toml', 'config') and 'include' in text
+            or config_include
             or re.search(r'\\[uU]', text) is not None)
 
 

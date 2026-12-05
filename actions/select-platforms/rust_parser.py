@@ -4769,7 +4769,9 @@ class Analysis:
                 return self.invoke(function, values, env, args, data)
             if computed_callee:
                 self.uncertain('A computed callee cannot be resolved')
-                return replace(self.unknown_call(values, data), function=None, items=(),
+                value = self.merge_values(values)
+                self.used.update(value.origins)
+                return replace(value, text=None, changed=True, text_kind=None, function=None, items=(),
                                fields=(), payload=None, alternatives=(), exact_items=False,
                                exact_index_prefix=None)
             resolved = self.unit.resolve(name, expression.start, self.crate_root)
