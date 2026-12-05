@@ -1,0 +1,32 @@
+name: MSI script-host lint
+description: >-
+  Fail a release whose MSI can start a script host from a custom action (standards/processes.md
+  rule 1 in storytold/craft-contrib), and, where asked, one that blocks downgrades.
+
+inputs:
+  msi-glob:
+    description: The MSIs to check, as a PowerShell wildcard path. None matching is a warning.
+    default: dist/release/*.msi
+  require-allow-downgrades:
+    description: >-
+      'true' also fails an MSI that blocks downgrades (WiX MajorUpgrade without
+      AllowDowngrades="yes"), so WinGet can install an older version
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Check the MSIs' custom actions
+      shell: pwsh
+      env:
+        MSI_GLOB: ${{ inputs.msi-glob }}
+        REQUIRE_ALLOW_DOWNGRADES: ${{ inputs.require-allow-downgrades }}
+        LINT_SCRIPT: ${{ github.action_path }}/check-msi.ps1
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $msis = @(Get-ChildItem -Path $env:MSI_GLOB -File)
+        # A package without an MSI has no custom actions to check.
+        if ($msis.Count -eq 0) { Write-Output "::warning title=MSI lint::No MSI matches $env:MSI_GLOB; nothing checked."; return }
+        foreach ($msi in $msis) {
+          & $env:LINT_SCRIPT -MsiPath $msi.FullName -RequireAllowDowngrades:($env:REQUIRE_ALLOW_DOWNGRADES -eq 'true')
+        }

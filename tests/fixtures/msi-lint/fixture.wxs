@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A made-up package for the MSI lint test (.github/workflows/test-msi-lint.yml). It is built
+     with -d Case=<case>, never installed. Each bad case starts PowerShell with harmless arguments
+     in one of the ways a custom action can. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Craft MSI lint fixture" Manufacturer="Craft test fixture" Version="1.0.0"
+      UpgradeCode="5B7C7C0E-3A3E-4D0B-9F43-0B3C2A6E1D41">
+    <?if $(var.Case) = "blocks-downgrades" ?>
+    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
+    <?else?>
+    <MajorUpgrade AllowDowngrades="yes" />
+    <?endif?>
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="CraftMsiLintFixture">
+        <Component Id="Payload">
+          <File Id="Payload" Source="payload.txt" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main">
+      <ComponentRef Id="Payload" />
+    </Feature>
+
+    <?if $(var.Case) = "script" ?>
+    <!-- Type 5: JScript from a Binary. -->
+    <CustomAction Id="LintScript" Script="jscript" ScriptSourceFile="noop.js" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintScript" Before="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "exe-in-directory" ?>
+    <!-- Type 34: the program is named in the Target. -->
+    <CustomAction Id="LintExe" Directory="SystemFolder" Execute="immediate" Return="ignore"
+        ExeCommand="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -Help" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "exe-from-property" ?>
+    <!-- Type 50: the program comes from a property; the Target holds only the arguments. -->
+    <Property Id="LINTHOST" Value="[System64Folder]WindowsPowerShell\v1.0\powershell.exe" />
+    <CustomAction Id="LintExe" Property="LINTHOST" ExeCommand="-NoProfile -Help" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "set-property" ?>
+    <!-- Type 51: a command line handed to another action, as WiX's exec actions take it. -->
+    <SetProperty Id="LintCommand" Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -Help"
+        Before="InstallFinalize" Sequence="execute" />
+    <?endif?>
+  </Package>
+</Wix>

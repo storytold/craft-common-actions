@@ -25,7 +25,7 @@ The Rust build jobs restore their Cargo cache entry when one exists and save non
 Pass `save-cargo-cache: true` to save them. One release writes 1.2 to 1.7 GB per job, more than
 the repository's 10 GB cache budget, so GitHub evicts the entries before the next release and
 also evicts the pull request gate's entries. The FreeBSD jobs keep their own cache.
-- **Windows** (x64, ARM64 MSI installer with WiX v5, CLI, Azure Trusted Signing)
+- **Windows** (x64, ARM64 MSI installer with WiX v5, CLI, Azure Trusted Signing). After packaging, `actions/msi-lint` fails the build, and so the draft, when an MSI custom action can start PowerShell or another script host; `msi-require-allow-downgrades: true` also fails an MSI that blocks downgrades.
 - **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm)
 - **Flatpak** (x86_64, aarch64 bundle generation)
 - **FreeBSD** (FreeBSD 15.1-STABLE VM build & packaging for x86_64 and aarch64; aarch64 is cross-compiled in the same x86_64 VM and set by default through `freebsd-architectures`, see #39)
@@ -1235,6 +1235,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/import-signing-key`: Imports an ASCII-armored OpenPGP signing key into a private `GNUPGHOME` and exports `GNUPGHOME`, `SIGNING_FPR` and `SIGNING_PUBKEY`; an empty key does nothing.
 - `actions/import-macos-certificate`: Imports a Developer ID Application certificate into a private temporary keychain and exports `MACOS_SIGN_IDENTITY` and `MACOS_KEYCHAIN` (see "macOS code signing").
 - `actions/packaging-lint`: Steps for packaging linter.
+- `actions/msi-lint`: Fails when a built MSI has a script custom action (JScript, VBScript), or a custom action whose program or arguments name a script host (PowerShell, `cmd`, `wscript`, `cscript`, `mshta`, `rundll32`, `regsvr32`), looking in its `Target`, the property, file or binary its program comes from, and every property value. `require-allow-downgrades: 'true'` also fails an MSI that blocks downgrades. Reads the MSI's tables only; nothing in it runs. `msi-glob` defaults to `dist/release/*.msi`; none matching is a warning. Tested by `test-msi-lint.yml`.
 - `actions/windows-install-policy`: Builds and checks metadata-only Windows installer fixtures, or checks an existing MSI against the caller's installation policy (see "Windows installation policy").
 - `actions/setup-windows-signing`: Exports the shared Authenticode signing script (`CRAFT_SIGN_SCRIPT`) for the app's packaging step (see "Windows code signing").
 - `actions/ast-grep`: Installs a pinned ast-grep, runs the caller's rule tests and scans with its `sgconfig.yml` (see `ast-grep.yml`).
