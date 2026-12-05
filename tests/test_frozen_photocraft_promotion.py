@@ -30,6 +30,11 @@ class FrozenPhotoCraftPromotion(unittest.TestCase):
         self.assertIn('ubuntu-24.04"}]}', job["strategy"]["matrix"])
         steps = job["steps"]
         guard = next(i for i, step in enumerate(steps) if step.get("run") == "python3 packaging/linux/promote-024-oci.py")
+        self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
+        relay = next(step for step in steps if step.get("name") == "Load frozen OCI inputs staged in this run")
+        self.assertLess(steps.index(relay), guard)
+        self.assertEqual(relay["if"], "inputs.photocraft-024-draft-id != ''")
+        self.assertEqual(relay["with"], {"name": "photocraft-024-frozen-oci-input", "path": "frozen-oci"})
         self.assertEqual(steps[guard]["if"], "inputs.photocraft-024-draft-id != ''")
         self.assertEqual(steps[guard]["env"]["PUBLISH"], "${{ !inputs.dry-run }}")
         for step in steps[guard+1:]:
