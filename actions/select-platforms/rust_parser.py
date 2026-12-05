@@ -3767,7 +3767,8 @@ class Analysis:
             body = field(node, 'body')
             if body:
                 for child in body.named_children:
-                    self.evaluate(self.unit.expr(child), {}, data)
+                    if child.type not in COMMENTS | {'attribute_item', 'inner_attribute_item'}:
+                        self.evaluate(self.unit.expr(child), {}, data)
             return UNKNOWN
         if kind == 'for_expression':
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)

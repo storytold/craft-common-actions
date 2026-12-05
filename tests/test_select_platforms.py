@@ -12825,6 +12825,16 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
     setUp = RunFromMemberReadTests.setUp
     workspace = RunFromMemberReadTests.workspace
 
+    def test_inline_module_attributes_are_not_runtime_reads(self):
+        for attribute in ('#[path = "../b/fixture.rs"] mod child;',
+                          '#![doc = "../b/fixture.rs"]'):
+            with self.subTest(attribute=attribute):
+                source = ('mod outer { ' + attribute +
+                          ' fn example() { std::fs::read("../b/runtime.txt"); } }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertNotIn('b/fixture.rs', analysis.resolved_reads)
+                self.assertIn('b/runtime.txt', analysis.resolved_reads)
+
     def test_external_dependency_with_member_name_keeps_external_macros(self):
         sources = {
             'a/src/lib.rs': '#[macro_export] macro_rules! fixture { () => { '
