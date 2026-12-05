@@ -1186,7 +1186,46 @@ def _unit(source):
     return RustUnit(source)
 
 
+def cfg_predicate_value(items):
+    if len(items) != 2 or items[1].kind != 'group':
+        return None
+    name = ident(items[0].value)
+    values = [cfg_predicate_value(part) for part in split_tokens(items[1].children)]
+    if name == 'not' and len(values) == 1:
+        return None if values[0] is None else not values[0]
+    if name == 'all':
+        return False if False in values else None if None in values else True
+    if name == 'any':
+        return True if True in values else None if None in values else False
+    return None
+
+
+def macro_tokens_opaque(parsed, expression):
+    resolved = parsed.resolve(expression.value, expression.start, True, macro=True)
+    name = resolved.split('::')[-1] if isinstance(resolved, str) else None
+    if not parsed.macro_standard(expression):
+        return False
+    return (name in ('stringify', 'line', 'column', 'file', 'module_path')
+            or name == 'concat' and all(arg.kind in ('literal', 'number') for arg in expression.args))
+
+
 def macro_calls(parsed, definitions=False):
+    inactive = []
+    for attribute in parsed.by_kind.get('attribute', ()):
+        pending = [tokens(attribute, parsed)]
+        while pending:
+            parts = pending.pop()
+            if (len(parts) == 2 and ident(parts[0].value) == 'cfg_attr'
+                    and parts[1].kind == 'group'):
+                branches = split_tokens(parts[1].children)
+                if branches and cfg_predicate_value(branches[0]) is False:
+                    inactive.append((parts[1].start, parts[1].end))
+                else:
+                    pending.extend(branches[1:])
+
+    def disabled(node):
+        return any(low <= node.start_byte < high for low, high in inactive)
+
     roots = [(node, False) for node in parsed.by_kind.get('macro_invocation', ())]
     roots.extend((node, True) for node in parsed.by_kind.get('attribute', ()))
     if definitions:
@@ -1197,7 +1236,7 @@ def macro_calls(parsed, definitions=False):
     for node, attribute in roots:
         if node is None:
             continue
-        if parsed.disabled(node):
+        if parsed.disabled(node) or disabled(node):
             continue
         body = node if attribute else next((n for n in node.named_children if n.type == 'token_tree'), None)
         if body is None:
@@ -1205,12 +1244,12 @@ def macro_calls(parsed, definitions=False):
         if not attribute:
             invocation = parsed.expr(node)
             yield invocation, tokens(body, parsed)
-            if invocation.value.split('::')[-1] == 'stringify' and parsed.macro_standard(invocation):
+            if macro_tokens_opaque(parsed, invocation):
                 continue
         pending = [body]
         while pending:
             group = pending.pop()
-            children = [n for n in group.children if n.type not in COMMENTS]
+            children = [n for n in group.children if n.type not in COMMENTS and not disabled(n)]
             opaque = set()
             for index in range(len(children) - 2):
                 name, bang, arguments = children[index:index + 3]
@@ -1227,7 +1266,7 @@ def macro_calls(parsed, definitions=False):
                 expression = Expr('macro', value, macro_arguments(value, parts),
                                   children[start].start_byte, arguments.end_byte, arguments)
                 yield expression, parts
-                if value.split('::')[-1] == 'stringify' and parsed.macro_standard(expression):
+                if macro_tokens_opaque(parsed, expression):
                     opaque.add(arguments.id)
             pending.extend(n for n in children if n.type == 'token_tree' and n.id not in opaque)
 
@@ -1342,17 +1381,57 @@ def rust_doc_blocks(documentation):
         elif match and (match[0][0] != '`' or '`' not in match[1]):
             fence, info = match[0], match[1].strip()
             tags = [tag.strip() for tag in info.split(',')]
-            rust = not info or all(
-                tag in ('rust', 'ignore', 'no_run', 'should_panic', 'compile_fail')
-                or (tag.startswith('edition20') and len(tag) == 11
-                    and all(c in '0123456789' for c in tag[9:])) for tag in tags)
+            rust = not info or not any(tag in (
+                'text', 'sh', 'bash', 'toml', 'json', 'yaml', 'console', 'markdown',
+                'md', 'python', 'c', 'cpp', 'html', 'xml') for tag in tags)
             block = []
     if block is not None and rust:
         yield '\n'.join(block)
 
 
-def rust_platform_cfg(text):
+def doc_expression_text(items, parsed, path=None, read=None, depth=0):
+    if depth >= 64 or not items:
+        return None
+    if len(items) == 1 and items[0].kind == 'literal':
+        return decode_literal(items[0].value)
+    expression = parse_tokens(items)
+    if expression.kind != 'macro' or not parsed.macro_standard(expression):
+        return None
+    resolved = parsed.resolve(expression.value, expression.start, True, macro=True)
+    name = resolved.split('::')[-1] if isinstance(resolved, str) else None
+    group = items[-1]
+    if group.kind != 'group':
+        return None
+    if name == 'stringify':
+        return parsed.data[group.start + 1:group.end - 1].decode('utf-8')
+    if name not in ('concat', 'include_str'):
+        return None
+    pieces = [doc_expression_text(part, parsed, path, read, depth + 1)
+              for part in split_tokens(group.children)]
+    if any(piece is None for piece in pieces):
+        return None
+    if name == 'concat':
+        return ''.join(pieces) if sum(map(len, pieces)) <= MAX_STRING_LENGTH else None
+    if len(pieces) != 1 or path is None or read is None:
+        return None
+    literal = pieces[0]
+    if '\\' in literal or ':' in literal or literal.startswith('/'):
+        return None
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(path), literal))
+    if target == '..' or target.startswith('../'):
+        return None
+    try:
+        return read(target)
+    except (OSError, UnicodeError):
+        return None
+
+
+def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0):
     parsed = unit(text)
+    if depth >= 64:
+        if uncertainties is not None:
+            uncertainties.add('A Rust expression cannot be resolved')
+        return True
     for definition in parsed.by_kind.get('macro_definition', ()):
         pending = [tokens(definition, parsed)]
         while pending:
@@ -1378,19 +1457,28 @@ def rust_platform_cfg(text):
                     pending.append(token.children)
     for node in parsed.by_kind.get('attribute', ()):
         parts = tokens(node, parsed)
-        if parts and ident(parts[0].value) in ('cfg', 'cfg_attr') and predicate_platform(parts[1:]):
-            return True
         pending = [parts]
         while pending:
             attribute = pending.pop()
+            if attribute and ident(attribute[0].value) == 'cfg' and predicate_platform(attribute[1:]):
+                return True
             if attribute and ident(attribute[0].value) == 'cfg_attr' and len(attribute) == 2 and attribute[1].kind == 'group':
-                pending.extend(split_tokens(attribute[1].children)[1:])
-            if (len(attribute) == 3 and ident(attribute[0].value) == 'doc'
-                    and attribute[1].value == '=' and attribute[2].kind == 'literal'):
-                documentation = decode_literal(attribute[2].value)
+                branches = split_tokens(attribute[1].children)
+                if branches and cfg_predicate_value(branches[0]) is not False:
+                    if predicate_platform(branches[0]):
+                        return True
+                    pending.extend(branches[1:])
+            if (len(attribute) >= 3 and ident(attribute[0].value) == 'doc'
+                    and attribute[1].value == '='):
+                documentation = doc_expression_text(attribute[2:], parsed, path, read)
+                if documentation is None:
+                    if uncertainties is not None:
+                        uncertainties.add('A Rust expression cannot be resolved')
+                    return True
                 if documentation:
                     for code in rust_doc_blocks(documentation):
-                        if code and code != parsed.source and rust_platform_cfg(code):
+                        if code and code != parsed.source and rust_platform_cfg(
+                                code, path, read, uncertainties, depth + 1):
                             return True
     for expression, parts in macro_calls(parsed):
         if expression.value.split('::')[-1] == 'cfg':
@@ -1425,7 +1513,8 @@ def rust_platform_cfg(text):
                 line = line.removeprefix(' ')
             lines.append(line)
         for code in rust_doc_blocks('\n'.join(lines)):
-            if code and code != parsed.source and rust_platform_cfg(code):
+            if code and code != parsed.source and rust_platform_cfg(
+                    code, path, read, uncertainties, depth + 1):
                 return True
     return False
 

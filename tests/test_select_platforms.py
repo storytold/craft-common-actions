@@ -11220,7 +11220,6 @@ class RustFencedDocsAndPathFreeModulesTests(unittest.TestCase):
         for documentation in (
                 '```text\n#[cfg(windows)]\n```',
                 '```python\ncfg!(unix)\n```',
-                '```rust,unknown\n#[cfg(windows)]\n```',
                 'Prose cfg!(windows)\n```rust\nfn example() {}\n```',
                 '```text\n```rust\n#[cfg(windows)]\n```'):
             for form in ('line', 'block', 'attribute'):
@@ -11271,6 +11270,137 @@ class RustFencedDocsAndPathFreeModulesTests(unittest.TestCase):
                 self.assertIn('An unknown function may read a path', analysis.uncertainties)
         analysis, _ = self.evaluate_value('std::thread::yield_now()', declarations='mod std {}')
         self.assertIn('An unknown function may read a path', analysis.uncertainties)
+
+
+class RustDocAndIncludeResolutionTests(unittest.TestCase):
+    setUp = RunFromMemberReadTests.setUp
+    workspace = RunFromMemberReadTests.workspace
+    two_members = RunFromMemberReadTests.two_members
+
+    def test_rustdoc_tags_and_unknown_tags_preserve_platform_detection(self):
+        from rust_parser import rust_doc_blocks
+
+        code = '#[cfg(windows)]\nfn example() {}'
+        for tag in ('ignore-x86_64', 'ignore-', 'test_harness', 'standalone_crate',
+                    'rust,unknown', 'custom', 'rust,ignore-windows,test_harness,edition2024'):
+            with self.subTest(tag=tag):
+                documentation = '```' + tag + '\n' + code + '\n```'
+                self.assertEqual(list(rust_doc_blocks(documentation)), [code])
+                self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+        for tag in ('text', 'sh', 'bash', 'toml', 'json', 'yaml', 'console', 'markdown',
+                    'md', 'python', 'c', 'cpp', 'html', 'xml'):
+            with self.subTest(tag=tag):
+                self.assertEqual(list(rust_doc_blocks('```' + tag + '\n' + code + '\n```')), [])
+
+    def test_doc_expressions_scan_resolved_fences(self):
+        from rust_parser import rust_platform_cfg
+
+        for info, expected in (('rust', True), ('text', False)):
+            documentation = '```' + info + '\n#[cfg(windows)]\nfn example() {}\n```'
+            for expression in (
+                    'concat!(' + json.dumps(documentation[:5]) + ', '
+                    + json.dumps(documentation[5:]) + ')',
+                    'concat!("```' + info + '\\n", stringify!(#[cfg(windows)] fn example() {}), "\\n```")',
+                    'include_str!(concat!("guide", ".md"))',
+                    'concat!(include_str!("guide.md"), "\\n")'):
+                for attribute in ('doc = EXPR', 'cfg_attr(doc, doc = EXPR)'):
+                    with self.subTest(info=info, expression=expression, attribute=attribute):
+                        problems = set()
+                        reads = []
+
+                        def read(path):
+                            reads.append(path)
+                            self.assertEqual(path, 'a/src/guide.md')
+                            return documentation
+
+                        source = '#![' + attribute.replace('EXPR', expression) + ']'
+                        self.assertEqual(rust_platform_cfg(source, 'a/src/lib.rs', read, problems), expected)
+                        self.assertFalse(problems)
+                        if 'include_str!' in expression:
+                            self.assertEqual(reads, ['a/src/guide.md'])
+
+    def test_unresolved_doc_expressions_select_every_platform(self):
+        for expression in ('unknown!()', 'DOC', 'concat!("prefix", unknown!())',
+                           'include_str!("missing.md")'):
+            with self.subTest(expression=expression):
+                workspace, sources = self.two_members('a/src/lib.rs', '#![doc = ' + expression + ']')
+                compiled = workspace.compiled_sources(sources)
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+                self.assertIn('A Rust expression cannot be resolved', workspace.uncertainties)
+
+    def test_included_documentation_uses_the_source_file_directory(self):
+        for info, expected in (('rust', {'a'}), ('text', set())):
+            with self.subTest(info=info):
+                workspace, sources = self.two_members(
+                    'a/src/lib.rs', '#![doc = include_str!("guide.md")]')
+                Path('a/src/guide.md').write_text('```' + info + '\n#[cfg(windows)]\n```')
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.platform_crates(sources, compiled), expected)
+                self.assertFalse(workspace.uncertainties)
+
+    def test_standard_text_macro_aliases_are_opaque_to_include_discovery(self):
+        for name in ('stringify', 'line', 'column', 'file', 'module_path'):
+            for wrapper in ('EXPR', 'assert_eq!(EXPR, "example")', '#[doc = EXPR] struct Item;'):
+                for sources in (False, True):
+                    with self.subTest(name=name, wrapper=wrapper, sources=sources):
+                        inner = ('include' if sources else 'include_str') + '!("child.rs")'
+                        text = 'use std::' + name + ' as text; ' + wrapper.replace('EXPR', 'text!(' + inner + ')')
+                        problems = set()
+                        self.assertEqual(list(include_paths('a/src/lib.rs', text, sources=sources,
+                                                            directory='a', uncertainties=problems)), [])
+                        self.assertFalse(problems)
+        for declaration in ('use custom::stringify as text;', 'use std::concat as text;'):
+            text = declaration + ' const X: &str = text!(include_str!("child.rs"));'
+            self.assertEqual(list(include_paths('a/src/lib.rs', text)), ['a/src/child.rs'])
+
+    def test_false_cfg_attr_branches_do_not_discover_includes(self):
+        for predicate, expected in (('any()', []), ('not(all())', []),
+                                    ('all(feature = "x", any())', []),
+                                    ('not(any(all(), feature = "x"))', []),
+                                    ('feature = "x"', ['a/src/child.rs']),
+                                    ('all()', ['a/src/child.rs'])):
+            for wrapper in ('cfg_attr(PRED, doc = INCLUDE)',
+                            'cfg_attr(all(), cfg_attr(PRED, doc = INCLUDE))'):
+                for sources in (False, True):
+                    with self.subTest(predicate=predicate, wrapper=wrapper, sources=sources):
+                        invocation = ('include' if sources else 'include_str') + '!("child.rs")'
+                        text = '#![' + wrapper.replace('PRED', predicate).replace('INCLUDE', invocation) + ']'
+                        problems = set()
+                        self.assertEqual(list(include_paths('a/src/lib.rs', text, sources=sources,
+                                                            uncertainties=problems)), expected)
+                        self.assertFalse(problems)
+
+    def test_shared_manifest_includes_defer_unknown_member_diagnostics(self):
+        sources = {'a/src/lib.rs': 'include!("../../shared/body.rs");',
+                   'shared/body.rs': 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/leaf.rs"));',
+                   'a/src/leaf.rs': 'fn example() {}'}
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(compiled['compilers']['shared/body.rs'], {'a'})
+        self.assertEqual(compiled['compilers']['a/src/leaf.rs'], {'a'})
+        self.assertIn(('a/src/leaf.rs', True), workspace.member_edges[(('shared/body.rs', True), 'a')])
+        self.assertFalse(workspace.uncertainties)
+        sources['shared/orphan.rs'] = sources['shared/body.rs']
+        Path('shared/orphan.rs').write_text(sources['shared/orphan.rs'])
+        workspace.compiled_sources(sources)
+        self.assertIn('An include path depends on an unknown compilation member', workspace.uncertainties)
+
+    def test_non_pull_request_events_keep_their_reason_without_a_parser(self):
+        import select_platforms
+
+        for event in ('push', 'workflow_dispatch', 'schedule', 'merge_group'):
+            with self.subTest(event=event), \
+                    patch('select_platforms.IMPORT_ERROR', 'unavailable'), \
+                    patch('select_platforms.Repository', side_effect=AssertionError('unexpected repository access')), \
+                    patch('builtins.print') as warning:
+                result = select_platforms.decide(event, (), '', (), ('unknown',), select_tests=True)
+                self.assertTrue(result['platform'])
+                self.assertEqual(result['tests'], 'all')
+                self.assertEqual(result['reason'], 'event ' + event)
+                self.assertEqual(result['tests_reason'], 'event ' + event)
+                self.assertIsNone(result['selected'])
+                warning.assert_not_called()
 
 
 class SelectPlatformsInstallEventTests(unittest.TestCase):

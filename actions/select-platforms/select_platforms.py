@@ -446,7 +446,8 @@ class Workspace:
             compiled = self.compiled_sources(files)
         for path, text in compiled['sources'].items():
             members = compiled['compilers'][path]
-            if not members <= found and has_platform_cfg(text):
+            if not members <= found and rust_platform_cfg(
+                    text, path, read_source, self.uncertainties):
                 found |= members
         return found
 
@@ -514,6 +515,7 @@ class Workspace:
             codes = {}
         member_missing = missing
         graph, reached = {}, set()
+        deferred_includes = set()
         # Crate roots first, then .rs files, then other files. Every file after the crate roots
         # starts in its ordinary context only when nothing reached so far names it, so a file loaded
         # only through `#[path]` or include! is not also followed as an ordinary module.
@@ -539,7 +541,8 @@ class Workspace:
                     continue
                 reached.add(node[0])
                 graph[node] = self.module_edges(node, sources, codes, missing,
-                                                include_contexts=include_contexts)
+                                                include_contexts=include_contexts,
+                                                deferred_includes=deferred_includes)
                 stack.extend(graph[node])
         self.member_edges = {}
         contexts = {}
@@ -570,9 +573,13 @@ class Workspace:
                 if retained is not None:
                     retained.add(child[0])
                 pending.append((child, member))
+        placed = {node for node, member in self.member_edges}
+        if deferred_includes - placed:
+            self.uncertainties.add('An include path depends on an unknown compilation member')
         return graph
 
-    def module_edges(self, node, sources, codes, missing, member=None, include_contexts=None):
+    def module_edges(self, node, sources, codes, missing, member=None, include_contexts=None,
+                     deferred_includes=None):
         """The (target, own directory) nodes that `node`'s file names in its context (see
         module_graph)."""
         path, own = node
@@ -590,8 +597,14 @@ class Workspace:
                 uncertainties=self.uncertainties,
                 context=(include_contexts or {}).get((path, member))))
         if not members:
+            problems = set()
             named.extend((target, False) for target in include_paths(
-                path, text, code, sources=True, uncertainties=self.uncertainties))
+                path, text, code, sources=True, uncertainties=problems))
+            unknown = 'An include path depends on an unknown compilation member'
+            if unknown in problems and deferred_includes is not None:
+                deferred_includes.add(node)
+                problems.remove(unknown)
+            self.uncertainties.update(problems)
         for target, ordinary in named:
             if target not in sources:
                 if missing is not None:
@@ -1101,6 +1114,8 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
     """A dict with platform, reason, tests, tests_reason, selected and members for the run in the
     current directory. `selected` is None when every test runs."""
     result = {'tests': 'all', 'tests_reason': 'test selection is off', 'selected': None, 'members': []}
+    if event != 'pull_request':
+        return {**result, 'platform': True, 'reason': f'event {event}', 'tests_reason': f'event {event}'}
     if IMPORT_ERROR is not None:
         if event == 'pull_request' and (select_tests or crates):
             repo = Repository()
@@ -1114,8 +1129,6 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
         print('::warning::Rust parser could not be imported; selecting every platform and every test')
         return {**result, 'platform': True, 'reason': 'Rust parser is unavailable',
                 'tests_reason': 'Rust parser is unavailable'}
-    if event != 'pull_request':
-        return {**result, 'platform': True, 'reason': f'event {event}', 'tests_reason': f'event {event}'}
     repo = Repository()
     if select_tests:
         problems = repo.workspace.undeclared_reads(repo.tracked, repo.compiled, docs)
