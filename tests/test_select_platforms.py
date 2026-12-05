@@ -12841,6 +12841,41 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
     setUp = RunFromMemberReadTests.setUp
     workspace = RunFromMemberReadTests.workspace
 
+    def test_deeply_nested_use_groups_do_not_exhaust_python_stack(self):
+        for depth in (1100, 1400):
+            with self.subTest(depth=depth):
+                source = ('use std::' + '{' * depth + 'fs::read as load' + '}' * depth
+                          + '; fn example() { load("../b/fixture.txt"); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertTrue('b/fixture.txt' in analysis.resolved_reads
+                                or analysis.uncertainties)
+
+    def test_replace_table_keeps_registry_dependent_edge(self):
+        for text in ('[replace]\n"a:1.0.0" = { path = "a" }\n',
+                     '["replace"]\n"a:1.0.0" = { path = "a" }\n',
+                     "replace.'a:1.0.0' = { path = 'a' }\n",
+                     '[ "replace" ]\n"a:1.0.0" = { path = "a" }\n',
+                     "[ 'replace' ]\n'a:1.0.0' = { path = 'a' }\n",
+                     'replace = { "a:1.0.0" = { path = "a" } }\n',
+                     '"replace"."a:1.0.0" = { path = "a" }\n',
+                     "'replace' = { 'a:1.0.0' = { path = 'a' } }\n"):
+            with self.subTest(text=text):
+                self.workspace({'a/src/lib.rs': '', 'b/src/lib.rs': '',
+                                'Cargo.toml': text + '[workspace]\n'}, {})
+                packages = [
+                    {'name': name, 'id': name,
+                     'manifest_path': str(self.root / name / 'Cargo.toml'),
+                     'dependencies': ([{'name': 'a', 'source': 'registry+https://example.com/index'}]
+                                      if name == 'b' else []),
+                     'targets': [{'name': name, 'kind': ['lib'],
+                                  'src_path': str(self.root / name / 'src/lib.rs')}]}
+                    for name in ('a', 'b')]
+                with patch('select_platforms.cargo_patch_sources',
+                           return_value=[self.root / 'Cargo.toml']):
+                    workspace = Workspace(self.root, {'packages': packages,
+                                                       'workspace_members': ['a', 'b']})
+                self.assertIn('b', workspace.dependents['a'])
+
     def test_computed_call_result_does_not_invoke_argument_closure(self):
         source = ('fn example() { let f = ({ |g: fn(&str)| |_: &str| () })'
                   '(|p: &str| { std::fs::read(p); }); f("../b/fixture.txt"); }')
@@ -12863,6 +12898,28 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                 patch('select_platforms.cargo_patch_sources', return_value=[self.root / 'Cargo.toml']):
             workspace = Workspace(self.root, {'packages': packages, 'workspace_members': ['a', 'b']})
         self.assertNotIn('b', workspace.dependents['a'])
+
+    def test_replace_comment_does_not_add_registry_dependent_edge(self):
+        for text in ('# replace this later\n',
+                     '[package]\ndescription = "replace"\n',
+                     '[package]\ndescription = """\n[replace]\n"""\n',
+                     'replacement = {}\n'):
+            with self.subTest(text=text):
+                self.workspace({'a/src/lib.rs': '', 'b/src/lib.rs': '',
+                                'Cargo.toml': text + '[workspace]\n'}, {})
+                packages = [
+                    {'name': name, 'id': name,
+                     'manifest_path': str(self.root / name / 'Cargo.toml'),
+                     'dependencies': ([{'name': 'a', 'source': 'registry+https://example.com/index'}]
+                                      if name == 'b' else []),
+                     'targets': [{'name': name, 'kind': ['lib'],
+                                  'src_path': str(self.root / name / 'src/lib.rs')}]}
+                    for name in ('a', 'b')]
+                with patch('select_platforms.cargo_patch_sources',
+                           return_value=[self.root / 'Cargo.toml']):
+                    workspace = Workspace(self.root, {'packages': packages,
+                                                       'workspace_members': ['a', 'b']})
+                self.assertNotIn('b', workspace.dependents['a'])
 
     def test_computed_callee_arguments_are_not_confirmed_reads(self):
         for callee in ('({ |_: &str| {} })',
@@ -13180,6 +13237,35 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
 
 
 class RustSelectorCfgAndMacroRegressionTests(unittest.TestCase):
+    def test_html_comment_fences_cannot_hide_rust_doctests(self):
+        from rust_parser import DOC_FENCE_AMBIGUOUS, rust_doc_blocks
+
+        for comment in ('<!--\n```text\n-->', '<!--\n~~~text\n-->',
+                        '<!-- ```text -->', '<!--\n```text -->',
+                        '<!-- first --><!-- ```text -->',
+                        '<!-- first -->\n<!--\n~~~text\n-->'):
+            with self.subTest(comment=comment):
+                documentation = (comment + '\n```rust\n#[cfg(windows)]\nfn example() {}\n```')
+                self.assertIn(DOC_FENCE_AMBIGUOUS, list(rust_doc_blocks(documentation)))
+                self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+        documentation = ('```text\nplain\n```\n\n    let marker = "<!--";\n'
+                         '    #[cfg(windows)]\n    fn example() {}')
+        self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_closed_html_comments_before_rust_fences_are_unambiguous(self):
+        from rust_parser import DOC_FENCE_AMBIGUOUS, rust_doc_blocks
+
+        for comment in ('<!-- note -->', '<!-- note\n-->',
+                        '<!-- first --><!-- second -->',
+                        '<!-- first -->\n<!-- second\n-->',
+                        '```text\n<!--\n```\n<!-- note -->'):
+            for fence in ('```', '~~~'):
+                with self.subTest(comment=comment, fence=fence):
+                    documentation = comment + '\n' + fence + 'rust\nfn example() {}\n' + fence
+                    self.assertNotIn(DOC_FENCE_AMBIGUOUS, list(rust_doc_blocks(documentation)))
+                    self.assertFalse(has_platform_cfg(
+                        '#![doc = ' + json.dumps(documentation) + ']'))
+
     def test_forwarded_macro_opacity_resolves_at_expansion_site(self):
         for prefix in ('', 'macro_rules! stringify { ($e:expr) => { "ignored" }; } '):
             for transcriber in ('stringify!($e)', 'std::stringify!($e); stringify!($e)'):

@@ -3,6 +3,7 @@
 import bisect
 import functools
 import posixpath
+import re
 from collections import OrderedDict, namedtuple
 from dataclasses import dataclass, replace
 
@@ -1706,31 +1707,33 @@ def macro_calls(parsed, definitions=False, attributes=False):
 
 
 def use_bindings(node, parsed, prefix=''):
-    if node is None:
-        return
-    kind = node.type
-    if kind == 'scoped_use_list':
-        path = parsed.path(field(node, 'path'))
-        yield from use_bindings(field(node, 'list'), parsed, prefix + path + '::')
-    elif kind == 'use_list':
-        for child in node.named_children:
-            if child.type not in COMMENTS:
-                yield from use_bindings(child, parsed, prefix)
-    elif kind == 'use_as_clause':
-        path, alias = field(node, 'path'), field(node, 'alias')
-        value = parsed.path(path)
-        value = prefix.rstrip(':') if value == 'self' else prefix + value
-        yield value, ident(parsed.text(alias))
-    elif kind == 'use_wildcard':
-        child = next(iter(node.named_children), None)
-        yield prefix + (parsed.path(child) + '::' if child else '') + '*', '*'
-    else:
-        value = parsed.path(node)
-        if value == 'self':
-            value = prefix.rstrip(':')
+    pending = [(node, prefix)] if node is not None else []
+    while pending:
+        node, prefix = pending.pop()
+        if node is None:
+            continue
+        kind = node.type
+        if kind == 'scoped_use_list':
+            path = parsed.path(field(node, 'path'))
+            pending.append((field(node, 'list'), prefix + path + '::'))
+        elif kind == 'use_list':
+            pending.extend((child, prefix) for child in reversed(node.named_children)
+                           if child.type not in COMMENTS)
+        elif kind == 'use_as_clause':
+            path, alias = field(node, 'path'), field(node, 'alias')
+            value = parsed.path(path)
+            value = prefix.rstrip(':') if value == 'self' else prefix + value
+            yield value, ident(parsed.text(alias))
+        elif kind == 'use_wildcard':
+            child = next(iter(node.named_children), None)
+            yield prefix + (parsed.path(child) + '::' if child else '') + '*', '*'
         else:
-            value = prefix + value
-        yield value, value.split('::')[-1]
+            value = parsed.path(node)
+            if value == 'self':
+                value = prefix.rstrip(':')
+            else:
+                value = prefix + value
+            yield value, value.split('::')[-1]
 
 
 class Blanked(str):
@@ -1851,6 +1854,7 @@ def rust_doc_blocks(documentation, budget=None):
     indented = []
     list_indents = []
     previous_quote_depth = 0
+    html_comment = False
     for line, quote_depth, (source, offsets) in lines:
         if block is not None and quote_depth > block_quote_depth:
             line = source[offsets[block_quote_depth]:]
@@ -1877,6 +1881,14 @@ def rust_doc_blocks(documentation, budget=None):
             if content_column is not None:
                 list_indents.append(content_column)
                 line = ' ' * content_column + expanded[content_column:]
+        if block is None:
+            for marker in re.finditer(r'<!--|-->|`{3,}|~{3,}', line):
+                if marker[0] == '<!--':
+                    html_comment = True
+                elif marker[0] == '-->':
+                    html_comment = False
+                elif html_comment:
+                    yield DOC_FENCE_AMBIGUOUS
         match = opening(line)
         looks_like_fence = '```' in line or '~~~' in line
         if looks_like_fence and (match is None or

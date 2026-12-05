@@ -361,7 +361,13 @@ def patch_tables_possible(path):
         top_level = re.split(r'(?m)^[ \t]*\[', code, maxsplit=1)[0]
         config_include = (re.search(r'(?m)^[ \t]*include[ \t]*=', top_level) is not None
                           or re.search(r'(?m)^[ \t]*\[\[[ \t]*include[ \t]*\]\]', code) is not None)
-    return ('patch' in text
+    replace_code = TOML_LEXEMES.sub(
+        lambda match: 'replace' if match[0] in ('"replace"', "'replace'")
+        else re.sub(r'[^\r\n]', ' ', match[0]), toml_code(text))
+    replace_key = re.search(
+        r'(?m)^[ \t]*(?:\[[ \t]*replace[ \t]*(?:\]|\.)|replace[ \t]*(?:\.|=))',
+        replace_code)
+    return ('patch' in text or replace_key is not None
             or config_include
             or re.search(r'\\[uU]', text) is not None)
 
