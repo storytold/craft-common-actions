@@ -1,4 +1,4 @@
-"""Summarize Cargo fingerprint invalidations from CARGO_LOG=cargo::compiler::fingerprint=info.
+"""Summarize Cargo fingerprint invalidations from CARGO_LOG=cargo::core::compiler::fingerprint=info.
 
 Separates direct root-cause invalidations (env vars, mtime/filesystem drift, build-script
 triggers, config/rustflags diffs, missing fingerprints) from cascaded dependency rebuilds.
@@ -21,11 +21,11 @@ CATEGORIES = (
     "other",
 )
 
-_UNIT_HEADER_RE = re.compile(r"fingerprint error for\s+(?P<rest>.+)$")
+_UNIT_HEADER_RE = re.compile(r"fingerprint (?:error|dirty) for\s+(?P<rest>.+)$")
 _INDENTED_REASON_RE = re.compile(
     r"(?:cargo::(?:core::)?compiler::fingerprint:\s{2,}(?:dirty|err|Caused by):\s*|^\s+(?:dirty|err|Caused by):\s*)(?P<detail>.+)$"
 )
-_STANDALONE_DIRTY_RE = re.compile(r"dirty:\s*(?P<rest>.+)$")
+_STANDALONE_DIRTY_RE = re.compile(r"^\s*(?:INFO\s+)?(?:cargo::(?:core::)?compiler::fingerprint:\s*)?dirty:\s*(?P<rest>.+)$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -72,11 +72,11 @@ def strip_ansi(text):
 def classify_reason(reason):
     """Map a Cargo fingerprint invalidation message to a diagnostic category."""
     low = reason.lower()
-    if any(tok in low for tok in ("env var", "environment variable", "rerun-if-env-changed")):
+    if any(tok in low for tok in ("env var", "envvars", "envvarchanged", "environment variable", "rerun-if-env-changed")):
         return "env_changed"
     if any(tok in low for tok in ("rerun-if-changed", "build script", "custom build", "custom-build")):
         return "build_script"
-    if any(tok in low for tok in ("unit dependency", "dependency ", "local dependency", "dep fingerprint")):
+    if "unit dependency" in low or "local dependency" in low or "dep fingerprint" in low:
         return "dep_changed"
     if any(
         tok in low
@@ -107,11 +107,13 @@ def parse_fingerprint_log(text):
         if not line:
             continue
         header = _UNIT_HEADER_RE.search(raw_line)
-        if header:
+        if header and ("cargo::" in raw_line or raw_line.lstrip().startswith("fingerprint error for")):
             if current is not None:
                 events.append(current)
             unit, reason = _split_unit_and_reason(header.group("rest"))
             current = {"unit": unit, "reason": reason}
+            if not reason:
+                continue
             continue
         if current is not None:
             cont = _INDENTED_REASON_RE.search(raw_line)
@@ -182,7 +184,7 @@ def format_report(summary, top=20):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Analyze CARGO_LOG=cargo::compiler::fingerprint=info output."
+        description="Analyze CARGO_LOG=cargo::core::compiler::fingerprint=info output."
     )
     parser.add_argument(
         "logfile",

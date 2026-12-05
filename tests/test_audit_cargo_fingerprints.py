@@ -28,6 +28,52 @@ INFO cargo::compiler::fingerprint: fingerprint error for app-cli v0.1.0/Check { 
 
 
 class ParseFingerprintLogTests(unittest.TestCase):
+    def test_warning_worktree_dirty_is_not_a_fingerprint_event(self):
+        summary = audit.parse_fingerprint_log("warning: worktree dirty: true\n")
+        self.assertEqual(summary["total_dirty_units"], 0)
+        self.assertEqual(summary["root_cause_count"], 0)
+        self.assertEqual(summary["by_category"], {})
+
+    def test_warning_after_event_does_not_contaminate_reason(self):
+        summary = audit.parse_fingerprint_log(
+            "INFO cargo::core::compiler::fingerprint: fingerprint error for app v1/Check { test: false }: EnvVarChanged: FOO\n"
+            "warning: worktree dirty: true\n"
+        )
+        self.assertEqual(summary["total_dirty_units"], 1)
+        self.assertEqual(summary["root_causes"][0]["reason"], "EnvVarChanged: FOO")
+
+    def test_fingerprint_dirty_header_and_two_line_producer_record(self):
+        log = """\
+INFO cargo::core::compiler::fingerprint: fingerprint dirty for app v1.0.0 (Check { test: false })
+INFO cargo::core::compiler::fingerprint:     dirty: EnvVarsChanged: FOO
+"""
+        summary = audit.parse_fingerprint_log(log)
+        self.assertEqual(summary["total_dirty_units"], 1)
+        self.assertEqual(summary["by_category"], {"env_changed": 1})
+        self.assertEqual(
+            summary["root_causes"][0]["unit"],
+            "app v1.0.0 (Check { test: false })",
+        )
+
+    def test_combines_header_detail_and_handles_requested_edge_cases(self):
+        log = """\
+INFO cargo::core::compiler::fingerprint: fingerprint error for app v1/Check { test: false }: EnvVarChanged: FOO
+INFO cargo::core::compiler::fingerprint: fingerprint error for app v1/Check { test: true }: EnvVarsChanged: BAR
+INFO cargo::core::compiler::fingerprint: fingerprint error for app v1/Check { test: maybe }: failed to read dependency /tmp/dependency missing
+WARNING unrelated worktree dirty
+"""
+        summary = audit.parse_fingerprint_log(log)
+        self.assertEqual(summary["total_dirty_units"], 3)
+        self.assertEqual(summary["by_category"], {"env_changed": 2, "missing_fingerprint": 1})
+        self.assertEqual(summary["root_causes"][0]["unit"], "app v1/Check { test: false }")
+        self.assertEqual(summary["root_causes"][0]["reason"], "EnvVarChanged: FOO")
+
+    def test_failed_to_read_dependency_path_is_not_dependency_cascade(self):
+        self.assertEqual(
+            audit.classify_reason("failed to read /tmp/dependency file"),
+            "missing_fingerprint",
+        )
+
     def test_classifies_root_causes_and_cascaded_deps(self):
         summary = audit.parse_fingerprint_log(SAMPLE_LOG)
         self.assertEqual(summary["total_dirty_units"], 5)
