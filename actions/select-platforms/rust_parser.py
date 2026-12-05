@@ -2668,6 +2668,7 @@ class Analysis:
         self.active_bindings = set()
         self.function_nodes = (self.unit.function_nodes if context else
                                {n.id: n for n in self.unit.by_kind.get('function_item', ())})
+        self.zero_argument_functions = None
         self.custom_methods = self.unit.custom_methods
         self.steps = 0
         self.method_receivers = {}
@@ -4028,13 +4029,28 @@ class Analysis:
             local = dict(env)
             condition = field(node, 'condition')
             self.evaluate(self.unit.expr(condition), local, data)
+            condition_lets = [child for child in walk(condition) if child.type == 'let_condition'] if condition else []
+            condition_names = {name for child in condition_lets
+                               for name in self.unit.pattern_names(field(child, 'pattern'))}
+            condition_writes = condition is not None and any(
+                child.type in ('assignment_expression', 'compound_assignment_expr')
+                for child in walk(condition))
+            if condition_names.intersection(env) and condition_writes:
+                self.uncertain('A condition may write an outer binding hidden by a let pattern')
+            other = dict(local)
+            if condition_lets and condition_writes:
+                for key in env:
+                    if other.get(key, UNKNOWN) is not env[key]:
+                        other[key] = self.merge_alternatives((env[key], other.get(key, UNKNOWN)))
+            for key in condition_names:
+                if key in env:
+                    other[key] = env[key]
+                else:
+                    other.pop(key, None)
             yes = (self.evaluate_loop_body(node, local, data) if kind == 'while_expression' else
                    self.evaluate(self.unit.expr(field(node, 'consequence')), local, data))
-            other = dict(env)
             alternative = field(node, 'alternative')
             no = self.evaluate(self.unit.expr(alternative), other, data) if alternative is not None else UNKNOWN
-            condition_names = {name for child in walk(condition) if child.type == 'let_condition'
-                               for name in self.unit.pattern_names(field(child, 'pattern'))} if condition else set()
             for key in env:
                 if key not in condition_names and (local.get(key) is not env[key] or other.get(key) is not env[key]):
                     alternatives = (env[key], local.get(key, UNKNOWN), other.get(key, UNKNOWN))
@@ -4056,7 +4072,11 @@ class Analysis:
                 self.bind(pattern, value, local)
                 condition = field(pattern, 'condition') if pattern else None
                 if condition:
+                    before_guard = dict(local)
                     self.evaluate(self.unit.expr(condition), local, data)
+                    if any(local.get(key, UNKNOWN) is not previous
+                           for key, previous in before_guard.items()):
+                        self.uncertain('A match guard may change bindings visible to later arms')
                 results.append(self.evaluate(self.unit.expr(field(arm, 'value')), local, data))
                 pattern_names = set(self.unit.pattern_names(pattern))
                 branches.append({key: local.get(key, UNKNOWN) for key in env if key not in pattern_names})
@@ -4195,11 +4215,15 @@ class Analysis:
             return self.macro(expression, env, data)
         if kind == 'method':
             if not args[1:]:
-                candidates = [n for n in self.function_nodes.values() if
-                              self.unit.text(field(n, 'name')) == name
-                              and not field(n, 'parameters').named_children
-                              and not (n.parent.type == 'declaration_list'
-                                       and n.parent.parent.type in ('trait_item', 'impl_item'))]
+                if self.zero_argument_functions is None:
+                    self.zero_argument_functions = {}
+                    for function in self.function_nodes.values():
+                        if (not field(function, 'parameters').named_children
+                                and not (function.parent.type == 'declaration_list'
+                                         and function.parent.parent.type in ('trait_item', 'impl_item'))):
+                            function_name = self.unit.text(field(function, 'name'))
+                            self.zero_argument_functions.setdefault(function_name, []).append(function)
+                candidates = self.zero_argument_functions.get(name, ())
                 if len(candidates) == 1:
                     self.uncertain('A method reference has no verified function binding')
                     return self.invoke(candidates[0], (), env)

@@ -13619,6 +13619,61 @@ class FailClosedSelectionTests(unittest.TestCase):
 
 
 class RustOutstandingReviewTests(unittest.TestCase):
+    def test_if_condition_writes_reach_else_with_let_bindings_scoped_to_success(self):
+        for initial, condition, consequence in (
+                ('local.txt', '{ p = "../b/fixture.txt"; p.is_empty() }',
+                 '{ p = "local.txt"; }'),
+                ('local.txt', 'let Some(alias) = { p = "../b/fixture.txt"; None }', '{}'),
+                ('../b/fixture.txt', 'let Some(p) = Some("local.txt")', '{}')):
+            with self.subTest(condition=condition):
+                source = ('fn example() { let mut p = "' + initial + '"; p.len(); if '
+                          + condition + ' ' + consequence + ' else { std::fs::read(p); } }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertIn('b/fixture.txt', analysis.resolved_reads)
+
+        source = ('fn example() { let mut p = "local.txt"; '
+                  'if let Some(p) = { p = "../b/fixture.txt"; None } {} '
+                  'else { std::fs::read(p); } }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertIn('A condition may write an outer binding hidden by a let pattern',
+                      analysis.uncertainties)
+
+    def test_let_chain_failure_preserves_path_before_later_condition_write(self):
+        source = ('fn example() { let mut p = "../b/fixture.txt"; p.len(); '
+                  'if let Some(_) = None::<u8> && { p = "local.txt"; true } {} '
+                  'else { std::fs::read(p); } }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertTrue('b/fixture.txt' in analysis.resolved_reads or analysis.uncertainties)
+
+    def test_match_guard_writes_make_later_arm_analysis_uncertain(self):
+        source = ('fn example() { let mut p = "local.txt"; match 0 { '
+                  '_ if { p = "../b/fixture.txt"; false } => {}, '
+                  '_ => { std::fs::read(p); } } }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertIn('A match guard may change bindings visible to later arms',
+                      analysis.uncertainties)
+
+    def test_zero_argument_method_function_candidates_are_indexed_once(self):
+        visits = 0
+
+        class CountingFunctions(dict):
+            def values(self):
+                nonlocal visits
+                for function in super().values():
+                    visits += 1
+                    yield function
+
+        count = 64
+        source = (''.join(f'fn helper{index}() {{}}' for index in range(count))
+                  + 'fn example() { ' + 'p.len();' * count + ' }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True)
+        analysis.function_nodes = CountingFunctions(analysis.function_nodes)
+        for call in analysis.by_kind['call_expression']:
+            analysis.evaluate(analysis.unit.expr(call),
+                              {'p': Value(text='local.txt', text_kind='string')})
+        self.assertLessEqual(visits, 2 * len(analysis.function_nodes))
+        self.assertFalse(analysis.uncertainties)
+
     def test_memory_reference_arguments_without_file_access_are_not_reads(self):
         for crate in ('std', 'core'):
             for operation in ('replace(&mut path, "../b/data/x.txt")',
