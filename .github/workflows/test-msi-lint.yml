@@ -80,3 +80,5 @@ jobs:
             if ($output -notlike "*$($cases[$case])*") { throw "The $case fixture failed for another reason:`n$output" }
             Write-Output "FAIL as expected, ${case}: $($cases[$case])"
           }
+          # The last check's failing exit code would otherwise become the step's.
+          exit 0
