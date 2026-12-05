@@ -228,6 +228,11 @@ on:
         type: boolean
         required: false
         default: false
+      cache-max-size:
+        description: "Gigabytes (10^9 bytes) the saved entry's build units may hold on disk before compression (actions/cache-trim's max-size); empty sets no cap. Over the cap, the leg that saves removes recorded executables, largest first: integration tests, benchmarks and examples before unit-test harnesses and binaries. The next run links the removed ones again. Libraries and build scripts stay"
+        type: string
+        required: false
+        default: "15"
       lint-cache:
         description: "Restore and save the lint legs' dependency-cache entry (`lint`, about 1 GB per OS). `false` runs the lint legs without a dependency cache, which frees that much of the repository's cache budget for a slower lint leg"
         type: boolean
@@ -832,6 +837,8 @@ jobs:
         if: env.CRAFT_CACHE_UNITS != ''
         continue-on-error: true
         uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: ${{ inputs.cache-max-size }}
 
       # The `result` job reads it: the build job's result covers every runner.
       - name: Record the build's result
@@ -1058,6 +1065,8 @@ jobs:
         if: env.CRAFT_CACHE_UNITS != ''
         continue-on-error: true
         uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: ${{ inputs.cache-max-size }}
 
       # The `result` job reads these, one per shard leg: a matrix job's result covers every runner,
       # so it cannot say which runner's shards passed. Each leg's marker holds that leg's latest
@@ -1512,6 +1521,8 @@ jobs:
         if: env.CRAFT_CACHE_UNITS != '' && steps.unpack.outputs.skip == 'false'
         continue-on-error: true
         uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: ${{ inputs.cache-max-size }}
 
       # Setup's rust-cache uses save-mode approved: its post step saves the entry, under the key and
       # paths Setup computed, only when this step ran, so only after a merge.
