@@ -3364,6 +3364,17 @@ class RunFromMemberReadTests(unittest.TestCase):
                         edited = text.replace('std::fs::read(path);', read)
                         self.assertIn('.', relative_paths('a/build.rs', edited, 'a', cwd_relative=True))
 
+    def test_let_else_reads_bindings_after_initializer_before_pattern(self):
+        for initial, initializer in (
+                ('../b/fixture.txt', '(true, "local.txt")'),
+                ('local.txt', '({ p = "../b/fixture.txt"; (true, "local.txt") })')):
+            with self.subTest(initializer=initializer):
+                source = ('fn example() { let mut p = "' + initial + '"; p.len(); '
+                          'let (false, p) = ' + initializer
+                          + ' else { std::fs::read(p); return }; }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertIn('b/fixture.txt', analysis.resolved_reads)
+
     def test_a_bound_parent_path_reads_only_the_directories_it_is_joined_with(self):
         loop = ('fn sources(path: &Path, files: &mut Vec<PathBuf>) { '
                 'for entry in read_dir(path).unwrap() { let path = entry.unwrap().path(); '
@@ -13824,6 +13835,52 @@ class RustOutstandingReviewTests(unittest.TestCase):
                 analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
                 self.assertTrue('b/fixture.txt' in analysis.resolved_reads or analysis.uncertainties)
 
+    def test_block_local_value_items_preserve_outer_paths(self):
+        for item in ('const path: &str = "local.txt";',
+                     'static path: &str = "local.txt";', 'fn path() {}'):
+            with self.subTest(item=item):
+                source = ('fn example() { let path = "../b/fixture.txt"; path.len(); '
+                          '{ ' + item + ' } '
+                          'std::fs::read(path); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertIn('b/fixture.txt', analysis.resolved_reads)
+
+    def test_disabled_block_item_does_not_hide_outer_assignment(self):
+        source = ('fn example() { let mut path = "local.txt"; '
+                  '{ #[cfg(any())] const path: &str = "unused.txt"; '
+                  'path = "../b/fixture.txt"; path.len(); } std::fs::read(path); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertIn('b/fixture.txt', analysis.resolved_reads)
+
+    def test_conditional_block_item_does_not_hide_outer_assignment(self):
+        for item in ('const path: &str = "unused.txt";',
+                     'static path: &str = "unused.txt";', 'fn path() {}'):
+            with self.subTest(item=item):
+                source = ('fn example() { let mut path = "local.txt"; '
+                          '{ #[cfg(not(unix))] ' + item
+                          + ' #[cfg(unix)] path = "../b/fixture.txt"; path.len(); } '
+                          'std::fs::read(path); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertTrue('b/fixture.txt' in analysis.resolved_reads or analysis.uncertainties)
+
+    def test_conditional_block_item_without_outer_binding_is_certain(self):
+        for item in ('const helper: &str = "unused.txt";', 'fn helper() {}'):
+            with self.subTest(item=item):
+                source = ('fn example() { let path = "../b/fixture.txt"; '
+                          '{ #[cfg(unix)] ' + item + ' } std::fs::read(path); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertIn('b/fixture.txt', analysis.resolved_reads)
+                self.assertFalse(analysis.uncertainties)
+
+    def test_unrelated_block_items_preserve_exact_block_result(self):
+        for item in ('const OTHER: usize = 0;', 'fn other() {}'):
+            with self.subTest(item=item):
+                source = ('fn example() { let p = { ' + item
+                          + ' concat!(env!("CARGO_MANIFEST_DIR"), "/../b/fixture.txt") }; '
+                          'p.len(); std::fs::read(p); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertIn('b/fixture.txt', analysis.resolved_reads)
+
     def test_memory_reference_writes_make_analysis_uncertain(self):
         for crate in ('std', 'core'):
             for operation in ('replace(&mut path, "../b/fixture.txt")',
@@ -13834,6 +13891,46 @@ class RustOutstandingReviewTests(unittest.TestCase):
                               + operation + '; std::fs::read(path); }')
                     analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
                     self.assertTrue(analysis.uncertainties)
+
+    def test_filesystem_copy_records_its_source_read(self):
+        for call, imports in (('std::fs::copy', ''),
+                              ('copy_file', 'use std::fs::copy as copy_file;')):
+            with self.subTest(call=call):
+                source = (imports + ' fn example() { ' + call
+                          + '("../b/fixture.txt", "../c/output.txt"); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertIn('b/fixture.txt', analysis.resolved_reads)
+                self.assertFalse(analysis.uncertainties)
+
+    def test_filesystem_copy_with_unbounded_query_source_is_uncertain(self):
+        source = ('struct Fixture { path: &\'static str } '
+                  'impl Fixture { fn count(&self) -> &str { self.path } } '
+                  'fn example() { let p = "../b/fixture.txt"; p.len(); '
+                  'let fixture = Fixture { path: p }; '
+                  'std::fs::copy(fixture.count(), "local.txt"); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertTrue(analysis.uncertainties)
+
+    def test_filesystem_copy_requires_a_verified_callee(self):
+        for setup, call in (
+                ('let mut copy_file: fn(&str, &str) -> std::io::Result<u64> = std::fs::copy; '
+                 'if flag { copy_file = |_, _| Ok(0); }', 'copy_file'),
+                ('macro_rules! redirect { () => { use crate::replacement as std; }; } '
+                 'redirect!();', 'std::fs::copy')):
+            with self.subTest(call=call):
+                source = ('fn example(flag: bool) { ' + setup + ' ' + call
+                          + '("../b/fixture.txt", "../c/output.txt"); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertNotIn('b/fixture.txt', analysis.resolved_reads)
+                self.assertNotIn('c/output.txt', analysis.resolved_reads)
+                self.assertTrue(analysis.uncertainties)
+
+    def test_filesystem_copy_consumes_destination_without_reading_it(self):
+        source = 'fn example() { std::fs::copy("local.txt", "../c/output.txt"); }'
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertNotIn('c/output.txt', analysis.reads)
+        self.assertNotIn('c/output.txt', analysis.resolved_reads)
+        self.assertFalse(analysis.uncertainties)
 
     def test_set_current_dir_already_keeps_platform_selection_uncertain(self):
         for call in ('std::env::set_current_dir("../b")',
@@ -13867,6 +13964,62 @@ class RustOutstandingReviewTests(unittest.TestCase):
                             if analysis.unit.text(field(node, 'function')) == 'read')
                 analysis.evaluate(analysis.unit.expr(call), {'read': Value(function=closure)})
                 self.assertTrue(analysis.uncertainties)
+
+    def test_closure_declarations_do_not_require_outer_captures(self):
+        for body in ('let p = "local.txt"; p.len();',
+                     'let (p, _) = ("local.txt", 0); p.len();',
+                     'let read = |p: &str| p.len(); read("local.txt");',
+                     'if let Some(p) = Some("local.txt") { p.len(); }'):
+            with self.subTest(body=body):
+                source = ('fn example() { let p = "outer.txt"; '
+                          'let read = || { ' + body + ' }; read(); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True)
+                closure = min(analysis.unit.by_kind['closure_expression'],
+                              key=lambda node: node.start_byte)
+                call = next(node for node in analysis.unit.by_kind['call_expression']
+                            if analysis.unit.text(field(node, 'function')) == 'read'
+                            and node.start_byte > closure.end_byte)
+                analysis.evaluate(analysis.unit.expr(call), {'read': Value(function=closure)})
+                self.assertFalse(analysis.uncertainties)
+
+    def test_closure_capture_ancestor_scan_obeys_work_budget(self):
+        import rust_parser
+
+        budget = 1024
+        source = 'fn example() { let read = || ' + ' + '.join(['p'] * 200) + '; }'
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True)
+        closure, = analysis.unit.by_kind['closure_expression']
+        with patch('rust_parser.MAX_WORK_STEPS', budget), \
+                patch('rust_parser.field', wraps=rust_parser.field) as fields, \
+                patch.object(analysis, 'evaluate', return_value=rust_parser.UNKNOWN):
+            analysis.invoke(closure, (), {})
+        self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+        self.assertLess(fields.call_count, 4 * budget)
+
+    def test_closure_capture_shadowed_binding_lookups_obey_work_budget(self):
+        import rust_parser
+
+        source = ('fn example() { ' + 'let path = "local.txt"; ' * 2000
+                  + 'let read = || { ' + 'path; ' * 2000 + '}; read(); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True)
+        closure, = analysis.unit.by_kind['closure_expression']
+        call, = analysis.unit.by_kind['call_expression']
+        analysis.evaluation_position = call.start_byte
+        with patch('rust_parser.MAX_WORK_STEPS', 20000), \
+                patch.object(analysis.unit, 'visible', wraps=analysis.unit.visible) as visible, \
+                patch.object(analysis, 'evaluate', return_value=rust_parser.UNKNOWN):
+            analysis.invoke(closure, (), {'path': Value(text='local.txt')})
+        self.assertIn('Rust path analysis exceeded its work budget', analysis.uncertainties)
+        self.assertLess(visible.call_count, 2000)
+
+    def test_closure_capture_preserves_its_lexical_binding_after_shadowing(self):
+        for shadow in ('let path = std::path::Path::new("..").join("b/fixture.txt");',
+                       'let (path, _) = (std::path::Path::new("..").join("b/fixture.txt"), 0);'):
+            with self.subTest(shadow=shadow):
+                source = ('fn example() { let path = "local.txt"; '
+                          'let read = || std::fs::read(path); ' + shadow + ' read(); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertTrue('b/fixture.txt' not in analysis.resolved_reads or analysis.uncertainties)
 
     def test_closure_writes_without_captured_parameters_are_uncertain(self):
         source = ('fn example(mut path: &str) { '

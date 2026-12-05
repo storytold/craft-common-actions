@@ -900,11 +900,14 @@ class RustUnit:
                     self.add(Binding(ident(self.text(name)), 'type', scope, 0,
                                      self.scopes[scope].node.end_byte, None, node))
 
-    def visible(self, name, position, scope=None, namespace=None):
+    def visible(self, name, position, scope=None, namespace=None, charge_work=None):
         scope = self.scope_at(position) if scope is None else scope
         crossed_function = False
         while scope is not None:
-            candidates = [b for b in self.scopes[scope].bindings.get(name, ())
+            bindings = self.scopes[scope].bindings.get(name, ())
+            if charge_work is not None and not charge_work(1 + len(bindings)):
+                return []
+            candidates = [b for b in bindings
                           if b.start <= position < b.end]
             if namespace == 'type' or crossed_function:
                 candidates = [b for b in candidates if b.kind not in ('let', 'parameter')]
@@ -926,7 +929,8 @@ class RustUnit:
                     if not latest.conditional:
                         return [latest]
                     if all(b.conditional for b in candidates) and self.scopes[scope].parent is not None:
-                        candidates += self.visible(name, position, self.scopes[scope].parent, namespace)
+                        candidates += self.visible(name, position, self.scopes[scope].parent, namespace,
+                                                   charge_work=charge_work)
                 unconditional = [b for b in candidates if not b.conditional]
                 return candidates if not unconditional else candidates
             if self.scopes[scope].node.type == 'declaration_list' and self.scopes[scope].node.parent.type == 'mod_item':
@@ -3153,6 +3157,7 @@ class Analysis:
         local = dict(env)
         result = UNKNOWN
         local_names = set()
+        local_lets = set()
         label = next((self.unit.text(child).rstrip(':') for child in node.named_children
                       if child.type == 'label'), None)
         states, values = [], []
@@ -3162,11 +3167,19 @@ class Analysis:
         self.block_frames.append((local, env, local_names))
         try:
             for child in node.named_children:
-                if child.type not in COMMENTS | {'attribute_item', 'inner_attribute_item'}:
+                if (child.type not in COMMENTS | {'attribute_item', 'inner_attribute_item'}
+                        and not self.unit.disabled(child)):
                     result = self.evaluate(self.unit.expr(child), local, data)
                     if child.type == 'let_declaration':
-                        local_names.update(self.unit.pattern_names(field(child, 'pattern')))
+                        names = self.unit.pattern_names(field(child, 'pattern'))
+                        local_names.update(names)
+                        local_lets.update(names)
                         result = UNKNOWN
+                    elif child.type in ('const_item', 'static_item', 'function_item'):
+                        name = ident(self.unit.text(field(child, 'name')))
+                        if name in env and self.unit.conditional(child):
+                            self.uncertain('A conditional block item may shadow an outer binding')
+                        local_names.add(name)
                 if child == stop:
                     break
         finally:
@@ -3184,7 +3197,7 @@ class Analysis:
                                                                    for state in states)))
             if values:
                 result = self.merge_values((result, *values))
-        if local_names and result.rooted and result.text is not None and posixpath.normpath(result.text) in result.origins:
+        if local_lets and result.rooted and result.text is not None and posixpath.normpath(result.text) in result.origins:
             result = replace(result, changed=True)
         return result
 
@@ -3377,6 +3390,10 @@ class Analysis:
 
     def lookup(self, name, position, env):
         if name in env:
+            closure = getattr(self, 'invoking_closure', None)
+            if closure is not None:
+                self.check_closure_capture(name, position, closure,
+                                           getattr(self, 'closure_call_position', None), env)
             return env[name]
         resolved = self.unit.resolve(name, position, self.crate_root)
         if isinstance(resolved, tuple) and resolved[0] == 'function':
@@ -3519,6 +3536,18 @@ class Analysis:
                                          self.unit.text(field(n, 'name')) == terminal)
         return functions
 
+    def check_closure_capture(self, name, position, closure, call_position, env):
+        captured = [binding for binding in self.unit.visible(name, position, charge_work=self.charge_work)
+                    if binding.kind in ('let', 'parameter') and binding.node is not None
+                    and not (closure.start_byte <= binding.node.start_byte < closure.end_byte)]
+        if not captured:
+            return
+        current = (self.unit.visible(name, call_position, charge_work=self.charge_work)
+                   if call_position is not None else ())
+        if (name not in env or len(captured) != 1 or len(current) != 1
+                or current[0].node != captured[0].node):
+            self.uncertain('A closure capture is unavailable in the calling environment')
+
     def invoke(self, node, arguments, env, argument_expressions=(), data=False):
         if node is None or node.id in self.active_functions:
             for value in arguments:
@@ -3528,19 +3557,24 @@ class Analysis:
         self.active_functions.add(node.id)
         local = dict(env) if node.type == 'closure_expression' else {}
         body = field(node, 'body')
+        call_position = getattr(self, 'evaluation_position', None)
         if node.type == 'closure_expression':
-            for child in (() if body is None else walk(body)):
+            pending = [] if body is None else [(body, False)]
+            while pending:
+                child, declaration = pending.pop()
                 if not self.charge_work(1):
                     break
-                if child.type != 'identifier':
+                pattern = field(child, 'pattern')
+                name_node = field(child, 'name')
+                condition = field(child, 'condition') if child.type == 'match_pattern' else None
+                pending.extend((nested, False if nested == condition else
+                                declaration or nested == pattern or nested == name_node
+                                or child.type == 'closure_parameters')
+                               for nested in reversed(child.named_children))
+                if child.type != 'identifier' or declaration or self.unit.disabled(child):
                     continue
                 name = ident(self.unit.text(child))
-                if name in env:
-                    continue
-                if any(binding.kind in ('let', 'parameter') and binding.node is not None
-                       and not (node.start_byte <= binding.node.start_byte < node.end_byte)
-                       for binding in self.unit.visible(name, child.start_byte)):
-                    self.uncertain('A closure capture is unavailable in the calling environment')
+                self.check_closure_capture(name, child.start_byte, node, call_position, env)
         parameters = field(node, 'parameters')
         parameter_nodes = ([n for n in parameters.children if (n.is_named or n.type == '_')
                             and n.type not in COMMENTS] if parameters else [])
@@ -3612,13 +3646,16 @@ class Analysis:
                          and getattr(self, 'capture_closure_exits', False))
         self.exit_states = [('closure_expression', None, states, local)] if capture_exits else []
         previous_closure = getattr(self, 'invoking_closure', None)
+        previous_call_position = getattr(self, 'closure_call_position', None)
         self.invoking_closure = node if node.type == 'closure_expression' else None
+        self.closure_call_position = call_position
         try:
             result = self.evaluate(self.unit.expr(body), local, data)
         finally:
             self.invocation_returns = previous_returns
             self.exit_states = previous_exits
             self.invoking_closure = previous_closure
+            self.closure_call_position = previous_call_position
         for name, original in tuple(local.items()):
             local[name] = self.merge_binding(original, (original, *(state.get(name, original)
                                                                    for state in states)))
@@ -3663,9 +3700,13 @@ class Analysis:
             return Value(text_kind='open_options')
         terminal = resolved.split('::')[-1]
         if resolved in ({'::std::fs::' + reader for reader in READERS}
-                        | {'::std::fs::File::open'}):
+                        | {'::std::fs::File::open', '::std::fs::copy'}):
+            if resolved == '::std::fs::copy' and len(argument_values) > 1:
+                self.used.update(argument_values[1].origins)
             value = argument_values[0] if argument_values else UNKNOWN
             if value.query and value.bound is None:
+                if resolved == '::std::fs::copy':
+                    self.uncertain('A filesystem copy source cannot be evaluated')
                 return UNKNOWN
             if value.text is None:
                 self.uncertain('A filesystem path argument cannot be evaluated')
@@ -3741,6 +3782,8 @@ class Analysis:
         env = self.env if env is None else env
         consumed_iterators = []
         previous_root = getattr(self, 'evaluation_root', None)
+        previous_position = getattr(self, 'evaluation_position', None)
+        self.evaluation_position = expression.start if expression.node is not None else None
         if previous_root is None:
             self.evaluation_root = expression.node
         try:
@@ -3750,6 +3793,7 @@ class Analysis:
             return result
         finally:
             self.evaluation_root = previous_root
+            self.evaluation_position = previous_position
 
     def _evaluate_result(self, expression, env, data, consumed_iterators):
         if not self.charge_work(1):
@@ -3930,15 +3974,15 @@ class Analysis:
                                               (not value.directory or value.changed)):
                 self.record(value)
             previous = dict(env)
+            alternative = field(node, 'alternative')
+            if alternative:
+                self.evaluate(self.unit.expr(alternative), dict(previous), data)
             self.bind(field(node, 'pattern'), value, env)
             if self.unit.conditional(node):
                 for bound_name in self.unit.pattern_names(field(node, 'pattern')):
                     bound = env.get(bound_name, UNKNOWN)
                     original = previous.get(bound_name, bound)
                     env[bound_name] = self.merge_binding(original, (original, bound))
-            alternative = field(node, 'alternative')
-            if alternative:
-                self.evaluate(self.unit.expr(alternative), dict(env), data)
             return value
         if kind == 'let_condition':
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
@@ -5065,6 +5109,10 @@ class Analysis:
             if resolved in ('::std::path::Path::parent', '::std::path::Path::join') and values:
                 self.uncertain('An associated path method requires receiver analysis')
             if standard and resolved.startswith('::std::fs::'):
+                if resolved == '::std::fs::copy' and (
+                        expansion or self.unit.foreign_glob(expression.start)
+                        or target.function != resolved or not target.trusted):
+                    return self.unknown_call(values, data, name, standard)
                 return self.filesystem_call(resolved, values, args, env, data)
             path_free_modules = {
                 'thread', 'time', 'sync', 'mem', 'cmp', 'hash', 'iter', 'fmt',
