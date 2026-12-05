@@ -502,7 +502,7 @@ class Workspace:
             return _is_crate_root(path)
         return path in self.crate_roots or posixpath.basename(path) == 'mod.rs'
 
-    def module_graph(self, sources, codes=None, missing=None, retained=None):
+    def module_graph(self, sources, codes=None, missing=None, retained=None, include_contexts=None):
         """{(file, own directory): [(target, own directory)]} for the Rust sources in `sources`: the
         tracked files that each file's module declarations and literal include! calls name, in each
         context the file compiles in. A file compiled through `#[path]` or include! resolves its
@@ -538,7 +538,8 @@ class Workspace:
                 if node in graph:
                     continue
                 reached.add(node[0])
-                graph[node] = self.module_edges(node, sources, codes, missing)
+                graph[node] = self.module_edges(node, sources, codes, missing,
+                                                include_contexts=include_contexts)
                 stack.extend(graph[node])
         self.member_edges = {}
         contexts = {}
@@ -558,7 +559,8 @@ class Workspace:
             node, member = pending.pop()
             if (node, member) in self.member_edges:
                 continue
-            edges = self.module_edges(node, sources, codes, member_missing, member)
+            edges = self.module_edges(node, sources, codes, member_missing, member,
+                                      include_contexts=include_contexts)
             self.member_edges[(node, member)] = edges
             for child in edges:
                 if child not in graph:
@@ -570,7 +572,7 @@ class Workspace:
                 pending.append((child, member))
         return graph
 
-    def module_edges(self, node, sources, codes, missing, member=None):
+    def module_edges(self, node, sources, codes, missing, member=None, include_contexts=None):
         """The (target, own directory) nodes that `node`'s file names in its context (see
         module_graph)."""
         path, own = node
@@ -585,7 +587,8 @@ class Workspace:
         for member in members:
             named.extend((target, False) for target in include_paths(
                 path, text, code, sources=True, directory=self.dirs[member],
-                uncertainties=self.uncertainties))
+                uncertainties=self.uncertainties,
+                context=(include_contexts or {}).get((path, member))))
         if not members:
             named.extend((target, False) for target in include_paths(
                 path, text, code, sources=True, uncertainties=self.uncertainties))
@@ -659,9 +662,13 @@ class Workspace:
                     continue
         codes = {path: blank_literals(text) for path, text in sources.items()}
         attempted, dropped, reloaded = set(sources), set(), set()
+        read_uncertainties = set(self.uncertainties)
+        previous_edges = None
+        include_contexts = {}
         while True:
+            self.uncertainties = set(read_uncertainties)
             missing, retained = set(), set()
-            graph = self.module_graph(sources, codes, missing, retained)
+            graph = self.module_graph(sources, codes, missing, retained, include_contexts)
             # A dropped file is loaded once more when a retained context names it.
             pending = (missing & files - attempted) | (missing & dropped - reloaded)
             reloaded |= pending & dropped
@@ -671,11 +678,24 @@ class Workspace:
                 stray = {path for path in sources
                          if not path.endswith('.rs') and path not in self.crate_roots and path not in retained}
                 if not stray:
-                    break
+                    if self.member_edges == previous_edges:
+                        break
+                    previous_edges = {key: list(children) for key, children in self.member_edges.items()}
+                    provisional = {'sources': sources}
+                    include_contexts = {}
+                    for path, member in self.member_edges:
+                        source_path = path[0]
+                        if (member not in self.root_members.get(source_path, ())
+                                and rust_unit(sources[source_path]).by_kind.get('macro_invocation')):
+                            context = self.parent_contexts(provisional, source_path, member).get(source_path)
+                            if context is not None:
+                                include_contexts[source_path, member] = context
+                    continue
                 for path in stray:
                     del sources[path]
                     codes.pop(path, None)
                 dropped |= stray
+                previous_edges = None
                 continue
             attempted.update(pending)
             dropped -= pending
@@ -683,10 +703,10 @@ class Workspace:
                 try:
                     text = read_source(path)
                 except OSError:
-                    self.uncertainties.add(f'Cannot read source {path}')
                     continue
                 sources[path] = text
                 codes[path] = blank_literals(text)
+            previous_edges = None
         nodes = self.node_compilers(sources, graph)
         if missing:
             self.uncertainties.add('A compiled source is unavailable for analysis')
@@ -872,8 +892,13 @@ class Workspace:
         for (path, reader) in sorted(reads):
             text = sources[path]
             code = codes.get(path)
+            include_context = None
+            if (reader not in self.root_members.get(path, ())
+                    and rust_unit(text).by_kind.get('macro_invocation')):
+                include_context = self.parent_contexts(compiled, path, reader).get(path)
             found = reads[(path, reader)] | set(include_paths(
-                path, text, code, directory=self.dirs[reader], uncertainties=self.uncertainties))
+                path, text, code, directory=self.dirs[reader], uncertainties=self.uncertainties,
+                context=include_context))
             resolved = self.resolved_reads.setdefault((path, reader), set())
             resolved.update(found)
             # Target metadata names the crate roots; a member without it falls back to file names.

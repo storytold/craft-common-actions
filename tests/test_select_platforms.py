@@ -1496,6 +1496,95 @@ class RunFromMemberReadTests(unittest.TestCase):
             self.assertTrue(workspace.uncertainties)
             self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
 
+    def test_parent_imported_include_macros_add_compilation_edges(self):
+        for parent, child, invocation in (
+                ('use std::include;', 'use super::include;', 'include'),
+                ('use core::include;', 'use crate::include as load;', 'load'),
+                ('mod macros { pub use std::include as load; }',
+                 'use crate::macros::load;', 'load'),
+                ('use std::include as load;', 'use super::*;', 'load'),
+                ('mod macros { pub use std::include; }',
+                 'use crate::macros::*;', 'include')):
+            for argument in ('"generated.inc"',
+                             'concat!(env!("CARGO_MANIFEST_DIR"), "/src/generated.inc")'):
+                with self.subTest(parent=parent, child=child, argument=argument):
+                    sources = {'a/src/lib.rs': parent + ' mod reader;',
+                               'a/src/reader.rs': child + ' ' + invocation + '!(' + argument + ');',
+                               'a/src/generated.inc': '#[cfg(windows)] pub fn platform() {}',
+                               'b/src/lib.rs': ''}
+                    workspace = self.workspace(sources, {
+                        'a': ('a', [('lib', 'a/src/lib.rs')]),
+                        'b': ('b', [('lib', 'b/src/lib.rs')])})
+                    compiled = workspace.compiled_sources(sources)
+                    self.assertEqual(compiled['compilers']['a/src/generated.inc'], {'a'})
+                    self.assertIn(('a/src/generated.inc', True),
+                                  compiled['graph']['a/src/reader.rs', False])
+                    self.assertFalse(workspace.uncertainties)
+                    repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                    self.assertTrue(platform_change(['a/src/lib.rs'], (), (), (), repo)[0])
+
+    def test_parent_include_with_unresolved_target_selects_all_checks(self):
+        for macro in ('include', 'include_str', 'include_bytes'):
+            for argument in ('unknown_path()', '"/outside/source.inc"', '"../../../../outside.inc"'):
+                with self.subTest(macro=macro, argument=argument):
+                    sources = {'a/src/lib.rs': 'use std::' + macro + ' as load; mod reader;',
+                               'a/src/reader.rs': 'use super::load; fn f() { load!(' + argument + '); }',
+                               'b/src/lib.rs': ''}
+                    workspace = self.workspace(sources, {
+                        'a': ('a', [('lib', 'a/src/lib.rs')]),
+                        'b': ('b', [('lib', 'b/src/lib.rs')])})
+                    compiled = workspace.compiled_sources(sources)
+                    workspace.undeclared_reads(sources, compiled)
+                    self.assertTrue(workspace.uncertainties)
+                    self.assertEqual(choose_tests(['b/src/lib.rs'], (), (), workspace)[0], 'all')
+                    repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                    self.assertTrue(platform_change(['b/src/lib.rs'], (), (), (), repo)[0])
+
+    def test_converged_graph_discards_provisional_missing_module_uncertainty(self):
+        sources = {'a/src/lib.rs': '#[path = "bridge.inc"] mod bridge;',
+                   'a/src/bridge.inc': '#[path = "inner.rs"] mod inner;',
+                   'a/src/inner.rs': 'mod child;',
+                   'a/src/child.rs': 'pub fn f() {}',
+                   'b/src/lib.rs': ''}
+        workspace = self.workspace(sources, {
+            'a': ('a', [('lib', 'a/src/lib.rs')]),
+            'b': ('b', [('lib', 'b/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        self.assertIn(('a/src/child.rs', False), compiled['graph']['a/src/inner.rs', True])
+        self.assertFalse(workspace.uncertainties)
+        workspace.undeclared_reads(sources, compiled)
+        self.assertFalse(workspace.uncertainties)
+        self.assertEqual(choose_tests(['b/src/lib.rs'], (), (), workspace)[2], {'b'})
+        repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+        self.assertFalse(platform_change(['b/src/lib.rs'], (), (), (), repo)[0])
+
+    def test_converged_graph_keeps_real_missing_module_uncertainty(self):
+        workspace, sources = self.two_members('a/src/lib.rs', 'mod missing;')
+        workspace.compiled_sources(sources)
+        self.assertIn('A module file is unavailable for analysis', workspace.uncertainties)
+        self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+
+    def test_builtin_crate_attributes_keep_core_and_alloc_calls_selective(self):
+        for attribute in ('no_std', 'no_main', 'crate_type = "lib"', 'crate_name = "sample"',
+                          'recursion_limit = "256"', 'feature(test)', 'deny(dead_code)',
+                          'allow(dead_code)', 'warn(dead_code)', 'windows_subsystem = "windows"',
+                          'type_length_limit = "1000000"'):
+            with self.subTest(attribute=attribute):
+                source = ('#![' + attribute + ']\nextern crate alloc;\n'
+                          'pub fn helper() { core::hint::spin_loop(); alloc::rc::Rc::new(1); }')
+                workspace, sources = self.two_members('a/src/lib.rs', source)
+                compiled = workspace.compiled_sources(sources)
+                self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+                self.assertFalse(workspace.uncertainties)
+                self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[2], {'b'})
+                repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+                self.assertFalse(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
+    def test_unknown_crate_attributes_keep_generated_item_uncertainty(self):
+        workspace, sources = self.two_members('a/src/lib.rs', '#![custom::generate]\npub fn f() {}')
+        workspace.undeclared_reads(sources)
+        self.assertIn('An attribute may generate items or read paths', workspace.uncertainties)
+
     def test_primitive_unary_operations_keep_all_loop_forms_selective(self):
         for parameters, expression in (
                 ('flag: bool', '!flag'), ('n: i32', '-n'), ('n: u64', '!n'),
@@ -11052,6 +11141,64 @@ class RustOperatorReturnAndAttributeTests(unittest.TestCase):
 
 class RustFencedDocsAndPathFreeModulesTests(unittest.TestCase):
     evaluate_value = RustCallbackReadTests.evaluate_value
+
+    def test_commonmark_fence_lengths_characters_and_info_strings(self):
+        from rust_parser import rust_doc_blocks
+
+        code = '#[cfg(windows)]\nfn example() {}'
+        for character in ('`', '~'):
+            for length in (3, 4, 7):
+                for indentation in ('', ' ', '   '):
+                    for info in ('', 'rust', 'rust, no_run, edition2024'):
+                        with self.subTest(character=character, length=length,
+                                          indentation=indentation, info=info):
+                            opening = indentation + character * length + info
+                            closing = indentation + character * (length + 2) + ' \t'
+                            documentation = opening + '\n' + code + '\n' + closing
+                            self.assertEqual(list(rust_doc_blocks(documentation)), [code])
+                            self.assertTrue(has_platform_cfg(
+                                '#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_short_mismatched_and_suffixed_fences_do_not_close_blocks(self):
+        from rust_parser import rust_doc_blocks
+
+        for opening, invalid in (('````rust', '```'), ('~~~~rust', '~~~'),
+                                 ('```rust', '~~~'), ('~~~rust', '```'),
+                                 ('```rust', '```text'), ('~~~rust', '~~~rust'),
+                                 ('```rust', '    ```')):
+            with self.subTest(opening=opening, invalid=invalid):
+                code = 'fn first() {}\n' + invalid + '\n#[cfg(windows)]\nfn second() {}'
+                documentation = opening + '\n' + code + '\n' + opening[0] * 8
+                self.assertEqual(list(rust_doc_blocks(documentation)), [code])
+
+    def test_nonrust_long_and_tilde_fences_ignore_platform_examples(self):
+        from rust_parser import rust_doc_blocks
+
+        for fence in ('````', '~~~', '~~~~~'):
+            documentation = fence + 'text\n#[cfg(windows)]\n' + fence + '\n' + (
+                fence + 'rust\nfn example() {}\n' + fence)
+            with self.subTest(fence=fence):
+                self.assertEqual(list(rust_doc_blocks(documentation)), ['fn example() {}'])
+                self.assertFalse(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+
+    def test_invalid_openers_and_unclosed_rust_fences(self):
+        from rust_parser import rust_doc_blocks
+
+        for invalid in ('    ```rust', '\t~~~rust', '```rust`tag'):
+            with self.subTest(invalid=invalid):
+                documentation = invalid + '\nignored\n~~~rust\nfn valid() {}\n~~~'
+                self.assertEqual(list(rust_doc_blocks(documentation)), ['fn valid() {}'])
+        self.assertEqual(list(rust_doc_blocks('~~~~rust\n#[cfg(windows)]')),
+                         ['#[cfg(windows)]'])
+
+    def test_doc_comment_indentation_keeps_deep_fences_inside_nonrust_blocks(self):
+        for marker in ('///', '//!', '*'):
+            with self.subTest(marker=marker):
+                lines = ('~~~text', '    ~~~', '```rust', '#[cfg(windows)]', '```', '~~~')
+                documentation = '\n'.join(marker + ' ' + line for line in lines)
+                if marker == '*':
+                    documentation = '/**\n' + documentation + '\n*/'
+                self.assertFalse(has_platform_cfg(documentation))
 
     def test_doc_groups_parse_each_rust_fence_without_prose(self):
         for info in ('', 'rust', 'ignore', 'no_run', 'should_panic', 'compile_fail',

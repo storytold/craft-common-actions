@@ -578,7 +578,9 @@ class RustUnit:
     def generated(self, node):
         known = {'cfg', 'cfg_attr', 'path', 'doc', 'allow', 'warn', 'deny', 'forbid',
                  'expect', 'test', 'should_panic', 'ignore', 'inline', 'cold', 'must_use',
-                 'deprecated', 'track_caller', 'repr', 'non_exhaustive'}
+                 'deprecated', 'track_caller', 'repr', 'non_exhaustive',
+                 'no_std', 'no_main', 'crate_type', 'crate_name', 'recursion_limit',
+                 'feature', 'windows_subsystem', 'type_length_limit'}
         pending = list(self.attrs(node))
         while pending:
             attribute = pending.pop()
@@ -1307,29 +1309,46 @@ def predicate_platform(items):
 
 
 def rust_doc_blocks(documentation):
-    if not any(line.strip().startswith('```') for line in documentation.splitlines()):
+    def opening(line):
+        start = 0
+        while start < len(line) and start < 3 and line[start] == ' ':
+            start += 1
+        if start == len(line) or line[start] not in ('`', '~'):
+            return None
+        end = start + 1
+        while end < len(line) and line[end] == line[start]:
+            end += 1
+        if end - start < 3:
+            return None
+        return line[start:end], line[end:]
+
+    if not any((match := opening(line)) and
+               (match[0][0] != '`' or '`' not in match[1])
+               for line in documentation.splitlines()):
         yield documentation
         return
     block = None
     rust = False
     for line in documentation.splitlines():
-        stripped = line.strip()
-        if stripped.startswith('```'):
-            if block is not None:
-                if stripped == '```':
-                    if rust:
-                        yield '\n'.join(block)
-                    block = None
+        match = opening(line)
+        if block is not None:
+            if (match and match[0][0] == fence[0] and len(match[0]) >= len(fence)
+                    and not match[1].strip()):
+                if rust:
+                    yield '\n'.join(block)
+                block = None
             else:
-                info = stripped[3:].strip()
-                tags = [tag.strip() for tag in info.split(',')]
-                rust = not info or all(
-                    tag in ('rust', 'ignore', 'no_run', 'should_panic', 'compile_fail')
-                    or (tag.startswith('edition20') and len(tag) == 11
-                        and all(c in '0123456789' for c in tag[9:])) for tag in tags)
-                block = []
-        elif block is not None:
-            block.append(line)
+                block.append(line)
+        elif match and (match[0][0] != '`' or '`' not in match[1]):
+            fence, info = match[0], match[1].strip()
+            tags = [tag.strip() for tag in info.split(',')]
+            rust = not info or all(
+                tag in ('rust', 'ignore', 'no_run', 'should_panic', 'compile_fail')
+                or (tag.startswith('edition20') and len(tag) == 11
+                    and all(c in '0123456789' for c in tag[9:])) for tag in tags)
+            block = []
+    if block is not None and rust:
+        yield '\n'.join(block)
 
 
 def rust_platform_cfg(text):
@@ -1396,7 +1415,15 @@ def rust_platform_cfg(text):
                 documentation_groups.append([content])
             previous = node
     for group in documentation_groups:
-        lines = [line.strip().removeprefix('*').lstrip() for line in '\n'.join(group).splitlines()]
+        lines = []
+        for line in '\n'.join(group).splitlines():
+            if line.lstrip().startswith('*'):
+                stripped = line.lstrip(' \t')
+                if stripped.startswith('*'):
+                    line = stripped[1:].removeprefix(' ')
+            else:
+                line = line.removeprefix(' ')
+            lines.append(line)
         for code in rust_doc_blocks('\n'.join(lines)):
             if code and code != parsed.source and rust_platform_cfg(code):
                 return True
@@ -4275,9 +4302,16 @@ def analyze(path, text, directory, cwd_relative=False, crate_root=None, context=
         return analysis
 
 
-def include_paths(path, text, code=None, sources=False, directory=None, uncertainties=None):
-    parsed = unit(text)
+def include_paths(path, text, code=None, sources=False, directory=None, uncertainties=None,
+                  context=None):
+    analysis = Analysis(path, text, directory or '', True, True, context=context)
+    parsed = analysis.unit
+    problems = set(parsed.uncertainties)
     for expression, _ in macro_calls(parsed, definitions=True):
+        if not analysis.span[0] <= expression.start < analysis.span[1]:
+            continue
+        if context is not None and analysis.source_path(expression.start) != path:
+            continue
         resolved = parsed.resolve(expression.value, expression.start, True, macro=True)
         name = resolved.split('::')[-1] if isinstance(resolved, str) else None
         if name not in (('include',) if sources else ('include_str', 'include_bytes')):
@@ -4288,29 +4322,31 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
         while ancestor is not None and ancestor.type != 'macro_definition':
             ancestor = ancestor.parent
         if ancestor is not None:
-            parsed.uncertainties.add('An include in a macro definition has an unresolved expansion context')
-        analysis = Analysis(path, text, directory or '', True, True)
+            problems.add('An include in a macro definition has an unresolved expansion context')
         if not expression.args:
-            parsed.uncertainties.add('An include path has no argument')
+            problems.add('An include path has no argument')
             continue
         value = analysis.evaluate(expression.args[0])
         if value.text is None or not value.trusted:
-            parsed.uncertainties.add('An include path cannot be evaluated')
+            problems.add('An include path cannot be evaluated')
             continue
         if '\\' in value.text or len(value.text) > 1 and value.text[1] == ':':
-            parsed.uncertainties.add('A path has platform-dependent separators or a drive prefix')
+            problems.add('A path has platform-dependent separators or a drive prefix')
         if value.rooted and directory is None:
             if uncertainties is not None:
                 uncertainties.add('An include path depends on an unknown compilation member')
             continue
         if value.text.startswith('/'):
+            problems.add('An include path is outside the source graph')
             continue
         resolved = posixpath.normpath(value.text if value.rooted else
-                                     posixpath.join(posixpath.dirname(path), value.text))
+                                     posixpath.join(posixpath.dirname(analysis.source_path(expression.start)), value.text))
         if resolved != '..' and not resolved.startswith('../'):
             yield resolved
+        else:
+            problems.add('An include path is outside the source graph')
     if uncertainties is not None:
-        uncertainties.update(parsed.uncertainties)
+        uncertainties.update(problems)
 
 
 def test_module_targets(code, targets):
