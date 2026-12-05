@@ -12577,6 +12577,70 @@ python3() {
                                  event == 'pull_request')
 
 
+class RustDiscardedIncludesAndConditionalDocsTests(unittest.TestCase):
+    def test_discarded_include_arguments_are_not_resolved_reads(self):
+        for wrapper in ('drop!(INCLUDE)', 'assert_eq!(drop!(INCLUDE), ())'):
+            with self.subTest(wrapper=wrapper):
+                source = ('macro_rules! drop { ($ignored:expr) => { () }; } '
+                          'fn example() { ' + wrapper.replace(
+                              'INCLUDE', 'include_str!("../b/data.txt")') + '; }')
+                analysis = Analysis('a/build.rs', source, 'a').run()
+                self.assertNotIn('b/data.txt', analysis.resolved_reads)
+
+    def test_local_macros_discard_nested_include_arguments(self):
+        for definition, invocation in (
+                ('($ignored:expr) => { () };', 'drop!(INCLUDE)'),
+                ('($($ignored:tt)*) => { () };', 'drop!(wrap!(INCLUDE))'),
+                ('(keep) => { () }; ($ignored:expr) => { () };', 'drop!(INCLUDE)'),
+                ('(INCLUDE) => { () }; ($used:expr) => { $used };', 'drop!(INCLUDE)')):
+            for macro in ('include', 'include_str', 'include_bytes'):
+                with self.subTest(definition=definition, macro=macro):
+                    call = macro + '!("child.rs")'
+                    source = ('macro_rules! drop { ' + definition.replace('INCLUDE', call)
+                              + ' } fn example() { ' + invocation.replace('INCLUDE', call) + '; }')
+                    problems = set()
+                    self.assertEqual(list(include_paths('a/src/lib.rs', source,
+                                                        sources=macro == 'include',
+                                                        uncertainties=problems)), [])
+                    self.assertFalse(problems)
+
+    def test_blockquoted_rust_doctests_detect_platform_conditions(self):
+        for quote in ('> ', '> > ', '>> ', '  > > '):
+            for fence in ('```', '~~~'):
+                with self.subTest(quote=quote, fence=fence):
+                    documentation = '\n'.join(quote + line for line in (
+                        fence + 'rust', '#[cfg(windows)]', 'fn example() {}', fence))
+                    self.assertTrue(has_platform_cfg('#![doc = ' + json.dumps(documentation) + ']'))
+                    text_documentation = documentation.replace(fence + 'rust', fence + 'text')
+                    self.assertFalse(has_platform_cfg('#![doc = ' + json.dumps(text_documentation) + ']'))
+
+    def test_conditional_doc_fragments_scan_separate_documents(self):
+        for condition in ('feature = "guide"', 'doc'):
+            for wrapper in ('cfg_attr(PRED, doc = DOC)',
+                            'cfg_attr(all(), cfg_attr(PRED, doc = DOC))'):
+                with self.subTest(condition=condition, wrapper=wrapper):
+                    source = '\n'.join((
+                        '#![' + wrapper.replace('PRED', condition).replace('DOC', '"```text"') + ']',
+                        '#![' + wrapper.replace('PRED', 'not(' + condition + ')')
+                        .replace('DOC', '"```rust"') + ']',
+                        '#![doc = "#[cfg(windows)]\\nfn example() {}\\n```"]'))
+                    self.assertTrue(has_platform_cfg(source))
+
+        source = ('#![cfg_attr(feature = "guide", doc = "```text")]\n'
+                  '#![cfg_attr(not(feature = "guide"), doc = "```text")]\n'
+                  '#![doc = "#[cfg(windows)]\\nfn example() {}\\n```"]')
+        self.assertFalse(has_platform_cfg(source))
+
+    def test_conditional_doc_variant_budget_reports_uncertainty(self):
+        from rust_parser import rust_platform_cfg
+
+        source = '\n'.join('#![cfg_attr(feature = "guide' + str(index)
+                           + '", doc = "Example")]' for index in range(6))
+        problems = set()
+        self.assertTrue(rust_platform_cfg(source, uncertainties=problems))
+        self.assertIn('Rust documentation exceeded its analysis budget', problems)
+
+
 class RustSelectorReviewRegressionTests(unittest.TestCase):
     setUp = RunFromMemberReadTests.setUp
     workspace = RunFromMemberReadTests.workspace

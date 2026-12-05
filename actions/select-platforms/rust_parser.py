@@ -21,6 +21,7 @@ MAX_STRING_LENGTH = 1024 * 1024
 MAX_WORK_STEPS = 200000
 MAX_DOC_READS = 256
 MAX_DOC_SCANS = 4096
+MAX_DOC_VARIANTS = 32
 MAX_DOC_BYTES = 64 * 1024 * 1024
 COMMENTS = frozenset(('line_comment', 'block_comment'))
 READERS = frozenset(('read', 'read_dir', 'read_to_string', 'open', 'metadata',
@@ -1412,7 +1413,31 @@ def cfg_predicate_value(items):
     return None
 
 
-def macro_tokens_opaque(parsed, expression):
+def macro_discards_arguments(parsed, expression, arguments):
+    definition = parsed.macro_definition_at(expression)
+    if definition is not None:
+        rules = [rule for rule in definition.named_children if rule.type == 'macro_rule']
+        selected = macro_matching_rule(parsed, definition, arguments)
+        if selected is not None:
+            rules = [selected]
+        if rules:
+            for rule in rules:
+                transcriber = field(rule, 'right')
+                if transcriber is None or transcriber.has_error:
+                    return False
+                pending = list(tokens(transcriber, parsed))
+                while pending:
+                    token = pending.pop()
+                    if token.value.startswith('$'):
+                        return False
+                    pending.extend(token.children)
+            return True
+    return False
+
+
+def macro_tokens_opaque(parsed, expression, arguments):
+    if macro_discards_arguments(parsed, expression, arguments):
+        return True
     resolved = parsed.resolve(expression.value, expression.start, True, macro=True)
     name = resolved.split('::')[-1] if isinstance(resolved, str) else None
     if not parsed.macro_standard(expression):
@@ -1455,8 +1480,9 @@ def macro_calls(parsed, definitions=False):
             continue
         if not attribute:
             invocation = parsed.expr(node)
-            yield invocation, tokens(body, parsed)
-            if macro_tokens_opaque(parsed, invocation):
+            arguments = tokens(body, parsed)
+            yield invocation, arguments
+            if macro_tokens_opaque(parsed, invocation, arguments):
                 continue
         pending = [body]
         while pending:
@@ -1478,7 +1504,7 @@ def macro_calls(parsed, definitions=False):
                 expression = Expr('macro', value, macro_arguments(value, parts, parsed.uncertainties),
                                   children[start].start_byte, arguments.end_byte, arguments)
                 yield expression, parts
-                if macro_tokens_opaque(parsed, expression):
+                if macro_tokens_opaque(parsed, expression, parts):
                     opaque.add(arguments.id)
             pending.extend(n for n in children if n.type == 'token_tree' and n.id not in opaque)
 
@@ -1586,7 +1612,14 @@ def rust_doc_blocks(documentation, budget=None):
             budget['exceeded'] = True
             yield DOC_BUDGET_EXCEEDED
             return
-    lines = documentation.splitlines()
+    lines = []
+    for line in documentation.splitlines():
+        while True:
+            marker = len(line) - len(line.lstrip(' '))
+            if marker > 3 or line[marker:marker + 1] != '>':
+                break
+            line = line[marker + 1:].removeprefix(' ')
+        lines.append(line)
     if not any('```' in line or '~~~' in line for line in lines):
         yield documentation
         return
@@ -1774,7 +1807,7 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
     parsed = unit(text)
     documentation_groups = {}
 
-    def add_documentation(node, content):
+    def add_documentation(node, content, conditions=()):
         inner = (node.type == 'inner_attribute_item'
                  or node.type in COMMENTS and parsed.text(node).startswith(('//!', '/*!')))
         owner = node.parent if inner else node.next_named_sibling
@@ -1783,7 +1816,7 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
         while owner is not None and owner.type in COMMENTS | {'attribute_item', 'inner_attribute_item'}:
             owner = owner.next_named_sibling
         key = owner.id if owner is not None else (node.parent.id, 'trailing')
-        documentation_groups.setdefault(key, []).append((node.start_byte, content))
+        documentation_groups.setdefault(key, []).append((node.start_byte, content, conditions))
 
     for definition in parsed.by_kind.get('macro_definition', ()):
         if parsed.disabled(definition):
@@ -1814,9 +1847,9 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
         if parsed.disabled(node):
             continue
         parts = tokens(node, parsed)
-        pending = [parts]
+        pending = [(parts, ())]
         while pending:
-            attribute = pending.pop()
+            attribute, conditions = pending.pop()
             if attribute and ident(attribute[0].value) == 'cfg' and predicate_platform(attribute[1:]):
                 return True
             if attribute and ident(attribute[0].value) == 'cfg_attr' and len(attribute) == 2 and attribute[1].kind == 'group':
@@ -1824,7 +1857,17 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
                 if branches and cfg_predicate_value(branches[0]) is not False:
                     if predicate_platform(branches[0]):
                         return True
-                    pending.extend(reversed(branches[1:]))
+                    nested_conditions = conditions
+                    if cfg_predicate_value(branches[0]) is None:
+                        predicate, positive = branches[0], True
+                        while (len(predicate) == 2 and ident(predicate[0].value) == 'not'
+                               and predicate[1].kind == 'group'):
+                            arguments = split_tokens(predicate[1].children)
+                            if len(arguments) != 1:
+                                break
+                            predicate, positive = arguments[0], not positive
+                        nested_conditions += ((token_key(predicate), positive),)
+                    pending.extend((branch, nested_conditions) for branch in reversed(branches[1:]))
             if (len(attribute) >= 3 and ident(attribute[0].value) == 'doc'
                     and attribute[1].value == '='):
                 documentation = doc_expression_text(attribute[2:], parsed, path, read, budget=budget,
@@ -1835,7 +1878,7 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
                                           if budget['exceeded'] else
                                           'A Rust expression cannot be resolved')
                     return True
-                add_documentation(node.parent, documentation)
+                add_documentation(node.parent, documentation, conditions)
     for expression, parts in macro_calls(parsed):
         if expression.value.split('::')[-1] == 'cfg':
             if predicate_platform(parts):
@@ -1858,10 +1901,22 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
                 lines.append(line)
             add_documentation(node, '\n'.join(lines))
     for group in documentation_groups.values():
-        documentation = '\n'.join(content for _, content in sorted(group, key=lambda entry: entry[0]))
-        if doc_blocks_platform(documentation, parsed, path, read, uncertainties, depth, budget,
-                               directory):
+        predicates = list(dict.fromkeys(predicate for _, _, conditions in group
+                                        for predicate, _ in conditions))
+        if len(predicates) >= MAX_DOC_VARIANTS.bit_length():
+            if uncertainties is not None:
+                uncertainties.add('Rust documentation exceeded its analysis budget')
             return True
+        ordered = sorted(group, key=lambda entry: entry[0])
+        for variant in range(1 << len(predicates)):
+            enabled = {predicate: bool(variant & (1 << index))
+                       for index, predicate in enumerate(predicates)}
+            documentation = '\n'.join(content for _, content, conditions in ordered
+                                      if all(enabled[predicate] == positive
+                                             for predicate, positive in conditions))
+            if doc_blocks_platform(documentation, parsed, path, read, uncertainties, depth, budget,
+                                   directory):
+                return True
     return False
 
 
@@ -2226,6 +2281,7 @@ class Analysis:
         self.reads = set()
         self.events = []
         self.resolved_reads = set()
+        self.discarded_macro_arguments = False
         self.read_origins = {}
         self.candidates = set()
         self.used = set()
@@ -4581,6 +4637,8 @@ class Analysis:
         if name in ('stringify', 'cfg') and standard:
             return UNKNOWN
         if name in ('include', 'include_str', 'include_bytes') and standard:
+            if self.discarded_macro_arguments:
+                return UNKNOWN
             candidates = self.candidates.copy()
             try:
                 values = [self.evaluate(arg, env) for arg in expression.args]
@@ -4709,8 +4767,23 @@ class Analysis:
                         self.uncertain('A format writer destination cannot be updated')
                 return result
         previous_reads = set(self.reads)
-        values = [self.evaluate(arg, env, data or name in DATA_MACROS and standard)
-                  for arg in expression.args]
+        node = expression.node
+        if not standard and node is None and expression.end > expression.start:
+            node = self.unit.root.descendant_for_byte_range(expression.start, expression.end - 1)
+        body = None
+        if not standard and node is not None:
+            body = (node if expression.node is not None and node.type == 'token_tree' else
+                    next((child for child in node.named_children if child.type == 'token_tree'
+                          and child.end_byte == expression.end), None))
+        discarded = (not standard and body is not None
+                     and macro_discards_arguments(self.unit, expression, tokens(body, self.unit)))
+        previous_discarded = self.discarded_macro_arguments
+        self.discarded_macro_arguments |= discarded
+        try:
+            values = [self.evaluate(arg, env, data or name in DATA_MACROS and standard)
+                      for arg in expression.args]
+        finally:
+            self.discarded_macro_arguments = previous_discarded
         if standard and name in DATA_MACROS:
             self.used.update(self.merge_values(values, merge_items=False).origins)
             for argument in expression.args:
