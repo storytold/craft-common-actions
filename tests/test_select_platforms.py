@@ -1491,6 +1491,105 @@ class RunFromMemberReadTests(unittest.TestCase):
         members = {'a': ('a', targets), 'b': ('b', [('lib', 'b/src/lib.rs')])}
         return self.workspace(sources, members, reads), sources
 
+    def test_parent_include_str_macro_does_not_fail_child_reads(self):
+        sources = {'a/src/lib.rs': 'macro_rules! include_str { ($e:expr) => { "" }; }\nmod child;\n',
+                   'a/src/child.rs': 'const X: &str = include_str!(concat!("../../b/", "data/x.txt"));\n',
+                   'b/src/lib.rs': '', 'b/data/x.txt': 'x\n'}
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                             'b': ('b', [('lib', 'b/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(workspace.undeclared_reads(sources, compiled), [])
+
+    def test_long_use_alias_chain_falls_back_without_crashing(self):
+        count = sys.getrecursionlimit() + 100
+        text = 'use std::include_str as alias0;\n' + ''.join(
+            f'use alias{i} as alias{i + 1};\n' for i in range(count))
+        text += f'const X: &str = alias{count}!("../../b/data/x.txt");\n'
+        workspace, sources = self.two_members('a/src/lib.rs', text)
+        compiled = workspace.compiled_sources(sources)
+        workspace.undeclared_reads(sources, compiled)
+        self.assertTrue(workspace.uncertainties)
+
+    def two_member_reads(self, sources):
+        sources = dict(sources, **{'b/src/lib.rs': '', 'b/data/x.txt': 'x\n'})
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                             'b': ('b', [('lib', 'b/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        problems = workspace.undeclared_reads(sources, compiled)
+        if workspace.uncertainties:
+            # The gate keeps only resolved reads once the analysis is uncertain.
+            problems = [(where, read, member) for where, read, member in problems
+                        if read in workspace.resolved_reads.get((where, member), ())]
+        return problems
+
+    def test_alias_budget_does_not_hide_shorter_aliases(self):
+        text = ('use std::include_str as alias0;\n'
+                + ''.join(f'use alias{i} as alias{i + 1};\n' for i in range(135))
+                + 'const LONG: &str = alias135!("../../b/data/x.txt");\n'
+                + 'const SHORT: &str = alias12!("../../b/data/x.txt");\n')
+        self.assertIn(('a/src/lib.rs', 'b/data/x.txt', 'a'), self.two_member_reads({'a/src/lib.rs': text}))
+
+    def test_parent_work_budget_keeps_independent_child_reads(self):
+        parent = (''.join(f'fn h{i}() {{ h{i + 1}(); }}\n' for i in range(3000))
+                  + 'fn h3000() {}\nmod child;\n')
+        child = '#[test]\nfn reads_data() {\n    super::h0();\n    ::std::fs::read("../b/data/x.txt");\n}\n'
+        self.assertIn(('a/src/child.rs', 'b/data/x.txt', 'a'),
+                      self.two_member_reads({'a/src/lib.rs': parent, 'a/src/child.rs': child}))
+
+    def test_fallback_bindings_map_past_expanded_modules(self):
+        parent = (''.join(f'fn h{i}() {{ h{i + 1}(); }}\n' for i in range(3000))
+                  + 'fn h3000() {}\nmod child;\n')
+        child = ('mod leaf;\n#[test]\nfn reads_data() {\n    super::h0();\n'
+                 '    std::fs::read("../b/data/x.txt");\n}\n')
+        leaf = 'use core as std;\nconst PAD: &str = "' + 'x' * 256 + '";\n'
+        self.assertIn(('a/src/child.rs', 'b/data/x.txt', 'a'), self.two_member_reads(
+            {'a/src/lib.rs': parent, 'a/src/child.rs': child, 'a/src/child/leaf.rs': leaf}))
+
+    def test_equal_source_layouts_share_one_region_index(self):
+        from rust_parser import RustUnit
+
+        parsed = RustUnit('fn a() {}\nfn b() {}\n')
+        for _ in range(3):
+            parsed.source_regions(tuple([(0, 10, 'a.rs'), (10, 20, 'b.rs')]))
+        self.assertLessEqual(len(parsed.region_indexes), 1)
+
+        class CountedSpans(tuple):
+            iterations = 0
+
+            def __iter__(self):
+                CountedSpans.iterations += 1
+                return super().__iter__()
+
+        spans = CountedSpans([(0, 10, 'a.rs'), (10, 20, 'b.rs')])
+        parsed.source_regions(spans)
+        before = CountedSpans.iterations
+        for _ in range(5):
+            parsed.source_regions(spans)
+        self.assertEqual(CountedSpans.iterations, before)
+
+    def test_module_macro_scan_requires_linear_work(self):
+        counts = {}
+        for count in (50, 100):
+            sources = {'a/src/lib.rs': ''.join(f'mod m{i};\n' for i in range(count)),
+                       'b/src/lib.rs': ''}
+            sources.update({f'a/src/m{i}.rs': f'#[test] fn t{i}() {{ assert!(true); }}\n'
+                            for i in range(count)})
+            workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')]),
+                                                 'b': ('b', [('lib', 'b/src/lib.rs')])})
+            visits = 0
+            import rust_parser
+            original_tokens = rust_parser.tokens
+
+            def counted_tokens(*args, **kwargs):
+                nonlocal visits
+                visits += 1
+                return original_tokens(*args, **kwargs)
+
+            with patch('rust_parser.tokens', new=counted_tokens):
+                workspace.compiled_sources(sources)
+            counts[count] = visits
+        self.assertLessEqual(counts[100], 3 * counts[50])
+
     def test_out_of_line_parent_imports_keep_selective_runs(self):
         for declaration, child, prefix in (
                 ('mod tests;', 'a/src/tests.rs', ''),

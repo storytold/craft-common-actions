@@ -177,6 +177,9 @@ def tokens(node, unit, depth=0):
     if depth >= 64:
         unit.uncertainties.add('Rust macro tokens exceeded their nesting budget')
         return []
+    key = (node.id, depth)
+    if key in unit.token_cache:
+        return unit.token_cache[key]
     result = []
     for child in node.children:
         if child.type in COMMENTS:
@@ -203,6 +206,7 @@ def tokens(node, unit, depth=0):
                 continue
         recovered.append(token)
         index += 1
+    unit.token_cache[key] = recovered
     return recovered
 
 
@@ -469,9 +473,17 @@ class Scope:
 
 class RustUnit:
     def source_regions(self, spans):
-        if getattr(self, 'region_spans', None) is spans:
+        if getattr(self, 'region_input_spans', None) is spans:
+            return self.regions
+        self.region_input_spans = spans
+        spans = tuple(tuple(span) for span in spans)
+        if getattr(self, 'region_spans', None) == spans:
             return self.regions
         self.region_spans = spans
+        if spans in self.region_indexes:
+            (self.source_starts, self.source_owners,
+             self.regions, self.external_modules) = self.region_indexes[spans]
+            return self.regions
         ordered = sorted((low, high, path) for low, high, path in spans if low < high)
         events = sorted([(low, 1, -high, path) for low, high, path in ordered]
                         + [(high, 0, -low, path) for low, high, path in ordered])
@@ -504,7 +516,10 @@ class RustUnit:
             kinds.setdefault(node.type, []).append(node)
             if node.id in self.scope_nodes:
                 scopes.append(self.scopes[self.scope_nodes[node.id]])
-        self.function_nodes = {n.id: n for n in self.by_kind.get('function_item', ())}
+        if len(self.region_indexes) >= 4:
+            del self.region_indexes[next(iter(self.region_indexes))]
+        self.region_indexes[spans] = (self.source_starts, self.source_owners,
+                                      self.regions, self.external_modules)
         return self.regions
 
     def source_owner(self, position):
@@ -530,11 +545,16 @@ class RustUnit:
         self.attributes = {}
         self.disabled_nodes = {}
         self.expressions = {}
+        self.token_cache = {}
+        self.attribute_cache = {}
+        self.named_macro_calls = {}
+        self.region_indexes = {}
         self.path_cache = {}
         self.glob_cache = {}
         self.resolve_cache = {}
         self.helper_reference_indexes = {}
         self.resolving = set()
+        self.resolve_budget_hits = 0
         self.expansion_scopes = None
         self.active_attributes = set()
         self.uncertainties = set()
@@ -563,6 +583,10 @@ class RustUnit:
         self._index_attributes()
         self._index_scopes()
         self._index_bindings()
+
+    @functools.cached_property
+    def function_nodes(self):
+        return {n.id: n for n in self.by_kind.get('function_item', ())}
 
     @functools.cached_property
     def custom_methods(self):
@@ -667,12 +691,71 @@ class RustUnit:
         result = []
         if node is None:
             return result
+        if node.id in self.attribute_cache:
+            return self.attribute_cache[node.id]
         for attribute in self.attributes.get(node.id, ()):
             inner = next((n for n in attribute.named_children if n.type == 'attribute'), None)
             if inner:
                 content = tokens(attribute, self) if attribute.has_error else tokens(inner, self)
                 result.append(tuple(t for t in content if t.value != '#'))
+        self.attribute_cache[node.id] = result
         return result
+
+    def macro_calls_named(self, name, by_kind=None):
+        kinds = self.by_kind if by_kind is None else by_kind
+        if getattr(self, 'named_macro_kinds', None) is kinds:
+            return self.last_named_macro_calls.get(name, ())
+        key = tuple((kind, tuple(node.id for node in kinds.get(kind, ())))
+                    for kind in ('macro_invocation', 'attribute'))
+        if key not in self.named_macro_calls:
+            calls = {}
+            for expression, _ in macro_calls(self, by_kind=kinds):
+                calls.setdefault(expression.value, []).append(expression)
+            if len(self.named_macro_calls) >= 4:
+                del self.named_macro_calls[next(iter(self.named_macro_calls))]
+            self.named_macro_calls[key] = calls
+        self.named_macro_kinds = kinds
+        self.last_named_macro_calls = self.named_macro_calls[key]
+        return self.last_named_macro_calls.get(name, ())
+
+    @functools.cached_property
+    def scope_macro_invocations(self):
+        invocations = {}
+        for node in self.by_kind.get('macro_invocation', ()):
+            invocations.setdefault(self.scope_of.get(node.id), []).append(node)
+        return invocations
+
+    @functools.cached_property
+    def has_local_globs(self):
+        return any(g.target.startswith(('crate::', 'self::', 'super::'))
+                   for scope in self.scopes for g in scope.globs)
+
+    @functools.cached_property
+    def scope_binding_effects(self):
+        effects = {}
+        for index, scope in enumerate(self.scopes):
+            attributed = macros = False
+            for bindings in scope.bindings.values():
+                for binding in bindings:
+                    macros |= binding.kind == 'macro'
+                    if binding.kind not in ('module', 'function'):
+                        attributed |= bool(self.attrs(binding.node))
+            effects[index] = attributed, macros
+        return effects
+
+    @functools.cached_property
+    def macro_invocation_sites(self):
+        sites = {}
+        for invocation, arguments in macro_calls(self):
+            definition = self.macro_definition_at(invocation)
+            if definition is None:
+                continue
+            rules = [child for child in definition.named_children if child.type == 'macro_rule']
+            selected = (macro_matching_rule(self, definition, arguments)
+                        if len(rules) != 1 else rules[0])
+            if selected is not None:
+                sites.setdefault(definition.id, {}).setdefault(selected.id, set()).add(invocation.start)
+        return sites
 
     def disabled(self, node):
         pending = []
@@ -789,13 +872,10 @@ class RustUnit:
         owner = current.node.parent
         if self.conditional(owner) or self.generated(owner):
             return False
-        if any(b.kind == 'macro' or self.attrs(b.node)
-               for bindings in current.bindings.values() for b in bindings
-               if b.kind not in ('module', 'function')):
+        if any(self.scope_binding_effects[module]):
             return False
-        if any(self.scope_of.get(node.id) == module
-               and not self.macro_standard(self.expr(node))
-               for node in self.by_kind.get('macro_invocation', ())):
+        if any(not self.macro_standard(self.expr(node))
+               for node in self.scope_macro_invocations.get(module, ())):
             return False
         active.add(key)
         try:
@@ -1042,6 +1122,7 @@ class RustUnit:
         active = set() if active is None else active
         if key in active or len(active) > 128:
             return None
+        budget_hits = self.resolve_budget_hits
         active.add(key)
         path = binding.target.removesuffix('::*')
         root = path.lstrip(':').split('::')[0]
@@ -1056,7 +1137,8 @@ class RustUnit:
             elif root in ('std', 'core', 'alloc') or any(
                     b.kind == 'extern' for b in root_bindings):
                 active.remove(key)
-                self.glob_cache[key] = None
+                if self.resolve_budget_hits == budget_hits:
+                    self.glob_cache[key] = None
                 return None
         if path in ('std::fs', '::std::fs') and name in READERS | {'File'}:
             result = '::std::fs::' + name
@@ -1093,18 +1175,16 @@ class RustUnit:
                            for b in self.scopes[module].globs if (b.scope, b.target) != (binding.scope, binding.target)]
                 module_node = self.scopes[module].node.parent
                 generated = (self.conditional(module_node) or self.generated(module_node)
-                             or any(self.attrs(b.node) for values in self.scopes[module].bindings.values()
-                                    for b in values if b.node is not None and b.kind not in ('module', 'function')))
-                generated = generated or any(b.kind == 'macro' for values in self.scopes[module].bindings.values() for b in values)
+                             or any(self.scope_binding_effects[module]))
                 generated = generated or any(b.target in ('std::io::*', '::std::io::*')
                                              for b in self.scopes[module].globs)
-                generated = generated or any(self.scope_of.get(n.id) == module and
-                                            not self.macro_standard(self.expr(n), crate_root)
-                                            for n in self.by_kind.get('macro_invocation', ()))
+                generated = generated or any(not self.macro_standard(self.expr(n), crate_root)
+                                            for n in self.scope_macro_invocations.get(module, ()))
                 result = None if generated or any(v is None for v in results) else next((v for v in results if v),
                                                                                       None if results else False)
         active.remove(key)
-        self.glob_cache[key] = result
+        if self.resolve_budget_hits == budget_hits:
+            self.glob_cache[key] = result
         return result
 
     def resolve(self, path, position, crate_root=True, scope=None, active=None, macro=False):
@@ -1115,6 +1195,11 @@ class RustUnit:
             return self.resolve_cache[key]
         if key in self.resolving:
             return None
+        if len(self.resolving) >= 128:
+            self.resolve_budget_hits += 1
+            self.uncertainties.add('Rust use bindings exceeded their nesting budget')
+            return None
+        budget_hits = self.resolve_budget_hits
         active = set() if active is None else active
         cycle = (path, scope)
         if cycle in active or scope is None:
@@ -1212,7 +1297,8 @@ class RustUnit:
                 result = path
         active.remove(cycle)
         self.resolving.remove(key)
-        self.resolve_cache[key] = result
+        if self.resolve_budget_hits == budget_hits:
+            self.resolve_cache[key] = result
         return result
 
     @functools.cached_property
@@ -1263,14 +1349,20 @@ class RustUnit:
         return any(attribute and ident(attribute[0].value) == 'macro_export'
                    for attribute in self.attrs(definition))
 
+    @functools.cached_property
+    def exported_macro_definitions(self):
+        definitions = {}
+        for node in self.by_kind.get('macro_definition', ()):
+            if self.macro_exported(node) and not self.disabled(node) and not self.conditional(node):
+                definitions.setdefault(self.path(field(node, 'name')), []).append(node)
+        return definitions
+
     def macro_definition_at(self, expression):
         name = expression.value
         if '::' in name:
             qualifier, _, final = name.rpartition('::')
             if qualifier in ('crate', '$crate'):
-                definitions = [node for node in self.by_kind.get('macro_definition', ())
-                               if self.path(field(node, 'name')) == final and self.macro_exported(node)
-                               and not self.disabled(node) and not self.conditional(node)]
+                definitions = self.exported_macro_definitions.get(final, ())
                 if len(definitions) == 1:
                     return definitions[0]
             return None
@@ -1333,8 +1425,8 @@ class RustUnit:
                 expression = self.expr(node)
                 if expression.value == 'env' and not self.visible('env', node.start_byte):
                     continue
-                if expression.value in ('stringify', 'cfg') and not self.visible(expression.value, node.start_byte) and any(
-                        g.target.startswith(('crate::', 'self::', 'super::')) for s in self.scopes for g in s.globs):
+                if (expression.value in ('stringify', 'cfg')
+                        and not self.visible(expression.value, node.start_byte) and self.has_local_globs):
                     continue
                 if expression.value.split('::')[-1] == 'include' or not self.macro_standard(expression):
                     scope = self.scope_of.get(node.id)
@@ -1709,18 +1801,19 @@ def inactive_cfg_attr_index(parsed):
     return starts, merged
 
 
-def macro_calls(parsed, definitions=False, attributes=False):
+def macro_calls(parsed, definitions=False, attributes=False, by_kind=None):
+    by_kind = parsed.by_kind if by_kind is None else by_kind
     starts, merged = inactive_cfg_attr_index(parsed)
 
     def disabled(node):
         index = bisect.bisect_right(starts, node.start_byte) - 1
         return index >= 0 and node.start_byte < merged[index][1]
 
-    roots = [(node, False) for node in parsed.by_kind.get('macro_invocation', ())]
-    roots.extend((node, True) for node in parsed.by_kind.get('attribute', ()))
+    roots = [(node, False) for node in by_kind.get('macro_invocation', ())]
+    roots.extend((node, True) for node in by_kind.get('attribute', ()))
     if definitions:
         roots.extend((field(rule, 'right'), True)
-                     for definition in parsed.by_kind.get('macro_definition', ())
+                     for definition in by_kind.get('macro_definition', ())
                      if not parsed.disabled(definition)
                      for rule in definition.named_children if rule.type == 'macro_rule')
     for node, attribute in roots:
@@ -2724,7 +2817,8 @@ def traverses_named_parent(text):
 class Analysis:
     """Evaluate finite paths and retain ancestor reads for unresolved uses."""
 
-    def __init__(self, path, source, directory, cwd_relative=False, crate_root=None, context=None):
+    def __init__(self, path, source, directory, cwd_relative=False, crate_root=None, context=None,
+                 binding_context=None):
         self.path, self.directory = path, directory
         self.unit = context[0] if context else unit(source)
         self.span = context[1:3] if context else (0, len(self.unit.data))
@@ -2743,6 +2837,8 @@ class Analysis:
             self.container = self.unit.root
             self.external_modules = set()
         self.context = context
+        self.binding_context = binding_context
+        self.rejected_bindings = {}
         self.crate_root = is_crate_root(path) if crate_root is None else crate_root
         self.cwd_relative = cwd_relative
         self.manifest_relative = any(self.in_file(n) and self._manifest_macro(n)
@@ -2750,6 +2846,7 @@ class Analysis:
         self.reads = set()
         self.events = []
         self.resolved_reads = set()
+        self.unverified_reads = set()
         self.discarded_macro_arguments = False
         self.read_origins = {}
         self.candidates = set()
@@ -2763,8 +2860,7 @@ class Analysis:
         self.block_frames = []
         self.active_functions = set()
         self.active_bindings = set()
-        self.function_nodes = (self.unit.function_nodes if context else
-                               {n.id: n for n in self.unit.by_kind.get('function_item', ())})
+        self.function_nodes = self.unit.function_nodes
         self.zero_argument_functions = None
         self.custom_methods = self.unit.custom_methods
         self.steps = 0
@@ -3897,12 +3993,45 @@ class Analysis:
             self.evaluation_root = previous_root
             self.evaluation_position = previous_position
 
+    def binding_rejected(self, expression):
+        if self.binding_context is None or expression.kind not in ('macro', 'call', 'name'):
+            return False
+        key = (expression.kind, expression.value, expression.start)
+        if key in self.rejected_bindings:
+            return self.rejected_bindings[key]
+        parent, offset = self.binding_context[:2]
+        starts, offsets = (self.binding_context[4] if len(self.binding_context) > 4
+                           else ((0,), (offset,)))
+        macro = expression.kind == 'macro'
+        resolved = self.unit.resolve(expression.value, expression.start, self.crate_root, macro=macro)
+        rejected = False
+        if (macro and self.unit.macro_standard(expression, self.crate_root)
+                or isinstance(resolved, str) and resolved.startswith(('::std::', '::core::', '::alloc::'))
+                or not macro and resolved == expression.value and resolved in (
+                    READERS | {'fs::' + name for name in READERS} | {'File::open'})):
+            budget_hits = parent.resolve_budget_hits
+            contextual = replace(
+                expression,
+                start=expression.start + offsets[bisect.bisect_right(starts, expression.start) - 1],
+                end=expression.end + offsets[bisect.bisect_right(starts, expression.end) - 1])
+            target = parent.resolve(expression.value, contextual.start, self.crate_root, macro=macro)
+            rejected = (not parent.macro_standard(contextual, self.crate_root) if macro
+                        else target is not None and target != resolved)
+            rejected = rejected and parent.resolve_budget_hits == budget_hits
+        self.rejected_bindings[key] = rejected
+        return rejected
+
     def _evaluate_result(self, expression, env, data, consumed_iterators):
         if not self.charge_work(1):
             return UNKNOWN
         kind, name, args = expression.kind, expression.value, expression.args
         node = expression.node
         if node is not None and self.unit.disabled(node):
+            return UNKNOWN
+        if self.binding_rejected(expression):
+            if kind == 'call':
+                for argument in args:
+                    self.used.update(self.evaluate(argument, env, data).origins)
             return UNKNOWN
         if node is not None and node.type in ('macro_definition', 'use_declaration', 'extern_crate_declaration'):
             return UNKNOWN
@@ -5698,8 +5827,9 @@ class Analysis:
         return self
 
 
-def analyze(path, text, directory, cwd_relative=False, crate_root=None, context=None):
-    analysis = Analysis(path, text, directory, cwd_relative, crate_root, context)
+def analyze(path, text, directory, cwd_relative=False, crate_root=None, context=None,
+            binding_context=None):
+    analysis = Analysis(path, text, directory, cwd_relative, crate_root, context, binding_context)
     try:
         return analysis.run()
     except RecursionError:
@@ -5746,8 +5876,7 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
     analysis = Analysis(path, text, directory or '', True, True, context=context)
     parsed = analysis.unit
     problems = set(parsed.uncertainties)
-    invocation_sites = None
-    for expression, _ in macro_calls(parsed, definitions=True):
+    for expression, _ in macro_calls(parsed, definitions=True, by_kind=analysis.by_kind):
         if not analysis.span[0] <= expression.start < analysis.span[1]:
             continue
         if context is not None and analysis.source_path(expression.start) != path:
@@ -5779,22 +5908,10 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
                      if len(rules) == 1 or (selected is not None
                          and selected.start_byte <= expression.start < selected.end_byte) else set())
             if exported_definition is None:
-                if invocation_sites is None:
-                    invocation_sites = {}
-                    for invocation, arguments in macro_calls(parsed):
-                        definition = parsed.macro_definition_at(invocation)
-                        if definition is None:
-                            continue
-                        definition_rules = [child for child in definition.named_children
-                                            if child.type == 'macro_rule']
-                        selected_rule = (macro_matching_rule(parsed, definition, arguments)
-                                         if len(definition_rules) != 1 else definition_rules[0])
-                        if selected_rule is not None:
-                            invocation_sites.setdefault(definition.id, {}).setdefault(
-                                selected_rule.id, set()).add(analysis.source_path(invocation.start))
                 for rule in rules:
                     if rule.start_byte <= expression.start < rule.end_byte:
-                        sites.update(invocation_sites.get(ancestor.id, {}).get(rule.id, ()))
+                        sites.update(analysis.source_path(position) for position in
+                                     parsed.macro_invocation_sites.get(ancestor.id, {}).get(rule.id, ()))
         else:
             sites = {analysis.source_path(expression.start)}
         if not expression.args:

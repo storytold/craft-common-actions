@@ -982,13 +982,15 @@ class Workspace:
         parsed = rust_unit(compiled['sources'][path])
         context = self.parent_contexts(compiled, path, member).get(path)
         if context is not None:
-            original = [call for call, _ in macro_calls(parsed) if call.value == invocation.value]
+            original = parsed.macro_calls_named(invocation.value)
             index = next((i for i, call in enumerate(original) if call.start == invocation.start), None)
-            parsed, low, high, spans = context
-            parsed.source_regions(spans)
-            expanded = [call for call, _ in macro_calls(parsed)
-                        if low <= call.start < high and parsed.source_owner(call.start) == path
-                        and call.value == invocation.value]
+            parsed, low, high, spans = context[:4]
+            region = parsed.source_regions(spans).get(path)
+            if region is None:
+                return invocation.value, False
+            _, kinds, _, _ = region
+            expanded = [call for call in parsed.macro_calls_named(invocation.value, kinds)
+                        if low <= call.start < high and parsed.source_owner(call.start) == path]
             if index is None or index >= len(expanded):
                 return invocation.value, False
             invocation = expanded[index]
@@ -1003,17 +1005,16 @@ class Workspace:
             if any(binding.kind == 'macro' and binding.start <= invocation.start < binding.end
                    for binding in current.bindings.get(invocation.value, ())):
                 return None
-            for bindings in current.bindings.values():
-                for binding in bindings:
-                    if (binding.kind == 'extern' and binding.node is not None
-                            and binding.node.start_byte < invocation.start
-                            and any(attribute and attribute[0].value.removeprefix('r#') == 'macro_use'
-                                    and (len(attribute) == 1 or len(attribute) == 2
-                                         and attribute[1].kind == 'group'
-                                         and any(token.value.removeprefix('r#') == invocation.value
-                                                 for token in attribute[1].children))
-                                    for attribute in parsed.attrs(binding.node))):
-                        imports.append(binding)
+            for binding in parsed.macro_imports.get(scope, ()):
+                if (binding.kind == 'extern' and binding.node is not None
+                        and binding.node.start_byte < invocation.start
+                        and any(attribute and attribute[0].value.removeprefix('r#') == 'macro_use'
+                                and (len(attribute) == 1 or len(attribute) == 2
+                                     and attribute[1].kind == 'group'
+                                     and any(token.value.removeprefix('r#') == invocation.value
+                                             for token in attribute[1].children))
+                                for attribute in parsed.attrs(binding.node))):
+                    imports.append(binding)
             scope = current.parent
         resolved = parsed.resolve(invocation.value, invocation.start, True, macro=True)
         if isinstance(resolved, str):
@@ -1039,19 +1040,17 @@ class Workspace:
             context = self.parent_contexts(compiled, definition_path, member).get(path)
         if context is None:
             return False
-        parsed, low, high, spans = context
-
-        def source_at(position):
-            candidates = [(end - start, source) for start, end, source in spans
-                          if start <= position < end]
-            return min(candidates)[1] if candidates else None
+        parsed, low, high, spans = context[:4]
+        region = parsed.source_regions(spans).get(path)
+        if region is None:
+            return False
+        _, kinds, _, _ = region
 
         original = rust_unit(compiled['sources'][path])
-        calls = [call for call, _ in macro_calls(original) if call.value == invocation.value]
+        calls = original.macro_calls_named(invocation.value)
         index = next((i for i, call in enumerate(calls) if call.start == invocation.start), None)
-        expanded = [call for call, _ in macro_calls(parsed)
-                    if low <= call.start < high and source_at(call.start) == path
-                    and call.value == invocation.value]
+        expanded = [call for call in parsed.macro_calls_named(invocation.value, kinds)
+                    if low <= call.start < high and parsed.source_owner(call.start) == path]
         if index is None or index >= len(expanded):
             return False
         visible = parsed.macro_definition_at(expanded[index])
@@ -1059,7 +1058,7 @@ class Workspace:
         expected = next((node for node in definition_unit.by_kind.get('macro_definition', ())
                          if node.start_byte == offset), None)
         return (visible is not None and expected is not None
-                and source_at(visible.start_byte) == definition_path
+                and parsed.source_owner(visible.start_byte) == definition_path
                 and parsed.text(visible) == definition_unit.text(expected))
 
     def dependency_macro_reads(self, path, member, sources, sources_only=False):
@@ -1166,7 +1165,8 @@ class Workspace:
                 if parsed.generated(declaration):
                     continue
                 replacements.setdefault(declaration.id, []).append((declaration, child))
-            pieces, spans, size, cursor = [], {}, 0, 0
+            pieces, spans, source_maps, size, cursor = [], {}, {}, 0, 0
+            starts, offsets = [0], [0]
             for entries in sorted(replacements.values(), key=lambda entries: entries[0][0].start_byte):
                 if len(entries) != 1:
                     continue
@@ -1174,14 +1174,18 @@ class Workspace:
                 expanded = expand(child, active | {source_path})
                 if expanded is None:
                     continue
-                data, child_spans = expanded
+                data, child_spans, child_maps = expanded
                 prefix = parsed.data[cursor:declaration.end_byte - 1] + b'{\n'
                 pieces.extend((prefix, data, b'\n}'))
                 size += len(prefix)
                 for target, (low, high) in child_spans.items():
                     spans[target] = (low + size, high + size)
+                    child_starts, child_offsets = child_maps[target]
+                    source_maps[target] = (child_starts, tuple(offset + size for offset in child_offsets))
                 size += len(data) + 2
                 cursor = declaration.end_byte
+                starts.append(cursor)
+                offsets.append(size - cursor)
                 if size > 32 * 1024 * 1024:
                     return None
             pieces.append(parsed.data[cursor:])
@@ -1189,16 +1193,17 @@ class Workspace:
             if len(data) > 32 * 1024 * 1024:
                 return None
             spans[source_path] = (0, len(data))
-            return data, spans
+            source_maps[source_path] = (tuple(starts), tuple(offsets))
+            return data, spans, source_maps
 
         expanded = expand((root, self.own_directory(root)), set())
         result = {}
         if expanded is not None:
-            data, spans = expanded
+            data, spans, source_maps = expanded
             parsed = rust_unit(data.decode('utf-8'))
             source_spans = tuple((low, high, target) for target, (low, high) in spans.items())
             for target, (low, high) in spans.items():
-                result[target] = (parsed, low, high, source_spans)
+                result[target] = (parsed, low, high, source_spans, source_maps[target])
         contexts[root, member] = result
         return result
 
@@ -1226,7 +1231,13 @@ class Workspace:
         if cache[key] is not None and analysis.uncertainties:
             fallback = analyze(path, compiled['sources'][path], self.dirs[member],
                                cwd_relative=cwd_relative, crate_root=crate_root)
+            verified_fallback = analyze(path, compiled['sources'][path], self.dirs[member],
+                                        cwd_relative=cwd_relative, crate_root=crate_root,
+                                        binding_context=cache[key])
+            if any(verified_fallback.rejected_bindings.values()):
+                fallback.unverified_reads.update(fallback.reads - analysis.reads - verified_fallback.reads)
             fallback.reads.update(analysis.resolved_reads)
+            fallback.resolved_reads.difference_update(fallback.unverified_reads)
             fallback.resolved_reads.update(analysis.resolved_reads)
             fallback.uncertainties.update(analysis.uncertainties)
             return fallback
@@ -1272,12 +1283,13 @@ class Workspace:
             contexts = compiled['context_index'].get((path, reader), ())
             for crate_root in contexts:
                 analysis = self.analyze_source(compiled, path, reader, crate_root)
-                found.update(analysis.reads)
+                found.update(analysis.reads - analysis.unverified_reads)
                 resolved.update(analysis.resolved_reads)
                 self.uncertainties.update(analysis.uncertainties)
                 if self.runs_from_member(path, text, reader, run_sources):
                     analysis = self.analyze_source(compiled, path, reader, crate_root, cwd_relative=True)
-                    found.update(read for read in analysis.reads if any(covers(read, f) for f in files))
+                    found.update(read for read in analysis.reads - analysis.unverified_reads
+                                 if any(covers(read, f) for f in files))
                     resolved.update(read for read in analysis.resolved_reads if any(covers(read, f) for f in files))
                     self.uncertainties.update(analysis.uncertainties)
             for read in sorted(found | resolved):
