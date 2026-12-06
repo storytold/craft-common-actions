@@ -11492,6 +11492,16 @@ class RustFencedDocsAndPathFreeModulesTests(unittest.TestCase):
                 self.assertEqual(problems, set())
                 self.assertEqual(sorted(reads), sorted(files))
 
+    def test_spaced_inner_cfg_attribute_selects_platforms(self):
+        from rust_parser import rust_platform_cfg
+
+        for source in ('#! [cfg(unix)]\nfn main() {}\n', '#! /*comment*/ [cfg(unix)]\nfn main() {}\n',
+                       '#! // comment\n[cfg(unix)]\nfn main() {}\n'):
+            with self.subTest(source=source):
+                problems = set()
+                self.assertTrue(rust_platform_cfg(source, 'a/src/lib.rs', lambda target: '', problems)
+                                or problems)
+
     def test_doc_reads_past_the_budget_select_every_platform(self):
         from rust_parser import MAX_DOC_READS, rust_platform_cfg
 

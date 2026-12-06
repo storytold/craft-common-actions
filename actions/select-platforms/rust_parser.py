@@ -60,6 +60,37 @@ def ident(text):
     return text[2:] if text.startswith('r#') else text
 
 
+def starts_inner_attribute(text):
+    if not text.startswith('#!'):
+        return False
+    index = 2
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+        elif text.startswith('//', index):
+            newline = text.find('\n', index + 2)
+            if newline < 0:
+                return False
+            index = newline + 1
+        elif text.startswith('/*', index):
+            depth = 1
+            index += 2
+            while index < len(text) and depth:
+                if text.startswith('/*', index):
+                    depth += 1
+                    index += 2
+                elif text.startswith('*/', index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            if depth:
+                return False
+        else:
+            return text[index] == '['
+    return False
+
+
 def path_components(text):
     if text is None or '\\' in text or ':' in text:
         return None
@@ -560,6 +591,11 @@ class RustUnit:
         self.uncertainties = set()
         if self.invalid:
             self.uncertainties.add('Rust syntax has ERROR or MISSING nodes' if self.root else 'Rust parser is unavailable')
+        if ((self.invalid and starts_inner_attribute(source.lstrip('\ufeff')))
+                or any(node.type == 'shebang'
+                       and starts_inner_attribute(source[self.char(node.start_byte):])
+                       for node in self.nodes)):
+            self.uncertainties.add('A Rust inner attribute cannot be parsed reliably')
         for node in self.nodes:
             self.by_kind.setdefault(node.type, []).append(node)
         self._path_prefixes = set()
@@ -2272,6 +2308,10 @@ def rust_platform_cfg(text, path=None, read=None, uncertainties=None, depth=0, b
 
 def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory):
     parsed = unit(text)
+    if 'A Rust inner attribute cannot be parsed reliably' in parsed.uncertainties:
+        if uncertainties is not None:
+            uncertainties.add('A Rust inner attribute cannot be parsed reliably')
+        return True
     if 'Rust use bindings exceeded their nesting budget' in parsed.uncertainties:
         if uncertainties is not None:
             uncertainties.add('Rust use bindings exceeded their nesting budget')
