@@ -27,6 +27,10 @@ on:
         type: string
         required: false
         default: ""
+      linux-test-mysql:
+        description: "Start an isolated socket-only MySQL on hosted Ubuntu coverage runners"
+        type: boolean
+        default: false
       pdf-test-fonts:
         description: "Provision the caller's pinned PDF test fonts with scripts/fetch-pdf-test-fonts.py"
         type: boolean
@@ -458,6 +462,9 @@ jobs:
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
+      - name: Start socket-only test MySQL
+        if: inputs.linux-test-mysql
+        uses: storytold/craft-common-actions/actions/mysql-test-fixture@63e8c1c921e25bf49de97bb43553d8a3dd21423f
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.150
@@ -740,6 +747,9 @@ jobs:
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
+      - name: Start socket-only test MySQL
+        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1 && inputs.linux-test-mysql
+        uses: storytold/craft-common-actions/actions/mysql-test-fixture@63e8c1c921e25bf49de97bb43553d8a3dd21423f
       - name: Install Rust and cargo-llvm-cov
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         run: |

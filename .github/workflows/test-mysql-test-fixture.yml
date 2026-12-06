@@ -1,0 +1,36 @@
+name: Test socket-only MySQL fixture
+on:
+  pull_request:
+    paths:
+      - actions/mysql-test-fixture/**
+      - .github/workflows/test-mysql-test-fixture.yml
+      - .github/workflows/sonarcloud.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./actions/mysql-test-fixture
+      - name: Exercise the socket with no database network listener
+        shell: bash
+        run: |
+          set -euo pipefail
+          mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot <<'SQL'
+          CREATE DATABASE ci_socket_smoke;
+          USE ci_socket_smoke;
+          CREATE TABLE proof (x INT NOT NULL);
+          INSERT INTO proof VALUES (1);
+          SQL
+          mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot -NB \
+            -e 'SELECT x FROM ci_socket_smoke.proof' | grep -Fxq 1
+          mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot -NB \
+            -e 'SELECT @@skip_networking' | grep -Fxq 1
+          mysqladmin --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot shutdown
