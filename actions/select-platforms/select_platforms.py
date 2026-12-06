@@ -133,17 +133,6 @@ def _block_scopes(code, at):
     return tuple(reversed(result))
 
 
-def _closing(code, start, opening, closing):
-    parsed = rust_unit(code)
-    position = parsed.byte(start)
-    for node in parsed.nodes:
-        if node.start_byte < position <= node.end_byte:
-            children = node.children
-            if children and parsed.text(children[0]) == opening and parsed.text(children[-1]) == closing:
-                return parsed.char(node.end_byte)
-    return None
-
-
 @functools.lru_cache(maxsize=None)
 def _inline_modules(code):
     parsed = rust_unit(code)

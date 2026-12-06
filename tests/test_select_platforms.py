@@ -4937,9 +4937,7 @@ class RunFromMemberReadTests(unittest.TestCase):
                 text += (f'mod {prefix}{level} {{ pub use super::a{level - 1}::*; '
                          f'pub use super::b{level - 1}::*; }} ')
         select_platforms._inline_modules(text)
-        with patch('select_platforms._closing', wraps=select_platforms._closing) as closing:
-            self.assertTrue(select_platforms._inline_glob_supplies(text, f'a{levels}::*', (), 'std'))
-        self.assertLessEqual(closing.call_count, 4 * (levels + 1))
+        self.assertTrue(select_platforms._inline_glob_supplies(text, f'a{levels}::*', (), 'std'))
 
     def test_inline_glob_aliases_keep_reader_bindings_uncertain(self):
         import select_platforms
@@ -14467,6 +14465,44 @@ class RustOutstandingReviewTests(unittest.TestCase):
         call, = analysis.unit.by_kind['call_expression']
         analysis.evaluate(analysis.unit.expr(call), {'change': Value(function=closure)})
         self.assertTrue(analysis.uncertainties)
+
+
+class AnalysisFailureTests(unittest.TestCase):
+    def test_an_analysis_error_marks_the_analysis_uncertain(self):
+        import contextlib
+        import io
+
+        from rust_parser import analyze
+
+        output = io.StringIO()
+        with patch.object(Analysis, 'run', side_effect=ValueError('unexpected shape')), \
+                contextlib.redirect_stdout(output):
+            analysis = analyze('a/build.rs', 'fn main() {}', 'a')
+        self.assertTrue(analysis.uncertainties)
+        self.assertIn('::warning file=a/build.rs::', output.getvalue())
+        output = io.StringIO()
+        with patch.object(Analysis, 'run', side_effect=ValueError('unexpected shape')), \
+                contextlib.redirect_stdout(output):
+            analyze('a/x,y:z.rs', 'fn main() {}', 'a')
+        self.assertIn('::warning file=a/x%2Cy%3Az.rs::', output.getvalue())
+
+    def test_an_include_evaluation_error_marks_the_include_uncertain(self):
+        import contextlib
+        import io
+
+        uncertainties = set()
+        output = io.StringIO()
+        with patch.object(Analysis, 'evaluate', side_effect=ValueError('unexpected shape')), \
+                contextlib.redirect_stdout(output):
+            paths = list(include_paths('a/src/lib.rs', 'const X: &str = include_str!("x.txt");',
+                                       directory='a', uncertainties=uncertainties))
+        self.assertEqual(paths, [])
+        self.assertIn('An include path cannot be evaluated', uncertainties)
+        self.assertIn('::warning file=a/src/lib.rs::', output.getvalue())
+
+    def test_byte_char_literals_keep_both_quotes(self):
+        self.assertEqual(blank_literals("let a = b'x'; let c = 'y';"),
+                         "let a = b' '; let c = ' ';")
 
 
 if __name__ == '__main__':

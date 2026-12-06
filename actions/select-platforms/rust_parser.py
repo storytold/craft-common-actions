@@ -1096,8 +1096,7 @@ class RustUnit:
                     if all(b.conditional for b in candidates) and self.scopes[scope].parent is not None:
                         candidates += self.visible(name, position, self.scopes[scope].parent, namespace,
                                                    charge_work=charge_work)
-                unconditional = [b for b in candidates if not b.conditional]
-                return candidates if not unconditional else candidates
+                return candidates
             if self.scopes[scope].node.type == 'declaration_list' and self.scopes[scope].node.parent.type == 'mod_item':
                 break
             if self.scopes[scope].node.type == 'function_item':
@@ -1987,7 +1986,7 @@ def blank_literals(text, comments_only=False):
             if opening >= 0 and closing > opening:
                 spans.append((node.start_byte + opening + 1, node.start_byte + closing))
             elif node.type == 'char_literal':
-                spans.append((node.start_byte + 1, node.end_byte - 1))
+                spans.append((node.start_byte + token.find("'") + 1, node.end_byte - 1))
     result = list(parsed.source)
     for start, end in spans:
         low, high = parsed.char(start), parsed.char(end)
@@ -5875,6 +5874,17 @@ def analyze(path, text, directory, cwd_relative=False, crate_root=None, context=
     except RecursionError:
         analysis.uncertain('Rust path analysis exceeded its nesting budget')
         return analysis
+    except Exception as error:  # noqa: BLE001
+        analysis.uncertain(f'Rust path analysis failed: {type(error).__name__}')
+        warn_analysis_failure(path, error)
+        return analysis
+
+
+def warn_analysis_failure(path, error):
+    escaped = (str(path).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+               .replace(':', '%3A').replace(',', '%2C').encode('ascii', 'backslashreplace').decode('ascii'))
+    print(f'::warning file={escaped}::Rust path analysis failed with {type(error).__name__}; '
+          'the paths this file reads in this crate context could not be resolved')
 
 
 def macro_matching_rule(parsed, definition, arguments):
@@ -5957,7 +5967,12 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
         if not expression.args:
             problems.add('An include path has no argument')
             continue
-        value = analysis.evaluate(expression.args[0])
+        try:
+            value = analysis.evaluate(expression.args[0])
+        except Exception as error:  # noqa: BLE001
+            problems.add('An include path cannot be evaluated')
+            warn_analysis_failure(path, error)
+            continue
         if value.text is None or not value.trusted:
             problems.add('An include path cannot be evaluated')
             continue
