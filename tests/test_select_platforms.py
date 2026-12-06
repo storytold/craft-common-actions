@@ -2715,6 +2715,29 @@ class RunFromMemberReadTests(unittest.TestCase):
                 repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
                 self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
 
+    def test_zero_padded_decimal_format_indices_resolve_paths(self):
+        for capture, arguments in (('0000000', '"data/x.txt"'),
+                                   ('0' * 5000, '"data/x.txt"'),
+                                   ('0000001', '"unused", "data/x.txt"')):
+            with self.subTest(digits=len(capture), arguments=arguments):
+                text = ('fn main() { std::fs::read(format!("../b/{'
+                        + capture + '}", ' + arguments + ')).ok(); }')
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources),
+                                 [('a/build.rs', 'b/data/x.txt', 'a')])
+                self.assertFalse(workspace.uncertainties)
+
+    def test_oversized_decimal_format_index_is_unresolved(self):
+        text = ('fn main() { std::fs::read(format!("../b/{'
+                + '9' * 5000 + '}", "data/x.txt")).ok(); }')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        compiled = workspace.compiled_sources(sources)
+        workspace.undeclared_reads(sources, compiled)
+        self.assertTrue(workspace.uncertainties)
+        self.assertEqual(choose_tests(['b/data/x.txt'], (), (), workspace)[0], 'all')
+        repo = SimpleNamespace(workspace=workspace, compiled=compiled, tracked=list(sources))
+        self.assertTrue(platform_change(['b/data/x.txt'], (), (), (), repo)[0])
+
     def test_chained_repeats_stop_before_allocating_over_budget(self):
         import rust_parser
 
@@ -12934,6 +12957,36 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
         analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
         self.assertIn('Rust use bindings exceeded their nesting budget', analysis.uncertainties)
 
+    def test_deep_qualified_path_does_not_abort_compilation_graph(self):
+        source = ('fn example() { ' + 'segment::' * (sys.getrecursionlimit() + 100)
+                  + 'item(); println!("hello"); }')
+        sources = {'a/src/lib.rs': source}
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+        compiled = workspace.compiled_sources(sources)
+        self.assertEqual(compiled['compilers']['a/src/lib.rs'], {'a'})
+
+    def test_qualified_path_expression_traversal_requires_linear_work(self):
+        from rust_parser import RustUnit
+
+        for count in (1200, 2400):
+            with self.subTest(count=count):
+                qualified = 'segment::' * count + 'item'
+                parsed = RustUnit('fn example() { ' + qualified + '; }')
+                self.assertFalse(parsed.invalid)
+                node = max(parsed.by_kind['scoped_identifier'],
+                           key=lambda node: node.end_byte - node.start_byte)
+                visits = 0
+
+                def counted_field(node, name):
+                    nonlocal visits
+                    visits += 1
+                    return field(node, name)
+
+                with patch('rust_parser.field', new=counted_field):
+                    expression = parsed.expr(node)
+                self.assertEqual(expression.value, qualified)
+                self.assertLessEqual(visits, 8 * count)
+
     def test_deeply_nested_use_groups_do_not_exhaust_python_stack(self):
         for depth in (1100, 1400):
             with self.subTest(depth=depth):
@@ -13375,6 +13428,16 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
 
 
 class RustSelectorCfgAndMacroRegressionTests(unittest.TestCase):
+    def test_doctest_macro_token_budget_keeps_platform_cfg_visible(self):
+        from rust_parser import rust_platform_cfg
+
+        code = 'fn main() { cfg!(' + 'any(' * 80 + 'windows' + ')' * 80 + '); }'
+        source = '#![doc = ' + json.dumps('```rust\n' + code + '\n```') + ']'
+        problems = set()
+        self.assertTrue(rust_platform_cfg(source, uncertainties=problems))
+        self.assertIn('Rust macro tokens exceeded their nesting budget', problems)
+        self.assertTrue(has_platform_cfg(source))
+
     def test_doctest_use_binding_budget_keeps_platform_cfg_visible(self):
         from rust_parser import rust_platform_cfg
 

@@ -529,6 +529,7 @@ class RustUnit:
         self.attributes = {}
         self.disabled_nodes = {}
         self.expressions = {}
+        self.path_cache = {}
         self.glob_cache = {}
         self.resolve_cache = {}
         self.helper_reference_indexes = {}
@@ -1344,14 +1345,29 @@ class RustUnit:
     def path(self, node):
         if node is None:
             return ''
-        if node.type == 'generic_function':
-            return self.path(field(node, 'function'))
-        if node.type in ('generic_type', 'generic_type_with_turbofish'):
-            return self.path(field(node, 'type'))
-        if node.type in ('scoped_identifier', 'scoped_type_identifier'):
-            prefix, name = field(node, 'path'), field(node, 'name')
-            return (self.path(prefix) if prefix else '') + '::' + self.path(name)
-        return ident(self.text(node))
+        pending = [(node, None)]
+        while pending:
+            current, parts = pending.pop()
+            if current.id in self.path_cache:
+                continue
+            if parts is not None:
+                self.path_cache[current.id] = ''.join(
+                    part if isinstance(part, str) else self.path_cache[part.id] if part is not None else ''
+                    for part in parts)
+                continue
+            if current.type == 'generic_function':
+                parts = (field(current, 'function'),)
+            elif current.type in ('generic_type', 'generic_type_with_turbofish'):
+                parts = (field(current, 'type'),)
+            elif current.type in ('scoped_identifier', 'scoped_type_identifier'):
+                parts = (field(current, 'path'), '::', field(current, 'name'))
+            else:
+                self.path_cache[current.id] = ident(self.text(current))
+                continue
+            pending.append((current, parts))
+            pending.extend((part, None) for part in reversed(parts)
+                           if part is not None and not isinstance(part, str))
+        return self.path_cache[node.id]
 
     def expr(self, node):
         if not getattr(self, '_expressions_built', False):
@@ -2234,6 +2250,10 @@ def platform_cfg_text(text, path, read, uncertainties, depth, budget, directory)
         if expression.value.split('::')[-1] == 'cfg':
             if predicate_platform(parts):
                 return True
+    if 'Rust macro tokens exceeded their nesting budget' in parsed.uncertainties:
+        if uncertainties is not None:
+            uncertainties.add('Rust macro tokens exceeded their nesting budget')
+        return True
     for node in parsed.nodes:
         if parsed.disabled(node):
             continue
@@ -5343,7 +5363,8 @@ class Analysis:
                         value = positional[next_position] if next_position < len(positional) else UNKNOWN
                         next_position += 1
                     elif capture.isdecimal():
-                        index = int(capture)
+                        capture = capture.lstrip('0') or '0'
+                        index = int(capture) if len(capture) <= 6 else len(positional)
                         value = positional[index] if index < len(positional) else UNKNOWN
                     else:
                         value = named[capture] if capture in named else self.lookup(capture, expression.start, env)
