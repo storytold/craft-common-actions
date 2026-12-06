@@ -9,6 +9,16 @@ description: >-
   warning, so an incomplete record still lets the cache drop older builds of repinned
   dependencies. Without a record it changes nothing, and rust-cache trims by package name.
 
+inputs:
+  max-size:
+    description: >-
+      Gigabytes (10^9 bytes) the kept units may hold on disk; empty (default) sets no cap. Over the
+      cap, recorded executables in unit directories are removed, largest first: integration tests,
+      benchmarks and examples before unit-test harnesses and binaries. Libraries and build scripts
+      stay. A value that is not a positive number fails the step and trims nothing
+    required: false
+    default: ""
+
 runs:
   using: "composite"
   steps:
@@ -16,4 +26,5 @@ runs:
       shell: bash
       env:
         TRIM: ${{ github.action_path }}/trim.py
+        CRAFT_CACHE_MAX_GB: ${{ inputs.max-size }}
       run: python "$TRIM"
