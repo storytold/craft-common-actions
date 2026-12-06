@@ -72,11 +72,17 @@ def strip_ansi(text):
 def classify_reason(reason):
     """Map a Cargo fingerprint invalidation message to a diagnostic category."""
     low = reason.lower()
-    if any(tok in low for tok in ("env var", "envvars", "envvarchanged", "environment variable", "rerun-if-env-changed")):
+    if any(
+        tok in low
+        for tok in ("env var", "envvars", "envvarchanged", "changedenv", "environment variable", "rerun-if-env-changed")
+    ):
         return "env_changed"
-    if any(tok in low for tok in ("rerun-if-changed", "build script", "custom build", "custom-build")):
+    if any(tok in low for tok in ("rerun-if-changed", "rerunifchanged", "build script", "custom build", "custom-build")):
         return "build_script"
-    if "unit dependency" in low or "local dependency" in low or "dep fingerprint" in low:
+    if any(
+        tok in low
+        for tok in ("unit dependency", "unitdependency", "local dependency", "dep fingerprint", "staledependency")
+    ):
         return "dep_changed"
     if any(
         tok in low
@@ -85,7 +91,16 @@ def classify_reason(reason):
         return "mtime_changed"
     if any(
         tok in low
-        for tok in ("configurations differ", "rustflags", "features", "profile", "metadata", "rustc")
+        for tok in (
+            "configurations differ",
+            "configsettingschanged",
+            "targetconfigurationchanged",
+            "rustflags",
+            "features",
+            "profile",
+            "metadata",
+            "rustc",
+        )
     ):
         return "config_changed"
     if any(

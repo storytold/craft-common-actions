@@ -142,6 +142,36 @@ INFO cargo::core::compiler::fingerprint:     dirty: unit dependency `app-render`
         )
         self.assertEqual(bs["by_category"], {"build_script": 1})
 
+    def test_classifies_cargo_debug_variants(self):
+        cases = [
+            (
+                'FsStatusOutdated(StaleItem(ChangedEnv { var: "FOO", previous: Some("a"), current: Some("b") }))',
+                "env_changed",
+            ),
+            ('RerunIfChangedOutputPathsChanged { old: ["a"], new: ["b"] }', "build_script"),
+            ('RerunIfChangedOutputFileChanged { path: "build.rs" }', "build_script"),
+            (
+                'UnitDependencyInfoChanged { old_name: "core", old_fingerprint: 1, new_name: "core", new_fingerprint: 2 }',
+                "dep_changed",
+            ),
+            ('UnitDependencyNameChanged { old_name: "a", new_name: "b" }', "dep_changed"),
+            ("ConfigSettingsChanged", "config_changed"),
+            ("TargetConfigurationChanged", "config_changed"),
+        ]
+        for reason, expected in cases:
+            with self.subTest(reason=reason):
+                self.assertEqual(audit.classify_reason(reason), expected)
+
+        log = (
+            'INFO cargo::core::compiler::fingerprint: fingerprint dirty for app v0.1.0 (Lib)\n'
+            'INFO cargo::core::compiler::fingerprint:     dirty: UnitDependencyInfoChanged { old_name: "core", old_fingerprint: 1, new_name: "core", new_fingerprint: 2 }\n'
+        )
+        summary = audit.parse_fingerprint_log(log)
+        self.assertEqual(summary["total_dirty_units"], 1)
+        self.assertEqual(summary["root_cause_count"], 0)
+        self.assertEqual(summary["cascaded_dep_rebuilds"], 1)
+        self.assertEqual(summary["by_category"], {"dep_changed": 1})
+
 
 class CliTests(unittest.TestCase):
     def test_json_output_and_fail_on_root_causes(self):
