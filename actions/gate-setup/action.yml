@@ -245,9 +245,10 @@ runs:
       env:
         WRITES: ${{ inputs.writes }}
         # sccache leaves `--check-cfg` out of its key, so after a change to the expected cfgs a
-        # cached compile would replay its old `unexpected_cfgs` warnings. A change to the files
-        # that declare them (Cargo.toml lints, build scripts), or to cache-version, starts a
-        # fresh sccache cache instead.
+        # cached compile would replay its old `unexpected_cfgs` warnings. On the GitHub Actions
+        # cache backend, a change to `Cargo.toml`/`build.rs` or `cache-version` rotates
+        # `SCCACHE_GHA_VERSION` to a fresh cache; S3 and WebDAV backends are scoped by
+        # `cache-version` (`sccache/$CACHE_VERSION`) unless overridden by their key-prefix vars.
         VERSION: ${{ inputs.cache-version }}-${{ hashFiles('**/Cargo.toml', '**/build.rs') }}
         CACHE_VERSION: ${{ inputs.cache-version }}
       run: |
