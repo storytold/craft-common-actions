@@ -26,6 +26,11 @@ def turn_job(status='completed', started=True, conclusion='success', minutes_ago
             'steps': [{'name': turn.START_STEP, 'conclusion': 'success' if started else 'skipped'}]}
 
 
+def leg(name='gate (ubuntu-24.04)', status='in_progress', minutes_ago=0, conclusion='success', prefix='gate / '):
+    return {'name': prefix + name, 'status': status, 'conclusion': conclusion if status == 'completed' else None,
+            'completed_at': at(minutes_ago) if status == 'completed' else None, 'steps': []}
+
+
 def run(id_, sha, status='in_progress', minutes_ago=0, conclusion=None):
     return {'id': id_, 'head_sha': sha, 'status': status, 'conclusion': conclusion, 'updated_at': at(minutes_ago)}
 
@@ -53,7 +58,40 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(Decide(tip='d')(), 'run')
 
     def test_the_tip_waits_while_another_run_works_and_never_cancels_it(self):
-        self.assertEqual(Decide()((run(90, 'a'), [turn_job(minutes_ago=40)])), 'wait')
+        self.assertEqual(Decide()((run(90, 'a'), [turn_job(minutes_ago=40), leg()])), 'wait')
+
+    def test_a_run_gives_up_the_turn_once_its_gate_has_a_result(self):
+        # Only cache warm legs are left: the next run starts while they save the cache.
+        warming = [turn_job(minutes_ago=40), leg(status='completed', minutes_ago=1), leg('cache warm (ubuntu-24.04)'),
+                   leg('cache warm 2/3 (ubuntu-24.04)')]
+        self.assertEqual(Decide()((run(90, 'a'), warming)), 'run')
+        # The gate still runs, or another job besides the cache warm legs does.
+        testing = [turn_job(minutes_ago=40), leg(), leg('cache warm (ubuntu-24.04)')]
+        self.assertEqual(Decide()((run(90, 'a'), testing)), 'wait')
+        linting = warming + [leg('lint (ubuntu-24.04)')]
+        self.assertEqual(Decide()((run(90, 'a'), linting)), 'wait')
+        # A run without a gate job, such as an app's own jobs behind main-ci-turn.yml, works until it ends.
+        own_jobs = [turn_job(minutes_ago=40, prefix='turn / '), leg('cache warm corpus', prefix='')]
+        self.assertEqual(Decide()((run(90, 'a'), own_jobs)), 'wait')
+
+    def test_a_run_whose_jobs_all_ended_long_ago_does_not_block(self):
+        # GitHub can leave a run in progress after its only job was canceled.
+        stale_minutes = turn.STALE_MINUTES * 2
+        cancelled = [leg('corpus', status='completed', conclusion='cancelled', minutes_ago=stale_minutes, prefix='')]
+        self.assertEqual(Decide()((run(90, 'a', minutes_ago=stale_minutes), cancelled)), 'run')
+        turned = [turn_job(minutes_ago=stale_minutes), leg('corpus', status='completed', minutes_ago=stale_minutes, prefix='turn / ')]
+        self.assertEqual(Decide(interval=15)((run(90, 'a', minutes_ago=stale_minutes), turned)), 'run')
+        # A run without a turn job that tested its commit still counts as testing it after it stops blocking.
+        tested = (run(101, 'd', minutes_ago=stale_minutes),
+                  [leg('build', status='completed', minutes_ago=stale_minutes, prefix='')])
+        self.assertEqual(Decide(tip='d')(tested), 'superseded')
+        same = (run(99, 'c', minutes_ago=stale_minutes), [leg('build', status='completed', minutes_ago=stale_minutes, prefix='')])
+        self.assertEqual(Decide()(same), 'superseded')
+        canceled = (run(101, 'd', minutes_ago=stale_minutes), cancelled)
+        self.assertEqual(Decide(tip='d')(canceled), 'run')
+        # Between two jobs of a working run, every listed job can be complete for a moment.
+        between = [turn_job(minutes_ago=40), leg('corpus', status='completed', minutes_ago=1, prefix='turn / ')]
+        self.assertEqual(Decide()((run(90, 'a'), between)), 'wait')
 
     def test_waiting_runs_do_not_block_each_other(self):
         # An older run still in its turn would see a newer tip and end; it is not working.
@@ -75,7 +113,7 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(Decide()(skipped), 'run')
 
     def test_a_failed_turn_counts_as_started_since_its_jobs_then_run(self):
-        failed = (run(90, 'a'), [turn_job(conclusion='failure', started=False, minutes_ago=50)])
+        failed = (run(90, 'a'), [turn_job(conclusion='failure', started=False, minutes_ago=50), leg()])
         self.assertEqual(Decide()(failed), 'wait')
 
     def test_a_run_without_a_turn_job_is_working_once_it_has_jobs(self):

@@ -386,6 +386,16 @@ class GateWorkflowTests(unittest.TestCase):
                 later = JOBS[job]['steps'][names.index('Trim the cache entry to this build') + 1:]
                 self.assertFalse([s for s in later if 'gate-run' in s.get('uses', '')])
 
+    def test_every_trim_caps_the_entry_at_the_callers_size(self):
+        trims = [(name, s) for name, job in JOBS.items() for s in job['steps']
+                 if 'actions/cache-trim@' in s.get('uses', '')]
+        # warm-single and warm-superseding run the gate job's steps.
+        self.assertEqual({name for name, _ in trims}, {'build', 'gate', 'warm-single', 'warm-superseding', 'warm-merge'})
+        for name, step in trims:
+            with self.subTest(job=name):
+                self.assertEqual(step.get('with', {}).get('max-size'), '${{ inputs.cache-max-size }}')
+        self.assertEqual(INPUTS['cache-max-size']['default'], '15')
+
     def test_first_party_actions_share_reviewed_revision(self):
         expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge'}
         actual = set()

@@ -211,9 +211,88 @@ class TrimTests(unittest.TestCase):
         self.assertIn('removed 0 units (0.00 GB)', out)
         self.assertIn('::warning::cache-trim: 1 units could not be deleted completely: a/2222222222222222', out)
 
+    def executable(self, package, meta, size, kind):
+        directory = unit(self.target, package, meta)
+        path = directory / 'out' / f'{package}-{meta}'
+        path.write_bytes(b'x' * size)
+        return directory, {'reason': 'compiler-artifact', 'target': {'kind': kind},
+                           'filenames': [str(path)], 'executable': str(path)}
+
+    def test_over_the_cap_integration_tests_go_before_harnesses_and_the_largest_first(self):
+        lib = unit(self.target, 'engine', '1111111111111111')
+        (lib / 'out' / 'libengine.rlib').write_bytes(b'x' * 5000)
+        script = unit(self.target, 'engine', '2222222222222222')
+        (script / 'out' / 'build-script-build').write_bytes(b'x' * 5000)
+        harness, harness_message = self.executable('engine', '3333333333333333', 3000, ['lib'])
+        big, big_message = self.executable('engine', '4444444444444444', 2000, ['test'])
+        small, small_message = self.executable('engine', '5555555555555555', 1000, ['test'])
+        self.write({'reason': 'compiler-artifact', 'target': {'kind': ['lib']},
+                    'filenames': [str(lib / 'out' / 'libengine.rlib')]},
+                   {'reason': 'compiler-artifact', 'target': {'kind': ['custom-build']},
+                    'filenames': [str(script / 'out' / 'build-script-build')],
+                    'executable': str(script / 'out' / 'build-script-build')},
+                   harness_message, big_message, small_message)
+        total = sum(trim.size(u) for u in (lib, script, harness, big, small))
+        # Removing the larger integration test is enough; the larger harness and the smaller test stay.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            removed = trim.trim(self.target, str(self.record), total - 1500)
+        self.assertEqual(removed, 1)
+        self.assertFalse(big.exists())
+        self.assertTrue(small.is_dir() and harness.is_dir() and lib.is_dir() and script.is_dir())
+        self.assertIn('removed 1 executable units', out.getvalue())
+        # A cap below everything removes every executable, then warns; the library and build script stay.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            removed = trim.trim(self.target, str(self.record), 1)
+        self.assertEqual(removed, 2)
+        self.assertFalse(small.exists() or harness.exists())
+        self.assertTrue(lib.is_dir() and script.is_dir())
+        self.assertIn('::warning::cache-trim: the kept units hold', out.getvalue())
+
+    def test_under_the_cap_or_without_one_no_executable_is_removed(self):
+        test, message = self.executable('engine', '1111111111111111', 1000, ['test'])
+        self.write(message)
+        for limit in (None, 10**9):
+            with self.subTest(limit=limit), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(trim.trim(self.target, str(self.record), limit), 0)
+            self.assertTrue(test.is_dir())
+
+    def test_an_executable_with_another_hard_link_stays(self):
+        # Removing the unit would leave the bytes in the entry through the profile directory's copy.
+        binary, message = self.executable('cli', '1111111111111111', 1000, ['bin'])
+        (self.target / 'debug' / 'cli').hardlink_to(binary / 'out' / 'cli-1111111111111111')
+        self.write(message)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(trim.trim(self.target, str(self.record), 1), 0)
+        self.assertTrue(binary.is_dir())
+
+    def test_an_executable_recorded_under_another_spelling_of_its_unit_is_removed_for_the_cap(self):
+        # The record names the unit through a link to the target directory, as a Windows extended path does.
+        test, message = self.executable('engine', '1111111111111111', 1000, ['test'])
+        alias = self.root / 'alias'
+        alias.symlink_to(self.target, target_is_directory=True)
+        spelled = str(alias / test.relative_to(self.target) / 'out' / 'engine-1111111111111111')
+        self.write({**message, 'filenames': [spelled], 'executable': spelled})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(trim.trim(self.target, str(self.record), 1), 1)
+        self.assertFalse(test.exists())
+
+    def test_an_invalid_cap_is_an_error_and_trims_nothing(self):
+        stale = unit(self.target, 'a', '2222222222222222')
+        used = unit(self.target, 'a', '1111111111111111')
+        self.write({'reason': 'compiler-artifact', 'filenames': [str(used / 'out' / 'liba.rlib')]})
+        for value in ('-1', '0', 'ten', 'nan', 'inf'):
+            env = {'CARGO_TARGET_DIR': str(self.target), 'CRAFT_CACHE_UNITS': str(self.record), 'CRAFT_CACHE_MAX_GB': value}
+            with self.subTest(value=value), mock.patch.dict(os.environ, env), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(trim.main(), 2)
+                self.assertIn('::error::cache-trim: CRAFT_CACHE_MAX_GB must be a positive number', out.getvalue())
+            self.assertTrue(stale.is_dir())
+        self.assertIsNone(trim.max_bytes(' '))
+        self.assertEqual(trim.max_bytes('1.5'), 1_500_000_000)
+
     def test_a_failure_is_a_warning(self):
         # gate.yml runs the step with continue-on-error: whatever was deleted was unused.
-        def broken(target, record):
+        def broken(target, record, limit):
             raise PermissionError('denied')
         original, trim.trim = trim.trim, broken
         self.addCleanup(setattr, trim, 'trim', original)

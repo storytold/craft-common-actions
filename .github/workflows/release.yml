@@ -653,6 +653,10 @@ jobs:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
         run: ./packaging/windows/package.ps1 -Arch ${{ matrix.arch }}
+      - name: Check the MSI for script hosts
+        # standards/processes.md: no custom action may start PowerShell or another script host
+        # (PdfCraft 0.23.0's did, and Defender blocked it).
+        uses: $/actions/msi-lint
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-${{ matrix.arch }}
