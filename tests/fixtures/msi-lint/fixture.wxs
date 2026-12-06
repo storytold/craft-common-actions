@@ -27,6 +27,12 @@
     <Property Id="WixShellExecTarget" Value="[#Payload]" />
     <CustomAction Id="LintLaunch" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence><Custom Action="LintLaunch" After="InstallFinalize" /></InstallExecuteSequence>
+    <?if $(var.Case) = "clean" ?>
+    <!-- Ordinary text that only looks like a script host: a type-19 error message, a source map. -->
+    <Property Id="LintNote" Value="app.js.map" />
+    <CustomAction Id="LintError" Error="Close cmd.exe before continuing." />
+    <InstallExecuteSequence><Custom Action="LintError" Before="InstallFinalize" Condition="0" /></InstallExecuteSequence>
+    <?endif?>
     <?elseif $(var.Case) = "script" ?>
     <!-- Type 5: JScript from a Binary. -->
     <CustomAction Id="LintScript" Script="jscript" ScriptSourceFile="noop.js" Return="ignore" />

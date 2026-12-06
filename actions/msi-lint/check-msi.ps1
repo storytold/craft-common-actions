@@ -18,7 +18,7 @@ Set-StrictMode -Version Latest
 # The script hosts of standards/processes.md rule 1 as a name anywhere in a formatted string
 # ("[SystemFolder]cmd.exe", "POWERS~1.EXE|powershell.exe"), a script file that starting would
 # hand to one, and %ComSpec% (cmd.exe).
-$scriptHost = '(?i)(?<![a-z0-9_.-])(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32)(\.exe)?(?![a-z0-9_.-])|\.(bat|cmd|vbs|vbe|js|jse|wsf|ps1|hta)(?![a-z0-9_])|%comspec'
+$scriptHost = '(?i)(?<![a-z0-9_.-])(powershell|pwsh|cmd|wscript|cscript|mshta|rundll32|regsvr32)(\.exe)?(?![a-z0-9_.-])|\.(bat|cmd|vbs|vbe|js|jse|wsf|ps1|hta)(?![a-z0-9_.])|%comspec'
 function Read-Rows($Database, [string] $Table, [string[]] $Columns) {
   $tables = $Database.OpenView("SELECT ``Name`` FROM ``_Tables`` WHERE ``Name`` = '$Table'")
   [void]$tables.Execute()
@@ -41,9 +41,10 @@ $name = Split-Path -Leaf $file
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $database = $installer.OpenDatabase($file, 0)
 $problems = @()
-$properties = @{}
+# MSI names are case-sensitive (HOST and Host are two properties); @{} is not.
+$properties = [hashtable]::new([StringComparer]::Ordinal)
 foreach ($row in @(Read-Rows $database 'Property' @('Property', 'Value'))) { $properties[$row[0]] = $row[1] }
-$files = @{}
+$files = [hashtable]::new([StringComparer]::Ordinal)
 foreach ($row in @(Read-Rows $database 'File' @('File', 'FileName'))) { $files[$row[0]] = $row[1] }
 # [#File] and [!File] format to the file's path at install time: check the file's name instead.
 function Expand-FileRefs([string] $Text) {
@@ -54,6 +55,8 @@ foreach ($action in @(Read-Rows $database 'CustomAction' @('Action', 'Type', 'So
   $base = [int]$type -band 0x7
   $location = [int]$type -band 0x30
   if ($base -in 5, 6) { $problems += "custom action $id is a script (type $type)"; continue }
+  # Type 19 only shows its Target as an error message.
+  if ($base -eq 3 -and $location -eq 0x10) { continue }
   $texts = @($target)
   if ($base -eq 2) {
     # Where an executable action's program comes from: a Binary, a File, a directory (the
@@ -66,7 +69,8 @@ foreach ($action in @(Read-Rows $database 'CustomAction' @('Action', 'Type', 'So
     }
   }
   foreach ($text in $texts) {
-    if ((Expand-FileRefs $text) -match $scriptHost) { $problems += "custom action $id starts a script host: $text" }
+    $expanded = Expand-FileRefs $text
+    if ($expanded -match $scriptHost) { $problems += "custom action $id starts a script host: $expanded" }
   }
 }
 # A property filled at run time by AppSearch (WiX's POWERSHELLEXE is one) has no Property row;
@@ -76,8 +80,10 @@ foreach ($search in @(Read-Rows $database 'RegLocator' @('Signature_', 'Key', 'N
     if ($text -match $scriptHost) { $problems += "search $($search[0]) looks for a script host: $text" }
   }
 }
-foreach ($property in $properties.Keys) {
-  if ((Expand-FileRefs $properties[$property]) -match $scriptHost) { $problems += "property $property names a script host: $($properties[$property])" }
+# GetEnumerator, not .Keys: a property named Keys would shadow the key list.
+foreach ($property in $properties.GetEnumerator()) {
+  $expanded = Expand-FileRefs $property.Value
+  if ($expanded -match $scriptHost) { $problems += "property $($property.Key) names a script host: $expanded" }
 }
 if ($problems.Count) {
   foreach ($problem in $problems) { Write-Output "::error title=MSI lint::${name}: $problem" }

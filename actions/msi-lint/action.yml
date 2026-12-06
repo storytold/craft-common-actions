@@ -18,7 +18,8 @@ runs:
         LINT_SCRIPT: ${{ github.action_path }}/check-msi.ps1
       run: |
         $ErrorActionPreference = 'Stop'
-        $msis = @(Get-ChildItem -Path $env:MSI_GLOB -File)
+        # Test-Path first: Get-ChildItem throws when the glob's folder doesn't exist.
+        $msis = @(if (Test-Path -Path $env:MSI_GLOB) { Get-ChildItem -Path $env:MSI_GLOB -File })
         # A package without an MSI has no custom actions to check.
         if ($msis.Count -eq 0) { Write-Output "::warning title=MSI lint::No MSI matches $env:MSI_GLOB; nothing checked."; return }
         foreach ($msi in $msis) {
