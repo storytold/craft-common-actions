@@ -1340,19 +1340,20 @@ let the caller select those jobs).
    Use `!= true`, never `== false`: `github.event.pull_request` is unset for
    `push`, `schedule` and `workflow_dispatch`, and the unset attribute compares
    unequal to `true`, which keeps those events running.
-3. Configure concurrency so draft and ready runs for the same pull request
-   cannot cancel one another. Keep cancellation within each state, so a newer
-   draft run can replace an older draft run and a newer ready run can replace
-   an older ready run:
+3. Configure concurrency so draft and full (`ready_for_review` / `full-ci`) runs
+   for the same pull request cannot cancel one another, scoped per workflow so
+   separate caller workflows do not cancel each other. Keep cancellation within
+   each tier while guarding `cancel-in-progress` against unrelated label events:
 
    ```yaml
    concurrency:
-     group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}-draft-{1}', github.event.pull_request.number, github.event.pull_request.draft) || github.ref }}
-     cancel-in-progress: true
+     group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}-full-{1}', github.event.pull_request.number, (github.event.pull_request.draft != true || contains(github.event.pull_request.labels.*.name, 'full-ci'))) || github.ref }}
+     cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
    ```
 
-   The separate draft and ready groups prevent a delayed draft event from
-   cancelling the full ready run. Non-PR events continue to group by `github.ref`.
+   Separating the draft (`full-false`) and full (`full-true`) groups prevents a
+   delayed draft event from cancelling a `full-ci` or ready run. Non-PR events
+   continue to group by `github.ref` (scoped by `github.workflow`).
 
 Draft-skipped jobs are **skipped**, not absent; GitHub reports a skipped job
 as success, so it can satisfy a required check without running. A ready event
