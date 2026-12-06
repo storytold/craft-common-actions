@@ -1220,6 +1220,22 @@ owner's permissions. Tags default to the branch name, the semver tag and `latest
 branch, and the `tags` input replaces those metadata-action rules. `timeout-minutes` (default 60)
 bounds each platform build; the manifest merge has its own 15-minute limit.
 
+### 12. `agent-roots-conformance.yml`
+
+Verifies Rule 18 startup confinement on a built `<app>-cli` artifact uploaded by `gate.yml` (or another build job). It runs the binary against temporary directories and fails unless the entry point refuses to start with no roots, only `--automation-read-root`, only `--automation-write-root`, a missing read root, or a missing write root, while accepting both valid roots and answering an MCP JSON-RPC `initialize` request. When `connect-flag` is set (for example `--connect`, `--bridge`, or `--attach`), it also binds a local loopback control-channel stub that advertises no roots and requires the CLI to exit non-zero before answering MCP `initialize`.
+
+#### Caller Example:
+```yaml
+jobs:
+  agent-roots:
+    needs: gate
+    uses: storytold/craft-common-actions/.github/workflows/agent-roots-conformance.yml@main
+    with:
+      artifact-name: wordcraft-cli-ubuntu-24.04
+      binary-path: wordcraft-cli
+      connect-flag: --connect
+```
+
 ## Composite Actions
 
 Individual actions are also available for composing custom pipelines:
@@ -1275,6 +1291,7 @@ Individual actions are also available for composing custom pipelines:
   The same step fails when a crate's sources name a path into another crate's directory (an `include!`/`include_str!`/`include_bytes!` or `#[path]` path, a `../` literal in a file that uses `CARGO_MANIFEST_DIR`, or a `../` literal that names a tracked file in a build script or test code, which Cargo runs from the crate's directory; test code is a file under `tests/` or `benches/`, a file with a `#[test]`, `#[cfg(test)]` or path-qualified test attribute such as `#[tokio::test]`, and the files that test roots and `#[cfg(test)] mod` declarations name; a read of the repository root is declared as `"."`) that `reads` does not cover, or a path to documentation outside every crate (`*.md`, `docs/`, `LICENSE*` and the `docs` globs) that `reads` does not cover, or when a declared path matches no tracked file. A change to a file in a root package runs every test, except documentation, which runs the root package's tests and the crates that declare reading it. A crate's sources include the files its `#[path]` modules and literal `include!` calls name, in any crate, and the files those name in turn. A crate whose tests read the files of every crate (a source audit that walks the tree from the root) sets `reads-every-member = true` in the same table; its own tests then run for a change in any crate (the crates that depend on it are not selected for that change), and the step does not check its reads of other member crates' files. Its reads of documentation outside every crate, and of the root package's documentation when the crate is not the root package, still need `reads` entries. The step cannot see such a walk, so the crate declares it by hand.
 - `actions/house-rules`: The check `house-rules.yml` runs. `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
 - `actions/sonar-lcov`: The step `sonarcloud.yml` runs on `lcov.info` after either Rust coverage path. Records whose `SF:` paths name the same file once `..` is resolved (a source that two crates compile through `#[path]`) are merged into one, with line, function and branch counts summed and `LF`/`LH`, `FNF`/`FNH` and `BRF`/`BRH` recounted. Counts above 2147483647 are lowered to 2147483647. Other records are written back byte for byte. SonarCloud's Rust sensor keeps only one record per file and reports `Duplicate file`, and it reports `Number format error` for a count that does not fit a 32-bit integer and drops that line's coverage. A report it cannot parse fails the step and is left unchanged.
+- `actions/agent-roots-conformance`: The Rule 18 startup confinement check `agent-roots-conformance.yml` runs. Takes a local `binary` path, optional `subcommand` (default `mcp`), `extra-args`, `connect-flag`, `connect-address-format` (`host:port` or `port`), `connect-extra-args`, and `timeout-seconds`. Can also be called inside an app's existing Linux build job before uploading artifacts.
 
 ## Storytold Organization Hosting
 
@@ -1399,6 +1416,7 @@ using `uses` cannot set `timeout-minutes`.
 | CI gate, per leg (`timeout-minutes` input) | 60 |
 | Changed paths | 5 |
 | Git sources | 5 |
+| Agent roots conformance | 10 |
 | Docker build, per platform / manifest merge | 60 / 15 |
 | SonarCloud, including coverage (`timeout-minutes` input) | 90 |
 
