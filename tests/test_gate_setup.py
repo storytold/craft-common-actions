@@ -63,6 +63,15 @@ class CacheTests(unittest.TestCase):
                                         "&& inputs.cold-build != 'true'")
         self.assertGreater(STEPS.index(restore), next(i for i, s in enumerate(STEPS) if s.get('uses') == CACHE))
 
+    def test_sccache_v020_basedirs_s3(self):
+        install_sc = next(s for s in STEPS if s.get('name') == 'Install sccache')
+        self.assertEqual(install_sc['with']['version'], 'v0.20.1')
+        use_sc = next(s for s in STEPS if s.get('name') == 'Use sccache')
+        self.assertIn("hashFiles('**/Cargo.toml', '**/build.rs')", use_sc['env']['VERSION'])
+        self.assertIn('SCCACHE_BASEDIRS=$GITHUB_WORKSPACE', use_sc['run'])
+        self.assertIn('SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH', use_sc['run'])
+        self.assertIn('SCCACHE_BUCKET', use_sc['run'])
+
 
 if __name__ == '__main__':
     unittest.main()
