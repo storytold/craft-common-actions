@@ -376,9 +376,37 @@ def parse_tokens(items, mutable_borrows=False):
             operands.append(parser.expression())
 
         def eager(expression):
-            return replace(expression,
-                           kind='unknown' if expression.kind == 'binary' else expression.kind,
-                           args=tuple(eager(arg) for arg in expression.args))
+            pending = [(expression, False)]
+            completed = []
+            steps = 0
+            while pending:
+                current, visited = pending.pop()
+                steps += 1
+                if steps > MAX_WORK_STEPS:
+                    return Expr('budget', start=expression.start, end=expression.end)
+                if not visited:
+                    if current.kind == 'binary':
+                        operands = []
+                        binary = [current]
+                        while binary:
+                            operand = binary.pop()
+                            steps += 1
+                            if steps > MAX_WORK_STEPS:
+                                return Expr('budget', start=expression.start, end=expression.end)
+                            if operand.kind == 'binary':
+                                binary.extend(reversed(operand.args))
+                            else:
+                                operands.append(operand)
+                        current = replace(current, kind='unknown', args=tuple(operands))
+                    pending.append((current, True))
+                    pending.extend((arg, False) for arg in reversed(current.args))
+                    continue
+                count = len(current.args)
+                children = tuple(completed[-count:]) if count else ()
+                if count:
+                    del completed[-count:]
+                completed.append(replace(current, args=children))
+            return completed[0]
 
         borrows = []
         pending = [items] if mutable_borrows else []
@@ -2483,6 +2511,7 @@ class Value:
     exact_index_prefix: int = None
     normalized: bool = False
     alternatives: tuple = ()
+    lexical_parent: bool = False
 
     def path_alternatives(self):
         if self.alternatives:
@@ -2534,7 +2563,7 @@ def merge_values(values, *, merge_items=True, charge_work=None):
     payload = first.payload
     if not all(v.payload is payload for v in values):
         attributes = ('text', 'text_kind', 'origins', 'rooted', 'assumed',
-                      'parent_steps', 'pathish', 'verified', 'function', 'normalized')
+                      'parent_steps', 'pathish', 'verified', 'function', 'normalized', 'lexical_parent')
 
         def equal_payload(left, right, depth=0):
             if left is None or right is None:
@@ -2573,7 +2602,8 @@ def merge_values(values, *, merge_items=True, charge_work=None):
                  and len(items) == len(first.items),
                  min((v.exact_index_prefix for v in values if v.exact_index_prefix is not None),
                      default=None), any(v.normalized for v in values),
-                 first.alternatives if len(values) == 1 else ())
+                 first.alternatives if len(values) == 1 else (),
+                 any(v.lexical_parent for v in values))
 
 
 def format_fields(template):
@@ -3873,6 +3903,8 @@ class Analysis:
                     args and args[-1].kind == 'method' and args[-1].value in ('canonicalize', 'read_link')):
                 value = values[-1]
                 if value.function == 'ancestors':
+                    if value.lexical_parent:
+                        self.uncertain('A parent component requires lexical path analysis')
                     self.record(replace(value, origins=frozenset(('.',))) if value.rooted else value)
                 elif value.bound is not None and value.changed:
                     self.used.update(value.origins)
@@ -4027,6 +4059,8 @@ class Analysis:
             value = self.evaluate(self.unit.expr(field(node, 'value')), env, data)
             self.consume_iterator(self.unit.expr(field(node, 'value')), value, env)
             if value.function == 'ancestors':
+                if value.lexical_parent:
+                    self.uncertain('A parent component requires lexical path analysis')
                 self.record(value)
                 value = replace(value, text=None, changed=True)
             if value.function in ('Some', 'Ok'):
@@ -4325,6 +4359,10 @@ class Analysis:
                 self.concrete_callback_argument = previous_concrete_callback
             if not self.std_method(name, expression.start, receiver):
                 return self.unknown_method(expression, receiver, values, env, data)
+            if (receiver.function == 'ancestors' and receiver.lexical_parent
+                    and name not in ('next', 'nth', 'clone', 'by_ref')):
+                self.uncertain('A parent component requires lexical path analysis')
+                receiver = replace(receiver, text=None, changed=True)
             rooted_mutation = receiver.rooted and name in (
                 'replace_range', 'insert', 'insert_str', 'truncate', 'clear', 'retain',
                 'drain', 'remove', 'pop', 'split_off', 'make_ascii_lowercase', 'make_ascii_uppercase')
@@ -4656,6 +4694,10 @@ class Analysis:
                     if any(p not in ('', '.', '..') for p in argument.text.split('/')):
                         self.candidates.update(origins)
                     return replace(receiver, text=text, origins=origins, text_kind='pathbuf',
+                                   lexical_parent=receiver.rooted and not argument.text.startswith('/') and (
+                                       (path_components(argument.text) or [])[-1:] == ['..']
+                                       or receiver.lexical_parent and all(
+                                           part in ('', '.') for part in argument.text.split('/'))),
                                    normalized=receiver.normalized or argument.normalized or bool(offset),
                                    rooted=receiver.rooted and not argument.text.startswith('/'),
                                    changed=receiver.changed or receiver.assumed and not receiver.rooted and argument.text.startswith('../') and any(p not in ('', '.', '..') for p in argument.text.split('/')),
@@ -4664,6 +4706,9 @@ class Analysis:
                 value = self.merge_values((receiver, argument))
                 self.uncertain('A join argument or receiver cannot be resolved')
                 return replace(value, text=None, changed=True)
+            if name == 'parent' and receiver.lexical_parent:
+                self.uncertain('A parent component requires lexical path analysis')
+                return replace(receiver, text=None, changed=True, function=None)
             if name == 'parent':
                 if receiver.bound is not None:
                     self.record(receiver)
@@ -4691,6 +4736,9 @@ class Analysis:
                 return replace(receiver, function='ancestors')
             if name in ('nth', 'next') and receiver.function == 'ancestors':
                 count = integer(values[0].text or '') if values and name == 'nth' else 0
+                if receiver.lexical_parent and count != 0:
+                    self.uncertain('A parent component requires lexical path analysis')
+                    return replace(receiver, text=None, changed=True, function=None)
                 if (count is not None and 0 <= count <= 1024 and receiver.text is not None
                         and receiver.verified and receiver.pathish):
                     work = count * (1 + len(receiver.text) // 1024) if receiver.rooted else count
@@ -4906,6 +4954,39 @@ class Analysis:
                     'macro_invocation', 'try_expression', 'await_expression')
             if computed_callee:
                 self.evaluate(self.unit.expr(function), env, data)
+            resolved_call = self.unit.resolve(name, expression.start, self.crate_root)
+            call_type, _, call_method = (resolved_call.rpartition('::')
+                                         if isinstance(resolved_call, str) else ('', '', ''))
+            if (not computed_callee and args
+                    and name not in env
+                    and not any(binding.kind in ('let', 'parameter', 'value')
+                                for binding in self.unit.visible(name, expression.start))
+                    and (name.startswith('::') or not self.unit.enclosing_expansion(expression.start))
+                    and call_type in (
+                        '::std::string::String', '::alloc::string::String',
+                        '::std::path::PathBuf', '::std::vec::Vec', '::alloc::vec::Vec')
+                    and call_method in {
+                        'reserve', 'reserve_exact', 'try_reserve', 'try_reserve_exact',
+                        'shrink_to_fit', 'shrink_to', 'capacity', 'as_str', 'as_path', 'as_slice'}):
+                receiver = args[0]
+                while receiver.args and (receiver.kind == 'group'
+                        or receiver.kind == 'borrow' and (receiver.value in ('&', '&mut')
+                            or receiver.node is not None
+                            and receiver.node.type == 'reference_expression')):
+                    receiver = receiver.args[0]
+                values = [self.evaluate(arg, env, data) for arg in (receiver, *args[1:])]
+                self.used.update(self.merge_values(values, merge_items=False).origins)
+                if call_method in ('as_str', 'as_path', 'as_slice'):
+                    current = node
+                    while (current is not None and current.parent is not None
+                           and current.parent.type == 'parenthesized_expression'):
+                        current = current.parent
+                    if (current is not None and current.parent is not None
+                            and current.parent.type == 'expression_statement'
+                            and current.parent.children[-1].type == ';'):
+                        return UNKNOWN
+                    return values[0]
+                return UNKNOWN
             values = [self.evaluate(arg, env, data) for arg in args]
             if function is not None and function.type == 'closure_expression':
                 return self.invoke(function, values, env, args, data)
@@ -5114,6 +5195,30 @@ class Analysis:
                         or target.function != resolved or not target.trusted):
                     return self.unknown_call(values, data, name, standard)
                 return self.filesystem_call(resolved, values, args, env, data)
+            if not expansion and resolved in {
+                    '::' + crate + '::' + operation
+                    for crate in ('std', 'core')
+                    for operation in ('mem::size_of_val', 'mem::align_of_val',
+                                      'mem::discriminant', 'ptr::eq', 'hint::black_box')}:
+                value = self.merge_values(values)
+                self.used.update(value.origins)
+                return replace(value, text=None, changed=True, text_kind=None)
+            if (not expansion and isinstance(resolved, str)
+                    and resolved.startswith(('::std::', '::core::', '::alloc::'))):
+                for argument, argument_value in zip(args, values):
+                    base = argument
+                    mutable = False
+                    while base.kind in ('borrow', 'group') and base.args:
+                        mutable = mutable or base.value == '&mut' or (
+                            base.node is not None and base.node.type == 'reference_expression'
+                            and any(child.type == 'mutable_specifier'
+                                    for child in base.node.named_children))
+                        base = base.args[0]
+                    if mutable and (argument_value.pathish or argument_value.origins
+                                    or argument_value.rooted or argument_value.text_kind in (
+                                        'str', 'string', 'pathbuf', 'osstring')):
+                        self.invalidate_collection(base, argument_value, env)
+                        self.uncertain('A standard function may change a borrowed path')
             path_free_modules = {
                 'thread', 'time', 'sync', 'mem', 'cmp', 'hash', 'iter', 'fmt',
                 'collections', 'string', 'vec', 'option', 'result', 'char', 'num',

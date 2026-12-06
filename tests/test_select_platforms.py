@@ -2457,6 +2457,21 @@ class RunFromMemberReadTests(unittest.TestCase):
         workspace.undeclared_reads(sources)
         self.assertTrue(workspace.uncertainties)
 
+    def test_standard_calls_with_mutable_paths_do_not_keep_stale_reads(self):
+        from rust_parser import analyze
+        for initial, mutation in (
+                ('String::new()', 'String::push_str(&mut p, "../b/data/x.txt")'),
+                ('String::from("../c/old.txt")', 'String::push_str(&mut p, "../b/data/x.txt")'),
+                ('String::from("../c/old.txt")', 'std::string::String::clear(&mut p)'),
+                ('std::path::PathBuf::from("../c/old.txt")',
+                 'std::path::PathBuf::push(&mut p, "../b/data/x.txt")')):
+            with self.subTest(initial=initial, mutation=mutation):
+                analysis = analyze('a/build.rs',
+                    'fn main() { let mut p = ' + initial + '; '
+                    + mutation + '; std::fs::read(p); }', 'a', cwd_relative=True)
+                self.assertTrue(analysis.uncertainties)
+                self.assertNotIn('c/old.txt', analysis.resolved_reads)
+
     def test_format_paths_use_rust_display_and_escaped_braces(self):
         from rust_parser import analyze
         for expression, expected in (
@@ -2815,6 +2830,17 @@ class RunFromMemberReadTests(unittest.TestCase):
                                ('/', None), ('', None), ('a', ''), ('a/./b//.', 'a')):
             with self.subTest(path=path):
                 self.assertEqual(path_parent(path), expected)
+
+    def test_manifest_join_parent_components_do_not_resolve_a_second_ascent(self):
+        from rust_parser import analyze
+        for ascent in ('.parent().unwrap()', '.ancestors().nth(1).unwrap()'):
+            with self.subTest(ascent=ascent):
+                analysis = analyze('a/build.rs',
+                    'fn main() { std::fs::read(std::path::Path::new('
+                    'env!("CARGO_MANIFEST_DIR")).join("..")' + ascent
+                    + '.join("data.txt")); }', 'a', cwd_relative=True)
+                self.assertTrue('a/data.txt' in analysis.resolved_reads or analysis.uncertainties)
+                self.assertFalse(analysis.resolved_reads - {'a/data.txt'})
 
     def test_collection_outputs_charge_the_work_budget(self):
         from rust_parser import analyze
@@ -11113,6 +11139,17 @@ class RustOperatorReturnAndAttributeTests(unittest.TestCase):
                 analysis.evaluate(expression)
                 self.assertEqual(analysis.resolved_reads, expected)
 
+    def test_assert_block_long_boolean_chain_has_bounded_operand_recovery(self):
+        source = ('fn main() { assert!({ let flag = false; '
+                  + ' || '.join(['false'] * 3000)
+                  + ' || std::fs::read("../b/data.txt").is_ok() }); }')
+        for budget in (200000, 100):
+            with self.subTest(budget=budget), patch('rust_parser.MAX_WORK_STEPS', budget):
+                analysis = Analysis('a/build.rs', source, 'a', cwd_relative=True).run()
+                self.assertTrue('b/data.txt' in analysis.resolved_reads or analysis.uncertainties)
+                if budget == 100:
+                    self.assertTrue(any('budget' in reason for reason in analysis.uncertainties))
+
     def test_unknown_macro_still_makes_later_reader_uncertain(self):
         analysis, expression = self.expression_analysis(
             '{ probe!(); std::fs::read("../b/data.txt").is_ok() }')
@@ -13630,6 +13667,98 @@ class FailClosedSelectionTests(unittest.TestCase):
 
 
 class RustOutstandingReviewTests(unittest.TestCase):
+    def test_associated_path_view_reads_only_when_used(self):
+        for use, expected in (('std::path::PathBuf::as_path(&p);', set()),
+                              ('std::fs::read(std::path::PathBuf::as_path(&p));',
+                               {'b/data/x.txt'})):
+            with self.subTest(use=use):
+                source = ('fn example() { let p = std::path::PathBuf::from('
+                          '"../b/data/x.txt"); ' + use + ' }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertEqual(analysis.resolved_reads, expected)
+                self.assertEqual(analysis.reads, expected)
+                self.assertFalse(analysis.uncertainties)
+
+    def test_read_only_standard_reference_calls_preserve_paths(self):
+        for crate in ('std', 'core'):
+            for call in ('mem::size_of_val(&mut p)', 'mem::align_of_val(&mut p)',
+                         'mem::discriminant(&mut p)', 'ptr::eq(&p, &p)',
+                         'hint::black_box(&mut p)'):
+                with self.subTest(crate=crate, call=call):
+                    source = ('fn example() { let mut p = String::from("../b/data/x.txt"); '
+                              + crate + '::' + call + '; std::fs::read(p); }')
+                    analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                    self.assertEqual(analysis.resolved_reads, {'b/data/x.txt'})
+                    self.assertFalse(analysis.uncertainties)
+
+    def test_eager_macro_deep_boolean_chain_keeps_first_read(self):
+        source = ('fn example() { assert!({ let marker = 0; '
+                  + ' || '.join(['std::fs::read("../b/data.txt").is_ok()'] + ['false'] * 70)
+                  + ' }); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertIn('b/data.txt', analysis.resolved_reads)
+
+    def test_reassigned_standard_method_pointer_uses_current_target(self):
+        source = ('fn redirect(p: &String) -> String { format!("../b/{p}.txt") } '
+                  'fn example() { let p = String::from("input"); '
+                  'let mut callback: fn(&String) -> String = String::clone; '
+                  'callback = redirect; std::fs::read(callback(&p)); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertIn('b/input.txt', analysis.resolved_reads)
+        self.assertFalse(analysis.uncertainties)
+
+    def test_absolute_join_clears_manifest_lexical_parent(self):
+        source = ('fn example() { let path = std::path::Path::new('
+                  'env!("CARGO_MANIFEST_DIR")).join("/b/.."); '
+                  'std::fs::read(path.parent().unwrap().join("input.txt")); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertFalse(analysis.uncertainties)
+
+    def test_standard_capacity_and_query_calls_preserve_mutably_borrowed_paths(self):
+        for constructor, path_type, view, read in (
+                ('String::from("../b/data/x.txt")', 'String', 'as_str', 'std::fs::read(p);'),
+                ('std::path::PathBuf::from("../b/data/x.txt")', 'std::path::PathBuf',
+                 'as_path', 'std::fs::read(p);'),
+                ('vec!["../b/data/x.txt"]', 'Vec', 'as_slice',
+                 'for path in p { std::fs::read(path); }')):
+            for operation in ('reserve(&mut p, 64)', 'reserve_exact(&mut p, 64)',
+                              'shrink_to_fit(&mut p)', 'shrink_to(&mut p, 64)',
+                              'try_reserve(&mut p, 64)', 'try_reserve_exact(&mut p, 64)',
+                              'capacity(&mut p)', view + '(&mut p)'):
+                with self.subTest(path_type=path_type, operation=operation):
+                    source = ('fn example() { let mut p = ' + constructor + '; '
+                              + path_type + '::' + operation + '; ' + read + ' }')
+                    analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                    self.assertIn('b/data/x.txt', analysis.resolved_reads)
+                    self.assertFalse(analysis.uncertainties)
+
+    def test_lexical_parent_ancestors_keep_first_item_exact(self):
+        prefix = ('fn example() { let path = std::path::Path::new('
+                  'env!("CARGO_MANIFEST_DIR")).join(".."); ')
+        for lookup in ('next()', 'nth(0)'):
+            with self.subTest(lookup=lookup):
+                source = (prefix + 'std::fs::read(path.ancestors().' + lookup
+                          + '.unwrap().join("b/data/x.txt")); }')
+                analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+                self.assertIn('b/data/x.txt', analysis.resolved_reads)
+                self.assertFalse(analysis.uncertainties)
+        for use in ('std::fs::read(path.ancestors().nth(1).unwrap());',
+                    'std::fs::read(path.ancestors().skip(1).next().unwrap());',
+                    'std::fs::read(path.ancestors().last().unwrap());',
+                    'for parent in path.ancestors() { std::fs::read(parent); }',
+                    'inspect(path.ancestors());'):
+            with self.subTest(use=use):
+                analysis = Analysis('a/tests/check.rs', prefix + use + ' }',
+                                    'a', cwd_relative=True).run()
+                self.assertTrue(analysis.uncertainties)
+
+    def test_eager_macro_deep_boolean_chain_keeps_shallow_read(self):
+        source = ('fn example() { assert!({ let marker = 0; '
+                  + ' || '.join(['false'] * 70 + ['std::fs::read("../b/data.txt").is_ok()'])
+                  + ' }); }')
+        analysis = Analysis('a/tests/check.rs', source, 'a', cwd_relative=True).run()
+        self.assertIn('b/data.txt', analysis.resolved_reads)
+
     def test_if_condition_writes_reach_else_with_let_bindings_scoped_to_success(self):
         for initial, condition, consequence in (
                 ('local.txt', '{ p = "../b/fixture.txt"; p.is_empty() }',
