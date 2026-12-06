@@ -124,6 +124,16 @@ class RestoreMtimesTests(unittest.TestCase):
             self.assertIn('no cache marker', self.run_step(tmp, 'restore'))
             self.assertGreater(os.stat(Path(tmp, 'kept.rs')).st_mtime, OLD)
 
+    def test_corrupt_ci_cache_meta_does_not_fail_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            git(tmp, 'init', '-q', tmp)
+            commit(tmp, 'kept.rs', 'a')
+            before = os.stat(Path(tmp, 'kept.rs')).st_mtime
+            Path(tmp, '.ci-cache-meta').write_text('not-a-valid-sha\ntruncated\n', encoding='utf-8')
+            out = self.run_step(tmp, 'restore')
+            self.assertEqual(os.stat(Path(tmp, 'kept.rs')).st_mtime, before)
+            self.assertTrue(out.strip())
+
 
 if __name__ == '__main__':
     unittest.main()
