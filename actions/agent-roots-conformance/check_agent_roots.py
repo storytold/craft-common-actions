@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import selectors
@@ -557,7 +558,7 @@ def run_conformance(
         raise FileNotFoundError(f"binary not found: {binary}")
     if not os.access(resolved_binary, os.X_OK):
         raise PermissionError(f"binary is not executable: {binary}")
-    if timeout < 0.5 or timeout > 60.0:
+    if not math.isfinite(timeout) or timeout < 0.5 or timeout > 60.0:
         raise ValueError(f"timeout must be between 0.5 and 60.0 seconds, got {timeout}")
     if connect_address_format not in ("host:port", "port"):
         raise ValueError(
