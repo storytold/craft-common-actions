@@ -933,7 +933,12 @@ job waits for it (actions/main-ci-turn):
 - One run of the calling workflow does its work at a time. It runs to the end; a newer push never
   cancels it.
 - When it ends, the run for the newest tip of the default branch starts, at least
-  `main-ci-interval-minutes` (default 30) after the previous start.
+  `main-ci-interval-minutes` (default 30) after the previous start. A gate run counts as ended once
+  every `gate (<os>)` job has its result and only `cache warm` legs are still running; those legs
+  finish beside the next run. With `warm-split`, when the next run's warm legs restore the entry
+  before these legs save theirs, the next run's `cache warm (<os>)` merge leg saves nothing.
+- A run that GitHub still reports as in progress, although every job in it ended more than 15
+  minutes ago, does not hold the turn.
 - A newer push cancels the turn of an older run that is still waiting, through the turn job's
   concurrency group, so that run concludes cancelled and skips every leg. The working run's turn
   has already ended, so the group does not reach it.
