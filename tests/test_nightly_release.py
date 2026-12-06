@@ -74,6 +74,11 @@ class InitialNightlyVersionTests(unittest.TestCase):
             self.assertEqual(b.release_base(self.registry, []),
                              {"kind": "initial-nightly", "version": "0.1.0"})
 
+    def test_loopcraft_starts_at_reviewed_version_before_stable_release(self):
+        with patch.object(b, "app_name", return_value="loopcraft"):
+            self.assertEqual(b.release_base(self.registry, []),
+                             {"kind": "initial-nightly", "version": "0.1.1"})
+
     def test_subsequent_nightly_keeps_the_initial_version(self):
         initial = {"kind": "initial-nightly", "version": "0.1.0"}
         release = {"id": 24, "tag_name": "v0.1.0-nightly.20261129.123.1.g123456789abc",

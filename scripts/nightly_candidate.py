@@ -35,6 +35,10 @@ MAX_READS = 640
 MAX_PAGES = 20
 PAGE_SIZE = 100
 MAX_ITEMS = MAX_PAGES * PAGE_SIZE
+# Resolved issue rows include messages and other heavy metadata. Keep each
+# request below the transport cap in normal use without reducing the scan's
+# row budget. Oversized responses and the global read bound still fail closed.
+RESOLVED_ISSUES_PAGE_SIZE = 25
 MAX_JSON = 2 * 1024 * 1024
 ISSUE_METRICS = {'BUG': 'bugs', 'VULNERABILITY': 'vulnerabilities', 'CODE_SMELL': 'code_smells'}
 ACCEPTED_METRICS = {'bugs': 'BUG', 'vulnerabilities': 'VULNERABILITY', 'code_smells': 'CODE_SMELL', 'security_rating': 'VULNERABILITY', 'new_security_rating': 'VULNERABILITY'}
@@ -274,6 +278,25 @@ def _run(reads, policy, producer, wanted):
     return run
 
 
+
+def _require_unique_evidence_jobs(jobs, required):
+    """Refuse an inventory that cannot be matched by name for required evidence.
+
+    GitHub reports skipped, unexpanded matrix jobs under the same template name
+    (for example "gate / cache warm (${{ matrix.os }})"). Those are not evidence.
+    A required job name, or any non-skipped job, must still appear only once.
+    """
+    names = [j.get('name') for j in jobs]
+    n.require(all(isinstance(name, str) for name in names), 'ambiguous job inventory')
+    by_name = {}
+    for job in jobs:
+        by_name.setdefault(job['name'], []).append(job)
+    for name, rows in by_name.items():
+        if len(rows) == 1:
+            continue
+        n.require(name not in required and all(j.get('conclusion') == 'skipped' for j in rows), 'ambiguous job inventory')
+
+
 def _workflows(reads, policy, producer, now):
     facts = []
     for wanted in policy['required_workflows']:
@@ -281,8 +304,7 @@ def _workflows(reads, policy, producer, now):
         created = legacy.timestamp(run.get('created_at'))
         n.require(created <= reads.observed(), 'future quality run')
         jobs = reads.rows('github', f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?filter=all", 'jobs')
-        names = [j.get('name') for j in jobs]
-        n.require(all(isinstance(name, str) for name in names) and len(set(names)) == len(names), 'ambiguous job inventory')
+        _require_unique_evidence_jobs(jobs, {item['name'] for item in wanted['jobs']})
         used = set(); evidence = []
         for item in wanted['jobs']:
             matches = [job for job in jobs if job['name'] == item['name']]
@@ -432,10 +454,10 @@ def _closed_since(reads, s, analysis, collect=None):
     path = '/api/issues/search?' + urlencode({'organization': s['organization'], 'componentKeys': s['project'], 'branch': 'main', 'types': ','.join(s['issue_types']), 'resolved': 'true', 's': 'UPDATE_DATE', 'asc': 'false'})
     since = provider_time(analysis['date']); found = []; seen = set(); previous = None
     approved = {i['key']: i for i in s['debt']}
-    for page in range(1, MAX_PAGES + 1):
-        reply = reads.get('sonar', path + '&ps=' + str(PAGE_SIZE) + '&p=' + str(page))
+    for page in range(1, MAX_ITEMS // RESOLVED_ISSUES_PAGE_SIZE + 1):
+        reply = reads.get('sonar', path + '&ps=' + str(RESOLVED_ISSUES_PAGE_SIZE) + '&p=' + str(page))
         rows = reply.get('issues'); paging = reply.get('paging', {})
-        n.require(isinstance(rows, list) and len(rows) <= PAGE_SIZE and paging.get('pageIndex') == page and paging.get('pageSize') == PAGE_SIZE and type(paging.get('total')) is int, 'invalid Sonar resolved-issue page')
+        n.require(isinstance(rows, list) and len(rows) <= RESOLVED_ISSUES_PAGE_SIZE and paging.get('pageIndex') == page and paging.get('pageSize') == RESOLVED_ISSUES_PAGE_SIZE and type(paging.get('total')) is int, 'invalid Sonar resolved-issue page')
         for issue in rows:
             n.require(isinstance(issue, dict) and issue.get('project') == s['project'] and issue.get('organization') == s['organization'] and 'pullRequest' not in issue and issue.get('resolution'), 'unknown/unresolved item in resolved issue scope')
             updated = provider_time(issue.get('updateDate'))  # Every row says when, or the early stop is unsound.
@@ -447,9 +469,9 @@ def _closed_since(reads, s, analysis, collect=None):
             n.require(approved.get(item['key']) == item, 'issue open at candidate C is not reviewed debt (resolved after its analysis)')
             found.append(item)
             if collect is not None: collect.append(issue)
-        if len(rows) < PAGE_SIZE:
+        if len(rows) < RESOLVED_ISSUES_PAGE_SIZE:
             # Only a page that ends the declared rows may end the scan; a short page early would skip issues.
-            n.require((page - 1) * PAGE_SIZE + len(rows) == paging['total'], 'Sonar resolved-issue page is short of its declared total')
+            n.require((page - 1) * RESOLVED_ISSUES_PAGE_SIZE + len(rows) == paging['total'], 'Sonar resolved-issue page is short of its declared total')
             return sorted(found, key=lambda i: i['key'])
     raise n.Unavailable('Sonar resolved-issue bound reached before candidate C')
 

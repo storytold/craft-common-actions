@@ -42,7 +42,7 @@ on:
         required: false
         default: false
       warm-split:
-        description: "With test-shards and warm-command: run the warm build as one `cache warm <k>/<N> (<os>)` leg per shard, in parallel, with `GATE_SHARD` (k) and `GATE_SHARDS` (N) set, so warm-command builds only what shard k builds. Each leg restores the `gate` entry and uploads the files its build wrote with its record of the units it used and the restored commit and entry run ID. All legs must agree on both identifiers. `cache warm (<os>)` then restores the same commit, unless the warm legs restored nothing, unpacks every leg's files over it without building, and saves one entry trimmed to the recorded units, the same size as an unsplit warm leg's. With overlapping main runs, a merge leg whose base was replaced saves nothing. warm-command must record its units in CRAFT_CACHE_UNITS, as the unsplit warm leg's does. Every registry, source replacement and git source the workspace resolves must also be configured for the merge job through checked-in Cargo configuration, the env inputs or setup-command. `cache warm (<os>)` does not run warm-command. Cargo.lock must be committed. Neither setup-command nor the warm build may change it. false (default) keeps the single warm leg"
+        description: "With test-shards and warm-command: run the warm build as one `cache warm <k>/<N> (<os>)` leg per shard, in parallel, with `GATE_SHARD` (k) and `GATE_SHARDS` (N) set, so warm-command builds only what shard k builds. Each leg restores the `gate` entry and uploads the files its build wrote with its record of the units it used and the restored commit and entry run ID. All legs must agree on both identifiers; when some legs restored nothing (for example after a failed cache download) and the others agree, the merge job passes and saves nothing. `cache warm (<os>)` then restores the same commit, unless the warm legs restored nothing, unpacks every leg's files over it without building, and saves one entry trimmed to the recorded units, the same size as an unsplit warm leg's. With overlapping main runs, a merge leg whose base was replaced saves nothing. warm-command must record its units in CRAFT_CACHE_UNITS, as the unsplit warm leg's does. Every registry, source replacement and git source the workspace resolves must also be configured for the merge job through checked-in Cargo configuration, the env inputs or setup-command. `cache warm (<os>)` does not run warm-command. Cargo.lock must be committed. Neither setup-command nor the warm build may change it. false (default) keeps the single warm leg"
         type: boolean
         required: false
         default: false
@@ -228,6 +228,11 @@ on:
         type: boolean
         required: false
         default: false
+      cache-max-size:
+        description: "Gigabytes (10^9 bytes) the saved entry's build units may hold on disk before compression (actions/cache-trim's max-size); empty sets no cap. Over the cap, the leg that saves removes recorded executables, largest first: integration tests, benchmarks and examples before unit-test harnesses and binaries. The next run links the removed ones again. Libraries and build scripts stay"
+        type: string
+        required: false
+        default: "15"
       lint-cache:
         description: "Restore and save the lint legs' dependency-cache entry (`lint`, about 1 GB per OS). `false` runs the lint legs without a dependency cache, which frees that much of the repository's cache budget for a slower lint leg"
         type: boolean
@@ -263,9 +268,18 @@ on:
         type: number
         required: false
         default: 0
+      main-ci-interval-minutes:
+        description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits end cancelled. The wait happens on a GitHub-hosted runner. 0 runs every push at once, as before"
+        type: number
+        required: false
+        default: 30
+    outputs:
+      main-ci-turn:
+        description: "On pushes to the default branch with main-ci-interval-minutes above 0: `run`, or `superseded` when a newer commit took the turn and every leg was skipped; empty otherwise, and when a newer push cancelled the turn"
+        value: ${{ jobs.main-ci-turn.outputs.decision }}
 
-permissions:
-  contents: read
+# The turn inherits the caller's token ceiling. Every other job keeps the gate's
+# previous contents-read-only permission; reusable workflows cannot raise a caller's scope.
 
 env:
   # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
@@ -275,11 +289,51 @@ env:
   GIT_CONFIG_VALUE_0: main
 
 jobs:
+  # On pushes to the default branch, waits until this run may start (actions/main-ci-turn): every
+  # other job needs it and is skipped when a newer commit supersedes the run. Skipped on every other
+  # event, so the jobs run as before. Other runs find this job and its `Start main CI` step by name.
+  main-ci-turn:
+    name: main CI turn
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.main-ci-interval-minutes > 0
+    # A newer push's turn cancels an older run's turn while it still waits, so the older run
+    # concludes cancelled; a run whose turn has ended is not in the group. The group holds one gate
+    # call of the workflow: two calls in one workflow differ in `os` or `cache-name`. A re-run waits
+    # behind the waiting turn instead of cancelling it. Where the turn does not apply, the group is
+    # the run's own, so it cancels nothing.
+    concurrency:
+      group: >-
+        ${{ format('main-ci-turn-{0}-{1}-{2}-{3}', github.workflow,
+        (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.main-ci-interval-minutes > 0) && github.ref || github.run_id,
+        inputs.os, inputs.cache-name) }}
+      cancel-in-progress: ${{ github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    # Above the action's wait-minutes, so a long wait ends in a run rather than a timeout.
+    timeout-minutes: 320
+    outputs:
+      run: ${{ steps.turn.outputs.run }}
+      decision: ${{ steps.turn.outputs.decision }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Wait for the turn
+        id: turn
+        uses: storytold/craft-common-actions/actions/main-ci-turn@main
+        with:
+          interval-minutes: ${{ inputs.main-ci-interval-minutes }}
+      - name: Start main CI
+        if: steps.turn.outputs.run == 'true'
+        run: echo "Main CI starts for ${GITHUB_SHA::7}."
+
   # Runs only with select-os, select-tests or test-shards; otherwise it is skipped and the gate runs
   # every leg in `os`.
   select:
+    permissions:
+      contents: read
     name: select legs
-    if: (inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split
+    needs: main-ci-turn
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -500,10 +554,12 @@ jobs:
   # shard legs download instead of building. Where the dependency cache saves, this job saves the
   # gate's entry (and, with cache-workspace-crates, records the commit the entry was built from).
   build:
-    needs: select
+    permissions:
+      contents: read
+    needs: [main-ci-turn, select]
     # A skipped select (no select-os) still runs the build; a failed one does not, and neither does
     # a selection that runs no shard.
-    if: ${{ !cancelled() && needs.select.result != 'failure' && needs.select.outputs.markdown-only != 'true' && inputs.test-shards != 0 && inputs.archive-command != '' && needs.select.outputs.shards != '[]' }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && needs.select.outputs.markdown-only != 'true' && inputs.test-shards != 0 && inputs.archive-command != '' && needs.select.outputs.shards != '[]' }}
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -781,6 +837,8 @@ jobs:
         if: env.CRAFT_CACHE_UNITS != ''
         continue-on-error: true
         uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: ${{ inputs.cache-max-size }}
 
       # The `result` job reads it: the build job's result covers every runner.
       - name: Record the build's result
@@ -805,8 +863,10 @@ jobs:
   # path. It builds in check mode, so it keeps a dependency-cache entry of its own (`lint`), skips
   # setup-command and the caller cache, and never waits for the build job.
   lint:
-    needs: select
-    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.lint-command != '' }}
+    permissions:
+      contents: read
+    needs: [main-ci-turn, select]
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.lint-command != '' }}
     name: lint (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -864,12 +924,14 @@ jobs:
         run: git diff --exit-code -- Cargo.lock
 
   gate:
-    needs: [select, build]
+    permissions:
+      contents: read
+    needs: [main-ci-turn, select, build]
     # A skipped select (no select-os, no test-shards) or build (no archive-command) still runs the
     # gate; a failed one does not, and neither does a selection that runs no shard. Without
     # test-shards no `result` job reports `gate (<os>)`, so a failed select still starts the legs,
     # and their first step fails them.
-    if: ${{ !cancelled() && (needs.select.result != 'failure' || inputs.test-shards == 0) && needs.select.outputs.markdown-only != 'true' && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs.select.outputs.shards != '[]' }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && (needs.select.result != 'failure' || inputs.test-shards == 0) && needs.select.outputs.markdown-only != 'true' && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs.select.outputs.shards != '[]' }}
     # The test part keeps the `gate (<os>)` check name callers already know. With test-shards the
     # shard legs take its place, and the `result` job reports `gate (<os>)`.
     name: ${{ matrix.part == 'warm' && 'cache warm' || matrix.part == 'shard' && format('test {0}/{1}', matrix.shard, inputs.test-shards) || 'gate' }} (${{ matrix.os }})
@@ -1003,6 +1065,8 @@ jobs:
         if: env.CRAFT_CACHE_UNITS != ''
         continue-on-error: true
         uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: ${{ inputs.cache-max-size }}
 
       # The `result` job reads these, one per shard leg: a matrix job's result covers every runner,
       # so it cannot say which runner's shards passed. Each leg's marker holds that leg's latest
@@ -1033,8 +1097,10 @@ jobs:
   # runner, and each arrival cancels the previous job; on a re-run it gets a per-attempt group and
   # cancels nothing. The gate's test legs have no concurrency group.
   warm-single:
-    needs: [select, build]
-    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
+    permissions:
+      contents: read
+    needs: [main-ci-turn, select, build]
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -1048,8 +1114,10 @@ jobs:
     steps: *gate-steps
 
   warm-superseding:
-    needs: [select, build]
-    if: ${{ !cancelled() && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
+    permissions:
+      contents: read
+    needs: [main-ci-turn, select, build]
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -1069,9 +1137,11 @@ jobs:
   # entry, saves none, runs warm-command for its own shard and uploads the files of the target
   # directory its build wrote. `warm-merge` puts them into the one entry the shards restore.
   warm:
-    needs: select
+    permissions:
+      contents: read
+    needs: [main-ci-turn, select]
     if: >-
-      ${{ !cancelled() && needs.select.result == 'success' && inputs.warm-split && inputs.warm-command != ''
+      ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result == 'success' && inputs.warm-split && inputs.warm-command != ''
       && inputs.archive-command == '' && github.event_name != 'pull_request'
       && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
     name: cache warm ${{ matrix.shard }}/${{ inputs.test-shards }} (${{ matrix.os }})
@@ -1349,6 +1419,8 @@ jobs:
   # every runner passed. It restores the entry the warm legs restored and unpacks their files over
   # it (actions/warm-merge). Every shard must have restored the same entry.
   warm-merge:
+    permissions:
+      contents: read
     needs: [select, warm]
     if: ${{ !cancelled() && needs.warm.result == 'success' }}
     name: cache warm (${{ matrix.os }})
@@ -1394,6 +1466,8 @@ jobs:
           cache-version: ${{ inputs.cache-version }}
           cache-job: ${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}
           cache-save: "true"
+          # rust-cache's post step saves only after the Save the cache entry step ran.
+          cache-save-mode: approved
           cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
           cold-build: ${{ inputs.cold-build }}
           sccache: ${{ inputs.sccache }}
@@ -1426,32 +1500,46 @@ jobs:
 
       # No build runs here: the entry is the restored one with every warm leg's files on top, and
       # the legs' unit records tell the trim which units to keep. The restored commit must match
-      # theirs unless they restored nothing. A replaced base fails and this run saves nothing.
+      # theirs unless they restored nothing. A replaced base (another main run saved an entry in
+      # between) unpacks nothing and sets skip to true; the job passes and saves nothing.
       - name: Unpack the warm legs' files
+        id: unpack
         uses: storytold/craft-common-actions/actions/warm-merge@main
         with:
           directory: ${{ runner.temp }}/gate-warm-in
           prefix: ${{ steps.warm-names.outputs.prefix }}
           shards: ${{ inputs.test-shards }}
+          report-skip: "true"
 
       - name: Record the cache commit
-        if: inputs.cache-workspace-crates
+        if: inputs.cache-workspace-crates && steps.unpack.outputs.skip == 'false'
         uses: storytold/craft-common-actions/actions/restore-mtimes@main
         with:
           mode: record
 
       - name: Trim the cache entry to this build
-        if: env.CRAFT_CACHE_UNITS != ''
+        if: env.CRAFT_CACHE_UNITS != '' && steps.unpack.outputs.skip == 'false'
         continue-on-error: true
         uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: ${{ inputs.cache-max-size }}
+
+      # Setup's rust-cache uses save-mode approved: its post step saves the entry, under the key and
+      # paths Setup computed, only when this step ran, so only after a merge.
+      - name: Save the cache entry
+        if: steps.unpack.outputs.skip == 'false'
+        shell: bash
+        run: echo "CRAFT_CACHE_SAVE_APPROVED=true" >> "$GITHUB_ENV"
 
   # With test-shards, the gate's result per runner under the `gate (<os>)` name the unsharded leg
   # has, so required checks stay as they are: it passes only when every one of that runner's shards
   # passed, and with archive-command its build job too. It waits for every gate leg, since a matrix
   # job's `needs` cannot pick one runner's legs.
   result:
-    needs: [select, build, gate]
-    if: ${{ !cancelled() && inputs.test-shards != 0 }}
+    permissions:
+      contents: read
+    needs: [main-ci-turn, select, build, gate]
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && inputs.test-shards != 0 }}
     name: gate (${{ matrix.os }})
     runs-on: ubuntu-24.04
     timeout-minutes: 5

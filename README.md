@@ -629,7 +629,13 @@ leg packed, a restored file that no leg packed is removed), and saves one entry 
 legs' recorded units, without building. Unit paths in the records are moved to this leg's target
 directory. The merge leg must restore the same commit as the warm legs, unless they restored
 nothing and built every unit they use. With overlapping main runs, a merge leg whose base was
-replaced saves nothing; the next main run saves.
+replaced passes and saves nothing; the next main run saves. A replacement must have workspace
+run IDs in both entries, or dependency identities with the same key after removing any trailing
+`-restored-<64 lowercase hex>` digest. When some warm legs restored nothing (for example after a
+failed cache download) and the other legs agree on one entry, the merge leg also passes and saves
+nothing. Other cache identity mismatches fail. The merge leg's setup uses
+`actions/rust-cache`'s `save-mode: approved`, and the post step saves only after the merge leg's
+`Save the cache entry` step has run.
 The warm legs' artifacts are kept for one day, so rerunning the merge job after they expire
 requires rerunning all jobs.
 
@@ -751,6 +757,10 @@ compiled libraries and unit-test executables, so a change rebuilds only the crat
   (Cargo's JSON messages in the file `CRAFT_CACHE_UNITS` names; see `actions/cache-trim`). Without
   a record, rust-cache trims by package name, which keeps older builds of every package still in the
   lockfile: after a dependency update the entry grows by the old builds.
+- `cache-max-size` (default `15`) caps the gigabytes the recorded units may hold on disk. Over
+  the cap, the saving leg removes recorded executables, largest first: integration tests,
+  benchmarks and examples before unit-test harnesses and binaries. The next run links the removed
+  ones again. Libraries and build scripts stay. An empty value sets no cap.
 - The caller keeps one entry per family with `actions/cache-prune` in a job of its own that holds
   `actions: write` (gate.yml's jobs hold no write permission). The step runs with
   `continue-on-error`, so a failed prune warns instead of failing the run:
@@ -919,6 +929,67 @@ Use it for caller-specific test inputs whose contents are pinned and verified by
 fetcher. For example, a corpus-enabled workspace can fetch its locked corpus before running the
 gate and export `CRAFT_PSD_CORPUS` through `$GITHUB_ENV`; a failed fetch stops the job before tests.
 
+#### Main CI turn
+
+On a push to the default branch, a `main CI turn` job runs first, on `ubuntu-24.04`, and every other
+job waits for it (actions/main-ci-turn):
+
+- One run of the calling workflow does its work at a time. It runs to the end; a newer push never
+  cancels it.
+- When it ends, the run for the newest tip of the default branch starts, at least
+  `main-ci-interval-minutes` (default 30) after the previous start. A gate run counts as ended once
+  every `gate (<os>)` job has its result and only `cache warm` legs are still running; those legs
+  finish beside the next run. With `warm-split`, when the next run's warm legs restore the entry
+  before these legs save theirs, the next run's `cache warm (<os>)` merge leg saves nothing.
+- A run that GitHub still reports as in progress, although every job in it ended more than 15
+  minutes ago, does not hold the turn.
+- A newer push cancels the turn of an older run that is still waiting, through the turn job's
+  concurrency group, so that run concludes cancelled and skips every leg. The working run's turn
+  has already ended, so the group does not reach it.
+- An older run whose turn starts only after the newer run's turn has ended is outside the group's
+  reach; the turn sees the newer run and skips every leg itself. Only this run concludes success: its
+  `main CI turn` job passes with a `Main CI superseded` notice and a job summary line, its `Start
+  main CI` step is skipped, and the workflow's `main-ci-turn` output is `superseded`.
+- When no newer run will test anything (the tip did not start this workflow, or its turn was
+  cancelled by an older turn that joined the group after it), the run tests its own commit and the
+  summary says so.
+- A run waiting for its turn does not count as working, so waiting runs never block each other. A
+  second run of the same commit leaves it to the first. A re-run of all jobs waits behind a waiting
+  turn instead of cancelling it, and tests its commit even when it is no longer the tip; it waits
+  only for the working run, not the interval.
+- Two gate calls in one workflow need different `os` or `cache-name`, or their turns cancel each
+  other.
+- When GitHub cannot be read, or after 300 minutes of waiting, the run starts anyway and the job
+  summary says why.
+
+Pull requests, schedules and manual runs skip the turn and run as before. A repository picks its
+own spacing, or turns the turn off with 0:
+
+```yaml
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      main-ci-interval-minutes: 60
+```
+
+The turn reads the workflow's runs and jobs with the run's `GITHUB_TOKEN`. In a public repository
+`contents: read` is enough for public repositories. The turn job inherits the caller's permissions,
+so a private repository's caller can grant `actions: read`. If the run or job API is unreadable,
+the summary explains why CI proceeds without waiting. The turn polls about once a minute. API
+usage varies with the run history, active runs, and job pages it needs to inspect.
+
+An app's own jobs outside the gate do not wait for the gate's turn. To have them wait and skip
+with it, call `main-ci-turn.yml` with the same interval and gate each job on it; the wait happens
+on a GitHub-hosted runner, never on the job's own runner. A second call in the same workflow needs
+its own `key`:
+
+```yaml
+  turn:
+    uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+  test-without-heif:
+    needs: turn
+    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' }}
+```
+
 #### Caller Example:
 ```yaml
 name: CI
@@ -932,8 +1003,8 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run. Every push to main gets its own run, so each
-# state of main is checked to the end.
+# A newer push to a PR branch cancels its older run. Every push to main gets its own run, which the
+# gate's main CI turn lets work one at a time, skipping the ones a newer commit supersedes.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -1178,7 +1249,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/ast-grep`: Installs a pinned ast-grep, runs the caller's rule tests and scans with its `sgconfig.yml` (see `ast-grep.yml`).
 - `actions/export-app-build-env`: Sets the app's own `<PREFIX>_VERSION`, `<PREFIX>_BUILD_DATE` and `<PREFIX>_BUILD_SHA` for the steps after it, with the prefix its `packaging/env.sh` reads (or `env-prefix`); its `names` output lists them for a VM's `envs`.
 - `actions/check-git-sources`: The check `git-sources.yml` runs, for a job that has already checked out the app; `allowed-prefix` changes where git dependencies may come from (default `git+https://github.com/storytold/`).
-- `actions/rust-cache`: The gate's rust-cache dependency cache, with the key formula in one place. It hashes the canonical root `[profile]` table, then rust-cache keys on the lockfile, member manifests, toolchain, environment, OS and architecture (see "Gate cache reuse"). `save-if` defaults to `false`, so it restores without writing, and only an accepted `true` writes: an empty, whitespace-only or unrecognized value (for example the text of an expression rather than its value) restores only; `job` selects the entry to use, which is the calling job unless an app's own job names the gate's (`job: gate`); `align-environment` keeps the `CARGO_HOME` a toolchain action exports out of the key, and refuses a cargo home other than `~/.cargo`. A self-hosted runner whose `CARGO_HOME` is a crate cache of its own (the cluster runners' node cache) names that directory in `CRAFT_RUNNER_CARGO_HOME`; when the job's `CARGO_HOME` is that directory, with or without `align-environment`, rust-cache gets a job-private directory instead, so it never restores into, prunes or saves the runner's cache, and the entry holds only the target directory. Those entries are keyed apart from GitHub-hosted legs' entries. A `CARGO_HOME` the job sets itself is still refused with `align-environment`. A `CARGO_TARGET_DIR` outside the checkout (such as a short `D:\t` on Windows) is passed to rust-cache as a relative path, so it still restores and saves. A failed job saves nothing unless `cache-on-failure: true`: a job that fails before its test build would otherwise leave a half-filled entry that rust-cache never replaces. `cache-workspace-crates: "true"` uses a rolling entry that also keeps the workspace crates' compiled libraries and unit-test executables: it restores the newest entry under the job's prefix and, where `save-if` allows, saves an entry of the run's own, named after the entry it restored (`<job>-crates-<os>-<arch>-<parent run id>-0`, so a second child of one entry is refused), since rust-cache never replaces an existing key; a saving leg also gets `CRAFT_CACHE_UNITS` for `actions/cache-trim`; `restore: "false"` skips the restore. Pair it with `actions/restore-mtimes`. Use it instead of calling `rust-cache` directly, so a job cannot drift from the gate's key:
+- `actions/rust-cache`: The gate's rust-cache dependency cache, with the key formula in one place. It hashes the canonical root `[profile]` table, then rust-cache keys on the lockfile, member manifests, toolchain, environment, OS and architecture (see "Gate cache reuse"). `save-if` defaults to `false`, so it restores without writing, and only an accepted `true` writes: an empty, whitespace-only or unrecognized value (for example the text of an expression rather than its value) restores only; `job` selects the entry to use, which is the calling job unless an app's own job names the gate's (`job: gate`); `align-environment` keeps the `CARGO_HOME` a toolchain action exports out of the key, and refuses a cargo home other than `~/.cargo`. A self-hosted runner whose `CARGO_HOME` is a crate cache of its own (the cluster runners' node cache) names that directory in `CRAFT_RUNNER_CARGO_HOME`; when the job's `CARGO_HOME` is that directory, with or without `align-environment`, rust-cache gets a job-private directory instead, so it never restores into, prunes or saves the runner's cache, and the entry holds only the target directory. Those entries are keyed apart from GitHub-hosted legs' entries. A `CARGO_HOME` the job sets itself is still refused with `align-environment`. A `CARGO_TARGET_DIR` outside the checkout (such as a short `D:\t` on Windows) is passed to rust-cache as a relative path, so it still restores and saves. A failed job saves nothing unless `cache-on-failure: true`: a job that fails before its test build would otherwise leave a half-filled entry that rust-cache never replaces. `cache-workspace-crates: "true"` uses a rolling entry that also keeps the workspace crates' compiled libraries and unit-test executables: it restores the newest entry under the job's prefix and, where `save-if` allows, saves an entry of the run's own, named after the entry it restored (`<job>-crates-<os>-<arch>-<parent run id>-0`, so a second child of one entry is refused), since rust-cache never replaces an existing key; a saving leg also gets `CRAFT_CACHE_UNITS` for `actions/cache-trim`; `restore: "false"` skips the restore. With `save-mode: approved`, rust-cache's post step saves only when a later step of the job has written `CRAFT_CACHE_SAVE_APPROVED=true` to `GITHUB_ENV`; the key and paths are still the ones this call computed. Pair it with `actions/restore-mtimes`. Use it instead of calling `rust-cache` directly, so a job cannot drift from the gate's key:
 
   ```yaml
   - uses: storytold/craft-common-actions/actions/rust-cache@main
@@ -1187,11 +1258,12 @@ Individual actions are also available for composing custom pipelines:
       job: gate
       align-environment: true
   ```
-- `actions/cache-trim`: For a leg that saves the dependency cache (gate.yml runs it). Trims the target directory's build units (`<profile>/build/<package>/<hash>/`, Cargo's unit layout) using the build's record in `CRAFT_CACHE_UNITS`, before rust-cache's post step saves. `actions/rust-cache` sets `CRAFT_CACHE_UNITS` in a leg that saves; the build appends Cargo's JSON messages to it: run cargo with `--message-format json-render-diagnostics` (nextest: `--cargo-message-format json-render-diagnostics`), which keeps the diagnostics readable on stderr, and append the stdout lines that start with `{"reason":`. Record every cargo command of the leg, the one that builds a cargo-alias tool included. When an unrecorded unit was built in this job (a file newer than the start time actions/rust-cache writes beside the record), the trim keeps it and warns with the unit name. It still removes unrecorded units from earlier jobs, so an incomplete record does not save all restored units. An unrecorded command that used one of those restored units will rebuild it on the next run. Without a record it changes nothing. A trim that fails warns and exits 1; gate.yml runs it with `continue-on-error`, since the failure leaves a usable cache.
+- `actions/cache-trim`: For a leg that saves the dependency cache (gate.yml runs it). Trims the target directory's build units (`<profile>/build/<package>/<hash>/`, Cargo's unit layout) using the build's record in `CRAFT_CACHE_UNITS`, before rust-cache's post step saves. `actions/rust-cache` sets `CRAFT_CACHE_UNITS` in a leg that saves; the build appends Cargo's JSON messages to it: run cargo with `--message-format json-render-diagnostics` (nextest: `--cargo-message-format json-render-diagnostics`), which keeps the diagnostics readable on stderr, and append the stdout lines that start with `{"reason":`. Record every cargo command of the leg, the one that builds a cargo-alias tool included. When an unrecorded unit was built in this job (a file newer than the start time actions/rust-cache writes beside the record), the trim keeps it and warns with the unit name. It still removes unrecorded units from earlier jobs, so an incomplete record does not save all restored units. An unrecorded command that used one of those restored units will rebuild it on the next run. Without a record it changes nothing. `max-size` caps the gigabytes the kept units hold on disk: over it, recorded executables in unit directories are removed, largest first, integration tests, benchmarks and examples before unit-test harnesses and binaries; an executable with another hard link (a copy in the profile directory) is not removed, and libraries and build scripts stay. A `max-size` that is not a positive number fails the step with an error and trims nothing. A trim that fails warns and exits 1; gate.yml runs it with `continue-on-error`, since the failure leaves a usable cache.
 - `actions/rust-channel`: Names the toolchain, targets and components a job installs: those of the checkout's `rust-toolchain.toml` (`channel`, `targets`, `components`) when it has one, merged with the caller's `targets` and `components`, else the caller's `toolchain` (default `stable`). Pass its outputs to the toolchain action (`toolchain`, `targets`, `components`) right after the checkout. rustup runs cargo with the file's channel, so a job that installs `stable` beside a file that names another release would make rustup fetch that release without the job's targets. Apps without the file get what they asked for. release.yml and windows-arm64.yml use it.
 - `actions/cache-prune`: For a caller job with `permissions: actions: write`. Deletes a branch's cache entries that no run will restore again: all but the newest rolling `cache-workspace-crates` entry per job, OS and architecture; and of the other rust-cache entries, and of `<name>-<sha256>` entries for the names in `content-keys`, each older entry once nothing has used it since the newest of its family was created. A job's rolling entry also replaces its plain rust-cache entries for the same OS and architecture (the ones written before the job turned `cache-workspace-crates` on), each once nothing has used it since the newest rolling entry was created; a plain entry never replaces a rolling one. Other entries (apt packages, tool caches) stay. Families leave out the environment and lockfile hashes, so a toolchain or lockfile update replaces the old entry; two jobs sharing one key name with different toolchains or environments would count as one family. `watch: true` runs beside the run's jobs and prunes each time one of `saving-jobs` (regular expressions on the jobs API's names, matching the skipped job's name too) finishes, ending when none is queued or running, once the cache list shows an entry created after the last one started (at most three more 30-second polls), or after `watch-minutes`, with one more pass; `dry-run: true` only lists. A failed pass warns and the next one tries again; a failure that stops the script warns and exits 1, so run it with `continue-on-error: true`. `clear-rolling-on-save` (a regular expression naming the one job that saves the rolling entry) is for a cold build instead: when that job's `save-step` (default `Post Setup`) starts, it deletes the `rolling-family` entries (required) created before the run started, then exits 1 unless the step succeeds and the new entry is listed, waiting at most `watch-minutes` from that job's start. It deletes nothing and fails on a run whose `github.ref` is not `ref` or when `cache-save` is not `true`; `tolerated-steps` lists the saving job's steps whose failure does not stop the deletion; see the cold-build note under the dependency cache above.
 - `actions/restore-mtimes`: For a `cache-workspace-crates` entry. `mode: record`, in the job that saves the entry, writes the commit it was built from and the commits of the craft-i18n and craft-fonts checkouts to `.ci-cache-meta`, which the entry keeps. `mode: restore`, after the restore, gives every tracked file an old mtime and touches the files that differ between that commit and HEAD, so Cargo rebuilds only the units that read a changed file; the external checkouts get old mtimes only while they are at the recorded commits. Without a marker, or when the commit cannot be fetched, it changes nothing and Cargo rebuilds every workspace crate.
 - `actions/gate-setup`: The setup a `gate.yml` job runs after its checkout: craft-fonts and craft-i18n, the caller's environment, Linux packages, the Rust toolchain and cargo tools, the dependency cache through `actions/rust-cache` (with `actions/restore-mtimes` for `cache-workspace-crates`), sccache, and the caller's setup command and its cache. It takes `gate.yml`'s inputs plus which parts a job needs; other workflows have no use for it.
+- `actions/main-ci-turn`: The wait `gate.yml` and `main-ci-turn.yml` run before main CI (see "Main CI turn" under `gate.yml`). Run it in a job named `main CI turn` on a GitHub-hosted runner, followed by a step named `Start main CI` with `if: steps.<id>.outputs.run == 'true'`; other runs read both names. Outputs `run` (`false` when superseded), `decision` and `reason`.
 - `actions/gate-run`: Runs one of `gate.yml`'s commands with bash; with `timeout-minutes`, GNU `timeout` stops the command after that many minutes, and the log lists the processes still running a minute before.
 - `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. With `shard-members` (one line per test shard, as `gate.yml` takes it) it also writes `shards`, a JSON array of the shards that run. Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
 
