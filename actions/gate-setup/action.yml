@@ -256,7 +256,7 @@ runs:
         echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH" >> "$GITHUB_ENV"
         if [ -n "${SCCACHE_BUCKET:-}" ]; then
           if [ -z "${SCCACHE_S3_KEY_PREFIX:-}" ]; then
-            echo "SCCACHE_S3_KEY_PREFIX=sccache/$VERSION" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=sccache/$CACHE_VERSION" >> "$GITHUB_ENV"
           fi
           echo "SCCACHE_GHA_VERSION=" >> "$GITHUB_ENV"
           echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
