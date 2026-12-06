@@ -3807,6 +3807,8 @@ class Analysis:
             if value.query and value.bound is None:
                 if resolved == '::std::fs::copy':
                     self.uncertain('A filesystem copy source cannot be evaluated')
+                elif value.text_kind != 'display':
+                    self.uncertain('A filesystem path argument cannot be evaluated')
                 return UNKNOWN
             if value.text is None:
                 self.uncertain('A filesystem path argument cannot be evaluated')
@@ -4662,7 +4664,30 @@ class Analysis:
                 self.used.update(self.merge_values((receiver, *values), merge_items=False).origins)
                 if receiver.pathish and receiver.text is not None and receiver.origins:
                     self.record(receiver, exact=True)
-                return replace(receiver, text=None, changed=receiver.bound is not None, pathish=False, query=True)
+                receiver_kind = receiver.text_kind
+                standard_query = (
+                    receiver_kind in ('str', 'string', 'array', 'slice') and name in (
+                        'len', 'is_empty', 'starts_with', 'ends_with', 'contains',
+                        'eq', 'ne', 'cmp', 'is_ascii', 'eq_ignore_ascii_case')
+                    or receiver_kind == 'string' and name == 'capacity'
+                    or receiver_kind == 'display' and name in ('eq', 'ne', 'cmp')
+                    or receiver_kind == 'char' and name in (
+                        'eq', 'ne', 'cmp', 'is_ascii', 'eq_ignore_ascii_case')
+                    or (receiver.pathish or receiver_kind in ('path', 'pathbuf')) and name in (
+                        'starts_with', 'ends_with', 'is_absolute', 'is_relative', 'has_root',
+                        'eq', 'ne', 'cmp')
+                    or receiver_kind == 'pathbuf' and name == 'capacity'
+                    or receiver_kind == 'osstring' and name in (
+                        'len', 'is_empty', 'capacity', 'eq', 'ne', 'cmp')
+                    or (receiver_kind or '').startswith('collection:') and name in (
+                        'len', 'is_empty', 'capacity', 'contains', 'contains_key', 'eq', 'ne', 'cmp')
+                    or receiver_kind == 'iterator' and name in (
+                        'count', 'len', 'is_empty', 'eq', 'ne', 'cmp')
+                    or receiver.function in ('Some', 'None') and name in ('is_some', 'is_none')
+                    or receiver.function in ('Ok', 'Err') and name in ('is_ok', 'is_err'))
+                return replace(receiver, text=None, changed=receiver.bound is not None,
+                               pathish=False, query=True,
+                               text_kind='display' if standard_query else None)
             if name in READERS | PATH_QUERIES:
                 if not receiver.pathish and any(v.origins and v.pathish for v in values):
                     self.uncertain('A method may read a path argument')
@@ -5164,6 +5189,8 @@ class Analysis:
                         self.record(value)
                         return UNKNOWN
                 if value.query and value.bound is None:
+                    if value.text_kind != 'display':
+                        self.uncertain('A filesystem path argument cannot be evaluated')
                     return UNKNOWN
                 if self.unit.foreign_glob(expression.start):
                     self.uncertain('A glob may replace a standard crate binding')
@@ -5572,19 +5599,51 @@ class Analysis:
                 else:
                     rejected.add(function_id)
         callers = {function_id: set() for function_id in candidates}
+        callees = {function_id: set() for function_id in candidates}
         for function_id, sites in candidates.items():
-            callers[function_id].update(call_owners[site] for site in sites)
+            if not self.charge_work(1 + len(sites)):
+                return {}
+            for site in sites:
+                caller = call_owners[site]
+                if caller in candidates:
+                    callers[function_id].add(caller)
+                    callees[caller].add(function_id)
+        seen = set()
+        finished = []
         for function_id in candidates:
-            pending = list(callers[function_id])
-            seen = set()
+            if function_id in seen:
+                continue
+            seen.add(function_id)
+            pending = [(function_id, iter(callers[function_id]))]
             while pending:
-                caller = pending.pop()
-                if caller == function_id:
-                    rejected.add(function_id)
-                    break
-                if caller not in seen:
+                if not self.charge_work(1):
+                    return {}
+                current, remaining = pending[-1]
+                caller = next(remaining, None)
+                if caller is None:
+                    finished.append(current)
+                    pending.pop()
+                elif caller not in seen:
                     seen.add(caller)
-                    pending.extend(callers.get(caller, ()))
+                    pending.append((caller, iter(callers[caller])))
+        seen = set()
+        for function_id in reversed(finished):
+            if function_id in seen:
+                continue
+            seen.add(function_id)
+            component = []
+            pending = [function_id]
+            while pending:
+                current = pending.pop()
+                component.append(current)
+                if not self.charge_work(1 + len(callees[current])):
+                    return {}
+                for callee in callees[current]:
+                    if callee not in seen:
+                        seen.add(callee)
+                        pending.append(callee)
+            if len(component) > 1 or function_id in callers[function_id]:
+                rejected.update(component)
         return {function_id: sites for function_id, sites in candidates.items()
                 if sites and function_id not in rejected}
 

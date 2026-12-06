@@ -795,6 +795,17 @@ class ReadPathTests(unittest.TestCase):
                 analysis = Analysis('a/tests/t.rs', text, 'a', cwd_relative=True).run()
                 self.assertTrue(selected or analysis.uncertainties)
 
+    def test_custom_query_results_passed_to_readers_are_not_dropped(self):
+        for reader in ('std::fs::read', 'std::fs::File::open'):
+            with self.subTest(reader=reader):
+                text = ('struct Fixture { path: &\'static str } '
+                        'impl Fixture { fn count(&self) -> &str { self.path } } '
+                        '#[test] fn t() { let p = "../b/fixture.txt"; p.len(); '
+                        'let fixture = Fixture { path: p }; ' + reader + '(fixture.count()); }')
+                selected = list(relative_paths('a/tests/t.rs', text, 'a', cwd_relative=True))
+                analysis = Analysis('a/tests/t.rs', text, 'a', cwd_relative=True).run()
+                self.assertTrue(selected or analysis.uncertainties)
+
     def test_escaped_path_literals_are_decoded(self):
         cases = (
             (r'\x66ixture', 'fixture'),
@@ -13004,6 +13015,33 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
         workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
         compiled = workspace.compiled_sources(sources)
         self.assertEqual(compiled['compilers']['a/src/lib.rs'], {'a'})
+
+    def test_private_helper_chain_requires_linear_work(self):
+        def chain(count):
+            return ''.join(f'fn h{i}() {{ h{i + 1}(); }}\n' for i in range(count)) + \
+                f'fn h{count}() {{}}\n#[test] fn t() {{ h0(); }}\n'
+
+        counts = {}
+        for count in (400, 800):
+            analysis = Analysis('a/tests/check.rs', chain(count), 'a', cwd_relative=True)
+            steps = 0
+            previous = sys.gettrace()
+
+            def trace(frame, event, arg):
+                nonlocal steps
+                if frame.f_code.co_name == 'private_helper_calls':
+                    if event == 'line':
+                        steps += 1
+                    return trace
+                return None
+
+            try:
+                sys.settrace(trace)
+                analysis.private_helper_calls()
+            finally:
+                sys.settrace(previous)
+            counts[count] = steps
+        self.assertLessEqual(counts[800], 3 * counts[400])
 
     def test_nested_cfg_attr_module_budget_reaches_the_workspace(self):
         depth = 24
