@@ -37,6 +37,7 @@ if ! sudo -u mysql timeout 60s "$mysqld" --no-defaults --daemonize --datadir="$d
   exit 1
 fi
 sudo chmod 0644 "$log"
-sudo chmod 0666 "$socket"
+sudo chown "mysql:$(id -gn)" "$socket"
+sudo chmod 0660 "$socket"
 timeout 15s mysql --no-defaults --protocol=SOCKET --socket="$socket" -uroot --batch \
   --skip-column-names -e 'SELECT 1' | grep -Fxq 1
