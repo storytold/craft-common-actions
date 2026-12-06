@@ -42,8 +42,8 @@ runs:
           exit 1
         fi
         zip="$RUNNER_TEMP/ast-grep.zip"
-        curl --proto '=https' --proto-redir =https -fsSL -o "$zip" \
-          "https://github.com/ast-grep/ast-grep/releases/download/${VERSION}/app-x86_64-unknown-linux-gnu.zip"
+        source "$GITHUB_ACTION_PATH/../download-release-asset.sh"
+        fetch_release_asset "https://github.com/ast-grep/ast-grep/releases/download/${VERSION}/app-x86_64-unknown-linux-gnu.zip" "$zip"
         echo "$expected  $zip" | sha256sum -c -
         bin="$RUNNER_TEMP/ast-grep-bin"
         mkdir -p "$bin"
