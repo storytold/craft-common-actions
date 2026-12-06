@@ -30,7 +30,7 @@ on:
         required: false
         default: '["universal"]'
       macos-split-build:
-        description: "Compile each macOS architecture on a separate runner before universal packaging; requires package.sh --skip-build and app/app-cli Cargo packages"
+        description: "Compile each macOS architecture on a separate runner before packaging/signing; requires package.sh --skip-build and app/app-cli Cargo packages"
         type: boolean
         required: false
         default: false
@@ -302,6 +302,30 @@ jobs:
           [[ "$REQUEST_EVENT" == 'workflow_dispatch' ]]
           [[ "$REQUEST_WORKFLOW" == 'storytold/photocraft/.github/workflows/release.yml@refs/heads/release' ]]
           [[ "$REQUEST_ACTOR" == 'FredApps' && "$REQUEST_TRIGGER" == 'FredApps' ]]
+      - name: Validate macos-architectures
+        env:
+          MACOS_ARCHITECTURES: ${{ inputs.macos-architectures }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          raw = os.environ["MACOS_ARCHITECTURES"]
+          try:
+              arches = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              print(f"::error::macos-architectures must be a JSON array ({exc})")
+              sys.exit(1)
+          allowed = {"universal", "aarch64", "x86_64"}
+          if not isinstance(arches, list) or not arches or not all(isinstance(a, str) for a in arches):
+              print("::error::macos-architectures must be a non-empty JSON array of architecture strings")
+              sys.exit(1)
+          bad = [a for a in arches if a not in allowed]
+          if bad:
+              print(f"::error::unsupported macOS architecture(s) in macos-architectures: {', '.join(bad)}; use aarch64, x86_64, or universal")
+              sys.exit(1)
+          if len(set(arches)) != len(arches):
+              print(f"::error::duplicate entries in macos-architectures: {arches}")
+              sys.exit(1)
+          PY
       - id: v
         name: Resolve version
         uses: storytold/craft-common-actions/actions/resolve-version@main
@@ -557,6 +581,26 @@ jobs:
       - name: Note missing macOS verification
         if: github.ref == 'refs/heads/release' && hashFiles('packaging/macos/verify.sh') == ''
         run: echo "::warning::packaging/macos/verify.sh is missing, so this release was not checked for a signature or notarization ticket."
+      - name: Check packaged macOS filenames
+        env:
+          MACOS_ARCH: ${{ matrix.arch }}
+        run: |
+          shopt -s nullglob
+          files=(dist/release/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::dist/release is empty after macOS $MACOS_ARCH packaging"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            base="$(basename "$f")"
+            case "$base" in
+              *-macos-"$MACOS_ARCH".*) ;;
+              *)
+                echo "::error::macOS $MACOS_ARCH leg produced '$base', which does not contain '-macos-$MACOS_ARCH.'"
+                exit 1
+                ;;
+            esac
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos-${{ matrix.arch }}

@@ -172,6 +172,89 @@ class MacosArchitecturesTests(unittest.TestCase):
                 ]
                 self.assertEqual(calls, expected_calls)
 
+    def test_version_job_validates_macos_architectures_early(self):
+        version_steps = DATA['jobs']['version']['steps']
+        validate = next(s for s in version_steps if s.get('name') == 'Validate macos-architectures')
+        self.assertNotIn('if', validate)
+        self.assertEqual(validate['env']['MACOS_ARCHITECTURES'], '${{ inputs.macos-architectures }}')
+        self.assertNotIn('${{', validate['run'])
+
+        for valid in (
+            '["universal"]',
+            '["aarch64","x86_64"]',
+            '["aarch64","x86_64","universal"]',
+        ):
+            with self.subTest(valid=valid):
+                res = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', validate['run']],
+                    env=dict(os.environ, MACOS_ARCHITECTURES=valid),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        for invalid in (
+            'not-json',
+            '[]',
+            '{}',
+            '[123]',
+            '["arm64"]',
+            '["aarch64","aarch64"]',
+            '["universal","x64"]',
+        ):
+            with self.subTest(invalid=invalid):
+                res = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', validate['run']],
+                    env=dict(os.environ, MACOS_ARCHITECTURES=invalid),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn('::error::', res.stdout)
+
+    def test_packaged_filename_check_prevents_cross_leg_collisions(self):
+        check = step('Check packaged macOS filenames')
+        self.assertEqual(check['env']['MACOS_ARCH'], '${{ matrix.arch }}')
+        self.assertNotIn('${{', check['run'])
+
+        for arch in ('aarch64', 'x86_64', 'universal'):
+            with self.subTest(ok_arch=arch), tempfile.TemporaryDirectory() as directory:
+                dist = Path(directory) / 'dist/release'
+                dist.mkdir(parents=True)
+                (dist / f'demo-1.0.0-macos-{arch}.dmg').write_bytes(b'dmg')
+                (dist / f'demo-cli-1.0.0-macos-{arch}.zip').write_bytes(b'zip')
+                res = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', check['run']],
+                    cwd=directory,
+                    env=dict(os.environ, MACOS_ARCH=arch),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        for bad_name in ('demo-1.0.0-macos-universal.dmg', 'demo-1.0.0-macos-x86_64.dmg', 'demo-1.0.0.dmg'):
+            with self.subTest(bad_name=bad_name), tempfile.TemporaryDirectory() as directory:
+                dist = Path(directory) / 'dist/release'
+                dist.mkdir(parents=True)
+                (dist / 'demo-1.0.0-macos-aarch64.dmg').write_bytes(b'dmg')
+                (dist / bad_name).write_bytes(b'bad')
+                res = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', check['run']],
+                    cwd=directory,
+                    env=dict(os.environ, MACOS_ARCH='aarch64'),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("does not contain '-macos-aarch64.'", res.stdout)
+
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'dist/release').mkdir(parents=True)
+            res = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', check['run']],
+                cwd=directory,
+                env=dict(os.environ, MACOS_ARCH='aarch64'),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('dist/release is empty', res.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
