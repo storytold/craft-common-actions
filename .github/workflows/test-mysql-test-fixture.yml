@@ -23,6 +23,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$(stat -c '%a' /tmp/mysql.sock)" = "660"
           mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot <<'SQL'
           CREATE DATABASE ci_socket_smoke;
           USE ci_socket_smoke;
