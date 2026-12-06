@@ -10,15 +10,15 @@ This repository unifies and eliminates duplicate CI/CD and release workflow defi
 
 ### 1. `release.yml`
 Full multi-platform release pipeline for Craft apps:
-- **macOS** (bundle, DMG, CLI, Developer ID codesign & notarization). Controlled by `macos-architectures` (JSON array of `aarch64`, `x86_64`, and/or `universal`; defaults to `'["universal"]'` so existing callers stay unchanged, and supports `'["aarch64","x86_64","universal"]'` or `'["aarch64","x86_64"]'`). Each listed architecture runs as its own job with its own Rust target and `release-macos-<arch>` cache key. The job defaults to the paid-plan `macos-15-xlarge` runner; pass `macos-runner: macos-15` to use the free runner available to public repositories in a free organisation. Pass `allow-fewer-assets: true` alongside `publish: true` when intentionally dropping release assets (such as removing `universal`).
+- **macOS** (bundle, DMG, CLI, Developer ID codesign & notarization). Controlled by `macos-architectures` (JSON array of `aarch64`, `x86_64`, and/or `universal`; defaults to `'["universal"]'` so existing callers stay unchanged, and supports `'["aarch64","x86_64","universal"]'` or `'["aarch64","x86_64"]'`). Each listed architecture runs as its own job with its own Rust target and `release-macos-<arch>` cache key (during a 3-way bridge without `macos-split-build`, the `universal` leg still compiles both targets separately from the per-arch legs). The job defaults to the paid-plan `macos-15-xlarge` runner; pass `macos-runner: macos-15` to use the free runner available to public repositories in a free organisation. Pass `allow-fewer-assets: true` alongside `publish: true` when intentionally dropping release assets (such as the single transition release that removes `universal`), then remove it afterward.
 
 For large applications, `macos-split-build: true` compiles each architecture on a separate
-runner, then downloads both binaries into the universal signing job. This requires Cargo
+runner, then downloads the needed binaries into each macOS packaging/signing leg. This requires Cargo
 packages named after `app-name` and `app-name-cli`, and a macOS packaging script accepting
 `--skip-build`. Pass the Cargo features that script builds with as `macos-cargo-features`
 (for example `heif`); the compile jobs do not read the script. The release profile, embedded fonts, contributor snapshot and build identity
 are preserved. Compilation jobs receive no signing secrets; packaging still verifies
-architectures, signs, notarizes and verifies the resulting universal artifacts. A failed
+architectures, signs, notarizes and verifies the resulting artifacts. A failed
 architecture build prevents draft creation and publication. Other callers keep the existing
 single-job build by default.
 
