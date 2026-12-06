@@ -391,6 +391,25 @@ class ConformanceRunnerTests(unittest.TestCase):
         self.assertFalse(results["no-roots"].passed)
         self.assertIn("limit", results["no-roots"].detail)
 
+    def test_non_finite_timeout_is_rejected(self) -> None:
+        cli = self.make_fake_cli("compliant")
+        for bad_timeout in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(timeout=bad_timeout):
+                with self.assertRaisesRegex(ValueError, "between 0.5 and 60.0"):
+                    check_agent_roots.run_conformance(cli, timeout=bad_timeout)
+
+        for raw_timeout in ("nan", "inf"):
+            with self.subTest(cli_timeout=raw_timeout):
+                stderr = io.StringIO()
+                with mock.patch("sys.stdout", new=io.StringIO()), mock.patch(
+                    "sys.stderr", new=stderr
+                ):
+                    rc = check_agent_roots.main(
+                        ["--binary", str(cli), "--timeout", raw_timeout]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertIn("between 0.5 and 60.0", stderr.getvalue())
+
 
 class AgentRootsWiringTests(unittest.TestCase):
     def test_action_passes_inputs_through_env_without_inline_expressions(self) -> None:
