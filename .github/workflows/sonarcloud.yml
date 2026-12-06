@@ -495,8 +495,10 @@ jobs:
           echo "$target_dir -> $NEXTEST_EXTRACT_DIR/target"
       - name: Run this shard's tests
         env:
-          # Each instrumented binary writes its profile here; the scan job merges them.
-          LLVM_PROFILE_FILE: ${{ github.workspace }}/profraw/shard-${{ matrix.shard }}-%p-%m.profraw
+          # nextest runs each test in its own process. %4m merges the profiles of every process of
+          # one binary into at most four files as each process exits. A file per process (%p) took
+          # 80 GB in about 8,000 files per shard of a 31,000-test workspace and filled the runner.
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/profraw/shard-${{ matrix.shard }}-%4m.profraw
           SHARD: ${{ matrix.shard }}
           TOTAL_SHARDS: ${{ inputs.shards }}
           # The previous step links the build's target directory here.
