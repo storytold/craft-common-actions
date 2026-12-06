@@ -787,6 +787,14 @@ class ReadPathTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text)
 
+    def test_runtime_reads_with_control_characters_are_not_dropped(self):
+        for spelling in (r'line\rbreak', r'line\nbreak', r'null\0byte'):
+            with self.subTest(spelling=spelling):
+                text = '#[test] fn t() { std::fs::read("../b/' + spelling + '.txt"); }'
+                selected = list(relative_paths('a/tests/t.rs', text, 'a', cwd_relative=True))
+                analysis = Analysis('a/tests/t.rs', text, 'a', cwd_relative=True).run()
+                self.assertTrue(selected or analysis.uncertainties)
+
     def test_escaped_path_literals_are_decoded(self):
         cases = (
             (r'\x66ixture', 'fixture'),
@@ -1221,6 +1229,38 @@ class ModulePathTests(unittest.TestCase):
         expected = {'a/src/outer/child.rs'} | {f'a/src/alt{i}/child.rs' for i in range(25)}
         self.assertEqual(set(paths), expected)
         self.assertEqual(len(paths), len(expected))
+
+    def test_nested_cfg_attr_paths_have_bounded_work(self):
+        depth = 24
+        source = ''.join(f'#[cfg_attr(feature = "p{i}", path = "alt{i}")] mod m{i} {{ '
+                         for i in range(depth))
+        source += 'mod child;' + ' }' * depth
+        uncertainties = set()
+        previous = sys.gettrace()
+        steps = 0
+
+        def trace(frame, event, arg):
+            nonlocal steps
+            if frame.f_code.co_filename in (str(SCRIPT), str(ACTION_DIR / 'rust_parser.py')) and event == 'line':
+                steps += 1
+                if steps > 2000000:
+                    raise AssertionError('Module path selection exceeded the work budget')
+            return trace
+
+        try:
+            sys.settrace(trace)
+            list(module_paths('a/src/lib.rs', source, sources={}, uncertainties=uncertainties))
+        finally:
+            sys.settrace(previous)
+        self.assertIn('Rust path analysis exceeded its work budget', uncertainties)
+
+    def test_literal_module_paths_resolve_after_many_inline_modules(self):
+        source = ''.join(f'mod inline{i} {{}}\n' for i in range(5000))
+        source += '#[path = "../../b/x.rs"] mod x;'
+        self.assertEqual(list(module_paths('a/src/lib.rs', source)), ['b/x.rs'])
+        source = ''.join(f'#[path = "p{i}.rs"] mod m{i};\n' for i in range(5000))
+        source += '#[path = "../../b/x.rs"] mod x;'
+        self.assertIn('b/x.rs', list(module_paths('a/src/lib.rs', source)))
 
     def test_module_path_work_budget_catches_excessive_enumeration(self):
         from itertools import repeat
@@ -12964,6 +13004,16 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
         workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
         compiled = workspace.compiled_sources(sources)
         self.assertEqual(compiled['compilers']['a/src/lib.rs'], {'a'})
+
+    def test_nested_cfg_attr_module_budget_reaches_the_workspace(self):
+        depth = 24
+        source = ''.join(f'#[cfg_attr(feature = "p{i}", path = "alt{i}")] mod m{i} {{ '
+                         for i in range(depth))
+        source += 'mod child;' + ' }' * depth
+        sources = {'a/src/lib.rs': source}
+        workspace = self.workspace(sources, {'a': ('a', [('lib', 'a/src/lib.rs')])})
+        workspace.compiled_sources(sources)
+        self.assertIn('Rust path analysis exceeded its work budget', workspace.uncertainties)
 
     def test_qualified_path_expression_traversal_requires_linear_work(self):
         from rust_parser import RustUnit

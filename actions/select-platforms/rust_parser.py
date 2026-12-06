@@ -21,6 +21,7 @@ except Exception as error:
 LITERALS = frozenset(('string_literal', 'raw_string_literal', 'char_literal'))
 MAX_STRING_LENGTH = 1024 * 1024
 MAX_WORK_STEPS = 200000
+MAX_MODULE_PATH_STEPS = 4096
 MAX_DOC_READS = 256
 MAX_DOC_SCANS = 4096
 MAX_DOC_VARIANTS = 32
@@ -2381,6 +2382,17 @@ def is_crate_root(path):
 
 def module_paths(path, text, crate_roots=None, sources=None, path_module=False, code=None,
                  ordinary_modules=None, edges=None, uncertainties=None, declarations=None):
+    steps = 0
+
+    def charge_work():
+        nonlocal steps
+        if steps >= MAX_MODULE_PATH_STEPS:
+            if uncertainties is not None:
+                uncertainties.add('Rust path analysis exceeded its work budget')
+            return False
+        steps += 1
+        return True
+
     parsed = unit(text)
     own = path_module or (is_crate_root(path) if crate_roots is None else
                           path in crate_roots or posixpath.basename(path) == 'mod.rs')
@@ -2399,6 +2411,9 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
         levels.append(module_levels(parsed, node, True))
         fixed, choices = [], []
         for index, (default, options) in enumerate(levels):
+            if options and not options[-1][0]:
+                default = options[-1][1]
+                options = options[:-1]
             tagged = index == 0 and parents and not own
             values = {choice_key(default, tagged)} | {choice_key(v, tagged) for _, v in options}
             if len(values) == 1:
@@ -2428,7 +2443,8 @@ def module_paths(path, text, crate_roots=None, sources=None, path_module=False, 
                                     for keys in guards):
                 continue
         seen = set()
-        alternatives = module_choices(choices, active=active, inactive=guards) if choices else ((),)
+        alternatives = module_choices(choices, active=active, inactive=guards,
+                                      charge_work=charge_work if choices else None)
         for choice in alternatives:
             choice = list(choice)
             for index, value in fixed:
@@ -2498,9 +2514,11 @@ def choice_key(value, tagged=False):
     return value
 
 
-def module_choices(levels, index=0, active=None, inactive=(), choice=()):
+def module_choices(levels, index=0, active=None, inactive=(), choice=(), charge_work=None):
     pending = [(index, {} if active is None else active, inactive, choice, 0)]
     while pending:
+        if charge_work is not None and not charge_work():
+            return
         index, active, inactive, choice, offset = pending[-1]
         if index == len(levels):
             pending.pop()
@@ -3333,7 +3351,9 @@ class Analysis:
         return ''.join(chunks)
 
     def relative(self, text):
-        if text is None or any(c in text for c in ('\n', '\r', '\0')):
+        if text is None:
+            return None
+        if any(c in text for c in ('\n', '\r', '\0')):
             return None
         relative = text[1:] if text.startswith('/../') else text
         while relative.startswith('./'):
@@ -3382,6 +3402,8 @@ class Analysis:
                 self.record(alternative, exact=True)
             return
         requested_exact = exact
+        if exact and value.text is not None and any(c in value.text for c in ('\n', '\r', '\0')):
+            self.uncertain('A filesystem path contains unsupported control characters')
         if exact and value.text is not None and ('\\' in value.text or len(value.text) > 1 and value.text[1] == ':'):
             self.destination(value)
         if exact and not value.origins and value.text is not None and not value.rooted:
@@ -5326,6 +5348,8 @@ class Analysis:
             if value.text is None or not value.trusted:
                 self.uncertain('An include path cannot be evaluated')
                 return UNKNOWN
+            if any(c in value.text for c in ('\n', '\r', '\0')):
+                self.uncertain('A filesystem path contains unsupported control characters')
             if '\\' in value.text or len(value.text) > 1 and value.text[1] == ':':
                 self.destination(value)
                 return UNKNOWN
@@ -5721,6 +5745,8 @@ def include_paths(path, text, code=None, sources=False, directory=None, uncertai
         if value.text is None or not value.trusted:
             problems.add('An include path cannot be evaluated')
             continue
+        if any(c in value.text for c in ('\n', '\r', '\0')):
+            problems.add('A filesystem path contains unsupported control characters')
         if '\\' in value.text or len(value.text) > 1 and value.text[1] == ':':
             problems.add('A path has platform-dependent separators or a drive prefix')
         if value.rooted and directory is None:
