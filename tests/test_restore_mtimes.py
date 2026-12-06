@@ -129,10 +129,13 @@ class RestoreMtimesTests(unittest.TestCase):
             git(tmp, 'init', '-q', tmp)
             commit(tmp, 'kept.rs', 'a')
             before = os.stat(Path(tmp, 'kept.rs')).st_mtime
-            Path(tmp, '.ci-cache-meta').write_text('not-a-valid-sha\ntruncated\n', encoding='utf-8')
+            meta = Path(tmp, '.ci-cache-meta')
+            meta.mkdir()
+            (meta / 'commit').write_text('not-a-valid-sha\ntruncated\n', encoding='utf-8')
             out = self.run_step(tmp, 'restore')
             self.assertEqual(os.stat(Path(tmp, 'kept.rs')).st_mtime, before)
-            self.assertTrue(out.strip())
+            self.assertNotIn('no cache marker', out)
+            self.assertIn('cannot be fetched', out)
 
 
 if __name__ == '__main__':
