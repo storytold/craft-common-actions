@@ -1058,6 +1058,14 @@ jobs:
         cargo test --workspace --locked
 ```
 
+#### Rank tests within an existing Nextest shard
+
+The opt-in [`rank-nextest-tests` action](actions/rank-nextest-tests/README.md) turns a checked
+merge's affected-package evidence and the shard's exact Nextest inventory into a priority-only
+overlay. Use the same archive, profile and filter for inventory and execution. Fetch the tested
+merge's first parent so the action can verify the source identity. The caller keeps its existing
+test membership, fixed priorities, resource groups and gate result handling.
+
 ### 7. `ast-grep.yml`
 
 Structural lint with [ast-grep](https://ast-grep.github.io/), driven by the app's own
