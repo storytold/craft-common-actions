@@ -541,6 +541,23 @@ class RustUnit:
             self.uncertainties.add('Rust syntax has ERROR or MISSING nodes' if self.root else 'Rust parser is unavailable')
         for node in self.nodes:
             self.by_kind.setdefault(node.type, []).append(node)
+        self._path_prefixes = set()
+        for kind, name in (('scoped_identifier', 'path'), ('scoped_type_identifier', 'path'),
+                           ('generic_function', 'function')):
+            for node in self.by_kind.get(kind, ()):
+                prefix = field(node, name)
+                if prefix is not None:
+                    self._path_prefixes.add(prefix.id)
+        for node in self.nodes:
+            if (node.type in ('generic_type', 'generic_type_with_turbofish')
+                    and node.id in self._path_prefixes):
+                prefix = field(node, 'type')
+                if prefix is not None:
+                    self._path_prefixes.add(prefix.id)
+        self._expression_prefixes = {
+            node.id for node in self.nodes if node.id in self._path_prefixes
+            and node.type in ('identifier', 'scoped_identifier', 'scoped_type_identifier',
+                              'generic_function', 'generic_type', 'generic_type_with_turbofish')}
         self.use_positions = {n.start_byte for n in self.by_kind.get('use_declaration', ())}
         self._index_attributes()
         self._index_scopes()
@@ -588,6 +605,8 @@ class RustUnit:
             if self.disabled(node):
                 continue
             if node.type in ('identifier', 'scoped_identifier', 'generic_function'):
+                if node.id in self._path_prefixes:
+                    continue
                 if node.parent is not None and node.parent.type in ('scoped_identifier', 'generic_function'):
                     continue
                 if node.parent is not None and field(node.parent, 'name') == node:
@@ -1345,35 +1364,38 @@ class RustUnit:
     def path(self, node):
         if node is None:
             return ''
-        pending = [(node, None)]
+        if node.id in self.path_cache:
+            return self.path_cache[node.id]
+        pending, parts = [node], []
         while pending:
-            current, parts = pending.pop()
-            if current.id in self.path_cache:
+            current = pending.pop()
+            if current is None:
                 continue
-            if parts is not None:
-                self.path_cache[current.id] = ''.join(
-                    part if isinstance(part, str) else self.path_cache[part.id] if part is not None else ''
-                    for part in parts)
+            if isinstance(current, str):
+                parts.append(current)
+                continue
+            if current.id in self.path_cache:
+                parts.append(self.path_cache[current.id])
                 continue
             if current.type == 'generic_function':
-                parts = (field(current, 'function'),)
+                pending.append(field(current, 'function'))
             elif current.type in ('generic_type', 'generic_type_with_turbofish'):
-                parts = (field(current, 'type'),)
+                pending.append(field(current, 'type'))
             elif current.type in ('scoped_identifier', 'scoped_type_identifier'):
-                parts = (field(current, 'path'), '::', field(current, 'name'))
+                pending.extend((field(current, 'name'), '::', field(current, 'path')))
             else:
-                self.path_cache[current.id] = ident(self.text(current))
-                continue
-            pending.append((current, parts))
-            pending.extend((part, None) for part in reversed(parts)
-                           if part is not None and not isinstance(part, str))
-        return self.path_cache[node.id]
+                parts.append(ident(self.text(current)))
+        result = ''.join(parts)
+        if node.id not in self._path_prefixes:
+            self.path_cache[node.id] = result
+        return result
 
     def expr(self, node):
         if not getattr(self, '_expressions_built', False):
             self._expressions_built = True
             for child in reversed(self.nodes):
-                self._expr(child)
+                if child.id not in self._expression_prefixes:
+                    self._expr(child)
         return self._expr(node)
 
     def _expr(self, node):
@@ -1399,7 +1421,8 @@ class RustUnit:
             function = field(node, 'function') if kind == 'generic_function' else None
             if function is not None and function.type == 'field_expression':
                 result = replace(self.expr(function), node=node, start=node.start_byte, end=node.end_byte)
-                self.expressions[node.id] = result
+                if node.id not in self._expression_prefixes:
+                    self.expressions[node.id] = result
                 return result
             kind, value = 'name', self.path(node)
         elif kind in ('integer_literal', 'float_literal', 'boolean_literal'):
@@ -1453,9 +1476,11 @@ class RustUnit:
             args = tuple(self.expr(n) for n in node.named_children if n.type not in COMMENTS)
         else:
             kind = 'unknown'
-            args = tuple(self.expr(n) for n in node.named_children if n.type not in COMMENTS)
+            args = tuple(self.expr(n) for n in node.named_children
+                         if n.type not in COMMENTS and n.id not in self._expression_prefixes)
         result = Expr(kind, value, args, node.start_byte, node.end_byte, node)
-        self.expressions[node.id] = result
+        if node.id not in self._expression_prefixes:
+            self.expressions[node.id] = result
         return result
 
 
@@ -3641,7 +3666,8 @@ class Analysis:
             if parameter_type is not None:
                 type_paths = [self.unit.path(n) for n in walk(parameter_type)
                               if n.type in ('type_identifier', 'scoped_type_identifier') and
-                              n.parent.type != 'scoped_type_identifier']
+                              n.parent.type != 'scoped_type_identifier'
+                              and n.id not in self.unit._path_prefixes]
                 resolved_types = [self.unit.resolve(p + '::__type', parameter_type.start_byte,
                                                    self.crate_root) for p in type_paths]
                 resolved_types = [p.removesuffix('::__type') if isinstance(p, str) else p for p in resolved_types]
@@ -3677,6 +3703,8 @@ class Analysis:
                     names = set(self.unit.pattern_names(pattern))
                     body_nodes = walk(field(node, 'body'))
                     for child in body_nodes:
+                        if child.type not in ('call_expression', 'assignment_expression', 'compound_assignment_expr'):
+                            continue
                         expression = self.unit.expr(child)
                         if ((expression.kind == 'method' and expression.value in (
                                 'push', 'pop', 'set_file_name', 'set_extension', 'clear'))

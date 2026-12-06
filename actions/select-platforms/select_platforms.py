@@ -238,7 +238,8 @@ def _file_readers(code):
     for node in parsed.by_kind.get('function_item', ()):
         body = field(node, 'body')
         if body and any(parsed.expr(n).kind == 'call'
-                        and parsed.expr(n).value.split('::')[-1] in READERS for n in walk(body)):
+                        and parsed.expr(n).value.split('::')[-1] in READERS
+                        for n in walk(body) if n.type == 'call_expression'):
             names.add(parsed.text(field(node, 'name')))
     return frozenset(names), tuple(closures)
 

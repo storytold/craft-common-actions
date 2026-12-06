@@ -12987,6 +12987,55 @@ class RustSelectorResourceRegressionTests(unittest.TestCase):
                 self.assertEqual(expression.value, qualified)
                 self.assertLessEqual(visits, 8 * count)
 
+    def test_qualified_path_text_uses_linear_memory(self):
+        from rust_parser import RustUnit
+
+        for count, segment in ((1200, 'segment::'), (2400, 'segment::'), (1200, 'segment::<T>::')):
+            with self.subTest(count=count, segment=segment):
+                qualified = segment * count + 'item'
+                parsed = RustUnit('fn example() { ' + qualified + '; }')
+                self.assertFalse(parsed.invalid)
+                node = max(parsed.by_kind['scoped_identifier'],
+                           key=lambda node: node.end_byte - node.start_byte)
+                qualified = 'segment::' * count + 'item'
+                self.assertEqual(parsed.path(node), qualified)
+                stored = sum(len(text) for text in parsed.path_cache.values())
+                self.assertLessEqual(stored, 4 * len(qualified))
+                self.assertEqual(parsed.expr(node).value, qualified)
+                stored = (sum(len(text) for text in parsed.path_cache.values())
+                          + sum(len(expression.value) for expression in parsed.expressions.values()
+                                if isinstance(expression.value, str)))
+                self.assertLessEqual(stored, 8 * len(qualified))
+
+    def test_qualified_path_analysis_requires_linear_work(self):
+        def chain_type(count):
+            return '::'.join('A<T>' for _ in range(count)) + '::C'
+
+        sources = {
+            'parameter type': lambda count: (
+                'use std::path::Path;\nfn helper(p: ' + chain_type(count) + ') {}\n'
+                '#[test] fn t() { helper(Path::new("x")); }\n'),
+            'unread expression': lambda count: (
+                '#[test] fn t() { ' + 'segment::' * count + 'item; }\n'),
+            'turbofish expression': lambda count: (
+                'fn helper() {}\n#[test] fn t() { ' + 'segment::<T>::' * count + 'item(); helper(); }\n'),
+        }
+        for label, source in sources.items():
+            with self.subTest(source=label):
+                counts = {}
+                for count in (120, 240):
+                    visits = 0
+
+                    def counted_field(node, name):
+                        nonlocal visits
+                        visits += 1
+                        return field(node, name)
+
+                    with patch('rust_parser.field', new=counted_field):
+                        Analysis('a/tests/check.rs', source(count), 'a', cwd_relative=True).run()
+                    counts[count] = visits
+                self.assertLessEqual(counts[240], 3 * counts[120])
+
     def test_deeply_nested_use_groups_do_not_exhaust_python_stack(self):
         for depth in (1100, 1400):
             with self.subTest(depth=depth):
