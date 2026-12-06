@@ -47,7 +47,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           foreach ($case in 'clean', 'script', 'exe-in-directory', 'exe-from-property', 'set-property', 'cmd-after-folder', 'batch-file', 'registry-search', 'file-reference', 'exe-from-binary') {
-            wix build fixture.wxs -arch x64 -ext WixToolset.Util.wixext -d "Case=$case" -o (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi")
+            wix build fixture.wxs -arch x64 -ext WixToolset.Util.wixext -d "Case=$case" -d "HostExe=$env:SystemRoot\System32\cmd.exe" -o (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi")
             if ($LASTEXITCODE -ne 0) { throw "WiX could not build the $case fixture." }
           }
       - name: A clean MSI passes
@@ -65,7 +65,7 @@ jobs:
             'set-property' = 'starts a script host'
             'cmd-after-folder' = 'custom action LintExe starts a script host'
             'batch-file' = 'custom action LintExe starts a script host'
-            'registry-search' = 'looks for a script host'
+            'registry-search' = 'a search finds'
             'file-reference' = 'property WixShellExecTarget names a script host'
             'exe-from-binary' = 'custom action LintExe starts a script host'
           }

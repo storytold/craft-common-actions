@@ -46,6 +46,37 @@ $properties = [hashtable]::new([StringComparer]::Ordinal)
 foreach ($row in @(Read-Rows $database 'Property' @('Property', 'Value'))) { $properties[$row[0]] = $row[1] }
 $files = [hashtable]::new([StringComparer]::Ordinal)
 foreach ($row in @(Read-Rows $database 'File' @('File', 'FileName'))) { $files[$row[0]] = $row[1] }
+# A Binary row's stream is the program a type-2 action runs: export the streams and read each
+# one's version resource, which names cmd.exe or powershell.exe whatever the row is called.
+$binaryDir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())
+$binaryNames = [hashtable]::new([StringComparer]::Ordinal)
+if (@(Read-Rows $database 'Binary' @('Name')).Count) {
+  [void](New-Item -ItemType Directory -Path $binaryDir)
+  $database.Export('Binary', $binaryDir, 'Binary.idt')
+  foreach ($stream in @(Get-ChildItem -LiteralPath (Join-Path $binaryDir 'Binary') -File -ErrorAction SilentlyContinue)) {
+    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($stream.FullName)
+    # Exported as <Name>.ibd; keep both spellings so the lookup doesn't depend on that.
+    $binaryNames[$stream.Name] = $binaryNames[$stream.BaseName] = "$($info.OriginalFilename) $($info.InternalName)"
+  }
+}
+# A property AppSearch fills at run time (WiX's POWERSHELLEXE is one) has no Property row. A
+# search that finds a script host counts only where a custom action or property uses its
+# result, so a prerequisite check that only reads PowerShell's registry key passes.
+$hostSearches = [hashtable]::new([StringComparer]::Ordinal)
+foreach ($search in @(Read-Rows $database 'RegLocator' @('Signature_', 'Key', 'Name')) + @(Read-Rows $database 'DrLocator' @('Signature_', 'Path')) + @(Read-Rows $database 'Signature' @('Signature', 'FileName'))) {
+  foreach ($text in $search[1..($search.Count - 1)]) {
+    if ($text -match $scriptHost) { $hostSearches[$search[0]] = $text }
+  }
+}
+$hostProperties = [hashtable]::new([StringComparer]::Ordinal)
+foreach ($row in @(Read-Rows $database 'AppSearch' @('Property', 'Signature_'))) {
+  if ($hostSearches.ContainsKey($row[1])) { $hostProperties[$row[0]] = $hostSearches[$row[1]] }
+}
+function Find-HostProperty([string] $Text) {
+  foreach ($found in $hostProperties.GetEnumerator()) {
+    if ($Text.Contains("[$($found.Key)]")) { return "[$($found.Key)] (a search finds $($found.Value))" }
+  }
+}
 # [#File] and [!File] format to the file's path at install time: check the file's name instead.
 function Expand-FileRefs([string] $Text) {
   [regex]::Replace($Text, '\[[#!]([^\]]+)\]', { param($m) if ($files.ContainsKey($m.Groups[1].Value)) { $files[$m.Groups[1].Value] } else { $m.Value } })
@@ -62,29 +93,28 @@ foreach ($action in @(Read-Rows $database 'CustomAction' @('Action', 'Type', 'So
     # Where an executable action's program comes from: a Binary, a File, a directory (the
     # Target is then the whole command line) or a property.
     $texts += switch ($location) {
-      0x00 { $source }
+      0x00 { $source; $binaryNames[$source] }
       0x10 { $files[$source] }
       0x30 { $properties[$source] }
       default { '' }
     }
   }
+  if ($base -eq 2 -and $location -eq 0x30 -and $hostProperties.ContainsKey($source)) {
+    $problems += "custom action $id starts a script host: [$source] (a search finds $($hostProperties[$source]))"
+  }
   foreach ($text in $texts) {
     $expanded = Expand-FileRefs $text
     if ($expanded -match $scriptHost) { $problems += "custom action $id starts a script host: $expanded" }
-  }
-}
-# A property filled at run time by AppSearch (WiX's POWERSHELLEXE is one) has no Property row;
-# what it searches for names the program.
-foreach ($search in @(Read-Rows $database 'RegLocator' @('Signature_', 'Key', 'Name')) + @(Read-Rows $database 'DrLocator' @('Signature_', 'Path')) + @(Read-Rows $database 'Signature' @('Signature', 'FileName'))) {
-  foreach ($text in $search[1..($search.Count - 1)]) {
-    if ($text -match $scriptHost) { $problems += "search $($search[0]) looks for a script host: $text" }
+    if ($found = Find-HostProperty $text) { $problems += "custom action $id starts a script host: $found" }
   }
 }
 # GetEnumerator, not .Keys: a property named Keys would shadow the key list.
 foreach ($property in $properties.GetEnumerator()) {
   $expanded = Expand-FileRefs $property.Value
   if ($expanded -match $scriptHost) { $problems += "property $($property.Key) names a script host: $expanded" }
+  if ($found = Find-HostProperty $property.Value) { $problems += "property $($property.Key) names a script host: $found" }
 }
+if (Test-Path -LiteralPath $binaryDir) { Remove-Item -LiteralPath $binaryDir -Recurse -Force }
 if ($problems.Count) {
   foreach ($problem in $problems) { Write-Output "::error title=MSI lint::${name}: $problem" }
   throw "$name failed the MSI lint ($($problems.Count) problem(s))."

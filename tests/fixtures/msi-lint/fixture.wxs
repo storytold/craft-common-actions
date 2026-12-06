@@ -30,6 +30,10 @@
     <?if $(var.Case) = "clean" ?>
     <!-- Ordinary text that only looks like a script host: a type-19 error message, a source map. -->
     <Property Id="LintNote" Value="app.js.map" />
+    <!-- A prerequisite check that reads PowerShell's key but never runs what it finds. -->
+    <Property Id="LINTPSCHECK">
+      <RegistrySearch Id="LintPowerShellCheck" Root="HKLM" Key="SOFTWARE\Microsoft\PowerShell\1" Name="Install" Type="raw" />
+    </Property>
     <CustomAction Id="LintError" Error="Close cmd.exe before continuing." />
     <InstallExecuteSequence><Custom Action="LintError" Before="InstallFinalize" Condition="0" /></InstallExecuteSequence>
     <?endif?>
@@ -38,9 +42,10 @@
     <CustomAction Id="LintScript" Script="jscript" ScriptSourceFile="noop.js" Return="ignore" />
     <InstallExecuteSequence><Custom Action="LintScript" Before="InstallFinalize" /></InstallExecuteSequence>
     <?elseif $(var.Case) = "exe-from-binary" ?>
-    <!-- Type 2: the program is a Binary row; only its name says what it is. -->
-    <Binary Id="cmd.exe" SourceFile="payload.txt" />
-    <CustomAction Id="LintExe" BinaryRef="cmd.exe" ExeCommand="/c exit" Return="ignore" />
+    <!-- Type 2: the program is a Binary row with a harmless name; its stream is cmd.exe, copied
+         from the build machine (HostExe) and never committed. -->
+    <Binary Id="LintTool" SourceFile="$(var.HostExe)" />
+    <CustomAction Id="LintExe" BinaryRef="LintTool" ExeCommand="/c exit" Return="ignore" />
     <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
     <?elseif $(var.Case) = "exe-in-directory" ?>
     <!-- Type 34: the program is named in the Target. -->
