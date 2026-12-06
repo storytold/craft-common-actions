@@ -1277,6 +1277,46 @@ Individual actions are also available for composing custom pipelines:
 - `actions/house-rules`: The check `house-rules.yml` runs. `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
 - `actions/sonar-lcov`: The step `sonarcloud.yml` runs on `lcov.info` after either Rust coverage path. Records whose `SF:` paths name the same file once `..` is resolved (a source that two crates compile through `#[path]`) are merged into one, with line, function and branch counts summed and `LF`/`LH`, `FNF`/`FNH` and `BRF`/`BRH` recounted. Counts above 2147483647 are lowered to 2147483647. Other records are written back byte for byte. SonarCloud's Rust sensor keeps only one record per file and reports `Duplicate file`, and it reports `Number format error` for a count that does not fit a 32-bit integer and drops that line's coverage. A report it cannot parse fails the step and is left unchanged.
 
+### Verified release archives
+
+Add another tool by calling `actions/verified-tool-download` in an existing Linux job or composite.
+No central tool list needs updating. The action needs Bash, curl and GNU coreutils. On GitHub.com,
+the shared callers use `$/actions/verified-tool-download` to load it at their own commit
+(Actions Runner 2.336.0 or newer). Callers in other repositories use a full reviewed commit SHA.
+
+For example, to use the existing ast-grep Linux x86-64 pin, replace `REVIEWED_SHA` with the full
+commit SHA that contains the download action:
+
+```yaml
+- id: tool
+  uses: storytold/craft-common-actions/actions/verified-tool-download@REVIEWED_SHA
+  with:
+    tool: ast-grep
+    version: '0.50.0'
+    asset: app-x86_64-unknown-linux-gnu.zip
+    url: https://github.com/ast-grep/ast-grep/releases/download/0.50.0/app-x86_64-unknown-linux-gnu.zip
+    sha256: 0fd3f489639abb8465a914b74b8779171577582318d8a940d00399f59dba81c5
+- shell: bash
+  env:
+    ARCHIVE: ${{ steps.tool.outputs.archive }}
+  run: unzip -q "$ARCHIVE" ast-grep -d "$RUNNER_TEMP"
+```
+
+Keep the SHA-256 of the exact asset in reviewed source. The cache key includes the tool,
+version, asset, runner OS and architecture, digest, and the layout of the cache directory
+relative to the workspace. Runners with different absolute paths can share an archive when
+their relative layouts match. The action checks the digest on a restore
+and downloads from the official HTTPS URL on a miss or bad restore, with HTTPS redirects only.
+Set `retry-download: 'true'` to use packaging lint's bounded download retries. The caller owns
+extraction and installation. Trunk and actionlint overrides without a reviewed pin use their
+existing checksum downloads and bypass this cache.
+
+Caching is optional. The standard Actions cache uses the job's runtime authentication in the
+caller repository, so no extra secret is needed. Only pushes to that repository's default branch
+can save a verified archive. If the cache is unavailable, the official download still works.
+For runners that block egress, allow the release and redirect hosts plus the GitHub cache
+endpoints, as in [`packaging-lint.yml`](.github/workflows/packaging-lint.yml).
+
 ## Storytold Organization Hosting
 
 This repository is hosted at `storytold/craft-common-actions` for all Storytold / ArtCraft craftapps.

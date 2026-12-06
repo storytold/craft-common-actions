@@ -1483,7 +1483,7 @@ jobs:
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
           save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
-      - uses: storytold/craft-common-actions/actions/install-trunk@main
+      - uses: $/actions/install-trunk
         with:
           trunk-version: ${{ inputs.trunk-version }}
       - name: Check out craft-fonts

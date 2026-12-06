@@ -1,0 +1,87 @@
+name: "Verified tool download"
+description: "Restores or downloads one SHA-256-pinned public release archive"
+
+inputs:
+  tool:
+    description: "Tool name for the cache key"
+    required: true
+  version:
+    description: "Pinned version for the cache key"
+    required: true
+  asset:
+    description: "Release asset name, including the target platform when applicable"
+    required: true
+  url:
+    description: "Official HTTPS URL for this release asset"
+    required: true
+  sha256:
+    description: "Independently pinned SHA-256 of the release asset"
+    required: true
+  retry-download:
+    description: "Retry transient release download errors with the packaging-lint policy"
+    default: 'false'
+
+outputs:
+  archive:
+    description: "Path to the verified release archive"
+    value: ${{ steps.request.outputs.archive }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare the archive request
+      id: request
+      shell: bash
+      env:
+        TOOL: ${{ inputs.tool }}
+        VERSION: ${{ inputs.version }}
+        ASSET: ${{ inputs.asset }}
+        URL: ${{ inputs.url }}
+        SHA256: ${{ inputs.sha256 }}
+      run: |
+        for part in "$TOOL" "$VERSION" "$ASSET"; do
+          if [[ ! "$part" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+            echo "::error::Tool, version and asset need a nonempty release identifier"
+            exit 1
+          fi
+        done
+        if [[ "$URL" != https://* || ! "$SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+          echo "::error::The archive requires an HTTPS URL and a pinned SHA-256"
+          exit 1
+        fi
+        source "$GITHUB_ACTION_PATH/download.sh"
+        prepare_tool_archive "$TOOL" "$VERSION" "$ASSET" "${SHA256,,}"
+
+    - name: Restore the pinned archive
+      id: restore
+      continue-on-error: true
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.request.outputs.path }}
+        key: ${{ steps.request.outputs.key }}
+
+    - name: Verify or fetch the archive
+      shell: bash
+      env:
+        ARCHIVE: ${{ steps.request.outputs.archive }}
+        DIGEST: ${{ steps.request.outputs.digest }}
+        URL: ${{ inputs.url }}
+        RETRY_DOWNLOAD: ${{ inputs.retry-download }}
+      run: |
+        source "$GITHUB_ACTION_PATH/download.sh"
+        download_options=()
+        if [[ "$RETRY_DOWNLOAD" == 'true' ]]; then
+          download_options=("${tool_download_retry_options[@]}")
+        fi
+        fetch_verified_tool_archive "$ARCHIVE" "$DIGEST" "$URL" "${download_options[@]}"
+
+    - name: Save the verified archive
+      if: >-
+        steps.restore.outputs.cache-hit != 'true'
+        && github.event_name == 'push'
+        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      continue-on-error: true
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.request.outputs.path }}
+        key: ${{ steps.request.outputs.key }}
