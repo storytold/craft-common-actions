@@ -2,13 +2,14 @@
 .SYNOPSIS
   Fail when an MSI's custom actions can start a script host.
 .DESCRIPTION
-  Reads the tables only (OpenDatabase read-only); nothing in the package runs.
+  Reads the tables and Binary streams (OpenDatabase read-only); nothing in the package runs.
   A script custom action (JScript or VBScript) fails whatever it contains. Any other action's
   program and arguments can come from its Target, from a Property value (type 50, and the command
   lines that type-51 actions and WiX's exec actions pass on), from a File name (type 18) or from a
-  Binary key name (type 2; the stream itself isn't read), and a property can be filled by a
-  registry, file or directory search, so all of those are searched for a script host, a script
-  file a host would open, or %ComSpec%.
+  Binary row (type 2; its name, and its stream's version resource), so all of those are searched
+  for a script host, a script file a host would open, or %ComSpec%. A registry, file or directory
+  search that finds a script host fails where a custom action runs its result or a Target or
+  property value names it; a prerequisite check that only reads it passes.
 #>
 param(
   [Parameter(Mandatory = $true)] [string] $MsiPath
@@ -51,12 +52,18 @@ foreach ($row in @(Read-Rows $database 'File' @('File', 'FileName'))) { $files[$
 $binaryDir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())
 $binaryNames = [hashtable]::new([StringComparer]::Ordinal)
 if (@(Read-Rows $database 'Binary' @('Name')).Count) {
-  [void](New-Item -ItemType Directory -Path $binaryDir)
-  $database.Export('Binary', $binaryDir, 'Binary.idt')
-  foreach ($stream in @(Get-ChildItem -LiteralPath (Join-Path $binaryDir 'Binary') -File -ErrorAction SilentlyContinue)) {
-    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($stream.FullName)
-    # Exported as <Name>.ibd; keep both spellings so the lookup doesn't depend on that.
-    $binaryNames[$stream.Name] = $binaryNames[$stream.BaseName] = "$($info.OriginalFilename) $($info.InternalName)"
+  try {
+    [void](New-Item -ItemType Directory -Path $binaryDir)
+    $database.Export('Binary', $binaryDir, 'Binary.idt')
+    foreach ($stream in @(Get-ChildItem -LiteralPath (Join-Path $binaryDir 'Binary') -File -ErrorAction SilentlyContinue)) {
+      $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($stream.FullName)
+      # Windows' own exes give OriginalFilename as e.g. RUNDLL32.EXE.MUI.
+      $identity = "$($info.OriginalFilename -replace '\.mui$', '') $($info.InternalName)"
+      # Exported as <Name>.ibd; keep both spellings so the lookup doesn't depend on that.
+      $binaryNames[$stream.Name] = $binaryNames[$stream.BaseName] = $identity
+    }
+  } finally {
+    if (Test-Path -LiteralPath $binaryDir) { Remove-Item -LiteralPath $binaryDir -Recurse -Force }
   }
 }
 # A property AppSearch fills at run time (WiX's POWERSHELLEXE is one) has no Property row. A
@@ -114,7 +121,6 @@ foreach ($property in $properties.GetEnumerator()) {
   if ($expanded -match $scriptHost) { $problems += "property $($property.Key) names a script host: $expanded" }
   if ($found = Find-HostProperty $property.Value) { $problems += "property $($property.Key) names a script host: $found" }
 }
-if (Test-Path -LiteralPath $binaryDir) { Remove-Item -LiteralPath $binaryDir -Recurse -Force }
 if ($problems.Count) {
   foreach ($problem in $problems) { Write-Output "::error title=MSI lint::${name}: $problem" }
   throw "$name failed the MSI lint ($($problems.Count) problem(s))."

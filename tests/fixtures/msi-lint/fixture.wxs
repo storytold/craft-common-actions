@@ -74,6 +74,12 @@
     </Property>
     <CustomAction Id="LintExe" Property="LINTPSEXE" ExeCommand="-NoProfile -Help" Return="ignore" />
     <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "search-in-command" ?>
+    <!-- WiX's exec pattern: a type-51 command line names the property a registry search fills. -->
+    <Property Id="LINTPSEXE">
+      <RegistrySearch Id="LintPowerShell" Root="HKLM" Key="SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell" Name="Path" Type="raw" />
+    </Property>
+    <SetProperty Id="LintCommand" Value="&quot;[LINTPSEXE]&quot; -NoProfile -Help" Before="InstallFinalize" Sequence="execute" />
     <?elseif $(var.Case) = "set-property" ?>
     <!-- Type 51: a command line handed to another action, as WiX's exec actions take it. -->
     <SetProperty Id="LintCommand" Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -Help"

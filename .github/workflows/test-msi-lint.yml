@@ -46,7 +46,7 @@ jobs:
         working-directory: tests/fixtures/msi-lint
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($case in 'clean', 'script', 'exe-in-directory', 'exe-from-property', 'set-property', 'cmd-after-folder', 'batch-file', 'registry-search', 'file-reference', 'exe-from-binary') {
+          foreach ($case in 'clean', 'script', 'exe-in-directory', 'exe-from-property', 'set-property', 'cmd-after-folder', 'batch-file', 'registry-search', 'file-reference', 'exe-from-binary', 'search-in-command') {
             wix build fixture.wxs -arch x64 -ext WixToolset.Util.wixext -d "Case=$case" -d "HostExe=$env:SystemRoot\System32\cmd.exe" -o (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi")
             if ($LASTEXITCODE -ne 0) { throw "WiX could not build the $case fixture." }
           }
@@ -68,6 +68,7 @@ jobs:
             'registry-search' = 'a search finds'
             'file-reference' = 'property WixShellExecTarget names a script host'
             'exe-from-binary' = 'custom action LintExe starts a script host'
+            'search-in-command' = 'a search finds'
           }
           foreach ($case in $cases.Keys) {
             $arguments = @('-NoProfile', '-File', './actions/msi-lint/check-msi.ps1', '-MsiPath', (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi"))
