@@ -202,6 +202,11 @@ on:
         type: boolean
         required: false
         default: false
+      dev-codegen-units:
+        description: "Optional positive integer set as CARGO_PROFILE_DEV_CODEGEN_UNITS; applies whenever set, and is worth trying with CARGO_INCREMENTAL=0 (e.g. 32). Empty leaves the repository's profile alone"
+        type: string
+        required: false
+        default: ""
       cache-name:
         description: "Names this call's dependency-cache entry (`gate-<name>`), so several calls of this workflow in one job do not share one key and overwrite each other's entry; empty keeps the `gate` entry"
         type: string
@@ -627,6 +632,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}
@@ -900,6 +906,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}
@@ -974,6 +981,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}
@@ -1172,6 +1180,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}
@@ -1457,6 +1466,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}
