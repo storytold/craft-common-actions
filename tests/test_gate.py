@@ -2542,18 +2542,19 @@ class AfterArchiveTests(unittest.TestCase):
         upload = next(s for s in self.JOB['steps'] if s.get('name') == 'Upload the after-archive result')
         self.assertEqual(upload['with']['name'], 'gate-after-archive-${{ matrix.os }}')
 
-    def test_the_build_job_no_longer_runs_the_command(self):
+    def test_the_build_job_runs_the_command_only_without_parallel_opt_in(self):
+        after = next(s for s in JOBS['build']['steps'] if s.get('name') == 'After the archive')
+        self.assertEqual(after['if'], "inputs.after-archive-command != '' && !inputs.after-archive-parallel")
         names = [s.get('name') for s in JOBS['build']['steps']]
-        self.assertNotIn('After the archive', names)
         self.assertIn('Build the test archive', names)
 
     def test_the_result_job_downloads_and_counts_the_after_archive_marker(self):
         steps = JOBS['result']['steps']
         download = next(s for s in steps if s.get('name') == 'Download the after-archive result')
-        self.assertEqual(download['if'], "inputs.after-archive-command != ''")
+        self.assertEqual(download['if'], "inputs.after-archive-command != '' && inputs.after-archive-parallel")
         self.assertEqual(download['with']['pattern'], 'gate-after-archive-${{ matrix.os }}')
         script = next(s for s in steps if s.get('name') == 'Every leg passed')
-        self.assertEqual(script['env']['AFTER_ARCHIVE'], "${{ inputs.after-archive-command != '' }}")
+        self.assertEqual(script['env']['AFTER_ARCHIVE'], "${{ inputs.after-archive-command != '' && inputs.after-archive-parallel }}")
         self.assertIn('gate-after-archive-$OS', script['run'])
         self.assertIn("after-archive ($OS) did not pass", script['run'])
 
@@ -2643,7 +2644,7 @@ class ShardTests(unittest.TestCase):
             ('result', 'gate (ubuntu-24.04)'), ('result', 'gate (windows-latest)')])
         # Without archive-command the build job is skipped, so the shards wait only for `select`.
         self.assertEqual(JOBS['gate']['needs'], ['select', 'build'])
-        self.assertEqual(JOBS['result']['needs'], ['select', 'build', 'gate'])
+        self.assertEqual(JOBS['result']['needs'], ['select', 'build', 'after-archive', 'gate'])
 
     def test_every_shard_restores_the_gate_entry_and_only_shard_1_saves_it(self):
         legs = graph(**SHARDED)
@@ -3611,10 +3612,15 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(ran(steps, 'Build the test archive')[0]['command'], ARCHIVED['archive_command'])
         # A re-run of the build job replaces the archive its first attempt uploaded.
         self.assertEqual(ran(steps, 'Upload the test archive')[0]['overwrite'], 'true')
-        # The after-archive command runs in its own leg beside the shards, not in the build.
-        self.assertNotIn('After the archive', names)
-        self.assertLess(names.index('Upload the test archive'), names.index("Record the build's result"))
-        after = leg(legs, 'after-archive (ubuntu-24.04)')
+        # By default (after_archive_parallel=False), the command runs in build after upload.
+        self.assertEqual(ran(steps, 'After the archive')[0]['command'], 'cargo test --doc')
+        self.assertLess(names.index('Upload the test archive'), names.index('After the archive'))
+        self.assertLess(names.index('After the archive'), names.index("Record the build's result"))
+        # With after_archive_parallel=True, it runs in its own leg beside the shards.
+        parallel_legs = graph(after_archive_command='cargo test --doc', after_archive_parallel=True, **ARCHIVED)
+        p_steps = leg(parallel_legs, 'build (ubuntu-24.04)')
+        self.assertNotIn('After the archive', [name for name, _, _ in p_steps])
+        after = leg(parallel_legs, 'after-archive (ubuntu-24.04)')
         self.assertEqual(ran(after, 'After the archive')[0]['command'], 'cargo test --doc')
         self.assertEqual(ran(steps, 'Upload the test archive')[0]['name'], 'gate-archive-ubuntu-24.04')
         self.assertEqual(ran(steps, CACHE)[0]['job'], 'gate')
