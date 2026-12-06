@@ -45,6 +45,10 @@ $properties = @{}
 foreach ($row in @(Read-Rows $database 'Property' @('Property', 'Value'))) { $properties[$row[0]] = $row[1] }
 $files = @{}
 foreach ($row in @(Read-Rows $database 'File' @('File', 'FileName'))) { $files[$row[0]] = $row[1] }
+# [#File] and [!File] format to the file's path at install time: check the file's name instead.
+function Expand-FileRefs([string] $Text) {
+  [regex]::Replace($Text, '\[[#!]([^\]]+)\]', { param($m) if ($files.ContainsKey($m.Groups[1].Value)) { $files[$m.Groups[1].Value] } else { $m.Value } })
+}
 foreach ($action in @(Read-Rows $database 'CustomAction' @('Action', 'Type', 'Source', 'Target'))) {
   $id, $type, $source, $target = $action
   $base = [int]$type -band 0x7
@@ -62,7 +66,7 @@ foreach ($action in @(Read-Rows $database 'CustomAction' @('Action', 'Type', 'So
     }
   }
   foreach ($text in $texts) {
-    if ($text -match $scriptHost) { $problems += "custom action $id starts a script host: $text" }
+    if ((Expand-FileRefs $text) -match $scriptHost) { $problems += "custom action $id starts a script host: $text" }
   }
 }
 # A property filled at run time by AppSearch (WiX's POWERSHELLEXE is one) has no Property row;
@@ -73,7 +77,7 @@ foreach ($search in @(Read-Rows $database 'RegLocator' @('Signature_', 'Key', 'N
   }
 }
 foreach ($property in $properties.Keys) {
-  if ($properties[$property] -match $scriptHost) { $problems += "property $property names a script host: $($properties[$property])" }
+  if ((Expand-FileRefs $properties[$property]) -match $scriptHost) { $problems += "property $property names a script host: $($properties[$property])" }
 }
 if ($problems.Count) {
   foreach ($problem in $problems) { Write-Output "::error title=MSI lint::${name}: $problem" }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- A made-up package for the MSI lint test (.github/workflows/test-msi-lint.yml). It is built
-     with -d Case=<case>, never installed. Each bad case starts PowerShell with harmless arguments
+     with -d Case=<case>, never installed. Each bad case starts a script host with harmless arguments
      in one of the ways a custom action can. -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="Craft MSI lint fixture" Manufacturer="Craft test fixture" Version="1.0.0"
@@ -9,7 +9,11 @@
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="CraftMsiLintFixture">
         <Component Id="Payload">
+          <?if $(var.Case) = "file-reference" ?>
+          <File Id="Payload" Source="payload.txt" Name="tidy.cmd" />
+          <?else?>
           <File Id="Payload" Source="payload.txt" />
+          <?endif?>
         </Component>
       </Directory>
     </StandardDirectory>
@@ -17,8 +21,9 @@
       <ComponentRef Id="Payload" />
     </Feature>
 
-    <?if $(var.Case) = "clean" ?>
-    <!-- What every Craft app does: start the app after install through WiX's WixShellExec. -->
+    <?if $(var.Case) = "clean" Or $(var.Case) = "file-reference" ?>
+    <!-- What every Craft app does: start the app after install through WiX's WixShellExec. In
+         file-reference the installed file is a script, named only through [#Payload]. -->
     <Property Id="WixShellExecTarget" Value="[#Payload]" />
     <CustomAction Id="LintLaunch" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence><Custom Action="LintLaunch" After="InstallFinalize" /></InstallExecuteSequence>
@@ -26,6 +31,11 @@
     <!-- Type 5: JScript from a Binary. -->
     <CustomAction Id="LintScript" Script="jscript" ScriptSourceFile="noop.js" Return="ignore" />
     <InstallExecuteSequence><Custom Action="LintScript" Before="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "exe-from-binary" ?>
+    <!-- Type 2: the program is a Binary row; only its name says what it is. -->
+    <Binary Id="cmd.exe" SourceFile="payload.txt" />
+    <CustomAction Id="LintExe" BinaryRef="cmd.exe" ExeCommand="/c exit" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
     <?elseif $(var.Case) = "exe-in-directory" ?>
     <!-- Type 34: the program is named in the Target. -->
     <CustomAction Id="LintExe" Directory="SystemFolder" Execute="immediate" Return="ignore"
