@@ -18,6 +18,10 @@ gh actions-lock
 Commit `.github/workflows/actions.lock` with the workflow change. `gh actions-lock --verify`
 reproduces the CI check locally and exits non-zero when the lockfile is stale.
 
+To advance a branch ref, such as `storytold/craft-common-actions@main`, to its current upstream
+commit, run `gh actions-lock --relock` and review the lockfile diff before committing. Plain
+`gh actions-lock` does not advance a locked branch ref.
+
 Two rules for pins:
 
 - Write action pins as tags (`actions/checkout@v7.0.1`), not commits. The lockfile holds the commit;
