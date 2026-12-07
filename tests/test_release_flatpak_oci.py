@@ -12,6 +12,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.load((ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
 STEP = next(step for step in WORKFLOW["jobs"]["flatpak"]["steps"] if step.get("name") == "Publish Flatpak OCI layout to GHCR and Docker Hub")
+STAGE = next(step for step in WORKFLOW["jobs"]["flatpak"]["steps"] if step.get("name") == "Stage Flatpak OCI layout without registry access")
 BASH = shutil.which("bash")
 
 # An app's flatpak-oci.sh as most apps still carry it: --push also moves stable-<arch>. It records
@@ -20,7 +21,11 @@ APP_SCRIPT = """#!/usr/bin/env bash
 set -euo pipefail
 echo "flatpak-oci.sh $*" >>"$FAKE_LOG"
 tarball="${@: -1}"
-[[ -n "${FAKE_NO_LAYOUT:-}" ]] || mkdir -p "dist/release/$(basename "$tarball" .tar.gz)-oci"
+if [[ -z "${FAKE_NO_LAYOUT:-}" ]]; then
+  layout="dist/release/$(basename "$tarball" .tar.gz)-oci"
+  mkdir -p "$layout"
+  printf '%s' '{"schemaVersion":2}' >"$layout/index.json"
+fi
 if [[ "$1" == --push ]]; then
   skopeo copy --format oci "oci:x" "docker://$REGISTRY:stable-$ARCH"
 fi
@@ -99,10 +104,39 @@ class FlatpakOciPublishTests(unittest.TestCase):
         self.assertEqual(self.log.read_text(), "")
 
     def test_the_step_never_runs_for_a_pull_request_or_a_dry_run(self):
-        self.assertEqual(
-            STEP.get("if"),
-            "${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run) }}",
-        )
+        condition = "inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run"
+        self.assertEqual(STEP.get("if"), "${{ " + condition + " && !inputs.stage-flatpak-oci) }}")
+        self.assertEqual(STAGE.get("if"), "${{ " + condition + " && inputs.stage-flatpak-oci) }}")
+
+    def test_staging_rejects_all_frozen_release_inputs_before_protected_jobs(self):
+        guard = next(step for step in WORKFLOW["jobs"]["version"]["steps"]
+                     if step.get("name") == "Refuse publication or frozen promotion in staging mode")
+        self.assertEqual(guard["if"],
+                         "inputs.stage-flatpak-oci && (inputs.publish || "
+                         "inputs.photocraft-024-draft-id != '' || inputs.photocraft-024-publish)")
+        result = subprocess.run([BASH, "-e", "-c", guard["run"]], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("incompatible with automatic publication or the frozen PhotoCraft release path", result.stdout)
+
+    def test_staging_keeps_a_manifest_and_layout_without_a_registry_call(self):
+        import tarfile
+
+        base = "democraft-1.2.0-linux-x86_64"
+        env = dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                   FAKE_LOG=str(self.log), TARBALL=f"dist/linux/{base}.tar.gz")
+        result = subprocess.run([BASH, "-e", "-c", STAGE["run"]], cwd=self.repo, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            f"flatpak-oci.sh dist/linux/{base}.tar.gz",
+            f"skopeo inspect --raw oci:dist/release/{base}-oci",
+        ])
+        release = self.repo / "dist/release"
+        self.assertEqual((release / f"{base}.oci-manifest.json").read_text().strip(),
+                         '{"schemaVersion":2}')
+        with tarfile.open(release / f"{base}.oci-layout.tar") as layout:
+            self.assertIn(f"{base}-oci/index.json", layout.getnames())
+
 
     def test_dockerhub_credentials_trigger_dual_push_for_stable_release(self):
         result = self.publish("1.2.0", "refs/heads/release", DOCKERHUB_USERNAME="user", DOCKERHUB_TOKEN="secret")
