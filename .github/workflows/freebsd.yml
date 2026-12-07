@@ -81,6 +81,11 @@ on:
         type: string
         required: false
         default: ""
+      cache-save:
+        description: "Save the Cargo cache after the build (pull requests never save). false restores only, e.g. on all but a weekly scheduled run"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -618,6 +623,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
         with:
           phase: package
+          save: ${{ inputs.cache-save }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           configuration: ${{ toJSON(inputs) }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
@@ -968,13 +974,15 @@ jobs:
       # this one compiled. A build that failed after its restore failed started from an empty
       # target and is not saved. With the 10-minute restore, the 260-minute build, 2 minutes to
       # stop it and 2 for the final report, 15 minutes keeps 10 of the 300 for VM setup.
+      # A caller passing cache-save: false restores the entry but never saves one.
       - name: Save FreeBSD Cargo cache
-        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && inputs.cache-save && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 15
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
         with:
           phase: save
+          save: ${{ inputs.cache-save }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           configuration: ${{ toJSON(inputs) }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}

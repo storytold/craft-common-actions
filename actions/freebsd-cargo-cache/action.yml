@@ -21,6 +21,12 @@ inputs:
       Rust target triple of a cross build (e.g. aarch64-unknown-freebsd), whose output Cargo
       writes to target/<triple>/<profile> rather than target/<profile>. Empty for a native build.
     default: ""
+  save:
+    description: >-
+      Whether the package and save phases may write the cache ("true", the default). With "false"
+      a run restores but never saves, so a caller can save on, for example, a weekly schedule only.
+      Pull request runs never save.
+    default: "true"
 outputs:
   key:
     description: Primary cache key for the subsequent save invocation
@@ -67,7 +73,22 @@ runs:
         if [ -n "$CACHE_TARGET" ]; then
           profile_identity="$CACHE_PROFILE|target=$CACHE_TARGET"
         fi
-        compatible=$(printf '%s\n' "$guest" "$CACHE_CONFIGURATION" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
+        # freebsd.yml passes toJSON(inputs), which includes its cache-save input. Whether a run saves
+        # does not change what it builds, so leave that input out: a run that only restores must find
+        # the entries a saving run wrote. The rest is re-serialised as toJSON writes it (two-space
+        # indent, input order), so the keys of callers from before cache-save existed do not change.
+        configuration=$CACHE_CONFIGURATION
+        case "$configuration" in
+          *'"cache-save"'*)
+            configuration=$(printf '%s' "$configuration" | python3 -c '
+        import json, sys
+        data = json.loads(sys.stdin.read())
+        data.pop("cache-save", None)
+        sys.stdout.write(json.dumps(data, indent=2, ensure_ascii=False))
+        ')
+            ;;
+        esac
+        compatible=$(printf '%s\n' "$guest" "$configuration" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
         fingerprint=$(printf '%s\n' "$compatible" "$CACHE_SOURCE_HASH" | sha256sum | cut -d ' ' -f 1)
         fallback_prefix="freebsd-cargo-v3-$compatible-"
         prefix="$fallback_prefix$fingerprint-"
@@ -92,7 +113,7 @@ runs:
     # rebuilds only the workspace crates that changed since. A key from before the day
     # was added has no day to strip, so any entry for its fingerprint counts.
     - name: Day of this entry
-      if: inputs.phase == 'save' && github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+      if: inputs.phase == 'save' && inputs.save == 'true' && github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
       id: day
       shell: bash
       env:
@@ -114,8 +135,8 @@ runs:
         CACHE_PHASE: ${{ inputs.phase }}
         CACHE_PROFILE: ${{ inputs.profile }}
         CACHE_TARGET: ${{ inputs.target }}
-        # PRs may restore their base branch's cache, but never write it.
-        CACHE_CAN_SAVE: ${{ github.event_name != 'pull_request' && github.event_name != 'pull_request_target' }}
+        # PRs may restore their base branch's cache, but never write it; nor does a run with save off.
+        CACHE_CAN_SAVE: ${{ inputs.save == 'true' && github.event_name != 'pull_request' && github.event_name != 'pull_request_target' }}
       run: |
         set -euo pipefail
         # The VM shell rsyncs all of ~/work, including RUNNER_TEMP. Keep the
@@ -253,7 +274,7 @@ runs:
           *) echo 'invalid cache phase' >&2; exit 1 ;;
         esac
     - name: Save guest Cargo data from the host
-      if: inputs.phase == 'save' && github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && steps.today.outputs.cache-matched-key == ''
+      if: inputs.phase == 'save' && inputs.save == 'true' && github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && steps.today.outputs.cache-matched-key == ''
       uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ~/.cache/craft-freebsd-cargo
