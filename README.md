@@ -842,6 +842,11 @@ compiled libraries and unit-test executables, so a change rebuilds only the crat
   `actions/rust-cache`'s `cache-workspace-crates: "true"`.
 - `lint-cache: false` runs the lint legs without a dependency cache (they restore and save
   nothing), which frees about 1 GB per OS of the repository's cache budget for slower lint legs.
+- `cache-save: false` makes a call restore only: no leg saves a dependency-cache entry, the
+  caller cache or sccache writes, and the warm legs do not run. Use it for a call whose entry
+  serves one run a day (a nightly job with its own `cache-name`), so that entry does not push the
+  entries pull requests restore out of the repository's cache budget. `windows-arm64.yml` takes
+  the same input for its package job's cache.
 
 With `select-os`, a pull request runs those legs (macOS and Windows, say) only when it can change
 platform behaviour; pushes, schedules and manual runs still run every leg. A `select legs` job

@@ -416,9 +416,10 @@ class GateWorkflowTests(unittest.TestCase):
         # does not.
         for job in SAVING_JOBS:
             with self.subTest(job=job):
-                self.assertEqual(tokens(cache_condition(job)), tokens(approved_condition(job)))
-                self.assertEqual(tokens(condition_of(setup(job), 'writes')), tokens(APPROVED_CONDITION))
+                self.assertEqual(tokens(cache_condition(job)), tokens(f'{CALLER_SAVES} && {approved_condition(job)}'))
+                self.assertEqual(tokens(condition_of(setup(job), 'writes')), tokens(f'{CALLER_SAVES} && {APPROVED_CONDITION}'))
         self.assertEqual(WORKFLOW['on']['workflow_call']['inputs']['cache-save-on-dispatch']['default'], 'false')
+        self.assertEqual(WORKFLOW['on']['workflow_call']['inputs']['cache-save']['default'], 'true')
         self.assertEqual(step('Save caller cache')['if'].split('&&')[-1].strip(), "inputs.writes == 'true'")
         self.assertEqual(step('Use sccache')['env']['WRITES'], '${{ inputs.writes }}')
 
@@ -636,6 +637,21 @@ class WarmPartTests(unittest.TestCase):
             condition = re.sub(r'\s+', ' ', JOBS[job]['if'])
             self.assertIn(f"inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && {WRITES}", condition)
         self.assertNotIn('warm', self.JOB['strategy']['matrix']['part'])
+
+    def test_cache_save_off_restores_only_and_runs_no_warm_leg(self):
+        call = dict(lint_command='cargo clippy', warm_command='cargo test --no-run',
+                    cache_paths='corpus', cache_key='k', setup_command='true')
+        on = graph(**call)
+        self.assertIn('warm-single', [job for job, _, _, _ in on])
+        off = graph(cache_save=False, **call)
+        self.assertEqual([name for _, name, _, _ in off], ['lint (ubuntu-24.04)', 'gate (ubuntu-24.04)'])
+        for _, name, _, steps in off:
+            with self.subTest(leg=name):
+                self.assertEqual(ran(steps, CACHE)[0]['save-if'], 'false')
+                self.assertIsNone(ran(steps, 'Save caller cache'))
+        # Without a warm command the test leg is the one that saves, unless the call turns it off.
+        self.assertEqual(ran(leg(graph(), 'gate (ubuntu-24.04)'), CACHE)[0]['save-if'], 'true')
+        self.assertEqual(ran(leg(graph(cache_save=False), 'gate (ubuntu-24.04)'), CACHE)[0]['save-if'], 'false')
 
     def test_the_warm_leg_runs_its_command_and_saves_the_gate_entry(self):
         self.assertTrue(step('Gate')['with']['command'].startswith(
@@ -3422,6 +3438,9 @@ def condition_of(values, field='cache-save'):
     return inner
 
 
+# The caller's `cache-save` input, which every save condition is ANDed with (default true).
+CALLER_SAVES = 'inputs.cache-save'
+
 # The jobs whose setup may save the dependency cache. The gate job saves from one leg per runner
 # (the warm leg, else shard 1), so its condition is the approved one narrowed by that.
 SAVING_JOBS = ('build', 'lint', 'gate')
@@ -3520,9 +3539,10 @@ LEGS = [{'matrix.part': part, 'matrix.shard': shard, 'inputs.warm-command': warm
         for part in ('test', 'shard', 'warm') for shard in (0, 1, 2) for warm in ('', 'cargo test --no-run')]
 
 
-def evaluates(expression, event, ref, default_branch, optin, leg=SAVING_LEG):
+def evaluates(expression, event, ref, default_branch, optin, leg=SAVING_LEG, caller_saves=True):
     """What the workflow engine would hand the action as the save-if input, as the action sees it."""
     return str(BoundedExpression(expression).evaluate({
+        CALLER_SAVES: caller_saves,
         'github.event_name': event,
         'github.ref_name': ref,
         'github.event.repository.default_branch': default_branch,
@@ -3551,6 +3571,14 @@ class SaveConditionTests(unittest.TestCase):
                     with self.subTest(job=job, ref=ref, optin=optin, leg=leg):
                         self.assertEqual(evaluates(cache_condition(job), event, ref, default_branch, optin, leg),
                                          'false')
+
+    def test_a_call_with_cache_save_off_never_saves(self):
+        for job in SAVING_JOBS:
+            for event, ref, default_branch, optin, _ in SAVE_CONDITIONS:
+                for leg in LEGS:
+                    with self.subTest(job=job, event=event, ref=ref, optin=optin, leg=leg):
+                        self.assertEqual(evaluates(cache_condition(job), event, ref, default_branch, optin, leg,
+                                                   caller_saves=False), 'false')
 
     def test_the_gate_job_saves_from_one_leg_per_runner(self):
         saving = [leg for leg in LEGS if evaluates(cache_condition('gate'), 'push', 'main', 'main', False, leg) == 'true']

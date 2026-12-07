@@ -207,9 +207,10 @@ function Invoke-FixtureCli([string] $Path, [string] $Argument) {
 
 
 class PackageCacheTests(unittest.TestCase):
-    def test_only_main_saves_the_package_cache(self):
+    def test_only_main_saves_the_package_cache_unless_the_caller_turns_it_off(self):
         cache = next(step for step in DATA['jobs']['package']['steps'] if 'rust-cache' in step.get('uses', ''))
-        self.assertEqual(cache['with']['save-if'], "${{ github.ref == 'refs/heads/main' }}")
+        self.assertEqual(cache['with']['save-if'], "${{ inputs.cache-save && github.ref == 'refs/heads/main' }}")
+        self.assertEqual(DATA['on']['workflow_call']['inputs']['cache-save']['default'], 'true')
 
 
 if __name__ == '__main__':

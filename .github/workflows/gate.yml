@@ -253,6 +253,11 @@ on:
         type: boolean
         required: false
         default: false
+      cache-save:
+        description: "Save this call's caches where it would save them (pushes to the default branch, opted-in manual runs): the dependency-cache entries, the caller cache and sccache's writes. `false` only restores, for a call whose entry serves one run a day and would otherwise take a share of the repository's cache budget from the entries every pull request restores; the warm legs, which exist to save, then do not run"
+        type: boolean
+        required: false
+        default: true
       cache-save-on-dispatch:
         description: "Allow manually dispatched branch runs to save their branch-scoped dependency cache; pull requests never write"
         type: boolean
@@ -634,11 +639,11 @@ jobs:
           tools: ${{ inputs.tools }}
           cache-version: ${{ inputs.cache-version }}
           cache-job: ${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}
-          cache-save: ${{ github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
+          cache-save: ${{ inputs.cache-save && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
           cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
           cold-build: ${{ inputs.cold-build }}
           sccache: ${{ inputs.sccache }}
-          writes: ${{ github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
+          writes: ${{ inputs.cache-save && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
           cache-paths: ${{ inputs.cache-paths }}
           cache-key: ${{ inputs.cache-key }}
           cache-key-files: ${{ inputs.cache-key-files }}
@@ -908,9 +913,9 @@ jobs:
           cache-version: ${{ inputs.cache-version }}
           rust-cache: ${{ inputs.lint-cache }}
           cache-job: lint
-          cache-save: ${{ github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
+          cache-save: ${{ inputs.cache-save && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
           sccache: ${{ inputs.sccache }}
-          writes: ${{ github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
+          writes: ${{ inputs.cache-save && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
           caller-setup: "false"
 
       - name: Gate
@@ -982,11 +987,11 @@ jobs:
           rust-cache: ${{ !(matrix.part == 'shard' && inputs.archive-command != '') }}
           cache-version: ${{ inputs.cache-version }}
           cache-job: ${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}
-          cache-save: ${{ github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && (matrix.part == 'warm' || inputs.warm-command == '' && matrix.shard <= 1) }}
+          cache-save: ${{ inputs.cache-save && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && (matrix.part == 'warm' || inputs.warm-command == '' && matrix.shard <= 1) }}
           cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
           cold-build: ${{ inputs.cold-build }}
           sccache: ${{ inputs.sccache }}
-          writes: ${{ github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
+          writes: ${{ inputs.cache-save && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
           cache-paths: ${{ inputs.cache-paths }}
           cache-key: ${{ inputs.cache-key }}
           cache-key-files: ${{ inputs.cache-key-files }}
@@ -1100,7 +1105,7 @@ jobs:
     permissions:
       contents: read
     needs: [main-ci-turn, select, build]
-    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && !(inputs.cancel-superseded-warm && github.event_name == 'push') && inputs.cache-save }}
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -1117,7 +1122,7 @@ jobs:
     permissions:
       contents: read
     needs: [main-ci-turn, select, build]
-    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && inputs.warm-command != '' && inputs.archive-command == '' && !inputs.warm-split && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) && inputs.cancel-superseded-warm && github.event_name == 'push' && inputs.cache-save }}
     name: cache warm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -1143,7 +1148,8 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result == 'success' && inputs.warm-split && inputs.warm-command != ''
       && inputs.archive-command == '' && github.event_name != 'pull_request'
-      && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch')) }}
+      && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch'))
+      && inputs.cache-save }}
     name: cache warm ${{ matrix.shard }}/${{ inputs.test-shards }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}

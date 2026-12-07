@@ -46,6 +46,11 @@ on:
         type: string
         required: false
         default: "5.0.2"
+      cache-save:
+        description: "Save the package job's Rust cache on main (the default). `false` only restores, for an app whose repository cache budget is better spent on the entries its pull requests restore"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -101,13 +106,14 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
-      # The nightly run on main saves; pull requests and `release` restore it. A pull request's
-      # cache (about 0.7 GB) is visible to that pull request alone, and the apps' caches sit at
-      # the 10 GB limit, so each one evicted a cache main's gate restores.
+      # The nightly run on main saves unless the caller turns cache-save off; pull requests and
+      # `release` restore it. A pull request's cache (about 0.7 GB) is visible to that pull request
+      # alone, and the apps' caches sit at the 10 GB limit, so each one evicted a cache main's gate
+      # restores.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: windows-arm64-package
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ inputs.cache-save && github.ref == 'refs/heads/main' }}
       - name: Install WiX
         uses: storytold/craft-common-actions/actions/install-wix@main
         with:
