@@ -19,7 +19,9 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = Path(os.environ.get("FREEBSD_WORKFLOW", ROOT / ".github/workflows/freebsd.yml"))
+NEXTEST = ["nextest", "run", "--workspace", "--locked", "--no-tests=warn"]
+DOC = ["test", "--workspace", "--locked", "--doc"]
+WORKFLOW =Path(os.environ.get("FREEBSD_WORKFLOW", ROOT / ".github/workflows/freebsd.yml"))
 DATA = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
 STEPS = DATA["jobs"]["freebsd"]["steps"]
 BUILD_STEP = next(step for step in STEPS if step.get("name") == "Build and test")
@@ -31,7 +33,8 @@ PACKAGE_TEMPLATE = next(step["run"] for step in STEPS if step.get("name") == "Bu
 class FreeBSDRunTests(unittest.TestCase):
     def run_vm(self, *, command="", fail_test=0, package="valid", package_check=True,
                skip_tests=False, fonts=False, require_fonts=False, fail_build=False, arch="x86_64", restore_failed=False, checkpoint_failed=False,
-               cross_env=None, root=False, build_extra_args="", test_extra_args="", build_jobs="4"):
+               cross_env=None, root=False, build_extra_args="", test_extra_args="", build_jobs="4",
+               runner=None, members=None):
         if cross_env is None:
             cross_env = arch == "aarch64"
         inputs = {key: value.get("default", "") for key, value in DATA["on"]["workflow_call"]["inputs"].items()}
@@ -44,6 +47,8 @@ class FreeBSDRunTests(unittest.TestCase):
             "cargo-build-extra-args": build_extra_args,
             "cargo-test-extra-args": test_extra_args,
         })
+        if runner is not None:
+            inputs["test-runner"] = runner
 
         def replace(match):
             key = match.group(1).strip()
@@ -67,8 +72,19 @@ class FreeBSDRunTests(unittest.TestCase):
             if fonts:
                 (work / "craft-fonts").mkdir()
             cargo = tools / "cargo"
+            # The doc-test check reads the workspace's targets from `cargo metadata`.
+            members = {"app": ["bin"], "app-core": ["lib"]} if members is None else members
+            (work / "metadata.json").write_text(json.dumps({
+                "packages": [{"id": f"{name} 0.1.0", "name": name, "targets": [{"kind": kinds}]}
+                             for name, kinds in members.items()],
+                "workspace_members": [f"{name} 0.1.0" for name in members],
+            }))
             cargo.write_text("""#!/bin/sh
 set -eu
+if [ "$1" = metadata ]; then
+  python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >> "$PWD/metadata-args.jsonl"
+  exec cat "$PWD/metadata.json"
+fi
 printf '%s|%s|%s|%s\\n' "$1" "${CRAFT_FONTS_DIR-}" "${CRAFT_FONTS_REQUIRED-}" "$*" >> "$PWD/cargo.log"
 python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >> "$PWD/args.jsonl"
 printf '%s\\n' "${CARGO_BUILD_TARGET-}" >> "$PWD/target.log"
@@ -155,7 +171,9 @@ fi
             args_log = work / "args.jsonl"
             args = [json.loads(line) for line in args_log.read_text().splitlines()] if args_log.exists() else []
             jobs = (work / "jobs.log").read_text().splitlines() if (work / "jobs.log").exists() else []
-            outcome = dict(jobs=jobs, admin=admin, work=str(work), targets=targets, package_log=package_log, remaining=remaining, code=result.returncode, packaged=(work / "package-ran").exists(),
+            metadata_log = work / "metadata-args.jsonl"
+            metadata = [json.loads(line) for line in metadata_log.read_text().splitlines()] if metadata_log.exists() else []
+            outcome = dict(jobs=jobs, metadata=metadata, admin=admin, work=str(work), targets=targets, package_log=package_log, remaining=remaining, code=result.returncode, packaged=(work / "package-ran").exists(),
                            log=log, args=args, injected=(work / "injected").exists(), output=result.stdout + result.stderr)
             return outcome
 
@@ -164,18 +182,21 @@ fi
             with self.subTest(jobs=jobs):
                 result = self.run_vm(build_jobs=jobs, root=True)
                 self.assertEqual(result["code"], 0, result)
-                self.assertEqual(result["jobs"], [jobs, jobs, jobs])
+                # The build, the nextest run, the doc tests and the package.
+                self.assertEqual(result["jobs"], [jobs, jobs, jobs, jobs])
                 self.assertTrue(result["packaged"])
 
     def test_extra_args_preserve_quotes_escapes_and_empty_values(self):
         value = '--features "feature one"\n\t-p path\\ with\\ spaces --config \'say "hi"\' ""'
         expected = ["--features", "feature one", "-p", "path with spaces", "--config", 'say "hi"', ""]
-        result = self.run_vm(build_extra_args=value, test_extra_args=value, root=True, package_check=False)
-        self.assertEqual(result["code"], 0, result)
-        self.assertEqual(result["args"], [
-            ["build", "--workspace", "--all-targets", "--locked", *expected],
-            ["test", "--workspace", "--locked", *expected],
-        ])
+        build = ["build", "--workspace", "--all-targets", "--locked", *expected]
+        for runner, tests in (("nextest", [NEXTEST + expected, DOC + expected]),
+                              ("cargo-test", [["test", "--workspace", "--locked", *expected]])):
+            with self.subTest(runner=runner):
+                result = self.run_vm(build_extra_args=value, test_extra_args=value, root=True, package_check=False,
+                                     runner=runner)
+                self.assertEqual(result["code"], 0, result)
+                self.assertEqual(result["args"], [build, *tests])
 
     def test_extra_args_shell_syntax_is_literal(self):
         cases = [
@@ -198,9 +219,10 @@ fi
                     result = self.run_vm(**{key: value}, root=True, package_check=False)
                     self.assertEqual(result["code"], 0, result)
                     self.assertFalse(result["injected"], result)
-                    base = (["build", "--workspace", "--all-targets", "--locked"] if index == 0
-                            else ["test", "--workspace", "--locked"])
-                    self.assertEqual(result["args"][index], [*base, *expected])
+                    if index == 0:
+                        self.assertEqual(result["args"][0], ["build", "--workspace", "--all-targets", "--locked", *expected])
+                    else:
+                        self.assertEqual(result["args"][1:], [NEXTEST + expected, DOC + expected])
 
     def test_extra_args_malformed_quotes_stop_before_cargo(self):
         for key, calls in (("build_extra_args", []),
@@ -375,8 +397,158 @@ fi
     def test_x86_64_builds_natively_and_runs_tests(self):
         result = self.run_vm(package_check=False)
         self.assertEqual(result["code"], 0, result)
-        self.assertEqual([line.split("|")[0] for line in result["log"]], ["build", "test"], result)
-        self.assertEqual(result["targets"], ["", ""], result)
+        self.assertEqual([line.split("|")[0] for line in result["log"]], ["build", "nextest", "test"], result)
+        self.assertEqual(result["targets"], ["", "", ""], result)
+
+    def test_cargo_test_runner_keeps_one_cargo_test_run(self):
+        result = self.run_vm(runner="cargo-test", test_extra_args="-j 1 -- --test-threads=1", package_check=False)
+        self.assertEqual(result["code"], 0, result)
+        self.assertEqual(result["args"][1:], [["test", "--workspace", "--locked", "-j", "1", "--", "--test-threads=1"]])
+        self.assertEqual(result["metadata"], [], result)
+
+    def test_cargo_options_become_their_nextest_equivalents(self):
+        # The doc tests still run under cargo test, so they get the arguments as written.
+        cases = [
+            ("-j 1", ["--build-jobs", "1"]),
+            ("-j2", ["--build-jobs", "2"]),
+            ("--jobs 3", ["--build-jobs", "3"]),
+            ("--jobs=4", ["--build-jobs", "4"]),
+            ("-j=5", ["--build-jobs", "5"]),
+            ("--profile ci", ["--cargo-profile", "ci"]),
+            ("--profile=release", ["--cargo-profile", "release"]),
+            ("--message-format json-render-diagnostics", ["--cargo-message-format", "json-render-diagnostics"]),
+            ("--message-format=json-render-diagnostics", ["--cargo-message-format", "json-render-diagnostics"]),
+            ("-q", ["--cargo-quiet"]),
+            ("--release --quiet", ["--release", "--cargo-quiet"]),
+            ("-v", ["--cargo-verbose"]),
+            ("--verbose", ["--cargo-verbose"]),
+            ("-vv", ["--cargo-verbose", "--cargo-verbose"]),
+            ("-v --verbose", ["--cargo-verbose", "--cargo-verbose"]),
+            ("--no-fail-fast", ["--no-fail-fast"]),
+            ("-- --test-threads=1", ["--test-threads", "1"]),
+            ("-- --test-threads 2", ["--test-threads", "2"]),
+            ("--features x -- --skip slow --test-threads=1 --exact",
+             ["--features", "x", "--test-threads", "1", "--", "--skip", "slow", "--exact"]),
+        ]
+        for value, translated in cases:
+            with self.subTest(value=value):
+                result = self.run_vm(test_extra_args=value, package_check=False)
+                self.assertEqual(result["code"], 0, result)
+                self.assertEqual(result["args"][1:], [NEXTEST + translated, DOC + shlex.split(value)])
+
+    def test_cargo_options_without_their_value_stop_before_the_tests(self):
+        for value in ("-j", "--jobs", "--profile", "--message-format", "-- --test-threads", "--exclude", "--manifest-path"):
+            with self.subTest(value=value):
+                result = self.run_vm(test_extra_args=value, package_check=False)
+                self.assertNotEqual(result["code"], 0, result)
+                self.assertIn("needs a value", result["output"], result)
+                self.assertEqual(result["args"][1:], [], result)
+
+    def test_doc_tests_alone_run_under_cargo_test(self):
+        result = self.run_vm(test_extra_args="--doc -- --test-threads=1", package_check=False)
+        self.assertEqual(result["code"], 0, result)
+        self.assertEqual(result["args"][1:], [["test", "--workspace", "--locked", "--doc", "--", "--test-threads=1"]])
+
+    def test_no_run_uses_only_cargo_test(self):
+        result = self.run_vm(test_extra_args="--no-run", package_check=False)
+        self.assertEqual(result["code"], 0, result)
+        self.assertEqual(result["args"][1:], [["test", "--workspace", "--locked", "--no-run"]])
+
+    def test_a_failed_nextest_run_stops_before_the_doc_tests(self):
+        result = self.run_vm(fail_test=1, package_check=False)
+        self.assertEqual(result["code"], 42, result)
+        self.assertEqual(result["args"][1:], [NEXTEST], result)
+
+    def test_no_fail_fast_still_runs_the_doc_tests_and_fails(self):
+        for fail_test in (1, 2):
+            with self.subTest(failing_run=fail_test):
+                result = self.run_vm(fail_test=fail_test, test_extra_args="--no-fail-fast", package_check=False)
+                self.assertEqual(result["code"], 42, result)
+                self.assertEqual(result["args"][1:], [NEXTEST + ["--no-fail-fast"], DOC + ["--no-fail-fast"]])
+
+    def test_failed_doc_tests_fail_the_step(self):
+        result = self.run_vm(fail_test=2)
+        self.assertEqual(result["code"], 42, result)
+        self.assertFalse(result["packaged"], result)
+
+    def test_doc_tests_run_only_as_cargo_test_would_run_them(self):
+        # cargo test runs no doc tests when a target is selected, and refuses --doc without a library.
+        cases = [
+            ("--lib", None, False),
+            ("--test=it", None, False),
+            ("--all-targets", None, False),
+            ("", {"app": ["bin"]}, False),
+            ("--exclude app-core", None, False),
+            ("--exclude=app-*", None, False),
+            ("--exclude app", None, True),
+            ("", {"app": ["bin"], "macros": ["proc-macro"]}, True),
+        ]
+        for value, members, doc in cases:
+            with self.subTest(value=value, members=members):
+                result = self.run_vm(test_extra_args=value, members=members, package_check=False)
+                self.assertEqual(result["code"], 0, result)
+                self.assertEqual([call[:2] for call in result["args"][1:]],
+                                 [["nextest", "run"], *([["test", "--workspace"]] if doc else [])], result)
+
+    def test_doc_test_check_reads_the_locked_workspace_the_tests_use(self):
+        base = ["metadata", "--no-deps", "--format-version", "1", "--locked"]
+        for value, chosen in (("", []),
+                              ("--manifest-path sub/Cargo.toml --exclude app", ["--manifest-path", "sub/Cargo.toml"]),
+                              ("--manifest-path=sub/Cargo.toml --config k=1", ["--manifest-path=sub/Cargo.toml", "--config", "k=1"])):
+            with self.subTest(value=value):
+                result = self.run_vm(test_extra_args=value, package_check=False)
+                self.assertEqual(result["code"], 0, result)
+                self.assertEqual(result["metadata"], [base + chosen])
+
+    def test_test_runner_is_validated_before_the_vm(self):
+        check = next(step for step in STEPS if step.get("name") == "Validate the test runner")
+        names = [step.get("name") for step in STEPS]
+        self.assertLess(names.index(check["name"]), names.index("Start the FreeBSD VM"))
+        self.assertEqual(DATA["jobs"]["freebsd"]["env"]["CRAFT_TEST_RUNNER"], "${{ inputs.test-runner }}")
+        self.assertEqual(DATA["on"]["workflow_call"]["inputs"]["test-runner"]["default"], "nextest")
+        for runner, code in (("nextest", 0), ("cargo-test", 0), ("", 1), ("cargo", 1), ("nextest; id", 1)):
+            with self.subTest(runner=runner):
+                result = subprocess.run(["bash", "-e", "-c", check["run"]], env={**os.environ, "CRAFT_TEST_RUNNER": runner},
+                                        text=True, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, code, result)
+
+    def test_nextest_is_installed_only_where_tests_run_under_it(self):
+        install = next(step for step in STEPS if step.get("name") == "Install cargo-nextest in the guest")
+        names = [step.get("name") for step in STEPS]
+        self.assertLess(names.index(install["name"]), names.index("Build and test"))
+        self.assertEqual(install["if"], "matrix.arch == 'x86_64' && !inputs.skip-tests && inputs.test-runner == 'nextest'")
+
+    def run_install(self, digest):
+        install = next(step for step in STEPS if step.get("name") == "Install cargo-nextest in the guest")
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            bin_dir = work / "bin"
+            bin_dir.mkdir()
+            shims = {
+                "curl": 'for a; do [ "$prev" = -o ] && out=$a; prev=$a; done; echo "$@" > "$LOG/curl"; echo archive > "$out"',
+                "sha256": f'echo {digest}',
+                "tar": 'echo "$@" > "$LOG/tar"',
+            }
+            for tool, body in shims.items():
+                (bin_dir / tool).write_text("#!/bin/sh\n" + body + "\n")
+                (bin_dir / tool).chmod(0o755)
+            script = install["run"].replace("/usr/local/bin/cargo-nextest nextest --version", "echo installed")
+            result = subprocess.run(["/bin/sh", "-c", script], cwd=work, text=True, capture_output=True, timeout=15,
+                                    env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "LOG": str(work)})
+            curl = (work / "curl").read_text() if (work / "curl").exists() else ""
+            return result, curl, (work / "tar").exists()
+
+    def test_nextest_archive_must_match_its_pinned_checksum(self):
+        pinned = re.search(r"sha256=([0-9a-f]{64})", next(
+            step["run"] for step in STEPS if step.get("name") == "Install cargo-nextest in the guest")).group(1)
+        result, curl, extracted = self.run_install(pinned)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("cargo-nextest-0.9.150-x86_64-unknown-freebsd.tar.gz", curl)
+        self.assertTrue(extracted, result)
+        result, _, extracted = self.run_install("0" * 64)
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("does not match its pinned checksum", result.stderr)
+        self.assertFalse(extracted, result)
 
     def test_cross_toolchain_is_only_set_up_for_aarch64(self):
         self.assertEqual(CROSS_STEP["if"], "matrix.arch == 'aarch64'")

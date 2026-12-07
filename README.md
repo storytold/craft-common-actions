@@ -459,6 +459,20 @@ Tests (default and custom) run as an ordinary user, `craft-test`, not root: root
 refused a file, so a test that expects "permission denied" would fail. The build and packaging
 stay root.
 
+The default tests run under `test-runner`, which defaults to `nextest`. On `x86_64` the workflow
+installs cargo-nextest 0.9.150 in the guest from its FreeBSD release archive, checked against a
+pinned SHA-256, and puts it on `PATH` for custom test commands too. The tests run with
+`cargo nextest run --workspace --locked --no-tests=warn`, which runs each test in a process of its
+own. The doc tests then run with `cargo test --workspace --locked --doc`, unless
+`cargo-test-extra-args` selects targets or no selected workspace member has a library target.
+Without `--no-fail-fast`, a failed nextest run stops before the doc tests. The doc tests get
+`cargo-test-extra-args` unchanged. nextest gets the same arguments with Cargo's `-j`/`--jobs` as
+`--build-jobs`, `--profile` as `--cargo-profile`, `--message-format` as `--cargo-message-format`,
+`-q`/`--quiet` as `--cargo-quiet`, each `-v`/`--verbose` as `--cargo-verbose` (two for `-vv`), and
+a `--test-threads` after `--` as nextest's own `--test-threads`. Extra arguments with `--doc` or
+`--no-run` run only `cargo test`. Set `test-runner: cargo-test` for a single
+`cargo test --workspace --locked` run.
+
 `cargo-build-extra-args` and `cargo-test-extra-args` accept whitespace-separated
 arguments with shell-style quotes and escapes for values containing spaces.
 Arguments are passed literally: shell commands, variable expansion and globbing
