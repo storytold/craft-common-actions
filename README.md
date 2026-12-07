@@ -421,7 +421,8 @@ the release's entry, so a dry run restores the cache a release saved and saves n
 best-effort basis, after a failed build too; PRs only restore. A run whose restore failed and whose build then failed saves
 nothing. The build step stops after 260 minutes, 40 minutes before the job's limit, and a step then kills the process groups of `cargo`
 and `rustc` in the guest, linkers and build scripts included, so the save can copy what the build compiled; the next run continues from it. Restore, checkpoint and save
-failures are non-blocking; each phase has a 10-minute time budget. A failed
+failures are non-blocking. Restore and checkpoint each have a 10-minute time budget.
+The save step in `freebsd.yml` has 15 minutes; `release.yml` keeps 10 minutes. A failed
 restore discards partial guest data before building; a failed checkpoint discards
 the partial release profile before packaging. Required build/package steps reclaim
 debug disk space independently of the optional checkpoint. GitHub's normal repository and branch cache access rules apply.

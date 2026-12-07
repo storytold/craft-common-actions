@@ -143,14 +143,71 @@ runs:
           mkdir -p "$cache/$1"
           local options=(--timeout=1800)
           # Dependency source directories named incremental must survive intact.
-          case "$1" in target/*) options+=(--exclude /incremental) ;; esac
+          case "$1" in target/*) options+=(--exclude /incremental --exclude-from="$excludes") ;; esac
           if rsync -a --delete "${options[@]}" -e "$ssh_args" --rsync-path="$remote_rsync" \
             "freebsd:$2/" "$cache/$1/"; then
+            du -sh "$cache/$1" || true
             return 0
           else
             local status=$?
             rm -rf "${cache:?}/$1"
             return "$status"
+          fi
+        }
+        # The cache keeps only dependency artifacts. The workspace's own crates, test
+        # binaries and executables are left out: Cargo rebuilds them whenever their
+        # sources change, and in a debug target they take most of the space.
+        excludes=$(mktemp)
+        trap 'rm -f "$excludes"' EXIT
+        workspace_excludes() {
+          local metadata
+          if ! metadata=$(cat <<'GUEST' | ssh freebsd 'sh -eu'
+        [ ! -f "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
+        cd "$GITHUB_WORKSPACE"
+        cargo metadata --no-deps --format-version 1 --offline --locked
+        cat Cargo.lock
+        GUEST
+          ); then
+            echo '::warning::cargo metadata failed in the guest; the cache keeps workspace artifacts'
+            return 0
+          fi
+          if ! printf '%s' "$metadata" | python3 -c '
+        import json, sys, tomllib
+        data = sys.stdin.read().lstrip()
+        metadata, end = json.JSONDecoder().raw_decode(data)
+        lock = tomllib.loads(data[end:])
+        members = set(metadata["workspace_members"])
+        packages = [p for p in metadata["packages"] if p["id"] in members]
+        workspace_packages = {p["name"] for p in packages}
+        workspace = workspace_packages | {t["name"] for p in packages for t in p["targets"]}
+        dependencies = {p["name"] for p in lock.get("package", []) if "source" in p}
+        def forms(names):
+            return {form for name in names for form in (name, name.replace("-", "_"))}
+        def artifact_stems(names):
+            return {stem for form in forms(names) for stem in (form, "lib" + form)}
+        dependency_stems = artifact_stems(dependencies)
+        for stem in sorted(artifact_stems(workspace) - dependency_stems):
+            # Cargo ends each artifact name with a 16-digit hex hash, so foo does not match foo-sys.
+            hashed = stem + "-" + "[0-9a-f]" * 16
+            print("/deps/" + hashed)
+            print("/deps/" + hashed + ".*")
+        for name in sorted(workspace_packages - dependencies):
+            hashed = name + "-" + "[0-9a-f]" * 16
+            print("/.fingerprint/" + hashed)
+            print("/build/" + hashed)
+        for stem in sorted(forms(workspace)):
+            patterns = []
+            if "lib" + stem not in dependency_stems:
+                patterns.append("/lib" + stem + ".*")
+            # A target named like a profile subdirectory must not exclude that directory.
+            if stem not in dependency_stems and stem not in ("deps", "build", "examples", "incremental"):
+                patterns += ["/" + stem, "/" + stem + ".d"]
+            for pattern in patterns:
+                print(pattern)
+        print("/examples/")
+        ' > "$excludes"; then
+            echo '::warning::could not read the workspace names; the cache keeps workspace artifacts'
+            : > "$excludes"
           fi
         }
         mkdir -p "$cache"
@@ -171,6 +228,7 @@ runs:
             ;;
           package)
             if [ "$CACHE_CAN_SAVE" = true ]; then
+              workspace_excludes
               pull target/debug /var/tmp/craft-target/debug
             fi
             ssh freebsd 'rm -rf /var/tmp/craft-target/debug; mkdir -p /var/tmp/craft-target/release'
@@ -178,6 +236,7 @@ runs:
             ;;
           save)
             if [ "$CACHE_CAN_SAVE" != true ]; then exit 0; fi
+            workspace_excludes
             # Never copy all of CARGO_HOME: credentials/config and toolchains are
             # excluded. Keep the debug checkpoint when packaging removed it.
             pull registry /var/tmp/craft-cargo/registry
