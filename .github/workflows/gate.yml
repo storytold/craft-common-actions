@@ -142,7 +142,7 @@ on:
         required: false
         default: false
       select-tests:
-        description: "On a pull request, select the tests of the crates a change reaches (actions/select-platforms with select-tests: the crates that own or declare a read of a changed file, and every crate that depends on them; the step fails on an undeclared or stale cross-crate read. The parser install stops after 2 minutes on a runner that has `timeout`. When the Rust parser cannot be imported, for example after a failed or timed-out install, the undeclared-read check does not run: a stale read still fails the step, and otherwise the step logs a warning in the `select legs` log and runs every test). The build and gate legs get GATE_TESTS (all, some or none), GATE_TEST_FILTER (a nextest filterset) and GATE_TEST_SKIP (the members whose tests do not run) for their commands to use; the lint leg does not. Pushes, other events and the select-label run every test. false (default): every test runs and the variables are not set"
+        description: "On a pull request, select the tests of the crates a change reaches (actions/select-platforms with select-tests: the crates that own or declare a read of a changed file, and every crate that depends on them; the step fails on an undeclared cross-crate read). The build and gate legs get GATE_TESTS (all, some or none), GATE_TEST_FILTER (a nextest filterset) and GATE_TEST_SKIP (the members whose tests do not run) for their commands to use; the lint leg does not. Pushes, other events and the select-label run every test. false (default): every test runs and the variables are not set"
         type: boolean
         required: false
         default: false
