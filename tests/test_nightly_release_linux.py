@@ -418,7 +418,8 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         build = job_block(self.unsigned, 'build-linux')
         self.assertIn("contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64')", build.split('    runs-on:', 1)[0])
         self.assertIn("github.ref == 'refs/heads/main'", build.split('    runs-on:', 1)[0])
-        for forbidden in ('secrets.', 'environment:', 'id-token', ': write', 'cache', 'cargo xtask version set', '--skip-build'):
+        # The dependency cache is the pinned rust-cache only (tests/test_nightly_rust_cache.py).
+        for forbidden in ('secrets.', 'environment:', 'id-token', ': write', 'actions/cache', 'cargo xtask version set', '--skip-build'):
             self.assertNotIn(forbidden, build)
         self.assertIn('bash packaging/linux/nightly.sh --arch x86_64', build)
         # The app's <PREFIX>_BUILD_CHANNEL comes from its registry row, scoped to the compile step.

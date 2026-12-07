@@ -209,7 +209,8 @@ class WorkflowSourceTests(unittest.TestCase):
         self.assertIn("cargo metadata --locked", source)
         self.assertIn("no Windows nightly adapter", (ROOT / "scripts/nightly_windows.py").read_text())
         build = source.split('  build:\n', 1)[1].split('\n  # Fresh runner:', 1)[0]
-        for forbidden in ("secrets:", "secrets.", "environment:", "rust-cache@", "actions/cache@", "cargo xtask version set", "actions/install-wix@", "contents: write"):
+        # The dependency cache is the pinned rust-cache only (tests/test_nightly_rust_cache.py).
+        for forbidden in ("secrets:", "secrets.", "environment:", "actions/cache@", "cargo xtask version set", "actions/install-wix@", "contents: write"):
             self.assertNotIn(forbidden, build)
         signer = source.split('  windows:\n', 1)[1]
         self.assertIn('environment: nightly-signing', signer)

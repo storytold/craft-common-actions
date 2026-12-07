@@ -85,7 +85,10 @@ has run on a Mac or against Apple's services from this repository.
 
 - `nightly-unsigned.yml` is reusable only. A credentialless main compiler preserves
   the existing Git-dependency guard, builds `package.ps1 -Nightly -BuildOnly`, and
-  smokes only in that compiler job. A fresh Ubuntu attester has no app checkout,
+  smokes only in that compiler job. Each compiler job restores a dependency cache
+  (rust-cache, without the workspace crates, so the app itself is always compiled
+  from source) and saves it only from scheduled runs and manual runs on the default
+  branch, never from a pull request. A fresh Ubuntu attester has no app checkout,
   platform secrets, payload execution or cache. It recomputes the exact source/run
   identity and hashes the payload against the independent compiler-job output.
 - `nightly-release.yml` is reusable only and serializes the entire PhotoCraft signer
