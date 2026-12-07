@@ -2020,20 +2020,23 @@ class GateSelectJobTests(unittest.TestCase):
     def test_every_job_reads_its_legs_from_the_select_job_or_os(self):
         # Without test-shards no `result` job reports `gate (<os>)`, so the gate legs still start
         # after a failed select and their `Selection passed` step fails them.
-        starts = {'gate': "${{ !cancelled() && (needs.select.result != 'failure' || inputs.test-shards == 0)"}
+        # Every job also waits for the main CI turn, which skips them all when a newer commit supersedes the run.
+        turn = "${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && "
+        starts = {'gate': turn + "(needs.select.result != 'failure' || inputs.test-shards == 0)"}
         for name in ('build', 'lint', 'gate'):
             with self.subTest(job=name):
                 job = GATE['jobs'][name]
                 self.assertIn('select', job['needs'])
                 self.assertEqual(job['strategy']['matrix']['os'], '${{ fromJSON(needs.select.outputs.os || inputs.os) }}')
-                start = starts.get(name, "${{ !cancelled() && needs.select.result != 'failure'")
+                start = starts.get(name, turn + "needs.select.result != 'failure'")
                 self.assertTrue(job['if'].startswith(start), job['if'])
 
     def test_select_runs_only_with_select_os_select_tests_shards_an_archive_or_a_split_warm(self):
         select = GATE['jobs']['select']
-        self.assertEqual(select['if'], "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
+        self.assertEqual(select['if'], "${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && ("
+                                       "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
                                        " || inputs.shard-members != '' || inputs.test-shards != 0"
-                                       " || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split")
+                                       " || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split) }}")
         inputs = GATE['on']['workflow_call']['inputs']
         self.assertEqual(inputs['select-os']['default'], '[]')
         self.assertEqual((inputs['select-tests']['type'], inputs['select-tests']['default']), ('boolean', 'false'))

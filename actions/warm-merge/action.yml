@@ -25,7 +25,9 @@ description: >-
   may merge into any restored base. A replacement must have workspace run IDs in both entries,
   or dependency identities with the same key after removing any trailing `-restored-<64 lowercase hex>` digest.
   Other mismatches fail. With overlapping main runs, a merge leg whose base was replaced unpacks
-  nothing and saves nothing; the next main run saves. By default the step fails; with report-skip
+  nothing and saves nothing; the next main run saves. The same applies when some legs restored
+  nothing (no commit, and no entry or a dependency identity whose digest is that of an empty target,
+  as when a cache download fails) and the other legs agree on one entry. By default the step fails; with report-skip
   it passes and sets the `skip` output to `true`, and the caller's save step must not run.
   warm-command must build each workspace member with the same features in every shard, since Cargo
   writes a member's profile-level file (for example `target/debug/libfoo.rlib`) at one path for every feature set.
@@ -49,7 +51,8 @@ inputs:
     required: true
   report-skip:
     description: >-
-      `true`: a replaced base passes and sets the `skip` output instead of failing. Only a caller
+      `true`: a replaced base, or legs of which some restored nothing, passes and sets the `skip`
+      output instead of failing. Only a caller
       whose save step runs on `skip == 'false'` may set it; with the default, a replaced base fails
       the step, so a save in rust-cache's post step never runs.
     required: false
@@ -59,7 +62,8 @@ outputs:
   skip:
     description: >-
       With report-skip: `true` when another run saved an entry between the warm legs' restore and
-      this leg's, so this run must save nothing; `false` after a merge.
+      this leg's, or when some warm legs restored nothing while the others agree on one entry, so
+      this run must save nothing; `false` after a merge.
     value: ${{ steps.unpack.outputs.skip }}
 
 runs:

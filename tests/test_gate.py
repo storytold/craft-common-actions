@@ -41,6 +41,12 @@ WRITES = ("github.event_name != 'pull_request' && (github.ref_name == github.eve
           " || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch'))")
 
 
+def waits_for(job):
+    """The jobs a gate job needs beside the main CI turn, which every job needs."""
+    needs = JOBS[job]['needs']
+    return [n for n in ([needs] if isinstance(needs, str) else needs) if n != 'main-ci-turn']
+
+
 def step(name):
     """A step of the gate job, or else of the shared setup."""
     return next(s for s in STEPS + SETUP_STEPS if s.get('name') == name)
@@ -259,13 +265,16 @@ def composite(action, given, context):
             if 'if' not in s or Expression.truthy(expression.evaluate(s['if'].strip().removeprefix('${{').removesuffix('}}')))]
 
 
-def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, select_outputs=None, **call):
+def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, select_outputs=None, turn=None,
+          turn_result=None, **call):
     """The legs a call runs, as GitHub would expand them: (job, name, matrix, steps that run with
     their evaluated `with` and `env`, the shared setup's steps in its place). Every leg and step is
     assumed to pass. `selection` holds the outputs of the select job's select-platforms step, and
-    `select_outputs` sets outputs of the select job's other steps."""
+    `select_outputs` sets outputs of the select job's other steps, and `turn` the main CI turn's
+    outputs and `turn_result` its result (by default it did not run)."""
     jobs = workflow['jobs']
     context = caller(**call)
+    context['needs'] = {'main-ci-turn': {'result': turn_result or ('success' if turn else 'skipped'), 'outputs': dict(turn or {})}}
     expression = Expression(context)
 
     def condition(text):
@@ -291,7 +300,7 @@ def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_fai
         del context['steps']
         if select_failed:
             select = {'result': 'failure', 'outputs': {}}
-    needs = context['needs'] = {'select': select}
+    needs = context['needs'] = {**context['needs'], 'select': select}
     legs = []
     for job_id in ('build', 'after-archive', 'lint', 'gate', 'warm-single', 'warm-superseding', 'warm', 'warm-merge', 'result'):
         job = jobs.get(job_id)
@@ -377,8 +386,18 @@ class GateWorkflowTests(unittest.TestCase):
                 later = JOBS[job]['steps'][names.index('Trim the cache entry to this build') + 1:]
                 self.assertFalse([s for s in later if 'gate-run' in s.get('uses', '')])
 
+    def test_every_trim_caps_the_entry_at_the_callers_size(self):
+        trims = [(name, s) for name, job in JOBS.items() for s in job['steps']
+                 if 'actions/cache-trim@' in s.get('uses', '')]
+        # warm-single and warm-superseding run the gate job's steps.
+        self.assertEqual({name for name, _ in trims}, {'build', 'gate', 'warm-single', 'warm-superseding', 'warm-merge'})
+        for name, step in trims:
+            with self.subTest(job=name):
+                self.assertEqual(step.get('with', {}).get('max-size'), '${{ inputs.cache-max-size }}')
+        self.assertEqual(INPUTS['cache-max-size']['default'], '15')
+
     def test_first_party_actions_share_reviewed_revision(self):
-        expected = {'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge'}
+        expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge'}
         actual = set()
         prefix = 'storytold/craft-common-actions/actions/'
         for _, job in JOBS.items():
@@ -680,8 +699,8 @@ class WarmSplitTests(unittest.TestCase):
                                 for k in (1, 2, 3)]
                          + [('warm-merge', 'cache warm (ubuntu-24.04)'), ('warm-merge', 'cache warm (windows-latest)')])
         # The merge leg waits only for the warm legs, never for the test shards.
-        self.assertEqual(JOBS['warm-merge']['needs'], ['select', 'warm'])
-        self.assertEqual(JOBS['warm']['needs'], 'select')
+        self.assertEqual(waits_for('warm-merge'), ['select', 'warm'])
+        self.assertEqual(waits_for('warm'), ['select'])
 
     def test_pull_requests_run_no_warm_leg(self):
         names = self.names(event='pull_request', ref='x', **SPLIT)
@@ -2338,6 +2357,71 @@ class WarmSplitTests(unittest.TestCase):
             self.assertFalse((out / 'target').exists())
             self.assertTrue((first / 'warm.tar').exists())
 
+    def test_a_leg_that_restored_nothing_beside_restored_legs_saves_nothing(self):
+        # A leg whose cache download failed restores nothing while the other legs restore an entry.
+        empty = hashlib.sha256().hexdigest()
+        hit, missed = f'deps-true-{"a" * 64}-key', f'deps-false-{"a" * 64}-key-restored-{empty}'
+        for report_skip, restored, nothing in ((True, '123', ''), (False, '123', ''), (True, hit, missed)):
+            with self.subTest(report_skip=report_skip, nothing=nothing), tempfile.TemporaryDirectory() as temp:
+                first = self.artifact(temp, 1, entry=restored)
+                self.artifact(temp, 2, base='', entry=nothing)
+                status, output, out = self.merge(temp, report_skip=report_skip, entry=restored)
+                self.assertNotIn('different commits or cache entries', output)
+                if report_skip:
+                    self.assertEqual(status, 0, output)
+                    self.assertIn('::notice::a warm leg restored no cache entry', output)
+                    self.assertEqual(Path(temp, 'github-output').read_text(), 'skip=true\n')
+                else:
+                    self.assertEqual(status, 1, output)
+                    self.assertIn('::error::a warm leg restored no cache entry', output)
+                self.assertFalse((out / 'target').exists())
+                self.assertTrue((first / 'warm.tar').exists())
+
+    def test_a_merge_that_restored_nothing_beside_mixed_legs_saves_nothing(self):
+        empty = hashlib.sha256().hexdigest()
+        missed = f'deps-false-{"a" * 64}-key-restored-{empty}'
+        for report_skip in (True, False):
+            for nothing in ('', missed):
+                with self.subTest(report_skip=report_skip, nothing=nothing), tempfile.TemporaryDirectory() as temp:
+                    first = self.artifact(temp, 1)
+                    second = self.artifact(temp, 2, base='', entry=nothing)
+                    status, output, out = self.merge(temp, base='', entry=nothing, report_skip=report_skip)
+                    if report_skip:
+                        self.assertEqual(status, 0, output)
+                        self.assertIn('::notice::a warm leg restored no cache entry', output)
+                        self.assertEqual(Path(temp, 'github-output').read_text(), 'skip=true\n')
+                    else:
+                        self.assertEqual(status, 1, output)
+                        self.assertIn('::error::a warm leg restored no cache entry', output)
+                    self.assertFalse((out / 'target').exists())
+                    self.assertTrue((first / 'warm.tar').exists())
+                    self.assertTrue((second / 'warm.tar').exists())
+
+    def test_two_legs_that_restored_different_entries_still_fail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1)
+            self.artifact(temp, 2, base='', entry='')
+            self.artifact(temp, 3, entry='456')
+            status, output, out = self.merge(temp, shards=3)
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::the warm legs restored different commits or cache entries', output)
+            self.assertFalse((out / 'target').exists())
+        # A dependency fallback restore beside a hit is a different entry, not a leg that restored nothing.
+        hit, fallback = f'deps-true-{"a" * 64}-key', f'deps-false-{"a" * 64}-key-restored-{"b" * 64}'
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1, entry=hit)
+            self.artifact(temp, 2, base='', entry=fallback)
+            status, output, out = self.merge(temp, entry=hit)
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::the warm legs restored different commits or cache entries', output)
+        # A leg that restored nothing does not hide a merge leg that restored an unrelated entry.
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1, entry=hit)
+            self.artifact(temp, 2, base='', entry='')
+            status, output, out = self.merge(temp, entry=f'deps-true-{"c" * 64}-other')
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::the merge leg restored a different cache identity', output)
+
     def test_empty_warm_bases_allow_an_empty_or_populated_merge_base(self):
         for restored in ('', NEW):
             with self.subTest(restored=restored), tempfile.TemporaryDirectory() as temp:
@@ -2573,7 +2657,7 @@ class LintPartTests(unittest.TestCase):
         self.assertEqual(graph(lint_command=''), graph())
 
     def test_lint_never_waits_for_the_build(self):
-        self.assertEqual(self.JOB['needs'], 'select')
+        self.assertEqual(waits_for('lint'), ['select'])
 
     def test_the_test_part_keeps_the_gate_check_name(self):
         names = [name for _, name, _, _ in graph(lint_command='cargo clippy', warm_command='cargo test --no-run',
@@ -2643,8 +2727,8 @@ class ShardTests(unittest.TestCase):
             ('warm-single', 'cache warm (ubuntu-24.04)'), ('warm-single', 'cache warm (windows-latest)'),
             ('result', 'gate (ubuntu-24.04)'), ('result', 'gate (windows-latest)')])
         # Without archive-command the build job is skipped, so the shards wait only for `select`.
-        self.assertEqual(JOBS['gate']['needs'], ['select', 'build'])
-        self.assertEqual(JOBS['result']['needs'], ['select', 'build', 'after-archive', 'gate'])
+        self.assertEqual(waits_for('gate'), ['select', 'build'])
+        self.assertEqual(waits_for('result'), ['select', 'build', 'after-archive', 'gate'])
 
     def test_every_shard_restores_the_gate_entry_and_only_shard_1_saves_it(self):
         legs = graph(**SHARDED)
@@ -3109,7 +3193,7 @@ class MarkdownOnlyTests(unittest.TestCase):
                 context = caller(event='pull_request', test_shards=3, markdown_only_skips_tests=enabled)
                 self.assertEqual(context['inputs']['select-os'], '[]')
                 expression = Expression(context)
-                self.assertTrue(expression.evaluate(JOBS['select']['if']))
+                self.assertTrue(expression.evaluate(JOBS['select']['if'].strip().removeprefix('${{').removesuffix('}}')))
                 for selected in (checkout, self.STEP):
                     self.assertEqual(expression.evaluate(selected['if']), enabled)
 
@@ -3636,8 +3720,8 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(ran(steps, 'Gate')[0]['command'], SHARDED['shard_command'])
 
     def test_only_the_shards_wait_for_the_build(self):
-        self.assertEqual(JOBS['lint']['needs'], 'select')
-        self.assertEqual(JOBS['gate']['needs'], ['select', 'build'])
+        self.assertEqual(waits_for('lint'), ['select'])
+        self.assertEqual(waits_for('gate'), ['select', 'build'])
         self.assertIn("needs.build.result != 'failure'", JOBS['gate']['if'])
 
 
@@ -3741,6 +3825,49 @@ class WorkspaceCrateTests(unittest.TestCase):
 
 # The profile half of the cache key, and the rest of the key's layout, are tested where they now
 # live: tests/test_rust_cache.py.
+
+
+class MainCiTurnTests(unittest.TestCase):
+    CALLS = (dict(lint_command='cargo clippy', warm_command='cargo test --no-run'),
+             dict(SHARDED, lint_command='cargo clippy', warm_command='cargo test --no-run'),
+             dict(SPLIT, lint_command='cargo clippy'),
+             ARCHIVED)
+
+    def test_a_superseded_main_run_runs_no_leg(self):
+        # Every job must wait for the turn, or a superseded push still starts it on its runner. A
+        # newer push cancels a waiting turn, which leaves no outputs.
+        for call in self.CALLS:
+            with self.subTest(call=sorted(call)):
+                self.assertTrue(graph(turn={'run': 'true'}, **call))
+                self.assertEqual(graph(turn={'run': 'false'}, **call), [])
+                self.assertEqual(graph(turn_result='cancelled', **call), [])
+
+    def test_a_failed_turn_runs_every_leg(self):
+        for call in self.CALLS:
+            with self.subTest(call=sorted(call)):
+                self.assertEqual(graph(turn_result='failure', **call), graph(**call))
+
+    def test_only_later_pushes_of_the_same_call_share_a_turn_group(self):
+        concurrency = JOBS['main-ci-turn']['concurrency']
+
+        def group(run_id, event='push', ref='main', **inputs):
+            context = caller(event=event, ref=ref, **inputs)
+            context['github'].update(workflow='CI', ref=f'refs/heads/{ref}', run_id=run_id)
+            return Expression(context)(concurrency['group'].strip())
+
+        # A newer push cancels the older run's waiting turn...
+        self.assertEqual(group(1), group(2))
+        # ...but never the turn of another gate call in the same run,
+        self.assertNotEqual(group(1), group(1, os='["windows-latest"]'))
+        self.assertNotEqual(group(1), group(1, cache_name='wasm'))
+        # nor anything in runs the turn does not apply to.
+        self.assertNotEqual(group(1, event='pull_request', ref='1/merge'), group(2, event='pull_request', ref='1/merge'))
+        self.assertNotEqual(group(1, main_ci_interval_minutes=0), group(2, main_ci_interval_minutes=0))
+
+    def test_a_run_given_its_turn_runs_what_a_run_without_one_runs(self):
+        for call in self.CALLS:
+            with self.subTest(call=sorted(call)):
+                self.assertEqual(graph(turn={'run': 'true'}, **call), graph(**call))
 
 
 if __name__ == '__main__':
