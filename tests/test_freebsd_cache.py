@@ -259,6 +259,58 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         self.assertFalse((self.cache / "target/debug/incremental").exists())
         self.assertEqual((self.cache / "target/debug/build/dependency/incremental/lib.rs").read_text(), "keep")
 
+    def test_save_leaves_out_workspace_artifacts_and_keeps_dependencies(self):
+        metadata = ('{"workspace_members":["a","b","c"],"packages":['
+                    '{"id":"a","name":"my-app","targets":[{"name":"my-app"},{"name":"import_fuzz"},'
+                    '{"name":"libfoo"},{"name":"bar"},{"name":"dev_only"}]},'
+                    '{"id":"b","name":"build","targets":[{"name":"build"}]},'
+                    '{"id":"c","name":"shared-geom","targets":[{"name":"shared-geom"}]}]}')
+        self.tool("cargo", "import os, sys\nassert os.getcwd() == os.environ['GITHUB_WORKSPACE']\n"
+                  "assert sys.argv[1] == 'metadata', sys.argv\n"
+                  "if '--no-deps' not in sys.argv:\n"
+                  "    sys.exit('dev-only dependency sources have not been downloaded')\n"
+                  f"print({metadata!r})\n")
+        self.write(self.root, "Cargo.lock", '\n'.join([
+            'version = 4',
+            '[[package]]', 'name = "my-app"', 'version = "0.1.0"',
+            '[[package]]', 'name = "shared-geom"', 'version = "0.1.0"',
+            'source = "git+https://example.com/shared-geom#abcdef"',
+            '[[package]]', 'name = "serde"', 'version = "1.0.0"',
+            'source = "registry+https://github.com/rust-lang/crates.io-index"',
+            '[[package]]', 'name = "foo"', 'version = "1.0.0"',
+            'source = "registry+https://github.com/rust-lang/crates.io-index"',
+            '[[package]]', 'name = "libbar"', 'version = "1.0.0"',
+            'source = "registry+https://github.com/rust-lang/crates.io-index"',
+            '[[package]]', 'name = "dev-only"', 'version = "1.0.0"',
+            'source = "registry+https://github.com/rust-lang/crates.io-index"',
+        ]))
+        self.transfer("restore", CACHE_PROFILE="release")
+        profile = "var/tmp/craft-target/release/"
+        h = "0123456789abcdef"
+        workspace = (f"deps/my_app-{h}", f"deps/my_app-{h}.d", f"deps/libmy_app-{h}.rlib", f"deps/import_fuzz-{h}",
+                     f".fingerprint/my-app-{h}/lib", f"build/my-app-{h}/output", "my-app", "my-app.d",
+                     "examples/demo", f"deps/build-{h}", f"deps/liblibfoo-{h}.rlib",
+                     f"deps/bar-{h}", "liblibfoo.rlib", "bar")
+        dependencies = (f"deps/libserde-{h}.rlib", f"deps/serde-{h}.d", f".fingerprint/serde-{h}/lib",
+                        f"build/serde-{h}/output", f"deps/libmy_app_sys-{h}.rlib",
+                        f".fingerprint/my-app-sys-{h}/lib", f"build/my-app-sys-{h}/output",
+                        f"deps/libshared_geom-{h}.rlib", f".fingerprint/shared-geom-{h}/lib",
+                        f"build/shared-geom-{h}/output", f"deps/libfoo-{h}.rlib", f"deps/libfoo-{h}.d",
+                        f"deps/libfoo-{h}", f"deps/libbar-{h}.rlib", f"deps/libbar-{h}",
+                        f"deps/liblibbar-{h}.rlib", "libbar.rlib", f"deps/libdev_only-{h}.rlib",
+                        f".fingerprint/dev-only-{h}/lib", f"build/dev-only-{h}/output",
+                        f"deps/my_app-{h}0.d", f"deps/my_app-{h[:-1]}.d")
+        for path in workspace:
+            self.write(self.guest, profile + path, "workspace")
+        for path in dependencies:
+            self.write(self.guest, profile + path, "dependency")
+        self.transfer("save", CACHE_PROFILE="release")
+        saved = self.cache / "target/release"
+        for path in workspace:
+            self.assertFalse((saved / path).exists(), path)
+        for path in dependencies:
+            self.assertEqual((saved / path).read_text(), "dependency", path)
+
     def test_untouched_empty_guest_profile_preserves_host_artifacts(self):
         self.write(self.cache, "target/release/app", "cached-release")
         self.transfer("restore")
@@ -393,7 +445,8 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                     self.assertEqual(cache_step["with"]["target"],
                                      "${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}")
                     self.assertEqual(cache_step.get("continue-on-error"), "true")
-                    self.assertEqual(cache_step.get("timeout-minutes"), "10")
+                    expected = "15" if filename == "freebsd.yml" and cache_step is save else "10"
+                    self.assertEqual(cache_step.get("timeout-minutes"), expected)
                 self.assertIn("steps.cargo-cache.outputs.key != ''", save["if"])
                 self.assertIn("steps.cargo-cache.outcome", build["run"])
                 self.assertTrue(save["if"].startswith(
