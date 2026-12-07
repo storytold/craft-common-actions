@@ -35,7 +35,10 @@ inputs:
       directory declares it in its
       Cargo.toml under `[package.metadata.craft] reads` (repository paths, files or directories);
       the step fails on an undeclared or stale read. A member whose tests read the files of every
-      member sets `reads-every-member = true` there instead
+      member sets `reads-every-member = true` there instead. If Rust syntax or a path cannot be
+      resolved, every leg and every test runs. If the parser cannot be imported (for example after a failed install), every
+      leg and every test runs, only stale reads are checked, and a warning that the undeclared-read
+      check did not run is the only sign of it
     required: false
     default: "false"
   label:
@@ -99,6 +102,20 @@ runs:
         SELECT_TESTS: ${{ inputs.select-tests }}
         LABEL: ${{ inputs.label }}
         SHARD_MEMBERS: ${{ inputs.shard-members }}
-      run: >-
-        python3 "$SCRIPT" --os "$OS" --select-os "$SELECT_OS" --paths "$PATHS" --crates "$CRATES"
+      run: |
+        selector_python=python3
+        if [ "$EVENT" = pull_request ]; then
+          if python3 -m venv --system-site-packages "$RUNNER_TEMP/select-platforms-venv"; then
+            selector_python="$RUNNER_TEMP/select-platforms-venv/bin/python"
+            if [ -e "$RUNNER_TEMP/select-platforms-venv/Scripts/python.exe" ]; then
+              selector_python="$RUNNER_TEMP/select-platforms-venv/Scripts/python.exe"
+            fi
+            pip_limit=
+            if command -v timeout >/dev/null; then pip_limit='timeout 120'; fi
+            $pip_limit "$selector_python" -m pip install --timeout 30 --retries 2 --only-binary=:all: --require-hashes -r "$GITHUB_ACTION_PATH/requirements.txt" || echo '::warning::Parser installation failed; selection will use the available parser or select everything.'
+          else
+            echo '::warning::Parser installation failed; selection will use the available parser or select everything.'
+          fi
+        fi
+        "$selector_python" "$SCRIPT" --os "$OS" --select-os "$SELECT_OS" --paths "$PATHS" --crates "$CRATES" \
         --docs "$DOCS" --select-tests "$SELECT_TESTS" --label "$LABEL" --shard-members "$SHARD_MEMBERS"
