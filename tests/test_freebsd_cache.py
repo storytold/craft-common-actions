@@ -158,6 +158,42 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((self.root / "outputs").read_text(), f"prefix={expected}\n")
 
+    def test_cache_save_input_does_not_change_the_key(self):
+        # toJSON(inputs) as the Actions log shows it: two-space indent, inputs in declared order.
+        before = ('{\n  "architectures": "",\n  "build-jobs": 4,\n  "skip-tests": false,\n'
+                  '  "custom-test-command": "export A=0\\nrun \\"$x\\" /tmp \u00e9"\n}')
+        with_input = before[:-2] + ',\n  "cache-save": %s\n}'
+        key = self.identity(CACHE_CONFIGURATION=before)["key"]
+        for value in ("true", "false"):
+            with self.subTest(value=value):
+                self.assertEqual(self.identity(CACHE_CONFIGURATION=with_input % value)["key"], key)
+        changed = before.replace('"build-jobs": 4', '"build-jobs": 2') [:-2] + ',\n  "cache-save": false\n}'
+        self.assertNotEqual(self.identity(CACHE_CONFIGURATION=changed)["key"], key)
+
+    def test_save_off_restores_but_never_saves(self):
+        steps = ACTION["runs"]["steps"]
+        self.assertEqual(ACTION["inputs"]["save"]["default"], "true")
+        transfer = next(s for s in steps if s.get("name") == "Transfer Cargo data across the VM boundary")
+        self.assertIn("inputs.save == 'true'", transfer["env"]["CACHE_CAN_SAVE"])
+        for step in steps:
+            if step.get("id") == "day" or step.get("uses", "").startswith("actions/cache/save@"):
+                self.assertIn("inputs.save == 'true'", step["if"])
+        restore = next(s for s in steps if s.get("id") == "restore")
+        self.assertNotIn("inputs.save", restore.get("if", ""))
+        self.transfer("restore")
+        self.write(self.guest, "var/tmp/craft-target/debug/deps/libdependency.rlib", "built")
+        self.transfer("package", CACHE_CAN_SAVE="false")
+        self.transfer("save", CACHE_CAN_SAVE="false")
+        self.assertFalse((self.cache / "target/debug/deps/libdependency.rlib").exists())
+        workflow = yaml.load((ROOT / ".github/workflows/freebsd.yml").read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(workflow["on"]["workflow_call"]["inputs"]["cache-save"]["default"], "true")
+        cache_steps = [s for s in workflow["jobs"]["freebsd"]["steps"] if "/freebsd-cargo-cache@" in s.get("uses", "")]
+        for step in cache_steps:
+            if step["with"].get("phase") in ("package", "save"):
+                self.assertEqual(step["with"]["save"], "${{ inputs.cache-save }}")
+            if step["with"].get("phase") == "save":
+                self.assertIn("&& inputs.cache-save &&", step["if"])
+
     def test_cold_restore_is_valid_and_warm_restore_loads_only_selected_profile(self):
         self.transfer("restore")
         self.write(self.cache, "registry/src/dependency/lib.rs", "source")
