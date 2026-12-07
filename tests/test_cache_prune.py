@@ -47,6 +47,32 @@ class FamilyTests(unittest.TestCase):
                 self.assertIsNone(prune.family(key, []))
 
 
+def freebsd(compatible, fingerprint, day='20261207-', sha='0bb45e97bc3e64f73874901cb31243e534bb98a7'):
+    """An actions/freebsd-cargo-cache key: compatible build, dependency fingerprint, day, commit."""
+    return f'freebsd-cargo-v3-{compatible * 64}-{fingerprint * 64}-{day}{sha}'
+
+
+class FreeBsdTests(unittest.TestCase):
+    def deleted(self, entries):
+        return sorted(e['id'] for e, _ in prune.plan(entries, []))
+
+    def test_one_family_per_compatible_build(self):
+        self.assertEqual(prune.family(freebsd('e', '7'), []), ('replaced', 'freebsd-cargo-v3-' + 'e' * 64))
+        self.assertEqual(prune.family(freebsd('e', '8', day=''), []), ('replaced', 'freebsd-cargo-v3-' + 'e' * 64))
+        self.assertNotEqual(prune.family(freebsd('a', '7'), []), prune.family(freebsd('e', '7'), []))
+        self.assertIsNone(prune.family(freebsd('e', '7')[:-1], []))
+
+    def test_the_next_days_entry_replaces_the_last(self):
+        # x86_64 and aarch64 builds are separate families; yesterday's x86_64 entry still used after
+        # today's was created stays.
+        entries = [entry(1, freebsd('e', '7', '20261206-'), '02:00', '02:05'),
+                   entry(2, freebsd('e', '8', '20261207-'), '04:00'),
+                   entry(3, freebsd('a', '7', '20261206-'), '02:00'),
+                   entry(4, freebsd('c', '7', '20261206-'), '02:00', '05:00'),
+                   entry(5, freebsd('c', '7', '20261207-'), '04:00')]
+        self.assertEqual(self.deleted(entries), [1])
+
+
 class PlanTests(unittest.TestCase):
     def deleted(self, entries, names=()):
         return sorted(e['id'] for e, _ in prune.plan(entries, list(names)))

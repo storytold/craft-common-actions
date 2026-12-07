@@ -4,8 +4,9 @@ description: >-
   holds `permissions: actions: write` (the gate's jobs hold no write permission, so this runs in the
   caller's own job). Rolling `cache-workspace-crates` entries: all but the newest of each job, OS and
   architecture. Other rust-cache entries (`...-<os>-<arch>-<environment hash>-<lockfile hash>`), and
-  `<name>-<sha256>` entries for the names in `content-keys`: an older entry of the same family once
-  nothing has used it since the newest was created. Everything else (apt packages, tool caches) stays.
+  `<name>-<sha256>` entries for the names in `content-keys`, and actions/freebsd-cargo-cache entries
+  (one family per compatible build): an older entry of the same family once nothing has used it
+  since the newest was created. Everything else (apt packages, tool caches) stays.
   With `watch`, it starts with the run and prunes each time one of `saving-jobs` finishes, so a new
   entry's predecessor goes within about 30 seconds of the save; it ends when none of them is still
   queued or running, after the cache list shows the last one's entry (at most three more polls),

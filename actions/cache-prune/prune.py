@@ -8,7 +8,10 @@ Families:
   has used it since the newest was created (a run that still restores it keeps it). The family
   leaves out the environment and lockfile hashes, so that a toolchain or lockfile update replaces
   the old entry; two jobs that share a key name but differ in toolchain or environment would count
-  as one family.
+  as one family;
+- actions/freebsd-cargo-cache entries (`freebsd-cargo-v<n>-<compatible>-<fingerprint>-<day>-<sha>`):
+  the same rule, with one family per compatible build (guest toolchain, configuration, profile and
+  target), so a newer day's or fingerprint's entry replaces the last one.
 A rolling entry also replaces the other rust-cache entries of the same job, OS and architecture
 (`<v>-rust-<profile>-<job>-<os>-<arch>-...`, written before the job turned `cache-workspace-crates`
 on): each goes once nothing has used it since the newest rolling entry was created. A plain entry
@@ -27,6 +30,7 @@ import urllib.request
 
 CRATES = re.compile(r'^(?P<prefix>.+?)-rust-[0-9a-f]{64}-(?P<entry>.+-crates-[A-Za-z_]+-[a-z0-9]+)-(?P<run>[0-9]+)-(?P<attempt>[0-9]+)-')
 RUST = re.compile(r'^(?P<name>.+-rust-.+)-(?P<os>Linux|Windows_NT|Darwin)-(?P<arch>[a-z0-9]+)-[0-9a-f]{8}-[0-9a-f]{8}$')
+FREEBSD = re.compile(r'^(?P<name>freebsd-cargo-v[0-9]+-[0-9a-f]{64})-[0-9a-f]{64}-(?:[0-9]{8}-)?[0-9a-f]{40}$')
 PROFILE = re.compile(r'-[0-9a-f]{64}(?=-)')
 POLL_SECONDS = 30
 # Polls after the last saving job, while the cache list does not show an entry it saved yet.
@@ -41,6 +45,9 @@ def family(key, content_names):
     m = RUST.match(key)
     if m:
         return 'replaced', f"{PROFILE.sub('', m['name'])}-{m['os']}-{m['arch']}"
+    m = FREEBSD.match(key)
+    if m:
+        return 'replaced', m['name']
     for name in content_names:
         if re.fullmatch(re.escape(name) + r'-[0-9a-f]{64}', key):
             return 'replaced', name
