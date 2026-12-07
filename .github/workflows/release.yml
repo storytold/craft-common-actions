@@ -129,6 +129,17 @@ on:
         type: boolean
         required: false
         default: false
+      codegen-units:
+        description: >-
+          Codegen units for every release compile (macOS, Windows, Linux, riscv64, FreeBSD, web and
+          server), set as CARGO_PROFILE_RELEASE_CODEGEN_UNITS. It overrides [profile.release] for
+          every crate unless the app sets a per-package release override, and keeps the app's LTO
+          setting. Empty keeps the app's own setting, except on FreeBSD, which builds with 16 unless
+          this is set; a value here replaces that 16. Anything other than a whole number from 1 to
+          4294967295 fails the build jobs.
+        type: string
+        required: false
+        default: ""
 
     secrets:
       APPLE_CERTIFICATE:
@@ -349,6 +360,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-macos-${{ matrix.target }}
@@ -448,6 +462,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-macos-universal
@@ -619,6 +636,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-windows-${{ matrix.arch }}
@@ -727,6 +747,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-linux-${{ matrix.arch }}
@@ -1010,8 +1033,9 @@ jobs:
       # FreeBSD only: the 12 GB guest OOM-kills the final ThinLTO link of large apps at the
       # apps' codegen-units=1 (photocraft: ARC 0.4 GB, "failed to reclaim memory"). 16 codegen
       # units keeps LTO thin and cuts peak link memory; it overrides [profile.release] for
-      # every crate unless an app sets a per-package release override.
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      # every crate unless an app sets a per-package release override. The codegen-units input,
+      # when set, replaces the 16; the "Release codegen units" step checks it before the VM starts.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.codegen-units || 16 }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
@@ -1037,6 +1061,9 @@ jobs:
               exit 1
               ;;
           esac
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1273,7 +1300,7 @@ jobs:
           # Only what changes the FreeBSD build. Not toJSON(inputs): contributors-artifact names
           # this run (contributor-snapshot-<run id>-<attempt>), so no later run could restore the
           # entry, and dry-run must share it, so that a dry run restores the release's cache (it saves none).
-          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release)) }}
+          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3},"codegen-units":{4}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release), toJSON(inputs.codegen-units)) }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
       # Ends 40 minutes before the job's 300, which leaves time to stop the guest build and
@@ -1398,7 +1425,7 @@ jobs:
           # Only what changes the FreeBSD build. Not toJSON(inputs): contributors-artifact names
           # this run (contributor-snapshot-<run id>-<attempt>), so no later run could restore the
           # entry, and dry-run must share it, so that a dry run restores the release's cache (it saves none).
-          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release)) }}
+          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3},"codegen-units":{4}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release), toJSON(inputs.codegen-units)) }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
           key: ${{ steps.cargo-cache.outputs.key }}
@@ -1477,6 +1504,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-web
@@ -1570,6 +1600,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-linux-riscv64
@@ -1671,6 +1704,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-server-${{ matrix.arch }}
