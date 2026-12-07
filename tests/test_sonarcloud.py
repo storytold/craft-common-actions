@@ -105,7 +105,8 @@ class SonarCloudTests(unittest.TestCase):
 
     def test_duplication_exclusions_are_read_as_the_scanner_reads_them(self):
         for line in ('sonar.cpd.exclusions = **/table?.rs', 'sonar.cpd.exclusions:**/table?.rs',
-                     '  sonar.cpd.exclusions=**/table?.rs  ', 'sonar.cpd.exclusions=**/table?.rs\r'):
+                     '  sonar.cpd.exclusions=**/table?.rs  ', 'sonar.cpd.exclusions=**/table?.rs\r',
+                     '\tsonar.cpd.exclusions\t=\t**/table?.rs \t\r'):
             with self.subTest(line=line):
                 result, output = self.run_validation_with_properties(f'sonar.organization=x\r\n{line}\n')
                 self.assertEqual(result.returncode, 0, result.stdout)
