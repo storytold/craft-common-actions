@@ -811,6 +811,7 @@ jobs:
           cargo llvm-cov report --lcov --output-path lcov.info \
             --ignore-filename-regex "$COVERAGE_IGNORE"
       - name: Download shard profiles and archive
+        id: shard-profiles
         if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -979,14 +980,15 @@ jobs:
             -Dsonar.organization=storytold
             -Dsonar.rust.lcov.reportPaths=lcov.info
             "-Dsonar.cpd.exclusions=${{ steps.project.outputs.cpd }}"
+      # Report recorded failures after the scan, including when the scanner itself fails.
       - name: Fail on Rust coverage generation failure
-        if: steps.coverage.outcome == 'failure'
+        if: ${{ !cancelled() && steps.coverage.outcome == 'failure' }}
         shell: bash
         run: |
           echo "::error::cargo llvm-cov failed to build the test archive or write lcov.info"
           exit 1
       - name: Fail on Rust instrumented test failures
-        if: steps.coverage.outputs.test_status != '' && steps.coverage.outputs.test_status != '0'
+        if: ${{ !cancelled() && steps.coverage.outputs.test_status != '' && steps.coverage.outputs.test_status != '0' }}
         shell: bash
         env:
           RUST_TEST_STATUS: ${{ steps.coverage.outputs.test_status }}
@@ -994,14 +996,14 @@ jobs:
           echo "::error::instrumented Rust tests exited with status $RUST_TEST_STATUS"
           exit 1
       - name: Fail on JavaScript/TypeScript test failures
-        if: steps.node-coverage.outputs.status != '' && steps.node-coverage.outputs.status != '0'
+        if: ${{ !cancelled() && steps.node-coverage.outputs.status != '' && steps.node-coverage.outputs.status != '0' }}
         env:
           NODE_COVERAGE_STATUS: ${{ steps.node-coverage.outputs.status }}
         run: |
           echo "::error::node-coverage-script exited with status $NODE_COVERAGE_STATUS"
           exit 1
       - name: Fail on Rust shard test failures
-        if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
+        if: ${{ !cancelled() && steps.shard-profiles.outcome == 'success' }}
         shell: bash
         env:
           TOTAL_SHARDS: ${{ inputs.shards }}
@@ -1017,7 +1019,7 @@ jobs:
             fi
             status="$(cat "$path")"
             if [ "$status" != 0 ]; then
-              echo "::error::Coverage shard $shard tests failed (exit $status); analysis was still uploaded"
+              echo "::error::Coverage shard $shard tests failed (exit $status)"
               failed=1
             fi
           done
