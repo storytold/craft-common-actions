@@ -276,10 +276,10 @@ jobs:
       # The `release` environment holds the signing keys and also trusts refs/heads/nightly-signer (the
       # nightly signer's branch). A stable build binds it only on refs/heads/release (see each job's
       # `environment:`), and a real (non-dry) stable run anywhere else stops here, before any build.
-      - name: Refuse to publish a staged release
-        if: inputs.stage-flatpak-oci && inputs.publish
+      - name: Refuse publication or frozen promotion in staging mode
+        if: inputs.stage-flatpak-oci && (inputs.publish || inputs.photocraft-024-draft-id != '' || inputs.photocraft-024-publish)
         run: |
-          echo "::error::staging the OCI layout is incompatible with automatic publication"
+          echo "::error::staging the OCI layout is incompatible with automatic publication or the frozen PhotoCraft release path"
           exit 1
       - name: Stable releases run only on refs/heads/release
         # Expression `==` ignores case, so the exact ref check is done in the shell, for every real run.

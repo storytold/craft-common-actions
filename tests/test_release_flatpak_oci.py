@@ -108,6 +108,16 @@ class FlatpakOciPublishTests(unittest.TestCase):
         self.assertEqual(STEP.get("if"), "${{ " + condition + " && !inputs.stage-flatpak-oci) }}")
         self.assertEqual(STAGE.get("if"), "${{ " + condition + " && inputs.stage-flatpak-oci) }}")
 
+    def test_staging_rejects_all_frozen_release_inputs_before_protected_jobs(self):
+        guard = next(step for step in WORKFLOW["jobs"]["version"]["steps"]
+                     if step.get("name") == "Refuse publication or frozen promotion in staging mode")
+        self.assertEqual(guard["if"],
+                         "inputs.stage-flatpak-oci && (inputs.publish || "
+                         "inputs.photocraft-024-draft-id != '' || inputs.photocraft-024-publish)")
+        result = subprocess.run([BASH, "-e", "-c", guard["run"]], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("incompatible with automatic publication or the frozen PhotoCraft release path", result.stdout)
+
     def test_staging_keeps_a_manifest_and_layout_without_a_registry_call(self):
         import tarfile
 
