@@ -67,7 +67,24 @@ runs:
         if [ -n "$CACHE_TARGET" ]; then
           profile_identity="$CACHE_PROFILE|target=$CACHE_TARGET"
         fi
-        compatible=$(printf '%s\n' "$guest" "$CACHE_CONFIGURATION" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
+        # freebsd.yml passes toJSON(inputs). Leave out the inputs added after its keys were set when
+        # they hold the value that builds as before: cargo-cache (a run that uses the cache builds
+        # what it always did) and aarch64-check-only when false. The rest is re-serialised as
+        # toJSON writes it (two-space indent, input order), so existing callers keep their entries.
+        configuration=$CACHE_CONFIGURATION
+        case "$configuration" in
+          *'"cargo-cache"'*|*'"aarch64-check-only"'*)
+            configuration=$(printf '%s' "$configuration" | python3 -c '
+        import json, sys
+        data = json.loads(sys.stdin.read())
+        data.pop("cargo-cache", None)
+        if data.get("aarch64-check-only") is False:
+            del data["aarch64-check-only"]
+        sys.stdout.write(json.dumps(data, indent=2, ensure_ascii=False))
+        ')
+            ;;
+        esac
+        compatible=$(printf '%s\n' "$guest" "$configuration" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
         fingerprint=$(printf '%s\n' "$compatible" "$CACHE_SOURCE_HASH" | sha256sum | cut -d ' ' -f 1)
         fallback_prefix="freebsd-cargo-v3-$compatible-"
         prefix="$fallback_prefix$fingerprint-"

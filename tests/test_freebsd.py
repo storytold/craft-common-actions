@@ -31,7 +31,7 @@ PACKAGE_TEMPLATE = next(step["run"] for step in STEPS if step.get("name") == "Bu
 class FreeBSDRunTests(unittest.TestCase):
     def run_vm(self, *, command="", fail_test=0, package="valid", package_check=True,
                skip_tests=False, fonts=False, require_fonts=False, fail_build=False, arch="x86_64", restore_failed=False, checkpoint_failed=False,
-               cross_env=None, root=False, build_extra_args="", test_extra_args="", build_jobs="4"):
+               cross_env=None, root=False, build_extra_args="", test_extra_args="", build_jobs="4", check_only=False):
         if cross_env is None:
             cross_env = arch == "aarch64"
         inputs = {key: value.get("default", "") for key, value in DATA["on"]["workflow_call"]["inputs"].items()}
@@ -43,6 +43,7 @@ class FreeBSDRunTests(unittest.TestCase):
             "build-jobs": build_jobs,
             "cargo-build-extra-args": build_extra_args,
             "cargo-test-extra-args": test_extra_args,
+            "aarch64-check-only": str(check_only).lower(),
         })
 
         def replace(match):
@@ -73,7 +74,7 @@ printf '%s|%s|%s|%s\\n' "$1" "${CRAFT_FONTS_DIR-}" "${CRAFT_FONTS_REQUIRED-}" "$
 python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >> "$PWD/args.jsonl"
 printf '%s\\n' "${CARGO_BUILD_TARGET-}" >> "$PWD/target.log"
 printf '%s\\n' "$CARGO_BUILD_JOBS" >> "$PWD/jobs.log"
-if [ "$1" = build ]; then
+if [ "$1" = build ] || [ "$1" = check ]; then
   [ "$FAIL_BUILD" = false ] || exit 31
 else
   count=0
@@ -350,7 +351,7 @@ fi
         for name in ("Checkpoint tests and restore the release profile", "Build and validate the FreeBSD package"):
             with self.subTest(step=name):
                 step = next(step for step in STEPS if step.get("name") == name)
-                self.assertEqual(step["if"], "inputs.run-package-check && matrix.arch != 'aarch64'")
+                self.assertTrue(step["if"].endswith("inputs.run-package-check && matrix.arch != 'aarch64'"), step["if"])
 
     def test_vm_is_always_x86_64(self):
         # An emulated aarch64 guest compiles about 23 times slower than the KVM-accelerated x86_64 one (#33).
@@ -371,6 +372,19 @@ fi
                 self.assertEqual([line.split("|")[0] for line in result["log"]], ["build"], result)
                 self.assertEqual(result["targets"], ["aarch64-unknown-freebsd"], result)
                 self.assertIn("tests built, not run", result["output"], result)
+
+    def test_aarch64_check_only_type_checks_every_target_without_building(self):
+        result = self.run_vm(arch="aarch64", check_only=True, package_check=False)
+        self.assertEqual(result["code"], 0, result)
+        self.assertEqual(result["args"], [["check", "--workspace", "--all-targets", "--locked"]], result)
+        self.assertEqual(result["targets"], ["aarch64-unknown-freebsd"], result)
+        self.assertIn("tests type-checked, not built or run", result["output"], result)
+        # The native leg still builds and runs its tests.
+        native = self.run_vm(check_only=True, package_check=False)
+        self.assertEqual(native["code"], 0, native)
+        self.assertEqual([line.split("|")[0] for line in native["log"]], ["build", "test"], native)
+        default = DATA["on"]["workflow_call"]["inputs"]["aarch64-check-only"]["default"]
+        self.assertEqual(default, "false")
 
     def test_x86_64_builds_natively_and_runs_tests(self):
         result = self.run_vm(package_check=False)

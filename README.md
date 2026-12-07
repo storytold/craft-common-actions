@@ -371,6 +371,9 @@ Pull requests default to `x86_64`; pushes, schedules and manual runs retain both
 cross-compiled in it with stable Rust (the standard library comes from FreeBSD's
 aarch64 `lang/rust` package, against an arm64 sysroot built from `base.txz`). Its
 tests are built but not run, and its package check is skipped.
+`aarch64-check-only: true` runs `cargo check --workspace --all-targets` on that leg
+instead of `cargo build`: every target is still type-checked for aarch64, nothing is
+linked, and `release.yml` keeps building and linking the aarch64 release binaries.
 
 The release workflow builds FreeBSD for `freebsd-architectures`, which defaults to
 `'["x86_64","aarch64"]'`; callers can narrow it, for example `'["x86_64"]'`. An app's
@@ -426,6 +429,11 @@ The save step in `freebsd.yml` has 15 minutes; `release.yml` keeps 10 minutes. A
 restore discards partial guest data before building; a failed checkpoint discards
 the partial release profile before packaging. Required build/package steps reclaim
 debug disk space independently of the optional checkpoint. GitHub's normal repository and branch cache access rules apply.
+`cargo-cache: false` skips the restore, the package checkpoint and the save, so every run
+builds from an empty target and the repository stores no FreeBSD Cargo entry (about 2-4 GB
+per architecture). Use it when the repository's 10 GB cache budget cannot keep the entry
+long enough for the next run to restore it anyway. With the default (`true`), the input is
+left out of the cache key, as is `aarch64-check-only` when false, so existing entries still match.
 The VM's base image cache is separate from this Cargo cache. PR runs turn the VM action's
 image and apt caches off (`disable-cache`), so they download the image each time and save no
 entry; other runs restore and save it as before.

@@ -158,6 +158,31 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((self.root / "outputs").read_text(), f"prefix={expected}\n")
 
+    def test_new_inputs_at_their_old_behaviour_do_not_change_the_key(self):
+        # toJSON(inputs) as the Actions log shows it: two-space indent, inputs in declared order.
+        before = ('{\n  "architectures": "",\n  "build-jobs": 4,\n  "skip-tests": false,\n'
+                  '  "custom-test-command": "export A=0\\nrun \\"$x\\" /tmp \u00e9"\n}')
+        added = before[:-2] + ',\n  "cargo-cache": %s,\n  "aarch64-check-only": %s\n}'
+        key = self.identity(CACHE_CONFIGURATION=before)["key"]
+        self.assertEqual(self.identity(CACHE_CONFIGURATION=added % ("true", "false"))["key"], key)
+        # aarch64-check-only compiles something else, so it keys its own entry.
+        self.assertNotEqual(self.identity(CACHE_CONFIGURATION=added % ("true", "true"))["key"], key)
+        changed = before.replace('"build-jobs": 4', '"build-jobs": 2')[:-2] + ',\n  "cargo-cache": true\n}'
+        self.assertNotEqual(self.identity(CACHE_CONFIGURATION=changed)["key"], key)
+
+    def test_cargo_cache_off_neither_restores_checkpoints_nor_saves(self):
+        workflow = yaml.load((ROOT / ".github/workflows/freebsd.yml").read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(workflow["on"]["workflow_call"]["inputs"]["cargo-cache"]["default"], "true")
+        steps = workflow["jobs"]["freebsd"]["steps"]
+        cache_steps = [s for s in steps if "/freebsd-cargo-cache@" in s.get("uses", "")]
+        self.assertEqual(len(cache_steps), 3)
+        for step in cache_steps:
+            self.assertIn("inputs.cargo-cache &&" if step.get("id") != "cargo-cache" else "inputs.cargo-cache",
+                          step["if"])
+        # The VM image cache does not depend on it.
+        vm = next(s for s in steps if s.get("uses", "").startswith("step-security/freebsd-vm@"))
+        self.assertNotIn("cargo-cache", vm["with"]["disable-cache"])
+
     def test_cold_restore_is_valid_and_warm_restore_loads_only_selected_profile(self):
         self.transfer("restore")
         self.write(self.cache, "registry/src/dependency/lib.rs", "source")

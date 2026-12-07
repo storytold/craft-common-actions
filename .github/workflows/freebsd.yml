@@ -54,6 +54,16 @@ on:
         type: string
         required: false
         default: ""
+      cargo-cache:
+        description: "Restore and save the Cargo cache (registry, git and compiled targets, about 2-4 GB per architecture). false builds from an empty target and stores nothing, which frees that much of the repository's cache budget for a slower build. The VM image cache is separate"
+        type: boolean
+        required: false
+        default: true
+      aarch64-check-only:
+        description: "Type-check the cross-compiled aarch64 leg with cargo check instead of building every target: an x86_64 guest never runs its tests, and release.yml still builds and links aarch64. false builds as before"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -324,6 +334,7 @@ jobs:
           rustc --print target-libdir --target "$target"
       - name: Restore FreeBSD Cargo cache
         id: cargo-cache
+        if: inputs.cargo-cache
         continue-on-error: true
         timeout-minutes: 10
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
@@ -387,18 +398,27 @@ jobs:
             chown -R craft-test "$CARGO_TARGET_DIR" "$CARGO_HOME" "$PWD"
             HOME=/home/craft-test RUSTUP_HOME=$rustup_home su -m craft-test -c 'sh -eu'
           }
+          # The aarch64 leg runs no tests, so aarch64-check-only type-checks it without linking.
+          build_command=build
+          if [ "$ARCH" = aarch64 ] && [ "${{ inputs.aarch64-check-only }}" = true ]; then
+            build_command=check
+          fi
           # Keep argument data out of shell source, including the tester's shell below.
-          CARGO_PROFILE_DEV_DEBUG=0 python3 - <<'PY'
+          CRAFT_CARGO_BUILD_COMMAND=$build_command CARGO_PROFILE_DEV_DEBUG=0 python3 - <<'PY'
           import os
           import shlex
 
-          os.execvp("cargo", ["cargo", "build", "--workspace", "--all-targets", "--locked",
+          os.execvp("cargo", ["cargo", os.environ["CRAFT_CARGO_BUILD_COMMAND"], "--workspace", "--all-targets", "--locked",
                               *shlex.split(os.environ["CARGO_BUILD_EXTRA_ARGS"])])
           PY
           if [ "${{ inputs.skip-tests }}" != "true" ]; then
             if [ "$ARCH" = aarch64 ]; then
-              # The build above compiled every test target; an x86_64 guest cannot run them.
-              echo "::notice title=FreeBSD aarch64::cross-compiled on x86_64: tests built, not run"
+              # The build above compiled (or checked) every test target; an x86_64 guest cannot run them.
+              if [ "$build_command" = check ]; then
+                echo "::notice title=FreeBSD aarch64::cross-checked on x86_64: tests type-checked, not built or run"
+              else
+                echo "::notice title=FreeBSD aarch64::cross-compiled on x86_64: tests built, not run"
+              fi
             elif [ "${{ inputs.custom-test-command != '' }}" = "true" ]; then
               # Isolate the command list: an early failure in an && chain must not
               # be hidden by a later successful packaging command in this script.
@@ -422,7 +442,7 @@ jobs:
         id: package-cache
         continue-on-error: true
         timeout-minutes: 10
-        if: inputs.run-package-check && matrix.arch != 'aarch64'
+        if: inputs.cargo-cache && inputs.run-package-check && matrix.arch != 'aarch64'
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
         with:
           phase: package
@@ -487,7 +507,7 @@ jobs:
       # target and is not saved. With the 10-minute restore, the 260-minute build, 2 minutes to
       # stop it and 2 for the final report, 15 minutes keeps 10 of the 300 for VM setup.
       - name: Save FreeBSD Cargo cache
-        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && inputs.cargo-cache && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         timeout-minutes: 15
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
