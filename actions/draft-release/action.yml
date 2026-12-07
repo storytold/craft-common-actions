@@ -119,7 +119,10 @@ runs:
           # GitHub rejects a body over 125000 characters: keep whole lines of the head and the compare link it ends with.
           if [ "$(wc -c <"$notes")" -gt 120000 ]; then
             full="$(grep -m1 '^\*\*Full Changelog\*\*' "$notes" || echo "**Full Changelog**: $GITHUB_SERVER_URL/$GH_REPO/commits/$tag")"
-            { head -c 120000 "$notes" | sed '$d'; printf '\n_Too many changes to list here; see the full comparison below._\n\n%s\n' "$full"; } >"$notes.cut"
+            # Keep whole line items that fit, then drop a heading or blank line left hanging at the cut.
+            { awk -v max=120000 '{ n += length($0) + 1; if (n > max) exit; line[++c] = $0 }
+                END { while (c > 0 && line[c] ~ /^(#.*)?$/) c--; for (i = 1; i <= c; i++) print line[i] }' "$notes"
+              printf '\n_Too many changes to list here; see the full comparison below._\n\n%s\n' "$full"; } >"$notes.cut"
             mv "$notes.cut" "$notes"
           fi
           gh release create "$tag" --draft --title "$title" --target "$GITHUB_SHA" --notes-file "$notes" "${pre[@]}" -- *
