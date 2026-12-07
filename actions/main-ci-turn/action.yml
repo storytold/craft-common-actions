@@ -2,7 +2,9 @@ name: Main CI turn
 description: >-
   Gives a push to the default branch its turn at main CI. One run per workflow does real work at a
   time and is never cancelled; when it ends, the run for the newest tip of the default branch
-  starts, at least interval-minutes after the previous start. A run for a commit that is no longer
+  starts, at least interval-minutes after the previous start. A run whose `gate (<os>)` jobs have
+  their result, with only `cache warm` legs left, counts as ended, and so does a run whose jobs all
+  ended more than 15 minutes ago. A run for a commit that is no longer
   the tip ends with run 'false' (superseded) when a newer run will test the tip. A re-run waits only
   for the running run. Run it in a job named `main CI turn` on a GitHub-hosted runner, followed by a
   step named `Start main CI` with `if: steps.<id>.outputs.run == 'true'`: other runs read both names

@@ -484,11 +484,12 @@ jobs:
           GUEST
       # Saves after a failed or timed-out build too, so the next run continues from the units
       # this one compiled. A build that failed after its restore failed started from an empty
-      # target and is not saved.
+      # target and is not saved. With the 10-minute restore, the 260-minute build, 2 minutes to
+      # stop it and 2 for the final report, 15 minutes keeps 10 of the 300 for VM setup.
       - name: Save FreeBSD Cargo cache
         if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 15
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
         with:
           phase: save

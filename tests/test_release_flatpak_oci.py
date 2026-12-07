@@ -104,9 +104,9 @@ class FlatpakOciPublishTests(unittest.TestCase):
         self.assertEqual(self.log.read_text(), "")
 
     def test_the_step_never_runs_for_a_pull_request_or_a_dry_run(self):
-        condition = "github.event_name != 'pull_request' && !inputs.dry-run"
-        self.assertEqual(STEP.get("if"), condition + " && !inputs.stage-flatpak-oci")
-        self.assertEqual(STAGE.get("if"), condition + " && inputs.stage-flatpak-oci")
+        condition = "inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run"
+        self.assertEqual(STEP.get("if"), "${{ " + condition + " && !inputs.stage-flatpak-oci) }}")
+        self.assertEqual(STAGE.get("if"), "${{ " + condition + " && inputs.stage-flatpak-oci) }}")
 
     def test_staging_keeps_a_manifest_and_layout_without_a_registry_call(self):
         import tarfile
