@@ -39,31 +39,206 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
-from rust_parser import (
-    IMPORT_ERROR, Binding, READERS, STANDARD_MACROS,
-    analyze, blank_literals, decode_literal as path_literal, field, format_fields,
-    has_test_attribute, include_paths, is_crate_root as _is_crate_root,
-    macro_calls, module_paths, rust_platform_cfg, test_module_targets,
-    unit as rust_unit, use_bindings, walk,
-)
-
-
 # Changes that reach every crate's build. `*` also matches `/`, as in changed-paths.yml.
 BUILD_SETUP = ('.github/*', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain', 'rust-toolchain.toml',
                '.cargo/*', '.config/*')
 # Files outside every workspace member that no build reads.
 DOCUMENTATION = ('*.md', 'docs/*', 'LICENSE*')
-# Bytes read from each Cargo manifest or configuration file scanned for `[patch]` tables. A larger
-# file is treated as one that may patch dependencies.
-MANIFEST_SCAN_LIMIT = 1024 * 1024
 
+CFG = re.compile(r'\bcfg(?:_attr)?!?\s*\(')
+# Any cfg word, before comments are blanked: a comment can sit between `cfg` and its parenthesis.
+CFG_WORD = re.compile(r'\bcfg(?:_attr)?\b')
+# A predicate that differs between Linux, macOS and Windows. Any target_os or target_vendor
+# counts: a Linux-only branch has an alternative that runs on the other systems.
+PLATFORM = re.compile(r'\b(?:windows|unix|target_os|target_vendor)\b|\btarget_family\s*=\s*"(?:windows|unix)"')
 
-# TOML comments and strings have different delimiters from Rust.
+# A decoded string literal that climbs out of its directory: `"../x"`, or `"/../x"` as concat!'ed
+# onto CARGO_MANIFEST_DIR.
+RELATIVE = re.compile(r'/?(?:\.\./)+[^\n]*\Z')
+# A path segment other than `.` or `..`: a literal without one names no file.
+NAMED_SEGMENT = re.compile(r'(?:\A|/)(?!\.\.?(?:/|\Z))[^/]')
+# Prefix tests and repeats of literals of `..` steps alone do not name directories.
+PREFIX_TEST_BEFORE = re.compile(r'\b(?:starts_with|ends_with|strip_prefix|strip_suffix|trim_start_matches'
+                                r'|trim_end_matches)\s*\(\s*&?\s*\Z')
+NOT_A_READ_AFTER = re.compile(r'\s*\.\s*repeat\s*\(')
+REPEAT_BINDING = re.compile(r'\blet\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;]+)?=\s*\Z')
+# A `let` of the member's directory joined with the literal that follows.
+MANIFEST_JOIN_BINDING = re.compile(
+    r'\blet\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;{}]+)?=\s*(?:(?:std\s*::\s*)?path\s*::\s*)?'
+    r'(?:Path\s*::\s*new|PathBuf\s*::\s*from)\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*\)'
+    r'\s*\.\s*join\s*\(\s*\Z')
+JOIN_AFTER = re.compile(r'\s*,?\s*\)\s*\.\s*(?:join|push)\s*\(\s*')
+# A string literal in source with literal contents blanked: raw (group 1 holds its hashes) or not,
+# each plain, byte (`b`) or C (`c`).
+STRING_LITERAL = re.compile(r'(?<![\w#])(?:[bc]?r(\#*)"[^"]*"\1|[bc]?"[^"]*")')
+# Arrays used for prefix tests, and candidate arrays of literal test-data tuples.
+_DATA_LITERAL = r'(?:[bc]?r\#*"[^"]*"\#*|[bc]?"[^"]*")'
+_LITERAL_LIST = _DATA_LITERAL + r'(?:\s*,\s*' + _DATA_LITERAL + r')*\s*,?'
+PREFIX_TEST_LIST = re.compile(r'\[\s*' + _LITERAL_LIST + r'\s*\]\s*\.\s*iter\s*\(\s*\)'
+                              r'\s*\.\s*any\s*\(\s*\|\s*(?P<parameter>\w+)\s*\|\s*'
+                              r'\w+\s*\.\s*(?:starts_with|ends_with|strip_prefix|strip_suffix)'
+                              r'\s*\(\s*(?P=parameter)\s*\)\s*\)')
+TUPLE_DATA_LIST = re.compile(r'\[\s*(?:\(\s*' + _DATA_LITERAL + r'\s*,\s*' + _LITERAL_LIST
+                             + r'\s*\)\s*,?\s*)+\]')
+LOOP_BODY = re.compile(r'\s*\{')
+TUPLE_FOR = re.compile(r'\bfor\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+in\s*\Z')
+PATH_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize|join|push'
+                       r'|(?:Path|WalkDir)\s*::\s*new|PathBuf\s*::\s*from)\Z')
+FILESYSTEM_READ_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize'
+                                  r'|WalkDir\s*::\s*new)\Z')
+CALL_ARGUMENTS = re.compile(r'\b(?P<call>\w+(?:\s*::\s*\w+)*)\s*(?P<macro>!)?\s*(?P<open>[(\[{])')
+DATA_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_assert_ne',
+                         'print', 'println', 'eprint', 'eprintln'))
+# An escape that can spell `.` or `/`, or a line continuation after a dot.
+PATH_ESCAPE = re.compile(r'\\(?:x2[eEfF]|u\{(?:0[0_]*)?2_*[eEfF]_*\})|\.\\\r?\n')
+# TOML strings and comments, for toml_code. A multi-line string may end with one or two quotes of
+# its own before the closing three.
 TOML_LEXEMES = re.compile(r'"""(?:[^"\\]|\\.|"(?!""))*"""(?:""?(?!"))?|\'\'\'.*?\'\'\'(?:\'\'?(?!\'))?'
                           r'|"(?:[^"\\\n]|\\.)*"|\'[^\'\n]*\'|#[^\n]*', re.S)
-TOML_CFG = re.compile(r'\bcfg(?:_attr)?!?\s*\(')
-TOML_PLATFORM = re.compile(r'\b(?:windows|unix|target_os|target_vendor)\b'
-                           r'|\btarget_family\s*=\s*"(?:windows|unix)"')
+# A string literal in source with literal contents blanked, for the patterns below.
+_LITERAL = r'(?P<literal>r(?P<hashes>\#*)"[^"]*"(?P=hashes)|"[^"]*")'
+# An include_str!/include_bytes! call, with any macro delimiter, in source with comments and literal
+# contents blanked.
+INCLUDE_CALL = re.compile(r'\binclude_(?:str|bytes)\s*!\s*[(\[{]\s*' + _LITERAL)
+# A literal include! call, bare or as std::include!/core::include!: the named file compiles as part
+# of the including file. Other paths name other macros.
+INCLUDE_SOURCE = re.compile(r'(?<![\w:])(?:::\s*)?(?:(?:std|core)\s*::\s*)?include\s*!\s*[(\[{]\s*' + _LITERAL)
+# A test function or test module: test code runs from its member's directory.
+TEST_ATTRIBUTE = re.compile(r'#\s*\[\s*(?:(?:\w+\s*::\s*)*test\b|cfg\s*\(\s*test\s*\))')
+# A `#[cfg(test)]` outline module declaration, with any other attributes after the cfg, in source
+# with comments and literal contents blanked: the module's file compiles only for tests.
+TEST_MODULE = re.compile(r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\](?P<attributes>(?:\s*#\s*\[[^\]]*\])*)'
+                         r'\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(?P<name>\w+)\s*;')
+
+
+# Keywords that can stand before an expression path such as `::std::include!`.
+RUST_KEYWORDS = frozenset(('as', 'box', 'break', 'const', 'else', 'if', 'in', 'let', 'match', 'move', 'mut',
+                           'ref', 'return', 'static', 'unsafe', 'where', 'while', 'yield'))
+
+
+def source_includes(code):
+    """The INCLUDE_SOURCE matches in `code` (comments and literal contents blanked) that are not
+    qualified by another path, such as `fixtures :: include!`."""
+    for match in INCLUDE_SOURCE.finditer(code):
+        before = code[:match.start()].rstrip()
+        if before.endswith('::'):
+            continue
+        # A leading `::` after an identifier continues that identifier's path. A loop label such as
+        # `'done` does not.
+        word = re.search(r'\w+\Z', before)
+        label = word and before[word.start() - 1:word.start()] == "'"
+        if match[0].startswith('::') and word and not label and word[0] not in RUST_KEYWORDS:
+            continue
+        yield match
+# A `#[path = ...]` attribute in source with comments and literal contents blanked.
+PATH_ATTRIBUTE = re.compile(r'#\s*\[\s*(?:r#)?path\s*=\s*' + _LITERAL)
+# The start of a `#[cfg_attr(...)]` attribute, and a `path = ...` item inside one.
+CFG_ATTR = re.compile(r'#\s*\[\s*(?:r#)?cfg_attr\s*\(')
+CFG_ATTR_PATH_ITEM = re.compile(r'\s*(?:r#)?path\s*=\s*' + _LITERAL + r'\s*\Z')
+NESTED_CFG_ATTR = re.compile(r'\s*(?:r#)?cfg_attr\s*\(')
+# What may follow an attribute before the module it applies to: other attributes, then the module.
+NEXT_ATTRIBUTE = re.compile(r'\s*#\s*\[')
+ATTRIBUTED_MODULE = re.compile(r'\s*(?:pub(?:\s*\([^)]*\)\s*|\s+))?mod\s+(?:r#)?\w+\s*(?P<kind>[{;])')
+
+
+def _closing(code, start, opening, closing):
+    """The index just past the bracket that closes the one before `start`, or None."""
+    depth = 1
+    for index in range(start, len(code)):
+        if code[index] == opening:
+            depth += 1
+        elif code[index] == closing:
+            depth -= 1
+            if not depth:
+                return index + 1
+    return None
+
+
+def _attributed_module(code, position):
+    """The module after the attributes at `position`, or None."""
+    while (attribute := NEXT_ATTRIBUTE.match(code, position)) is not None:
+        position = _closing(code, attribute.end(), '[', ']')
+        if position is None:
+            return None
+    return ATTRIBUTED_MODULE.match(code, position)
+
+
+def _cfg_attr_literals(code, start, end, predicates=()):
+    """The (start, end, predicate spans) of each `path = ...` literal in the cfg_attr arguments
+    in code[start:end], nested cfg_attr attributes included."""
+    # Split the arguments at top-level commas; the first is the predicate.
+    items, depth, item_start = [], 0, start
+    for index in range(start, end):
+        character = code[index]
+        if character in '([{':
+            depth += 1
+        elif character in ')]}':
+            depth -= 1
+        elif character == ',' and not depth:
+            items.append((item_start, index))
+            item_start = index + 1
+    items.append((item_start, end))
+    predicates += (items[0],)
+    for item_start, item_end in items[1:]:
+        item = CFG_ATTR_PATH_ITEM.match(code, item_start, item_end)
+        if item:
+            yield item.start('literal'), item.end('literal'), predicates
+            continue
+        nested = NESTED_CFG_ATTR.match(code, item_start, item_end)
+        if nested:
+            close = _closing(code, nested.end(), '(', ')')
+            if close is not None and close <= item_end:
+                yield from _cfg_attr_literals(code, nested.end(), close - 1, predicates)
+
+
+def cfg_attr_paths(code, text=None, predicate_keys=None):
+    """(attribute start, literal start, literal end, module kind `{` or `;`, kind position) for each
+    `path = ...` item of a `#[cfg_attr(<predicate>, ...)]` attribute on a module, nested cfg_attr
+    included, in source with comments and literal contents blanked. The predicate may be false, so
+    the module's default file or directory stays a candidate too. With `predicate_keys`, record
+    each literal's normalized predicates using the original literals in `text`."""
+    for match in CFG_ATTR.finditer(code):
+        end = _closing(code, match.end(), '(', ')')
+        if end is None:
+            continue
+        literals = list(_cfg_attr_literals(code, match.end(), end - 1))
+        if not literals:
+            continue
+        close = re.compile(r'\s*\]').match(code, end)
+        if not close:
+            continue
+        module = _attributed_module(code, close.end())
+        if module:
+            for start, stop, predicates in literals:
+                if predicate_keys is not None:
+                    predicate_keys[start] = tuple(_predicate_key(code, text, a, b) for a, b in predicates)
+                yield match.start(), start, stop, module['kind'], module.start('kind')
+
+
+def _predicate_key(code, text, start, end):
+    """The predicate text without comments or whitespace outside string literals."""
+    parts = []
+    for literal in STRING_LITERAL.finditer(code, start, end):
+        parts.extend((re.sub(r'\s+', '', code[start:literal.start()]),
+                      text[literal.start():literal.end()]))
+        start = literal.end()
+    parts.append(re.sub(r'\s+', '', code[start:end]))
+    return ''.join(parts)
+
+
+# A quick test for any `mod` keyword, before a file is scanned for module declarations.
+MODULE_CANDIDATE = re.compile(r"mod(?:\W|b')")
+# An out-of-line module declaration (group 1 is its name).
+OUTLINE_MODULE = re.compile(r'mod\s+(?:r#)?(\w+)\s*;')
+# An inline module's opening brace (group 1 is its name).
+INLINE_MODULE = re.compile(r'mod\s+(?:r#)?(\w+)\s*\{')
+# Source files whose inline modules' `#[path]` files sit in the file's own directory: crate roots and
+# mod.rs. Other files add their own name as a directory first.
+MOD_RS = re.compile(r'(?:^|/)(?:(?:lib|main|mod|build)\.rs|(?:tests|benches|examples|bin)/[^/]+\.rs)$')
+# Comments and string or character literals, for blank_literals.
+LEXEMES = re.compile(r'//[^\n]*|/\*|(?:br|r)(#*)"|(?:b"|")[^"\\]*(?:\\.[^"\\]*)*"'
+                     r"|(?:b'|')(?:[^'\\\n]|\\.[^']*)'", re.S)
+BLOCK_COMMENT = re.compile(r'/\*|\*/')
 
 
 def git(*args):
@@ -71,7 +246,7 @@ def git(*args):
 
 
 def split_lines(text):
-    return tuple(line.strip() for line in text.splitlines() if line.strip())
+    return [line.strip() for line in text.splitlines() if line.strip()]
 
 
 def matches(path, patterns):
@@ -79,306 +254,1312 @@ def matches(path, patterns):
 
 
 def covers(declared, path):
+    """Whether `declared`, a repository path or `.` for the repository root, covers `path`."""
     return declared == '.' or path == declared or path.startswith(declared + '/')
 
 
-def toml_code(text):
-    return TOML_LEXEMES.sub(lambda m: ' ' * len(m[0]) if m[0].startswith('#') else m[0], text)
+def test_module_targets(code, targets):
+    """The files among `targets` (a source's module targets) that the source's `#[cfg(test)]`
+    outline module declarations name by module name (`name.rs` or `name/mod.rs`). `code` is the
+    source with comments and literal contents blanked."""
+    found = set()
+    for match in TEST_MODULE.finditer(code):
+        name = match.group('name')
+        for target in targets:
+            file = PurePosixPath(target)
+            if file.stem == name or (file.name == 'mod.rs' and file.parent.name == name):
+                found.add(target)
+    return found
 
 
 def has_platform_cfg(text, manifest=False):
-    if not manifest and not text.lstrip().startswith('[target.'):
-        return rust_platform_cfg(text)
-    text = toml_code(text)
-    for match in TOML_CFG.finditer(text):
+    """Whether `text`, Rust source or with `manifest` a Cargo.toml, has a platform cfg outside its
+    comments. Rust doc comments count, since their code blocks compile as doc tests."""
+    if not CFG_WORD.search(text) or not PLATFORM.search(text):
+        return False
+    text = toml_code(text) if manifest else blank_literals(text, comments_only=True)
+    for match in CFG.finditer(text):
         depth, end = 1, match.end()
         while end < len(text) and depth:
             depth += {'(': 1, ')': -1}.get(text[end], 0)
             end += 1
-        if TOML_PLATFORM.search(text, match.end(), end):
+        if PLATFORM.search(text, match.end(), end):
             return True
     return False
 
 
-def relative_paths(path, text, directory, code=None, cwd_relative=False, crate_root=None):
-    # Import and reader indexes share the file's cached syntax tree.
-    _file_readers(code if code is not None else blank_literals(text))
-    analysis = analyze(path, text, directory, cwd_relative, crate_root)
-    return iter(analysis.paths())
-
-
-def _use_bindings(imported):
-    if isinstance(imported, tuple):
-        node, parsed = imported
-    else:
-        parsed = rust_unit('use ' + imported.rstrip(';') + ';')
-        declaration = next(iter(parsed.by_kind.get('use_declaration', ())), None)
-        node = field(declaration, 'argument') if declaration else None
-    return list(use_bindings(node, parsed))
-
-
-@functools.lru_cache(maxsize=None)
-def _shadow_index(code):
-    return rust_unit(code)
-
-
-def _block_scopes(code, at):
-    parsed = _shadow_index(code)
-    scope = parsed.scope_at(parsed.byte(at))
-    result = []
-    while scope is not None:
-        node = parsed.scopes[scope].node
-        result.append(parsed.char(node.start_byte))
-        scope = parsed.scopes[scope].parent
-    return tuple(reversed(result))
-
-
-@functools.lru_cache(maxsize=None)
-def _inline_modules(code):
-    parsed = rust_unit(code)
-    return tuple(node for node in parsed.by_kind.get('mod_item', ()) if field(node, 'body'))
-
-
-@functools.lru_cache(maxsize=None)
-def _inline_glob_supplies_cached(code, path, origin, name, crate_root=True):
-    parsed = rust_unit(code)
-    scope = parsed.scope_at(parsed.byte(origin[-1])) if origin else 0
-    binding = Binding('*', 'use', scope, 0, len(parsed.data), path)
-    return parsed.glob_supplies(binding, name, crate_root) is not False
-
-
-def _inline_glob_supplies(code, path, origin, name):
-    return _inline_glob_supplies_cached(code, path, origin, name, True)
-
-
-def _shadowed(code, name, standard, position):
-    parsed = rust_unit(code)
-    result = parsed.resolve(name, parsed.byte(position))
-    expected = '::' + standard.lstrip(':')
-    return result not in (expected, standard)
-
-
-def _local_function_binds(code, name, position):
-    parsed = rust_unit(code)
-    return any(b.kind == 'function' for b in parsed.visible(name, parsed.byte(position)))
-
-
-@functools.lru_cache(maxsize=None)
-def _shadowing_macro_spans(code):
-    parsed = rust_unit(code)
-    result = []
-    for node in parsed.by_kind.get('macro_invocation', ()):
-        expression = parsed.expr(node)
-        name = expression.value.split('::')[-1]
-        rebound = parsed.visible(name, node.start_byte)
-        if name == 'include' or not parsed.macro_standard(expression) or (
-                rebound and name not in ('write', 'writeln')):
-            result.append((parsed.char(node.start_byte), parsed.char(node.end_byte)))
-    return tuple(result)
-
-
-@functools.lru_cache(maxsize=None)
-def _let_shadowed(code, name, position):
-    parsed = rust_unit(code)
-    at = parsed.byte(position)
-    bindings = parsed.visible(name, at)
-    if not bindings:
-        return False
-    for binding in bindings:
-        if binding.kind not in ('let', 'parameter'):
-            continue
-        if binding.kind == 'let' and binding.target is not None:
-            resolved = parsed.resolve(name, at)
-            if isinstance(resolved, str) and resolved.startswith('::std::fs::') and not binding.conditional:
-                intervening = [span for span in _shadowing_macro_spans(code)
-                               if span[0] < position and
-                               parsed.scope_at(parsed.byte(span[0])) in
-                               _binding_scopes(parsed, at)]
-                if not intervening:
-                    continue
+def may_climb(text):
+    """Whether a string literal in `text` can spell `../`."""
+    if '../' in text:
         return True
-    return False
+    if not any(s in text for s in ('\\x2', '\\u{', '.\\\n', '.\\\r\n')):
+        return False
+    return PATH_ESCAPE.search(text) is not None
 
 
-def _binding_scopes(parsed, position):
-    scopes = set()
-    scope = parsed.scope_at(position)
-    while scope is not None:
-        scopes.add(scope)
-        scope = parsed.scopes[scope].parent
-    return scopes
+def toml_code(text):
+    """`text`, a TOML file, with its comments replaced by spaces."""
+    return TOML_LEXEMES.sub(lambda m: ' ' * len(m[0]) if m[0].startswith('#') else m[0], text)
 
 
-@functools.lru_cache(maxsize=None)
-def _file_readers(code):
-    parsed = rust_unit(code)
-    names, closures = set(), []
-    checked = set()
-    for node in parsed.by_kind.get('use_declaration', ()):
-        for path, name in _use_bindings((field(node, 'argument'), parsed)):
-            root = path.lstrip(':').split('::')[0]
-            scope = parsed.scope_of.get(node.id)
-            if root in ('std', 'core') and (scope, root) not in checked:
-                _shadowed(code, root, root, parsed.char(node.start_byte))
-                checked.add((scope, root))
-            resolved = parsed.resolve(name, node.start_byte)
-            if isinstance(resolved, str) and resolved.startswith('::std::fs::') and resolved.split('::')[-1] in READERS:
-                names.add(name)
-    for node in parsed.by_kind.get('function_item', ()):
-        body = field(node, 'body')
-        if body and any(parsed.expr(n).kind == 'call'
-                        and parsed.expr(n).value.split('::')[-1] in READERS
-                        for n in walk(body) if n.type == 'call_expression'):
-            names.add(parsed.text(field(node, 'name')))
-    return frozenset(names), tuple(closures)
+def call_arguments(code):
+    """Call names, macro flags and argument spans in blanked source."""
+    for call in CALL_ARGUMENTS.finditer(code):
+        opening = call['open']
+        if not call['macro'] and (opening != '(' or call['call'] in RUST_KEYWORDS
+                                  or call['call'] in ('if', 'for', 'loop', 'match', 'fn')):
+            continue
+        closing = {'(': ')', '[': ']', '{': '}'}[opening]
+        end = _closing(code, call.end(), opening, closing)
+        if end is None:
+            continue
+        start, stack = call.end(), []
+        for index in range(start, end):
+            character = code[index]
+            if character in '([{':
+                stack.append(character)
+            elif character in ')]}' and stack:
+                stack.pop()
+            elif (character == ',' and not stack) or index == end - 1:
+                yield call['call'], bool(call['macro']), start, index
+                start = index + 1
 
 
 def path_reader_names(code, position=None):
-    return set(_file_readers(code)[0])
+    """Aliases of path calls and local helpers that read paths, with the `let` closures that read
+    paths and are in scope at `position`."""
+    names, closures = _readers_at(code, position)
+    return set(names) | set(closures)
+
+
+def _use_bindings(imported):
+    """The (path, name) pairs that the tree of one `use` declaration brings into scope."""
+    imported = re.sub(r'\br#', '', imported.strip())
+    group = re.fullmatch(r'(.*?)\{(.*)\}', imported, re.S)
+    if group:
+        prefix, items, depth, item = group[1], [], 0, ''
+        for character in group[2]:
+            depth += {'{': 1, '}': -1}.get(character, 0)
+            if character == ',' and not depth:
+                items.append(item)
+                item = ''
+            else:
+                item += character
+        items.append(item)
+        return [binding for item in items if item.strip()
+                for binding in _use_bindings(prefix + item.strip())]
+    renamed = re.fullmatch(r'(.*?)\s+as\s+(\w+)', imported, re.S)
+    path, name = (renamed[1], renamed[2]) if renamed else (imported, imported.split('::')[-1].strip())
+    if re.fullmatch(r'(.*?)::\s*self', path, re.S):
+        path = re.sub(r'::\s*self\Z', '', path)
+        name = renamed[2] if renamed else path.split('::')[-1].strip()
+    return [(path, name)]
+
+
+@functools.lru_cache(maxsize=256)
+def _shadowed(code, name, standard, position):
+    """Whether `code` declares `name` as something other than the standard item `standard`: a
+    `mod` of that name, or a `use` that binds the name to another path."""
+    def scope(at):
+        blocks = []
+        for brace in re.finditer(r'[{}]', code[:at]):
+            if brace[0] == '{':
+                blocks.append(brace.start())
+            elif blocks:
+                blocks.pop()
+        return blocks
+
+    call_scope = scope(position)
+
+    def visible(at):
+        # An inline `mod` block between the declaration and the call starts a new module scope.
+        declaration_scope = scope(at)
+        return (call_scope[:len(declaration_scope)] == declaration_scope
+                and not any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+                            for brace in call_scope[len(declaration_scope):]))
+
+    def conditional(at):
+        attributes = re.search(r'(?:#\s*\[[^\]]*\]\s*)+(?:pub(?:\s*\([^)]*\))?\s+)?\Z', code[:at])
+        return bool(attributes and re.search(r'#\s*\[\s*cfg(?:_attr)?\s*\(', attributes[0]))
+
+    uses = [(len(scope(use.start())), re.sub(r'\s+', '', path), bound, conditional(use.start()))
+            for use in re.finditer(r'\buse\b([^;]*);', code)
+            if visible(use.start())
+            for path, bound in _use_bindings(use[1])]
+    modules = [(len(scope(module.start())), None, module[1], conditional(module.start()))
+               for module in re.finditer(r'\bmod\s+(?:r#)?(\w+)\b', code) if visible(module.start())]
+
+    def candidates(bound, depth, with_modules=True):
+        # A module is a candidate only for a path prefix; it is in another namespace than a function.
+        # `use std;` or `use std::{self}` binds the crate itself.
+        declarations = [(level, path, maybe) for level, path, name, maybe in uses + (modules if with_modules else [])
+                        if name == bound and level <= depth and path != bound]
+        for level in sorted({level for level, _, _ in declarations}, reverse=True):
+            bindings = [(path, maybe) for other_level, path, maybe in declarations if other_level == level]
+            for path, _ in bindings:
+                yield level, path
+            if not all(maybe for _, maybe in bindings):
+                return
+        if not declarations:
+            yield None, bound
+
+    def resolved(path, depth, seen=frozenset()):
+        if path is None or (path, depth) in seen:
+            return {None}
+        if path.startswith('::'):
+            return {path[2:]}
+        first, _, rest = path.partition('::')
+        targets = set()
+        for other_depth, target in candidates(first, depth):
+            prefixes = {first} if other_depth is None else resolved(target, other_depth, seen | {(path, depth)})
+            targets.update(prefix + ('::' + rest if rest else '') if prefix is not None else None
+                           for prefix in prefixes)
+        return targets
+
+    def other(target):
+        if target is None:
+            return True
+        if target == standard:
+            return False
+        # Any standard reader of one path stands for another, as `use std::fs::read_to_string as read`.
+        parent, _, item = target.rpartition('::')
+        return not (standard.startswith('std::fs::') and parent == 'std::fs'
+                    and item != 'canonicalize' and FILESYSTEM_READ_CALL.search(item))
+
+    return any(other(target) for depth, path in candidates(name, len(call_scope), not standard.startswith('std::fs::'))
+               if depth is not None
+               for target in resolved(path, depth))
+
+
+def _block_scopes(code, at):
+    """The offsets of the `{` of every block open at `at`, outermost first."""
+    blocks = []
+    for brace in re.finditer(r'[{}]', code[:at]):
+        if brace[0] == '{':
+            blocks.append(brace.start())
+        elif blocks:
+            blocks.pop()
+    return blocks
+
+
+@functools.lru_cache(maxsize=256)
+def _local_function_binds(code, name, position):
+    """Whether a `fn name` that `code` declares is the item an unqualified call of `name` at
+    `position` names: the function is in scope there, in a block nested deeper than every `use`
+    in scope that binds `name`. A function in another module, or beside such an import, is not."""
+    call_scope = _block_scopes(code, position)
+
+    def depth_in_scope(at):
+        scope = _block_scopes(code, at)
+        if call_scope[:len(scope)] != scope or any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+                                                   for brace in call_scope[len(scope):]):
+            return None
+        return len(scope)
+
+    functions = [depth for function in re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code)
+                 if (depth := depth_in_scope(function.start())) is not None]
+    imports = [depth for use in re.finditer(r'\buse\b([^;]*);', code)
+               if (depth := depth_in_scope(use.start())) is not None
+               and any(bound == name for _, bound in _use_bindings(use[1]))]
+    return bool(functions) and max(functions) > max(imports, default=-1)
+
+
+def _read_dir_aliases(code):
+    """The names that `use` declarations in `code` give to a `read_dir`."""
+    return {bound for use in re.finditer(r'\buse\b([^;]*);', code)
+            for path, bound in _use_bindings(use[1])
+            if re.sub(r'\s+', '', path).split('::')[-1] == 'read_dir'}
 
 
 def is_path_reader(code, call, position=None):
-    parsed = rust_unit(code)
-    resolved = parsed.resolve(call, parsed.byte(position or 0))
-    return isinstance(resolved, str) and (
-        resolved.startswith('::std::fs::') and resolved.split('::')[-1] in READERS
-        or resolved in _file_readers(code)[0])
+    """Whether `call` names a reader of paths at `position`. A qualified call never resolves to a
+    `let` closure."""
+    names, closures = _readers_at(code, position)
+    helper = call.split('::')[-1].strip()
+    return helper in names or (call.strip() == helper and helper in closures)
 
 
-class CallSpan:
-    def __init__(self, parsed, expression):
-        self.parsed, self.expression = parsed, expression
-
-    def start(self, group=None):
-        return self.parsed.char(self.expression.start)
-
-    def end(self, group=None):
-        node = self.expression.node
-        arguments = field(node, 'arguments') if node else None
-        return self.parsed.char(arguments.start_byte + 1 if arguments else self.expression.end)
-
-    def __getitem__(self, group):
-        if group == 'call':
-            return self.expression.value
-        if group == 'macro':
-            return '!' if self.expression.kind == 'macro' else None
-        return self.parsed.source[self.start():self.end()]
+def _visible(closures, flags, position):
+    """The names of the reading closures in scope at `position`; a later binding shadows."""
+    visible = {}
+    for (name, start, end, scope_end, body), flag in zip(closures, flags):
+        if end <= position < scope_end:
+            visible[name] = flag
+    return {name for name, flag in visible.items() if flag}
 
 
-def call_arguments(code, with_call=False):
-    parsed = rust_unit(code)
-    for node in parsed.nodes:
-        if node.type not in ('call_expression', 'macro_invocation'):
+@functools.lru_cache(maxsize=64)
+def _closure_flags(code):
+    """Whether each `let` binding of `code` defines a reading closure, in source order."""
+    names, closures = _file_readers(code)
+    flags = []
+    for index, (name, start, end, scope_end, body) in enumerate(closures):
+        if body is None:
+            flags.append(False)
             continue
-        expression = parsed.expr(node)
-        for argument in expression.args[1:] if expression.kind == 'method' else expression.args:
-            result = (expression.value, expression.kind == 'macro',
-                      parsed.char(argument.start), parsed.char(argument.end))
-            yield result + (CallSpan(parsed, expression),) if with_call else result
+        earlier = _visible(closures[:index], flags, start)
+        params = set(re.findall(r'\b\w+\b', re.sub(r':[^,|]*', '', code[code.index('|', start) + 1:body - 1])))
+        inner = code[body:end]
 
+        def split_top(text):
+            """The comma-separated parts of `text` outside brackets, without a trailing empty one."""
+            parts, depth, angles, part = [], 0, 0, ''
+            for offset, character in enumerate(text):
+                depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
+                # The generic arguments of a turbofish (`::<A, B<C>>`) are one element.
+                if character == '<' and (angles or text[:offset].rstrip().endswith('::')):
+                    angles += 1
+                elif character == '>' and angles and text[offset - 1:offset] != '-':
+                    angles -= 1
+                if character == ',' and not depth and not angles:
+                    parts.append(part)
+                    part = ''
+                else:
+                    part += character
+            parts.append(part)
+            if len(parts) > 1 and not parts[-1].strip():
+                parts.pop()
+            return parts
 
-@functools.lru_cache(maxsize=None)
-def _filesystem_argument_index(code, imported=False):
-    return tuple(argument for argument in call_arguments(code) if is_path_reader(code, argument[0], argument[2]))
+        def tuple_targets(text):
+            return [re.sub(r'\A(?:(?:mut|ref)\s+)*', '', part.strip()) for part in split_top(text)]
 
+        def pattern_pairs(pattern, value, depth=0):
+            """The (name, value text) pairs a destructuring pattern binds. A tuple or slice
+            pattern binds each element by position. Matching constructors bind fields by name or
+            position. Other patterns and nesting at depth 32 bind each name to the whole value.
+            A struct field label before `:` binds nothing."""
+            pattern, value = pattern.strip(), (value or '').strip()
+            identifier = r'(?:r#)?[^\W\d]\w*'
+            path = r'(?:::)?' + identifier + r'(?:\s*::\s*' + identifier + r')*'
+            constructor = re.fullmatch(r'(' + path + r')\s*([({])(.*)[)}]', pattern, re.S)
+            initializer = re.fullmatch(r'(' + path + r')\s*([({])(.*)[)}]', value, re.S)
+            if (depth < 32 and constructor and initializer
+                    and re.sub(r'\s+|r#', '', constructor[1]) == re.sub(r'\s+|r#', '', initializer[1])
+                    and constructor[2] == initializer[2]
+                    and all(_closing(text, match.start(3), match[2], {'(': ')', '{': '}'}[match[2]]) == len(text)
+                            for match, text in ((constructor, pattern), (initializer, value)))):
+                if constructor[2] == '(':
+                    pattern, value = '(' + constructor[3] + ')', '(' + initializer[3] + ')'
+                else:
+                    def field(part):
+                        label = re.match(r'\s*(' + identifier + r')\s*:(?!:)', part)
+                        if label:
+                            return label[1].removeprefix('r#'), part[label.end():]
+                        target = re.sub(r'\A(?:(?:mut|ref)\s+)*', '', part.strip())
+                        return target.removeprefix('r#'), part
 
-@functools.lru_cache(maxsize=None)
-def _function_result_use_index(code, text):
-    return tuple(call_arguments(code))
+                    fields = dict(field(part) for part in split_top(initializer[3]))
+                    parts = [field(part) for part in split_top(constructor[3]) if part.strip() != '..']
+                    if all(name in fields for name, _ in parts):
+                        return [pair for name, part in parts
+                                for pair in pattern_pairs(part, fields[name], depth + 1)]
+            for opening, closing in ('()', '[]'):
+                if depth < 32 and pattern[:1] == opening and pattern[-1:] == closing:
+                    parts = split_top(pattern[1:-1])
+                    if (value[:1] == opening and value[-1:] == closing
+                            and _closing(value, 1, opening, closing) == len(value)):
+                        elements = split_top(value[1:-1])
+                        rests = [index for index, part in enumerate(parts) if part.strip() == '..']
+                        if not rests and len(elements) == len(parts):
+                            return [pair for part, element in zip(parts, elements)
+                                    for pair in pattern_pairs(part, element, depth + 1)]
+                        # One rest pattern: the parts before it match the first elements and the
+                        # parts after it the last ones.
+                        if len(rests) == 1 and len(elements) >= len(parts) - 1:
+                            head, tail = parts[:rests[0]], parts[rests[0] + 1:]
+                            matched = list(zip(head, elements)) + list(zip(tail, elements[len(elements) - len(tail):]))
+                            return [pair for part, element in matched
+                                    for pair in pattern_pairs(part, element, depth + 1)]
+                    break
+            names = [token[0].removeprefix('r#') for token in re.finditer(path, pattern)
+                     if '::' not in token[0] and token[0] not in ('mut', 'ref', '_')
+                     and not re.match(r'\s*[:({]', pattern[token.end():])]
+            return [(name, value) for name in dict.fromkeys(names)]
 
-
-@functools.lru_cache(maxsize=None)
-def _format_bindings(code):
-    parsed = rust_unit(code)
-    return tuple(pair for node in parsed.by_kind.get('use_declaration', ())
-                 for pair in _use_bindings((field(node, 'argument'), parsed)))
-
-
-def format_captures(code, text, binding_code=None, offset=None):
-    parsed = rust_unit(text)
-    for node in parsed.by_kind.get('macro_invocation', ()):
-        expression = parsed.expr(node)
-        name = expression.value.split('::')[-1]
-        if name in ('write', 'writeln'):
-            _format_bindings(binding_code or code)
-        for argument in expression.args:
-            if argument.kind != 'literal':
+        bindings = [(binding.start(), binding.end(), [binding[1]], binding[2], True) for binding in re.finditer(
+            r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?(?:=([^;]*))?', inner)]
+        bindings += [(binding.start(), binding.end(), tuple_targets(binding[1]), binding[2], True)
+                     for binding in re.finditer(r'\blet\s+\(([\w\s,.]*)\)\s*(?::[^=;]+)?(?:=([^;]*))?', inner)]
+        bindings += [(assignment.start(), assignment.end(), [assignment[1]], assignment[2], False)
+                     for assignment in re.finditer(r'(?:\A|(?<=[;{}]))\s*(\w+)\s*=(?![=>])([^;]*)', inner)]
+        bindings += [(assignment.start(), assignment.end(), tuple_targets(assignment[1]), assignment[2], False)
+                     for assignment in re.finditer(r'(?:\A|(?<=[;{}]))\s*\(([\w\s,.]*)\)\s*=(?![=>])([^;]*)', inner)]
+        # Any other destructuring `let` (nested tuples, slices, structs) is resolved by
+        # `pattern_pairs` when its value is known. An `if let`, `while let` or `&& let` binds only
+        # inside its branch.
+        macro_spans = [(first, last) for call, macro, first, last in call_arguments(inner)
+                       if macro and call.split('::')[-1].strip()
+                       not in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
+        conditional_scopes = {}
+        identifier = r'(?:r#)?[^\W\d]\w*'
+        path = r'(?:::)?' + identifier + r'(?:\s*::\s*' + identifier + r')*'
+        for binding in re.finditer(r'\blet\s+(?:mut\s+)?((?:' + path + r'\s*)?[(\[{])', inner):
+            if any(first <= binding.start() < last for first, last in macro_spans):
                 continue
-            template = path_literal(argument.value)
-            if template is not None:
-                for capture, _, _ in format_fields(template):
-                    if capture and capture.isidentifier():
-                        yield capture, parsed.char(argument.start)
+            opening = inner[binding.end() - 1]
+            pattern_end = _closing(inner, binding.end(), opening, {'(': ')', '[': ']', '{': '}'}[opening])
+            if pattern_end is None:
+                continue
+            pattern = inner[binding.start(1):pattern_end]
+            conditional = re.search(r'(?:\b(?:if|while)|&&)\s*\Z', inner[:binding.start()])
+            if not conditional and re.fullmatch(r'\(([\w\s,.]*)\)', pattern):
+                continue
+            offset = pattern_end
+            while offset < len(inner) and inner[offset].isspace():
+                offset += 1
+            if inner[offset:offset + 1] == ':':
+                offset += 1
+                while offset < len(inner) and inner[offset] not in '=;':
+                    if inner[offset] in '([{':
+                        offset = _closing(inner, offset + 1, inner[offset],
+                                          {'(': ')', '[': ']', '{': '}'}[inner[offset]])
+                        if offset is None:
+                            break
+                    else:
+                        offset += 1
+            if offset is None or inner[offset:offset + 1] != '=':
+                continue
+            value_start = offset + 1
+            if conditional:
+                offset = value_start
+                value_end = None
+                segment_start = value_start
+                while offset < len(inner):
+                    character = inner[offset]
+                    if character == '{' and inner[segment_start:offset].strip():
+                        break
+                    if character in '([{':
+                        offset = _closing(inner, offset + 1, character, {'(': ')', '[': ']', '{': '}'}[character])
+                        if offset is None:
+                            break
+                    elif inner[offset:offset + 2] == '&&':
+                        if value_end is None:
+                            value_end = offset
+                        offset += 2
+                        segment_start = offset
+                    else:
+                        offset += 1
+                if offset is None or offset == len(inner):
+                    continue
+                scope_end = _closing(inner, offset + 1, '{', '}')
+                if scope_end is None:
+                    continue
+                conditional_scopes[binding.start()] = (offset + 1, scope_end)
+                value = inner[value_start:value_end if value_end is not None else offset]
+                end = offset
+            else:
+                end = inner.find(';', value_start)
+                end = len(inner) if end < 0 else end
+                value = inner[value_start:end]
+            bindings = [item for item in bindings if item[0] != binding.start()]
+            bindings.append((binding.start(), end, ['\0' + pattern], value, True))
+        # Each value runs to the end of its statement, past the semicolons of blocks inside it.
+        for binding_index, (start, end, targets, value, declaration) in enumerate(bindings):
+            if start in conditional_scopes:
+                bindings[binding_index] = (start, conditional_scopes[start][0], targets, value, declaration)
+                continue
+            depth, finish = 0, len(inner)
+            for offset in range(start, len(inner)):
+                character = inner[offset]
+                depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(character, 0)
+                if character == ';' and not depth:
+                    finish = offset + 1
+                    break
+            value = inner[end - len(value):finish - 1] if value is not None else None
+            bindings[binding_index] = (start, finish, targets, value, declaration)
+        bindings.sort(key=lambda item: item[0])
+
+        def block_end(at):
+            """The offset in `inner` where the block holding `at` closes."""
+            depth = 0
+            for offset in range(at, len(inner)):
+                depth += {'{': 1, '}': -1}.get(inner[offset], 0)
+                if depth < 0:
+                    return offset
+            return len(inner)
+
+        def carried(position):
+            """The names that may hold a parameter at `position`: the parameters and the bindings
+            whose value named a name that held one when the binding ran. A `let` shadows the name
+            until its block ends. An assignment at the top of the closure's body replaces the
+            name's value; a nested one may not run, so it can only add the parameter."""
+            # Each name maps to its stack of (scope end, holds a parameter) entries.
+            stacks = {name: [(len(inner) + 1, True)] for name in params}
+
+            def expire(at):
+                for stack in stacks.values():
+                    while stack and stack[-1][0] < at:
+                        stack.pop()
+
+            def names_held(text):
+                return any(stack and stack[-1][1] and re.search(r'\b' + re.escape(name) + r'\b', text)
+                           for name, stack in stacks.items())
+
+            for start, end, targets, value, declaration in bindings:
+                if start >= position:
+                    break
+                # A binding takes effect after its value has run.
+                if end > position:
+                    continue
+                expire(start)
+                # A tuple of the same length binds each target to its own element.
+                tuple_value = re.fullmatch(r'\s*\((.*)\)\s*', value or '', re.S)
+                elements = split_top(tuple_value[1]) if len(targets) > 1 and tuple_value else None
+                if elements is None or len(elements) != len(targets):
+                    elements = [value or ''] * len(targets)
+                # A rest pattern (`..`) binds no name; with as many elements as targets it stands
+                # for exactly one, so the other targets keep their positions.
+                bound = [(target, bool(element) and names_held(element))
+                         for target, element in zip(targets, elements) if target != '..']
+                if targets[0].startswith('\0'):
+                    bound = [(target, bool(element.strip()) and names_held(element))
+                             for target, element in pattern_pairs(targets[0][1:], value)]
+                if declaration:
+                    scope_end = conditional_scopes[start][1] if start in conditional_scopes else block_end(start)
+                    for target, state in bound:
+                        stacks.setdefault(target, []).append((scope_end, state))
+                    continue
+                depth = sum({'{': 1, '}': -1}.get(character, 0) for character in inner[:start])
+                top_level = depth == (1 if inner.lstrip().startswith('{') else 0)
+                for target, state in bound:
+                    stack = stacks.setdefault(target, [])
+                    if not stack:
+                        stack.append((len(inner) + 1, state))
+                    elif state or top_level:
+                        stack[-1] = (stack[-1][0], state)
+            expire(position)
+            return {name for name, stack in stacks.items() if stack and stack[-1][1]}
+
+        # The reading call must take one of the closure's parameters.
+        flags.append(any(
+            (FILESYSTEM_READ_CALL.search(call) or call.split('::')[-1].strip() in names
+             or (call.strip() in earlier))
+            and carried(first) & set(re.findall(r'\b\w+\b', inner[first:last]))
+            for call, macro, first, last in call_arguments(inner) if not macro))
+    return tuple(flags)
 
 
-def cargo_patch_sources(root):
-    """The files that can hold `[patch]` tables for the workspace at `root`: its manifest, the
-    Cargo configuration files of `root` and every ancestor directory, and `$CARGO_HOME`'s."""
-    yield root / 'Cargo.toml'
-    for directory in (root, *root.parents):
-        yield directory / '.cargo' / 'config.toml'
-        yield directory / '.cargo' / 'config'
-    home = os.environ.get('CARGO_HOME')
-    home = Path(home) if home else Path.home() / '.cargo'
-    yield home / 'config.toml'
-    yield home / 'config'
+@functools.lru_cache(maxsize=4096)
+def _readers_at(code, position):
+    names, closures = _file_readers(code)
+    if position is None:
+        return names, frozenset()
+    return names, frozenset(_visible(closures, _closure_flags(code), position))
 
 
-def toml_top_level_code(code):
-    depth = 0
-    for match in re.finditer(
-            r'[^\r\n\v\f\x1c-\x1e\x85\u2028\u2029]*'
-            r'(?:\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]|$)', code):
-        line = match[0]
-        if depth == 0 and line.lstrip(' \t').startswith('['):
-            return code[:match.start()]
-        depth += line.count('[') - line.count(']')
-    return code
+@functools.lru_cache(maxsize=64)
+def _file_readers(code):
+    """The file-wide reader names and `let` bindings of `code` as (name, start, end, scope end,
+    body start). Non-closure bindings have no body start."""
+    aliases = {alias[2] for use in re.finditer(r'\buse\b[^;]*;', code)
+               for alias in re.finditer(r'\b(\w+(?:\s*::\s*\w+)*)\s+as\s+(\w+)', use[0])
+               if PATH_CALL.search(alias[1])}
+    path_names = set(aliases)
+    helpers = {}
+    for function in re.finditer(r'\bfn\s+(\w+)\b[^{;]*\{', code):
+        end = _closing(code, function.end(), '{', '}')
+        if end is not None:
+            helpers.setdefault(function[1], []).extend(
+                call for call, macro, _, _ in
+                call_arguments(code[function.end():end - 1]) if not macro)
+    closures = []
+    for binding in re.finditer(r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*', code):
+        closure = re.match(r'(?:move\s+)?\|[^|]*\|', code[binding.end():])
+        body = binding.end() + closure.end() if closure else None
+        end, depth = body if body is not None else binding.end(), 0
+        while end < len(code) and (depth or code[end] != ';'):
+            depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(code[end], 0)
+            if depth < 0:
+                break
+            end += 1
+        blocks = []
+        for brace in re.finditer(r'[{}]', code[:binding.start()]):
+            if brace[0] == '{':
+                blocks.append(brace.end())
+            elif blocks:
+                blocks.pop()
+        scope_end = _closing(code, blocks[-1], '{', '}') if blocks else len(code)
+        closures.append((binding[1], binding.start(), end, scope_end or len(code), body))
+    while True:
+        readers = {name for name, calls in helpers.items()
+                   if any(FILESYSTEM_READ_CALL.search(call) or call.split('::')[-1].strip() in path_names
+                          for call in calls)}
+        if readers <= path_names:
+            break
+        path_names.update(readers)
+    return frozenset(path_names), tuple(closures)
 
 
-def patch_tables_possible(path, uncertainties=None):
-    """Return whether the TOML file at `path` may define a `[patch]` table.
+def format_captures(code, text):
+    """Names and positions of implicit captures in literal first macro arguments."""
+    for _, macro, first, last in call_arguments(code):
+        # A first argument follows the opening delimiter; later ones follow a comma.
+        if not macro or code[first - 1] not in '([{':
+            continue
+        start = first + len(code[first:last]) - len(code[first:last].lstrip())
+        literal = STRING_LITERAL.match(code, start, last)
+        if literal is None or code[literal.end():last].strip():
+            continue
+        for capture in re.finditer(r'\{\{|\}\}|\{(?P<name>\w+)(?:\}|:)',
+                                   text[literal.start():literal.end()]):
+            if capture['name'] is not None:
+                yield capture['name'], literal.start() + capture.start('name')
 
-    Files over MANIFEST_SCAN_LIMIT, undecodable files, and files containing Unicode escapes
-    count as possible patch sources. Cargo configuration files containing `include` also count.
-    """
-    try:
-        with open(path, 'rb') as file:
-            data = file.read(MANIFEST_SCAN_LIMIT + 1)
-    except FileNotFoundError:
+
+def repeat_is_data(code, text, name, after):
+    """Whether every use of `name` after `after` is known data: its `len()` or `is_empty()`, the
+    whole argument of an assert or print macro, a capture in such a macro's format string, or the
+    whole argument of a `let` closure in scope that reads no path, called outside every function
+    call's arguments."""
+    arguments = list(call_arguments(code))
+    _, bindings = _file_readers(code)
+
+    def non_reading_closure(call, first):
+        if '::' in call:
+            return False
+        visible = {}
+        for binding, _, end, scope_end, body in bindings:
+            if end <= first < scope_end:
+                visible[binding] = body is not None
+        return (visible.get(call, False) and not is_path_reader(code, call, first)
+                and not any(not macro and low < first <= high for _, macro, low, high in arguments))
+
+    for use in re.finditer(r'(?<![.\w])' + re.escape(name) + r'\b', code[after:]):
+        position = after + use.start()
+        if re.match(r'\s*\.\s*(?:len|is_empty)\s*\(\s*\)', code[position + len(name):]):
+            continue
+        if any(re.fullmatch(r'\s*&?\s*' + re.escape(name) + r'\s*', code[first:last])
+               and ((macro and call.split('::')[-1].strip() in DATA_MACROS)
+                    or (not macro and non_reading_closure(call.strip(), first)))
+               for call, macro, first, last in arguments):
+            continue
         return False
-    except OSError:
-        return path.exists()
-    if len(data) > MANIFEST_SCAN_LIMIT:
-        return True
+    for captured, position in format_captures(code, text):
+        if captured != name or position < after:
+            continue
+        # The innermost call or macro around the capture must be an assert or print macro.
+        around = [(last - first, call, macro) for call, macro, first, last in arguments
+                  if first <= position < last]
+        if not around:
+            return False
+        _, call, macro = min(around)
+        if not (macro and call.split('::')[-1].strip() in DATA_MACROS):
+            return False
+    return True
+
+
+def tuple_data_literals(code, text):
+    """Literal positions whose tuple-loop names have only recognized data uses."""
+    for data in TUPLE_DATA_LIST.finditer(code):
+        loop = TUPLE_FOR.search(code, max(0, data.start() - 200), data.start())
+        body = LOOP_BODY.match(code, data.end())
+        if loop is None or body is None:
+            continue
+        start = body.end()
+        end = _closing(code, start, '{', '}')
+        if end is None:
+            continue
+        names = [name.strip() for name in loop.group('names').split(',')]
+        body_code = code[start:end - 1]
+        safe_uses = set()
+        arguments = list(call_arguments(body_code))
+        data_spans = [(first, last) for call, macro, first, last in arguments
+                      if macro and call.split('::')[-1].strip() in DATA_MACROS]
+        # Argument spans of path calls: a capture inside one is a read even within a data macro.
+        path_spans = [(first, last) for call, macro, first, last in arguments
+                      if not macro and (PATH_CALL.search(call) or is_path_reader(code, call, start + first))]
+        captures = list(format_captures(body_code, text[start:end - 1]))
+        for call, macro, first, last in arguments:
+            if macro and call.split('::')[-1].strip() not in DATA_MACROS:
+                continue
+            # A function's own argument is data only inside a data macro's argument, since an
+            # unknown function (an alias or a helper) may read the path.
+            if not macro and (PATH_CALL.search(call) or is_path_reader(code, call, start + first)
+                              or not any(low <= first and last <= high for low, high in data_spans)):
+                continue
+            argument = re.fullmatch(r'\s*&?\s*(?:mut\s+)?(?P<name>\w+)\s*', body_code[first:last])
+            if argument:
+                safe_uses.add(first + argument.start('name'))
+        data_names = {name for name in names
+                      if all(use.start() in safe_uses
+                             for use in re.finditer(r'\b' + re.escape(name) + r'\b', body_code))
+                      and all(any(low <= position < high for low, high in data_spans)
+                              and not any(low <= position < high for low, high in path_spans)
+                              for captured, position in captures if captured == name)}
+        array = code[data.start():data.end()]
+        rows = [list(STRING_LITERAL.finditer(array, row.start(), row.end()))
+                for row in re.finditer(r'\([^)]*\)', array)]
+        # Row offsets are relative to the array.
+        if any(len(row) != len(names) for row in rows):
+            continue
+        for row in rows:
+            for name, literal in zip(names, row):
+                if name in data_names:
+                    yield data.start() + literal.start()
+
+
+def relative_paths(path, text, directory, code=None, cwd_relative=False):
+    """The repository paths that the `../` literals in `text` (the file at `path`, in the member at
+    `directory`) name, normalized; paths that leave the repository are left out. An include_str! or
+    include_bytes! path is relative to the file, and module_paths resolves a `#[path]` path. Any
+    other literal names a path only in a file that uses CARGO_MANIFEST_DIR, or with `cwd_relative`
+    in a build script or test code (Cargo runs both from the member's directory), relative to the
+    member: elsewhere `../` literals are data (relationship targets, hrefs) that tests feed to
+    parsers. Literals are decoded first, so escapes count."""
+    if not may_climb(text):
+        return
+    manifest_relative = cwd_relative or 'CARGO_MANIFEST_DIR' in text
+    if code is None:
+        code = blank_literals(text)
+    # The literals of include_str!/include_bytes! calls and of `#[path]` attributes, found in the
+    # blanked source so that comments between the macro or attribute and its literal do not hide them.
+    includes = {m.start('literal') for m in INCLUDE_CALL.finditer(code)} if 'include_' in text else set()
+    # module_graph resolves `#[path]` and literal include! paths from the file.
+    attributes = {m.start('literal') for m in PATH_ATTRIBUTE.finditer(code)} if 'path' in text else set()
+    if 'cfg_attr' in text:
+        attributes.update(start for _, start, _, _, _ in cfg_attr_paths(code))
+    attributes.update(m.start('literal') for m in source_includes(code))
+    data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
+                     for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
+    data_literals.update(tuple_data_literals(code, text))
+    joined_literals = set()
+    for match in STRING_LITERAL.finditer(code):
+        if match.start() in joined_literals:
+            continue
+        token = text[match.start():match.end()].lstrip('bc')
+        if '../' not in token and not PATH_ESCAPE.search(token):
+            continue
+        literal = path_literal(token)
+        if literal is None or not RELATIVE.match(literal):
+            continue
+        if match.start() in attributes:
+            continue
+        repeated = NOT_A_READ_AFTER.match(code, match.end()) is not None
+        if repeated:
+            # A repeat is data only as the value of a `let` whose name has only known data uses.
+            binding = REPEAT_BINDING.search(code, max(0, match.start() - 100), match.start())
+            repeated = binding is not None and repeat_is_data(code, text, binding['name'], match.end())
+        if match.start() in includes:
+            if literal.startswith('/'):
+                continue
+            base = posixpath.dirname(path)
+        elif not NAMED_SEGMENT.search(literal) and (
+                PREFIX_TEST_BEFORE.search(code, max(0, match.start() - 100), match.start())
+                or repeated
+                or match.start() in data_literals):
+            continue
+        elif literal.startswith('/'):
+            base, literal = directory, literal[1:]
+        elif manifest_relative:
+            base = directory
+        else:
+            continue
+        if match.start() not in includes and not NAMED_SEGMENT.search(literal):
+            end, parent, unresolved = match.end(), literal, False
+            while (join := JOIN_AFTER.match(code, end)) is not None:
+                argument = STRING_LITERAL.match(code, join.end())
+                segment = None
+                if argument is not None and re.match(r'\s*,?\s*\)', code[argument.end():]):
+                    segment = path_literal(text[argument.start():argument.end()].lstrip('bc'))
+                if segment is None:
+                    unresolved = True
+                    break
+                # Resolve literal joins.
+                literal = posixpath.join(literal, segment)
+                joined_literals.add(argument.start())
+                end = argument.end()
+            # A join of anything but a literal leaves the destination unknown: the base stays a read.
+            if unresolved:
+                resolved = posixpath.normpath(posixpath.join(base, parent))
+                if resolved != '..' and not resolved.startswith('../'):
+                    yield resolved
+                continue
+            joined = let_join_segments(code, text, match.start(), end)
+            if joined is not None:
+                for segment in joined:
+                    resolved = posixpath.normpath(posixpath.join(base, literal, segment))
+                    if resolved != '..' and not resolved.startswith('../'):
+                        yield resolved
+                continue
+        resolved = posixpath.normpath(posixpath.join(base, literal))
+        if resolved != '..' and not resolved.startswith('../'):
+            yield resolved
+
+
+def let_join_segments(code, text, start, end):
+    """The segments that a `let` binding of the path ending at `end` is joined with, when the
+    statement ends there and every later use of the name is a `join` of a literal or of a `for`
+    variable over a literal array, or a `display` or `strip_prefix` of it; otherwise None."""
+    if not re.match(r'\s*\)\s*;', code[end:]):
+        return None
+    # The initializer joins the literal straight onto the member's directory.
+    binding = MANIFEST_JOIN_BINDING.search(text, max(0, start - 200), start)
+    if binding is None:
+        return None
+    name, after = binding['name'], end + code[end:].index(';') + 1
+    arguments = list(call_arguments(code))
+    # Macros whose arguments only show a value, and the arguments of function calls.
+    shown = [(first, last) for call, macro, first, last in arguments
+             if macro and call.split('::')[-1].strip() in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
+    called = [(first, last) for call, macro, first, last in arguments if not macro]
+    local_closures = set(re.findall(r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(?:move\s+)?\|', code))
+    local_functions = set(re.findall(r'\bfn\s+(\w+)', code)) | local_closures
+    read_dir_names = _read_dir_aliases(code) | {'read_dir'}
+    capture_shown = [(first, last) for call, macro, first, last in arguments
+                     if macro and call.split('::')[-1].strip()
+                     in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
+    for captured, position in format_captures(code, text):
+        if (captured == name and position >= after
+                and (not any(low <= position < high for low, high in capture_shown)
+                     or any(low <= position < high for low, high in called))):
+            return None
+    segments = []
+    for use in re.finditer(r'(?<![.\w])' + re.escape(name) + r'\b', code[after:]):
+        position = after + use.start()
+        rest = code[position + len(name):]
+        if ((re.match(r'\s*\.\s*display\s*\(\s*\)\s*[,)]', rest)
+             and any(low <= position < high for low, high in shown)
+             and not any(low <= position < high for low, high in called))
+                or re.search(r'\.\s*strip_prefix\s*\(\s*&\s*\Z', code[:position])):
+            continue
+        join = re.match(r'\s*\.\s*join\s*\(\s*', rest)
+        if join is None:
+            return None
+        argument_start = position + len(name) + join.end()
+        literal = STRING_LITERAL.match(code, argument_start)
+        argument_end = literal.end() if literal is not None else None
+        variable = None
+        if literal is None:
+            variable = re.match(r'\w+', code[argument_start:])
+            argument_end = variable and argument_start + variable.end()
+        # The argument is the whole literal or name, and the joined path goes straight into a
+        # function call as one of its arguments.
+        if (argument_end is None or not re.match(r'\s*\)\s*[,)]', code[argument_end:])
+                or not re.search(r'\w\s*\(\s*&?\s*\Z|,\s*&?\s*\Z', code[:position])):
+            return None
+        receivers = [(last - first, call, macro, first, last) for call, macro, first, last in arguments
+                     if first <= position and argument_end < last]
+        if not receivers:
+            return None
+        _, call, macro, receiver_start, receiver_end = min(receivers)
+        joined_end = code.index(')', argument_end) + 1
+        if (macro or not re.fullmatch(r'\s*&?\s*', code[receiver_start:position])
+                or code[joined_end:receiver_end].strip()):
+            return None
+        # A path constructor or join returns a path whose later use is not followed.
+        if PATH_CALL.search(call) and not FILESYSTEM_READ_CALL.search(call):
+            return None
+        helper = call.split('::')[-1].strip()
+        qualified = re.sub(r'\s+', '', call)
+        if '::' in qualified and qualified not in ('std::fs::' + helper, 'fs::' + helper):
+            return None
+        # `fs::` names the standard library only when the file declares no other `fs`.
+        if qualified == 'fs::' + helper and _shadowed(code, 'fs', 'std::fs', position):
+            return None
+        # A local function or closure of that name that is in scope at the call, and not beside an
+        # import of the name, is followed through its body below.
+        local = call.strip() == helper and (helper in local_closures
+                                            or _local_function_binds(code, helper, position))
+        # An unqualified reader is the standard one only when no other is imported under its name.
+        if (qualified == helper and FILESYSTEM_READ_CALL.search(call) and not local
+                and _shadowed(code, helper, 'std::fs::' + helper, position)):
+            return None
+        # A call that returns a path (canonicalize, read_link) leaves a result that is not followed.
+        if helper in ('canonicalize', 'read_link'):
+            return None
+        # A local function is followed through its body even when its name is that of a read.
+        if not FILESYSTEM_READ_CALL.search(call) or local:
+            if (call.strip() != helper
+                    or re.search(r'\.\s*' + re.escape(helper) + r'\s*\(\s*\Z',
+                                 code[:receiver_start])):
+                return None
+            # The helper's result is not followed, so the call must be a whole statement.
+            opening, depth = receiver_start - 1, 0
+            while opening >= 0 and (depth or code[opening] != '('):
+                depth += {')': 1, ']': 1, '}': 1, '(': -1, '[': -1, '{': -1}.get(code[opening], 0)
+                opening -= 1
+            closing = _closing(code, opening + 1, '(', ')') if opening >= 0 else None
+            if closing is None or not re.match(r'\s*;', code[closing:]):
+                return None
+            argument_index, stack = 0, []
+            for character in code[opening + 1:receiver_start]:
+                if character in '([{':
+                    stack.append(character)
+                elif character in ')]}' and stack:
+                    stack.pop()
+                elif character == ',' and not stack:
+                    argument_index += 1
+            bodies = []
+            for function in re.finditer(r'\bfn\s+' + re.escape(helper)
+                                        + r'\s*\((?P<params>[^)]*)\)[^{;]*\{', code):
+                stop = _closing(code, function.end(), '{', '}')
+                if stop is None:
+                    return None
+                bodies.append((function.end(), stop - 1, function['params']))
+            for closure in re.finditer(r'\blet\s+(?:mut\s+)?' + re.escape(helper)
+                                       + r'\s*=\s*(?:move\s+)?\|[^|]*\|', code[:position]):
+                blocks = []
+                for brace in re.finditer(r'[{}]', code[:closure.start()]):
+                    if brace[0] == '{':
+                        blocks.append(brace.end())
+                    elif blocks:
+                        blocks.pop()
+                scope_end = _closing(code, blocks[-1], '{', '}') if blocks else None
+                if scope_end is None or position >= scope_end:
+                    continue
+                stop, depth = closure.end(), 0
+                while stop < len(code) and (depth or code[stop] != ';'):
+                    depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(code[stop], 0)
+                    if depth < 0:
+                        return None
+                    stop += 1
+                if stop >= position:
+                    return None
+                bodies.append((closure.end(), stop, closure[0].split('|')[1]))
+            if not bodies:
+                return None
+            for first, last, params in bodies:
+                parameters = params.split(',')
+                if argument_index >= len(parameters):
+                    return None
+                parameter = re.fullmatch(r'\s*(?:mut\s+)?(\w+)\s*(?::.*)?', parameters[argument_index])
+                if parameter is None:
+                    return None
+                body = code[first:last]
+                if re.search(r'\b(?:parent|ancestors|pop|set_file_name|set_extension|with_file_name'
+                             r'|with_extension|components|iter|canonicalize|read_link)\s*\(', body):
+                    return None
+                # The path, or a binding made from it, must not be stored where the caller can reach
+                # it: assigned to a place or passed to a method that stores it.
+                # An assignment to a binding the helper declares itself stays local.
+                locals_ = set(re.findall(r'\blet\s+(?:mut\s+)?(\w+)', body))
+                assignments = [(assignment[1].strip(), assignment[2], assignment.start(2))
+                               for assignment in re.finditer(
+                    r'(?:\A|[;{}])(?!\s*let\b)([^;{}=]*[^;{}=!<>+\-*/%&|^])=(?![=>])([^;]*)', body)]
+                stores = list(re.finditer(
+                    r'(?P<receiver>[\w.*()\[\]]*?)\s*\.\s*(?:insert|replace|extend|set|get_or_insert'
+                    r'|get_or_insert_with|push_back|push_front|append|send)\s*\((?P<arguments>[^;]*)', body))
+                tainted = {parameter[1]}
+
+                def carries_path(value, offset):
+                    reads = []
+                    for reader, macro, low, high in call_arguments(value):
+                        qualified_reader = re.sub(r'\s+', '', reader)
+                        reader_name = qualified_reader.split('::')[-1]
+                        if macro or not FILESYSTEM_READ_CALL.search(reader) or reader_name == 'canonicalize':
+                            continue
+                        if qualified_reader != 'std::fs::' + reader_name:
+                            if qualified_reader not in (reader_name, 'fs::' + reader_name):
+                                continue
+                            bound = 'fs' if '::' in qualified_reader else reader_name
+                            standard = 'std::fs' if bound == 'fs' else 'std::fs::' + reader_name
+                            opening = re.search(r'(?:\w+\s*::\s*)*\w+\s*\(\s*\Z', value[:low])
+                            if (reader_name in local_functions or opening is None
+                                    or value[:opening.start()].rstrip().endswith('.')
+                                    or _shadowed(code, bound, standard, first + offset + low)):
+                                continue
+                        reads.append((low, high))
+                    return any(not any(low <= mention.start() < high for low, high in reads)
+                               for mention in mentions.finditer(value))
+
+                while True:
+                    mentions = re.compile(r'\b(?:' + '|'.join(re.escape(name) for name in tainted) + r')\b')
+                    grown = tainted | {binding[1] for binding in re.finditer(
+                        r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=([^;]*)', body)
+                        if carries_path(binding[2], binding.start(2))}
+                    grown |= {target for target, value, offset in assignments
+                              if target in locals_ and carries_path(value, offset)}
+                    # A collection the helper declares itself takes the path with it.
+                    grown |= {stored['receiver'] for stored in stores
+                              if stored['receiver'] in locals_
+                              and carries_path(stored['arguments'], stored.start('arguments'))}
+                    if grown == tainted:
+                        break
+                    tainted = grown
+                if (any(target not in locals_ and carries_path(value, offset)
+                        for target, value, offset in assignments)
+                        or any(stored['receiver'] not in locals_
+                               and carries_path(stored['arguments'], stored.start('arguments'))
+                               for stored in stores)):
+                    return None
+                # A path forwarded to another local helper is not followed.
+                if any(not macro and inner.strip() != helper and inner.split('::')[-1].strip() in local_functions
+                       for inner, macro, _, _ in call_arguments(body)):
+                    return None
+                # A recursive collector: it lists the parameter's directory, binds each entry's path
+                # once, and uses that path only to test it as a directory, to recurse into this
+                # helper or to push it onto a `Vec` parameter. Its reads stay inside the directory.
+                files = [collection[1] for item in parameters[1:]
+                         if (collection := re.fullmatch(
+                             r'\s*(?:mut\s+)?(\w+)\s*:\s*&\s*mut\s+Vec\s*<\s*PathBuf\s*>\s*', item))]
+                children = list(re.finditer(r'\blet\s+(\w+)\s*=\s*\w+(?:\s*\.\s*unwrap\s*\(\s*\))?'
+                                            r'\s*\.\s*path\s*\(\s*\)\s*;', body))
+                descending = (
+                    argument_index == 0 and len(parameters) == 2 and len(files) == 1
+                    and len(children) == 1 and len(re.findall(r'\.\s*path\s*\(', body)) == 1
+                    and re.search(r'\bread_dir\s*\(\s*' + re.escape(parameter[1]) + r'\s*\)', body)
+                    and children[0][1] != files[0])
+                if descending:
+                    child = children[0][1]
+                    for use in re.finditer(r'\b' + re.escape(child) + r'\b', body[children[0].end():]):
+                        at = children[0].end() + use.start()
+                        before, after_use = body[:at], body[at + len(child):]
+                        if (re.match(r'\s*\.\s*is_dir\s*\(\s*\)', after_use)
+                                or (re.search(r'\b' + re.escape(helper) + r'\s*\(\s*&\s*\Z', before)
+                                    and re.match(r'\s*,\s*' + re.escape(files[0]) + r'\s*\)\s*;', after_use))
+                                or (re.search(r'\b' + re.escape(files[0]) + r'\s*\.\s*push\s*\(\s*\Z', before)
+                                    and re.match(r'\s*\)\s*;', after_use))):
+                            continue
+                        return None
+                    # The parameter itself is only listed, before the entry path binding (which may
+                    # shadow it); a separate parameter is not used after the binding either.
+                    if (len(re.findall(r'\b' + re.escape(parameter[1]) + r'\b', body[:children[0].start()])) != 1
+                            or (child != parameter[1] and re.search(r'\b' + re.escape(parameter[1]) + r'\b',
+                                                                    body[children[0].end():]))):
+                        return None
+                else:
+                    # Directory entries may become paths outside the joined directory.
+                    if re.search(r'\.\s*path\s*\(', body):
+                        return None
+                    for directory_call in CALL_ARGUMENTS.finditer(body):
+                        target = re.sub(r'\s+', '', directory_call['call'])
+                        # A `read_dir` under any name that a `use` gives it.
+                        if target.split('::')[-1] not in read_dir_names:
+                            continue
+                        directory_end = _closing(body, directory_call.end(), '(', ')')
+                        if (target not in read_dir_names | {'fs::read_dir', 'std::fs::read_dir'}
+                                or directory_call['open'] != '(' or directory_call['macro']
+                                or directory_end is None
+                                or not re.search(r'(?:\A|[;{}])\s*\Z', body[:directory_call.start()])
+                                or not re.match(r'\s*(?:\.\s*(?:unwrap|ok|is_ok|count)\s*\(\s*\)\s*)*(?:;|\Z)',
+                                                body[directory_end:])):
+                            return None
+                for joined in re.finditer(r'\bjoin\s*\(\s*', body):
+                    item = STRING_LITERAL.match(code, first + joined.end())
+                    segment = path_literal(text[item.start():item.end()]) if item else None
+                    # The literal is the whole argument.
+                    if (segment is None or '..' in segment.replace('\\', '/').split('/')
+                            or not re.match(r'\s*,?\s*\)', code[item.end():])):
+                        return None
+                # A push on the path parameter must have a literal argument.
+                collections = {collection[1] for item in parameters
+                               if (collection := re.fullmatch(
+                                   r'\s*(?:mut\s+)?(\w+)\s*:\s*(?:&\s*mut\s+)?Vec\s*<[^>]+>\s*', item))}
+                for pushed in re.finditer(r'\b(?P<receiver>\w+)\s*\.\s*push\s*\(\s*', body):
+                    if pushed['receiver'] != parameter[1]:
+                        if pushed['receiver'] in collections:
+                            continue
+                        return None
+                    item = STRING_LITERAL.match(code, first + pushed.end())
+                    segment = path_literal(text[item.start():item.end()]) if item else None
+                    if (segment is None or '..' in segment.replace('\\', '/').split('/')
+                            or segment.startswith(('/', '\\')) or re.match(r'^[A-Za-z]:', segment)
+                            or not re.match(r'\s*,?\s*\)', code[item.end():])):
+                        return None
+        elif helper in read_dir_names:
+            opening = re.search(r'(?:\w+\s*::\s*)*\w+\s*\(\s*\Z', code[:receiver_start])
+            call_start = opening.start() if opening else None
+            directory_end = _closing(code, receiver_start, '(', ')')
+            if (directory_end is None or call_start is None
+                    or not re.search(r'(?:\A|[;{}])\s*\Z', code[:call_start])
+                    or not re.match(r'\s*(?:\.\s*(?:unwrap|ok|is_ok|count)\s*\(\s*\)\s*)*;',
+                                    code[directory_end:])):
+                return None
+        if literal is not None:
+            segment = path_literal(text[literal.start():literal.end()].lstrip('bc'))
+            if segment is None or '\\' in segment:
+                return None
+            segments.append(segment)
+            continue
+        loop = re.search(r'\bfor\s+' + re.escape(variable[0]) + r'\s+in\s+&?\s*\[(?P<items>[^\]]*)\]\s*\{[^{}]*\Z',
+                         code[after:position])
+        between = code[after + loop.end('items'):position] if loop else ''
+        word = r'\b' + re.escape(variable[0]) + r'\b'
+        if (loop is None
+                or any(re.search(word, pattern[1]) for pattern in
+                       re.finditer(r'\blet\s+([^=;]+)(?:=|;)', between))
+                or any(re.search(word, pattern[1]) for pattern in re.finditer(r'\|([^|]*)\|', between))
+                or any(re.search(word, pattern[1]) for pattern in
+                       re.finditer(r'(?:\{|,)\s*([^{};]+)=>', between))):
+            return None
+        items_start = after + loop.start('items')
+        items = code[items_start:after + loop.end('items')]
+        literals = list(STRING_LITERAL.finditer(code, items_start, after + loop.end('items')))
+        if not literals or STRING_LITERAL.sub('', items).replace(',', '').strip():
+            return None
+        for item in literals:
+            segment = path_literal(text[item.start():item.end()].lstrip('bc'))
+            if segment is None or '\\' in segment:
+                return None
+            segments.append(segment)
+    return segments or None
+
+
+def path_literal(token):
+    """Decode a Rust path literal, or return None for an unsupported escape."""
+    literal = token[token.index('"') + 1:token.rindex('"')]
+    if token.startswith('r') or '\\' not in literal:
+        return literal
+
+    def unescape(match):
+        escape = match[0][1:]
+        simple = {'\\': '\\', '"': '"', "'": "'", 'n': '\n', 'r': '\r', 't': '\t', '0': '\0'}
+        if escape in simple:
+            return simple[escape]
+        if escape.startswith(('\n', '\r\n')):
+            return ''
+        if escape.startswith('x') and len(escape) == 3 and escape[1] in '01234567':
+            return chr(int(escape[1:], 16))
+        if escape.startswith('u{'):
+            digits = escape[2:-1].replace('_', '')
+            value = int(digits, 16)
+            if len(digits) <= 6 and value <= 0x10ffff and not 0xd800 <= value <= 0xdfff:
+                return chr(value)
+        raise ValueError('Unsupported Rust escape')
+
     try:
-        text = data.decode('utf-8')
-    except UnicodeDecodeError:
-        return True
-    config_include = False
-    config_paths = False
-    if path.name in ('config.toml', 'config'):
-        code = TOML_LEXEMES.sub(
-            lambda match: match[0][1:-1] if match[0] in (
-                '"include"', "'include'", '"paths"', "'paths'")
-            else re.sub(r'[^\r\n]', ' ', match[0]), toml_code(text))
-        top_level = toml_top_level_code(code)
-        config_include = (re.search(r'(?m)^[ \t]*include[ \t]*=', top_level) is not None
-                          or re.search(r'(?m)^[ \t]*\[\[[ \t]*include[ \t]*\]\]', code) is not None)
-        config_paths = re.search(r'(?m)^[ \t]*paths[ \t]*=', top_level) is not None
-        if (config_paths or re.search(r'\\[uU]', text) is not None) and uncertainties is not None:
-            uncertainties.add('Cargo paths overrides may redirect workspace dependencies')
-    replace_code = TOML_LEXEMES.sub(
-        lambda match: 'replace' if match[0] in ('"replace"', "'replace'")
-        else re.sub(r'[^\r\n]', ' ', match[0]), toml_code(text))
-    replace_top_level = toml_top_level_code(replace_code)
-    replace_key = (re.search(r'(?m)^[ \t]*\[[ \t]*replace[ \t]*(?:\]|\.)',
-                             replace_code) is not None
-                   or re.search(r'(?m)^[ \t]*replace[ \t]*(?:\.|=)',
-                                replace_top_level) is not None)
-    return ('patch' in text or replace_key
-            or config_include or config_paths
-            or re.search(r'\\[uU]', text) is not None)
+        return re.sub(r'\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F][0-9a-fA-F_]*\}|\r?\n[ \t\r\n]*|.|$)',
+                      unescape, literal, flags=re.S)
+    except ValueError:
+        return None
+
+
+def include_paths(path, text, code=None, sources=False):
+    """The repository paths that the include_str!/include_bytes! literals in `text` (the file at
+    `path`) name, or with `sources` its literal include! paths, relative to the file and normalized;
+    absolute paths and paths that leave the repository are left out."""
+    if ('include' if sources else 'include_') not in text:
+        return
+    if code is None:
+        code = blank_literals(text)
+    for match in (source_includes(code) if sources else INCLUDE_CALL.finditer(code)):
+        token = text[match.start('literal'):match.end('literal')]
+        literal = path_literal(token)
+        if not literal or literal.startswith('/'):
+            continue
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), literal))
+        if resolved != '..' and not resolved.startswith('../'):
+            yield resolved
+
+
+def blank_literals(text, comments_only=False):
+    """`text` with the contents of its comments and string and character literals replaced by
+    spaces (newlines and string delimiters kept), so every offset points at the same source. With
+    `comments_only`, literals and doc comments are kept and only the other comments are blanked."""
+    out, pos = [], 0
+    while (match := LEXEMES.search(text, pos)) is not None:
+        out.append(text[pos:match.start()])
+        start, end, keep_start, keep_end = match.start(), match.end(), 0, 0
+        if match[0] == '/*':
+            depth = 1
+            while end < len(text) and depth:
+                delimiter = BLOCK_COMMENT.search(text, end)
+                if delimiter is None:
+                    end = len(text)
+                    break
+                depth += 1 if delimiter[0] == '/*' else -1
+                end = delimiter.end()
+        elif match[1] is not None:
+            close = text.find('"' + match[1], end)
+            end = len(text) if close < 0 else close + 1 + len(match[1])
+            keep_start, keep_end = len(match[0]), 1 + len(match[1])
+        elif match[0].endswith('"') and not match[0].startswith('//'):
+            keep_start, keep_end = match[0].index('"') + 1, 1
+        token = text[start:end]
+        if comments_only and (not token.startswith(('//', '/*')) or is_doc_comment(token)):
+            out.append(token)
+            pos = end
+            continue
+        contents = token[keep_start:len(token) - keep_end]
+        inner = ('\n'.join(' ' * len(line) for line in contents.split('\n'))
+                 if '\n' in contents else ' ' * len(contents))
+        out.append(token[:keep_start] + inner + (token[-keep_end:] if keep_end else ''))
+        pos = end
+    out.append(text[pos:])
+    return ''.join(out)
+
+
+def is_doc_comment(token):
+    """Whether the comment `token` is a doc comment: `///`, `//!`, `/**` or `/*!`, but not `////`,
+    `/***` or `/**/`."""
+    if token.startswith('//'):
+        return token.startswith(('///', '//!')) and not token.startswith('////')
+    return token.startswith(('/**', '/*!')) and not token.startswith('/***') and token != '/**/'
+
+
+def module_declarations(code, pattern):
+    """The matches of `pattern` in `code` that start a word (the patterns have no `\\b`)."""
+    for match in pattern.finditer(code):
+        before = code[match.start() - 1:match.start()]
+        if not before or not (before.isalnum() or before == '_'):
+            yield match
+
+
+def _choice_key(value, tagged=False):
+    """A module path choice, normalized so that equivalent directories compare equal. An explicit
+    directory equals a name with the same text unless `tagged` (see _resolved_targets)."""
+    if isinstance(value, str):
+        return posixpath.normpath(value)
+    if isinstance(value, tuple) and value[0] == 'path' and not tagged:
+        return posixpath.normpath(value[1])
+    if isinstance(value, tuple):
+        return value[0], posixpath.normpath(value[1])
+    return value
+
+
+def _module_choices(levels, index=0, active=None, inactive=(), choice=()):
+    if index == len(levels):
+        yield choice
+        return
+    if active is None:
+        active = {}
+    default, options = levels[index]
+    for offset, (keys, value) in enumerate([*options, ((), default)]):
+        if value is False:
+            continue
+        assigned = active.copy()
+        if any(assigned.get(key) is False for key in keys):
+            continue
+        assigned.update((key, True) for key in keys)
+        excluded = inactive + tuple(earlier for earlier, _ in options[:offset])
+        if any(all(assigned.get(key) is True for key in earlier) for earlier in excluded):
+            continue
+        for earlier in excluded:
+            if len(earlier) == 1:
+                assigned[earlier[0]] = False
+        yield from _module_choices(levels, index + 1, assigned, excluded, choice + (value,))
+
+
+def module_paths(path, text, crate_roots=None, sources=None, path_module=False, code=None,
+                 ordinary_modules=None, edges=None):
+    """The repository paths of the files that the `#[path = "..."]` attributes in `text` (the file
+    at `path`) compile in, normalized; paths that leave the repository are left out. A path is
+    relative to the file's directory, and inside inline modules to the directories those modules
+    name (their own `#[path]`, else their names), after the file's name unless the file is a crate
+    root or mod.rs, as rustc resolves it. With sources, ordinary modules name existing files too;
+    files loaded through #[path] own their directory. Without target metadata, filenames identify
+    crate roots. `edges` collects (path, whether an ordinary module declaration named it) for each
+    path yielded."""
+    if (sources is None and 'path' not in text) or not MODULE_CANDIDATE.search(text):
+        return
+    if code is None:
+        code = blank_literals(text)
+    directories, files, attributed, unconditional = {}, [], set(), {}
+    for match in PATH_ATTRIBUTE.finditer(code):
+        close = re.compile(r'\s*\]').match(code, match.end())
+        module = _attributed_module(code, close.end()) if close else None
+        if module is None or module.start('kind') in unconditional:
+            continue
+        unconditional[module.start('kind')] = match.start()
+        token = text[match.start('literal'):match.end('literal')]
+        literal = path_literal(token)
+        if module['kind'] == '{':
+            # An explicit directory is tagged so that _resolved_targets can tell it from a name.
+            directories[module.start('kind')] = ('path', literal) if literal is not None else False
+        else:
+            if literal is not None:
+                files.append((module.start('kind'), 'file', literal))
+            attributed.add(module.end())
+    alternatives = {}
+    outline_alternatives = {}
+    if 'cfg_attr' in text:
+        predicate_keys = {}
+        for attribute, start, end, kind, position in cfg_attr_paths(code, text, predicate_keys):
+            literal = path_literal(text[start:end])
+            # rustc uses a module's first path attribute, so an earlier #[path] shadows this one.
+            if literal is None or unconditional.get(position, attribute) < attribute:
+                continue
+            # `any()` is never true, so its path never applies. `all()` is always true, so it adds
+            # no choice: a path under `all()` alone always replaces the default.
+            if 'any()' in predicate_keys[start]:
+                continue
+            keys = tuple(key for key in predicate_keys[start] if key != 'all()')
+            if kind == '{':
+                alternatives.setdefault(position, []).append((keys, ('path', literal)))
+            else:
+                outline_alternatives.setdefault(position, []).append((keys, ('file', literal)))
+    if sources is not None:
+        files.extend((m.end() - 1, 'module', m[1]) for m in module_declarations(code, OUTLINE_MODULE)
+                     if m.end() not in attributed)
+    defaults = {position for position, _, _ in files}
+    files.extend((position, 'conditional', '') for position in outline_alternatives if position not in defaults)
+    if not files:
+        return
+    names = {match.end() - 1: match[1] for match in module_declarations(code, INLINE_MODULE)}
+    events = sorted([(m.start(), m[0], '') for m in re.finditer(r'[{}]', code)] + files)
+    stack = []
+    for position, kind, value in events:
+        if kind == '{':
+            default = directories.get(position, names.get(position))
+            stack.append((default, alternatives.get(position, ())))
+        elif kind == '}':
+            if stack:
+                stack.pop()
+        else:
+            directory = posixpath.dirname(path)
+            is_root = path_module or (MOD_RS.search(path) if crate_roots is None else
+                                      path in crate_roots or posixpath.basename(path) == 'mod.rs')
+            default = (kind, value) if kind != 'conditional' else False
+            # Blocks that are not modules, and modules whose every choice names one directory, add
+            # nothing to choose: keep them as fixed levels outside the walk.
+            levels, fixed = [], []
+            # Only the outermost inline module of a file that is not a crate root or mod.rs resolves
+            # an explicit directory differently from a name.
+            outermost = next((index for index, (level_default, _) in enumerate(stack)
+                              if level_default is not None), None)
+            for index, (level_default, options) in enumerate(
+                    stack + [(default, outline_alternatives.get(position, ()))]):
+                tagged = index == outermost and not is_root
+                values = ({_choice_key(level_default, tagged)}
+                          | {_choice_key(value, tagged) for _, value in options})
+                if len(values) == 1:
+                    fixed.append((len(levels) + len(fixed), level_default))
+                else:
+                    levels.append((level_default, options))
+            if any(value is False for _, value in fixed):
+                continue
+            seen = set()
+            for walked in _module_choices(levels):
+                choice = list(walked)
+                for index, value in fixed:
+                    choice.insert(index, value)
+                choice = tuple(choice)
+                if choice in seen:
+                    continue
+                seen.add(choice)
+                selected_kind, selected_value = choice[-1]
+                yield from _resolved_targets(path, directory, is_root, selected_kind, selected_value,
+                                             [d for d in choice[:-1] if d is not None], sources,
+                                             ordinary_modules, edges)
+
+
+def _resolved_targets(path, directory, is_root, kind, value, modules, sources, ordinary_modules, edges):
+    """The targets of one module declaration or `#[path]` file in `path`, inside the inline
+    modules whose directories are `modules` (see module_paths): a name, or ('path', directory) for
+    an explicit `#[path]`. As in rustc, a file that is not a crate root or mod.rs adds its own name
+    as a directory first, unless the outermost inline module has an explicit path or the target is a
+    `#[path]` file outside inline modules."""
+    first = modules[0] if modules else None
+    named = isinstance(first, str) if modules else kind == 'module'
+    if named and not is_root:
+        directory = posixpath.join(directory, posixpath.splitext(posixpath.basename(path))[0])
+    parts = [module[1] if isinstance(module, tuple) else module for module in modules]
+    resolved = posixpath.normpath(posixpath.join(directory, *parts, value))
+    if resolved == '..' or resolved.startswith('../'):
+        return
+    if kind == 'module':
+        for target in (resolved + '.rs', posixpath.join(resolved, 'mod.rs')):
+            if target in sources:
+                if ordinary_modules is not None:
+                    ordinary_modules.add(target)
+                if edges is not None:
+                    edges.append((target, True))
+                yield target
+    else:
+        if edges is not None:
+            edges.append((resolved, False))
+        yield resolved
 
 
 class Workspace:
@@ -389,12 +1570,6 @@ class Workspace:
 
     def __init__(self, root, metadata):
         root = Path(root).resolve()
-        self.uncertainties = set()
-        self.configuration_uncertainties = set()
-        self.invocation_paths = {}
-        self.invocation_targets = {}
-        self.merged_invocation_paths = {}
-        self.resolved_reads = {}
         members = set(metadata['workspace_members'])
         packages = [p for p in metadata['packages'] if p['id'] in members]
         self.dirs = {}
@@ -405,12 +1580,8 @@ class Workspace:
         # declaring member's directory.
         self.root_members = {}
         self.legacy_roots = set()
-        self.target_members = {p['name'] for p in packages if 'targets' in p}
         # Build script, test and bench roots: Cargo runs these from their member's directory.
         self.run_roots = set()
-        self.library_roots = {}
-        self.dependency_libraries = {}
-        self.dependency_macro_calls = {}
         for p in packages:
             directory = Path(p['manifest_path']).resolve().parent
             relative = directory.relative_to(root).as_posix()
@@ -422,9 +1593,6 @@ class Workspace:
                         relative_root = source.relative_to(root).as_posix()
                         self.crate_roots.add(relative_root)
                         self.root_members.setdefault(relative_root, set()).add(p['name'])
-                        if {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'} & set(target.get('kind', ())):
-                            crate_name = target.get('name', p['name']).replace('-', '_')
-                            self.library_roots.setdefault(p['name'], {})[crate_name] = relative_root
                         if {'custom-build', 'test', 'bench'} & set(target.get('kind', ())):
                             self.run_roots.add(relative_root)
             else:
@@ -440,30 +1608,10 @@ class Workspace:
             if every:
                 self.reads_every_member.add(p['name'])
         self.dependents = {name: set() for name in self.dirs}
-        # `cargo metadata --no-deps` reports a dependency's declared source even when a `[patch]`
-        # table redirects it to a workspace member, so any patch table keeps registry and git
-        # dependency edges on members of the same name.
-        patch_sources = [patch_tables_possible(manifest, self.configuration_uncertainties)
-                         for manifest in cargo_patch_sources(root)]
-        patched = any(patch_sources)
-        self.uncertainties.update(self.configuration_uncertainties)
         for p in packages:
             for dep in p['dependencies']:
                 if dep['name'] in self.dirs and dep['name'] != p['name']:
-                    member_directory = (root / self.dirs[dep['name']]).resolve()
-                    dependency_path = dep.get('path')
-                    if dependency_path is not None:
-                        if Path(dependency_path).resolve() != member_directory:
-                            continue
-                    elif dep.get('source') is not None:
-                        if patched:
-                            self.dependents[dep['name']].add(p['name'])
-                        continue
                     self.dependents[dep['name']].add(p['name'])
-                    alias = (dep.get('rename') or dep['name']).replace('-', '_')
-                    roots = set(self.library_roots.get(dep['name'], {}).values())
-                    if len(roots) == 1:
-                        self.dependency_libraries.setdefault(p['name'], {})[alias] = (dep['name'], roots.pop())
 
     def manifest(self, name):
         return posixpath.join(self.dirs.get(name, ''), 'Cargo.toml')
@@ -488,22 +1636,18 @@ class Workspace:
         `nodes` and `codes` are compiled_sources'."""
         reached = {(root, member) for root in self.run_roots for member in self.root_members.get(root, ())}
         edges = {}
-        for node, targets in graph.items():
-            for member in (nodes or {}).get(node, ()):
-                edges.setdefault((node[0], member), set()).update(
-                    target for target, _ in self.member_edges.get((node, member), targets))
+        for (path, _), targets in graph.items():
+            edges.setdefault(path, set()).update(target for target, _ in targets)
         for node, members in (nodes or {}).items():
             code = (codes or {}).get(node[0])
             if code is None or 'test' not in code:
                 continue
-            for member in members:
-                targets = self.member_edges.get((node, member), graph.get(node, ()))
-                reached.update((target, member) for target in test_module_targets(
-                    code, {target for target, _ in targets}))
+            for target in test_module_targets(code, {target for target, _ in graph.get(node, ())}):
+                reached.update((target, member) for member in members)
         stack = list(reached)
         while stack:
             path, member = stack.pop()
-            for target in edges.get((path, member), ()):
+            for target in edges.get(path, ()):
                 if (target, member) not in reached:
                     reached.add((target, member))
                     stack.append((target, member))
@@ -516,7 +1660,7 @@ class Workspace:
             return True
         directory = self.dirs[reader]
         relative = path[len(directory) + 1:] if directory and path.startswith(directory + '/') else path
-        return relative.startswith(('tests/', 'benches/')) or has_test_attribute(text)
+        return relative.startswith(('tests/', 'benches/')) or TEST_ATTRIBUTE.search(text) is not None
 
     def platform_crates(self, files, compiled=None):
         """Members whose Cargo.toml has a platform cfg, and members that compile a tracked Rust
@@ -530,9 +1674,8 @@ class Workspace:
             if owner is None or owner in found:
                 continue
             try:
-                text = read_source(path)
+                text = Path(path).read_text(encoding='utf-8', errors='replace')
             except OSError:
-                self.uncertainties.add(f'Cannot read manifest {path}')
                 continue
             if has_platform_cfg(text, manifest=True):
                 found.add(owner)
@@ -540,10 +1683,8 @@ class Workspace:
             compiled = self.compiled_sources(files)
         for path, text in compiled['sources'].items():
             members = compiled['compilers'][path]
-            for member in members - found:
-                if rust_platform_cfg(text, path, read_source, self.uncertainties,
-                                     directory=self.dirs[member]):
-                    found.add(member)
+            if not members <= found and has_platform_cfg(text):
+                found |= members
         return found
 
     def declares(self, name, path):
@@ -553,7 +1694,8 @@ class Workspace:
     def module_targets(self, sources, codes=None, path_targets=None):
         """The tracked module targets of each source, including shared module contexts."""
         if codes is None:
-            codes = {path: blank_literals(text) for path, text in sources.items()}
+            codes = {path: blank_literals(text) for path, text in sources.items()
+                     if MODULE_CANDIDATE.search(text)}
         if path_targets is None:
             path_targets = {}
         for path, text in sources.items():
@@ -594,11 +1736,11 @@ class Workspace:
     def own_directory(self, path):
         """Whether `path` resolves its module declarations from its own directory when it compiles
         as an ordinary module or crate root: crate roots and mod.rs (see module_paths)."""
-        if self.owner(path) in self.dirs.keys() - self.target_members:
-            return _is_crate_root(path)
+        if self.legacy_roots and self.owner(path) in self.legacy_roots:
+            return MOD_RS.search(path) is not None
         return path in self.crate_roots or posixpath.basename(path) == 'mod.rs'
 
-    def module_graph(self, sources, codes=None, missing=None, retained=None, include_contexts=None):
+    def module_graph(self, sources, codes=None, missing=None, retained=None):
         """{(file, own directory): [(target, own directory)]} for the Rust sources in `sources`: the
         tracked files that each file's module declarations and literal include! calls name, in each
         context the file compiles in. A file compiled through `#[path]` or include! resolves its
@@ -608,18 +1750,14 @@ class Workspace:
         not in `sources` that those files name."""
         if codes is None:
             codes = {}
-        member_missing = missing
         graph, reached = {}, set()
-        deferred_includes = set()
         # Crate roots first, then .rs files, then other files. Every file after the crate roots
         # starts in its ordinary context only when nothing reached so far names it, so a file loaded
         # only through `#[path]` or include! is not also followed as an ordinary module.
         roots = {path for path in sources if path in self.crate_roots
                  or (self.own_directory(path) and posixpath.basename(path) != 'mod.rs')}
         others = set(sources) - roots
-        rust = sorted(path for path in others if path.endswith('.rs')
-                      and self.owner(path) in self.dirs.keys() - self.target_members)
-        others = {path for path in others if self.owner(path) in self.dirs.keys() - self.target_members}
+        rust = sorted(path for path in others if path.endswith('.rs'))
         stack = []
         for index, start in enumerate(sorted(roots) + rust + sorted(others - set(rust)) + [None]):
             if index == len(roots) + len(rust):
@@ -637,85 +1775,20 @@ class Workspace:
                 if node in graph:
                     continue
                 reached.add(node[0])
-                graph[node] = self.module_edges(node, sources, codes, missing,
-                                                include_contexts=include_contexts,
-                                                deferred_includes=deferred_includes)
+                graph[node] = self.module_edges(node, sources, codes, missing)
                 stack.extend(graph[node])
-        self.member_edges = {}
-        contexts = {}
-        for node in graph:
-            contexts.setdefault(node[0], []).append(node)
-        pending = []
-        for path in sources:
-            if (retained is not None and path not in retained and not path.endswith('.rs')
-                    and path not in self.crate_roots):
-                continue
-            natural = (path, self.own_directory(path))
-            holders = ({self.owner(path)} - {None}) | self.root_members.get(path, set())
-            pending.extend((node, member)
-                           for node in ([natural] if natural in graph else contexts.get(path, ()))
-                           for member in holders)
-        reachable = {((path, self.own_directory(path)), member)
-                     for path, members in self.root_members.items() if path in sources
-                     for member in members}
-        pending.extend(reachable)
-        while pending:
-            node, member = pending.pop()
-            if (node, member) in self.member_edges:
-                continue
-            compiled = (node, member) in reachable or member not in self.target_members
-            previous_uncertainties = set(self.uncertainties)
-            edges = self.module_edges(node, sources, codes, member_missing if compiled else None, member,
-                                      include_contexts=include_contexts)
-            if not compiled:
-                self.uncertainties = previous_uncertainties
-            self.member_edges[(node, member)] = edges
-            for child in edges:
-                if child not in graph:
-                    graph[child] = []
-                if child not in graph[node]:
-                    graph[node].append(child)
-                if retained is not None:
-                    retained.add(child[0])
-                pending.append((child, member))
-                if compiled:
-                    reachable.add((child, member))
-        placed = {node for node, member in self.member_edges}
-        if deferred_includes - placed:
-            self.uncertainties.add('An include path depends on an unknown compilation member')
         return graph
 
-    def module_edges(self, node, sources, codes, missing, member=None, include_contexts=None,
-                     deferred_includes=None):
+    def module_edges(self, node, sources, codes, missing):
         """The (target, own directory) nodes that `node`'s file names in its context (see
         module_graph)."""
         path, own = node
         text, code = sources[path], codes.get(path)
         named, edges = [], []
         # No crate roots: `own` alone says whether this context resolves from the file's directory.
-        for _ in module_paths(path, text, set(), sources, own, code, edges=named,
-                              uncertainties=self.uncertainties):
+        for _ in module_paths(path, text, set(), sources, own, code, edges=named):
             pass
-        members = ({member} if member is not None else
-                   self.root_members.get(path, set())
-                   | ({self.owner(path)} - {None} - self.target_members))
-        for member in members:
-            named.extend((target, False) for target in include_paths(
-                path, text, code, sources=True, directory=self.dirs[member],
-                uncertainties=self.uncertainties,
-                context=(include_contexts or {}).get((path, member)),
-                invocation_paths=self.macro_invocation_paths(path, member)))
-            named.extend((target, False) for target in self.dependency_macro_reads(
-                path, member, sources, sources_only=True))
-        if not members:
-            problems = set()
-            named.extend((target, False) for target in include_paths(
-                path, text, code, sources=True, uncertainties=problems))
-            unknown = 'An include path depends on an unknown compilation member'
-            if unknown in problems and deferred_includes is not None:
-                deferred_includes.add(node)
-                problems.remove(unknown)
-            self.uncertainties.update(problems)
+        named.extend((target, False) for target in include_paths(path, text, code, sources=True))
         for target, ordinary in named:
             if target not in sources:
                 if missing is not None:
@@ -747,11 +1820,10 @@ class Workspace:
         stack = list(graph)
         while stack:
             node = stack.pop()
-            for member in members[node].copy():
-                for child in self.member_edges.get((node, member), graph[node]):
-                    if member not in members[child]:
-                        members[child].add(member)
-                        stack.append(child)
+            for child in graph[node]:
+                if not members[node] <= members[child]:
+                    members[child] |= members[node]
+                    stack.append(child)
         return members
 
     def compilers(self, sources, graph=None):
@@ -764,7 +1836,7 @@ class Workspace:
 
     def module_paths(self, path, text, sources=None, path_module=False, code=None,
                      ordinary_modules=None, edges=None):
-        roots = (None if self.owner(path) in self.dirs.keys() - self.target_members
+        roots = (None if self.legacy_roots and self.owner(path) in self.legacy_roots
                  else self.crate_roots)
         return module_paths(path, text, roots, sources, path_module, code, ordinary_modules, edges)
 
@@ -773,146 +1845,20 @@ class Workspace:
         text}: every .rs file, every crate root and every file a module declaration names, followed
         to any depth, in every context), `codes` (blanked sources), `graph` (see module_graph),
         `nodes` (see node_compilers) and `compilers` ({file: the members that compile it})."""
-        self.uncertainties = set(self.configuration_uncertainties)
-        self.invocation_paths = {}
-        self.invocation_targets = {}
-        self.merged_invocation_paths = {}
-        self.resolved_reads = {}
-        self.dependency_macro_calls = {}
         files = set(files)
         sources = {}
         for path in files:
             if path.endswith('.rs') or path in self.crate_roots:
                 try:
-                    sources[path] = read_source(path)
+                    sources[path] = Path(path).read_text(encoding='utf-8', errors='replace')
                 except OSError:
-                    if path in self.crate_roots:
-                        self.uncertainties.add(f'Cannot read source {path}')
                     continue
-        codes = {path: blank_literals(text) for path, text in sources.items()}
+        codes = {path: blank_literals(text) for path, text in sources.items()
+                 if 'include' in text or may_climb(text) or MODULE_CANDIDATE.search(text)}
         attempted, dropped, reloaded = set(sources), set(), set()
-        read_uncertainties = set(self.uncertainties)
-        previous_edges = None
-        include_contexts = {}
-        for resolution_pass in range(128):
-            self.uncertainties = set(read_uncertainties)
+        while True:
             missing, retained = set(), set()
-            graph = self.module_graph(sources, codes, missing, retained, include_contexts)
-            if resolution_pass == 127:
-                self.uncertainties.add('The compilation graph did not converge')
-                break
-            compilers = self.compilers(sources, graph)
-            invocation_targets = {}
-            pending_targets = [((root, self.own_directory(root)), member, root)
-                               for root, members in self.root_members.items() if root in sources
-                               for member in members]
-            visited_targets = set()
-            while pending_targets:
-                node, member, root = pending_targets.pop()
-                if (node, member, root) in visited_targets:
-                    continue
-                visited_targets.add((node, member, root))
-                invocation_targets.setdefault((node[0], member), set()).add(root)
-                pending_targets.extend((child, member, root) for child in
-                                       self.member_edges.get((node, member), graph.get(node, ())))
-            for source_path, members in compilers.items():
-                for member in members - self.target_members:
-                    invocation_targets.setdefault((source_path, member), set()).add(None)
-            targets_changed = invocation_targets != self.invocation_targets
-            self.invocation_targets = invocation_targets
-            exported_macros = {}
-            macro_definitions = {}
-            for source_path, members in compilers.items():
-                parsed = rust_unit(sources[source_path])
-                for definition in parsed.by_kind.get('macro_definition', ()):
-                    if parsed.disabled(definition):
-                        continue
-                    name = parsed.path(field(definition, 'name'))
-                    for member in members:
-                        for root in invocation_targets.get((source_path, member), ()):
-                            macro_definitions.setdefault((member, root, name), set()).add(
-                                (source_path, definition.start_byte))
-                            if parsed.macro_exported(definition):
-                                exported_macros.setdefault((member, root), {}).setdefault(name, set()).add(
-                                    (source_path, definition.start_byte))
-            invocation_paths = {}
-            dependency_calls = {}
-            visibility_context = {'sources': sources}
-            for source_path, _ in graph:
-                invoking = rust_unit(sources[source_path])
-                for invocation, arguments in macro_calls(invoking):
-                    if invoking.macro_definition_at(invocation) is not None:
-                        continue
-                    qualifier, separator, name = invocation.value.rpartition('::')
-                    resolved = invoking.resolve(invocation.value, invocation.start, True, macro=True)
-                    library_qualifier, library_separator, library_name = (
-                        resolved.lstrip(':').rpartition('::') if isinstance(resolved, str)
-                        else ('', '', name))
-                    for member in compilers.get(source_path, ()):
-                        if not separator or qualifier in ('crate', '$crate'):
-                            for root in invocation_targets.get((source_path, member), ()):
-                                if separator and name not in exported_macros.get((member, root), ()):
-                                    continue
-                                definitions = (exported_macros.get((member, root), {}).get(name, ())
-                                               if separator else macro_definitions.get((member, root, name), ()))
-                                if len(definitions) > 1:
-                                    continue
-                                if not separator and definitions and not self.macro_visible(
-                                        source_path, member, invocation, next(iter(definitions)),
-                                        visibility_context):
-                                    continue
-                                key = (('export', name) if separator and
-                                       len(macro_definitions.get((member, root, name), ())) > 1 else name)
-                                invocation_paths.setdefault((member, root), {}).setdefault(
-                                    key, set()).add(source_path)
-                        if separator and qualifier in ('crate', '$crate'):
-                            continue
-                        dependency = self.dependency_libraries.get(member, {}).get(library_qualifier)
-                        if library_separator and dependency is not None:
-                            dependency_member, dependency_root = dependency
-                            definitions = exported_macros.get((dependency_member, dependency_root), {}).get(
-                                library_name, ())
-                            if len(definitions) == 1:
-                                definition_path, definition_offset = next(iter(definitions))
-                                definition_unit = rust_unit(sources[definition_path])
-                                definition = next(node for node in definition_unit.by_kind['macro_definition']
-                                                  if node.start_byte == definition_offset)
-                                if not definition_unit.conditional(definition) and not definition_unit.generated(definition):
-                                    dependency_calls.setdefault((source_path, member), set()).add(
-                                        (definition_path, library_name, tuple(arguments)))
-                        for crate_name, root in self.library_roots.get(member, {}).items():
-                            verified = True
-                            if not separator:
-                                binding = self.library_macro_binding(
-                                    source_path, member, invocation, crate_name, visibility_context)
-                                if binding is None:
-                                    continue
-                                exported_name, verified = binding
-                            elif library_separator and library_qualifier == crate_name:
-                                exported_name = library_name
-                            else:
-                                continue
-                            if exported_name not in exported_macros.get((member, root), ()):
-                                continue
-                            definitions = (exported_macros.get((member, root), {}).get(exported_name, ())
-                                           if library_separator else
-                                           macro_definitions.get((member, root, exported_name), ()))
-                            if len(definitions) > 1:
-                                continue
-                            key = (('uncertain', exported_name) if not verified else
-                                   ('export', exported_name) if library_separator and
-                                   len(macro_definitions.get((member, root, exported_name), ())) > 1
-                                   else exported_name)
-                            if not verified:
-                                self.uncertainties.add('An unknown macro may read paths or generate bindings')
-                            invocation_paths.setdefault((member, root), {}).setdefault(
-                                key, set()).add(source_path)
-            invocations_changed = (invocation_paths != self.invocation_paths
-                                   or dependency_calls != self.dependency_macro_calls)
-            self.invocation_paths = invocation_paths
-            self.dependency_macro_calls = dependency_calls
-            if invocations_changed or targets_changed:
-                self.merged_invocation_paths.clear()
+            graph = self.module_graph(sources, codes, missing, retained)
             # A dropped file is loaded once more when a retained context names it.
             pending = (missing & files - attempted) | (missing & dropped - reloaded)
             reloaded |= pending & dropped
@@ -922,315 +1868,26 @@ class Workspace:
                 stray = {path for path in sources
                          if not path.endswith('.rs') and path not in self.crate_roots and path not in retained}
                 if not stray:
-                    if self.member_edges == previous_edges and not invocations_changed and not targets_changed:
-                        break
-                    previous_edges = {key: list(children) for key, children in self.member_edges.items()}
-                    provisional = {'sources': sources}
-                    include_contexts = {}
-                    for path, member in self.member_edges:
-                        source_path = path[0]
-                        if (member not in self.root_members.get(source_path, ())
-                                and any(rust_unit(sources[source_path]).by_kind.get(kind)
-                                        for kind in ('macro_invocation', 'macro_definition'))):
-                            context = self.parent_contexts(provisional, source_path, member).get(source_path)
-                            if context is not None:
-                                include_contexts[source_path, member] = context
-                    continue
+                    break
                 for path in stray:
                     del sources[path]
                     codes.pop(path, None)
                 dropped |= stray
-                previous_edges = None
                 continue
             attempted.update(pending)
             dropped -= pending
             for path in pending:
                 try:
-                    text = read_source(path)
+                    text = Path(path).read_text(encoding='utf-8', errors='replace')
                 except OSError:
                     continue
                 sources[path] = text
                 codes[path] = blank_literals(text)
-            previous_edges = None
-        nodes = self.node_compilers(sources, graph)
-        if missing:
-            self.uncertainties.add('A compiled source is unavailable for analysis')
+        nodes =self.node_compilers(sources, graph)
         compilers = {path: set() for path in sources}
         for (path, _), members in nodes.items():
             compilers[path] |= members
-        contexts = self.compilation_contexts(sources, graph, nodes)
-        context_index = {}
-        for path, member, root in contexts:
-            context_index.setdefault((path, member), set()).add(root)
-        for path, _, _ in contexts:
-            self.uncertainties.update(rust_unit(sources[path]).uncertainties)
-        return {'sources': sources, 'codes': codes, 'graph': graph, 'nodes': nodes,
-                'compilers': compilers, 'contexts': contexts, 'context_index': context_index}
-
-    def library_macro_binding(self, path, member, invocation, crate_name, compiled):
-        parsed = rust_unit(compiled['sources'][path])
-        context = self.parent_contexts(compiled, path, member).get(path)
-        if context is not None:
-            original = parsed.macro_calls_named(invocation.value)
-            index = next((i for i, call in enumerate(original) if call.start == invocation.start), None)
-            parsed, low, high, spans = context[:4]
-            region = parsed.source_regions(spans).get(path)
-            if region is None:
-                return invocation.value, False
-            _, kinds, _, _ = region
-            expanded = [call for call in parsed.macro_calls_named(invocation.value, kinds)
-                        if low <= call.start < high and parsed.source_owner(call.start) == path]
-            if index is None or index >= len(expanded):
-                return invocation.value, False
-            invocation = expanded[index]
-        if parsed.macro_definition_at(invocation) is not None:
-            return None
-        scope = parsed.scope_at(invocation.start)
-        imports = []
-        globs = False
-        while scope is not None:
-            current = parsed.scopes[scope]
-            globs |= bool(current.globs)
-            if any(binding.kind == 'macro' and binding.start <= invocation.start < binding.end
-                   for binding in current.bindings.get(invocation.value, ())):
-                return None
-            for binding in parsed.macro_imports.get(scope, ()):
-                if (binding.kind == 'extern' and binding.node is not None
-                        and binding.node.start_byte < invocation.start
-                        and any(attribute and attribute[0].value.removeprefix('r#') == 'macro_use'
-                                and (len(attribute) == 1 or len(attribute) == 2
-                                     and attribute[1].kind == 'group'
-                                     and any(token.value.removeprefix('r#') == invocation.value
-                                             for token in attribute[1].children))
-                                for attribute in parsed.attrs(binding.node))):
-                    imports.append(binding)
-            scope = current.parent
-        resolved = parsed.resolve(invocation.value, invocation.start, True, macro=True)
-        if isinstance(resolved, str):
-            qualifier, separator, name = resolved.lstrip(':').rpartition('::')
-            if separator and qualifier == crate_name:
-                return name, True
-            if separator:
-                return None
-        if (len(imports) == 1 and imports[0].target == crate_name
-                and not globs and not parsed.visible(invocation.value, invocation.start, namespace='macro')
-                and not imports[0].conditional and not parsed.generated(imports[0].node)):
-            return invocation.value, True
-        return invocation.value, False
-
-    def macro_visible(self, path, member, invocation, definition, compiled):
-        definition_path, offset = definition
-        if definition_path == path:
-            parsed = rust_unit(compiled['sources'][path])
-            visible = parsed.macro_definition_at(invocation)
-            return visible is not None and visible.start_byte == offset
-        context = self.parent_contexts(compiled, path, member).get(path)
-        if context is None:
-            context = self.parent_contexts(compiled, definition_path, member).get(path)
-        if context is None:
-            return False
-        parsed, low, high, spans = context[:4]
-        region = parsed.source_regions(spans).get(path)
-        if region is None:
-            return False
-        _, kinds, _, _ = region
-
-        original = rust_unit(compiled['sources'][path])
-        calls = original.macro_calls_named(invocation.value)
-        index = next((i for i, call in enumerate(calls) if call.start == invocation.start), None)
-        expanded = [call for call in parsed.macro_calls_named(invocation.value, kinds)
-                    if low <= call.start < high and parsed.source_owner(call.start) == path]
-        if index is None or index >= len(expanded):
-            return False
-        visible = parsed.macro_definition_at(expanded[index])
-        definition_unit = rust_unit(compiled['sources'][definition_path])
-        expected = next((node for node in definition_unit.by_kind.get('macro_definition', ())
-                         if node.start_byte == offset), None)
-        return (visible is not None and expected is not None
-                and parsed.source_owner(visible.start_byte) == definition_path
-                and parsed.text(visible) == definition_unit.text(expected))
-
-    def dependency_macro_reads(self, path, member, sources, sources_only=False):
-        for definition_path, name, arguments in self.dependency_macro_calls.get((path, member), ()):
-            if definition_path not in sources:
-                self.uncertainties.add('A dependency macro definition is unavailable for analysis')
-                continue
-            yield from include_paths(
-                definition_path, sources[definition_path], sources=sources_only,
-                directory=self.dirs[member], uncertainties=self.uncertainties,
-                invocation_paths={('export', name): {path}}, exported_definition=name,
-                exported_arguments=arguments)
-
-    def macro_invocation_paths(self, path, member):
-        roots = frozenset(self.invocation_targets.get((path, member), ()))
-        if len(roots) == 1:
-            return self.invocation_paths.get((member, next(iter(roots))), {})
-        key = (member, roots)
-        if key in self.merged_invocation_paths:
-            return self.merged_invocation_paths[key]
-        paths = {}
-        for root in roots:
-            for name, sites in self.invocation_paths.get((member, root), {}).items():
-                paths.setdefault(name, set()).update(sites)
-        self.merged_invocation_paths[key] = paths
-        return paths
-
-    def compilation_contexts(self, sources, graph, nodes):
-        contexts = set()
-        pending = []
-        for path, members in self.root_members.items():
-            if path in sources:
-                pending.extend(((path, self.own_directory(path)), member, True) for member in members)
-        visited = set()
-        pairs = set()
-        while pending:
-            node, member, root = pending.pop()
-            key = (node, member, root)
-            if key in visited:
-                continue
-            visited.add(key)
-            contexts.add((node[0], member, root))
-            pairs.add((node[0], member))
-            pending.extend((child, member, False)
-                           for child in self.member_edges.get((node, member), graph.get(node, ())))
-        for node, members in nodes.items():
-            for member in members:
-                if member not in self.target_members and (node[0], member) not in pairs:
-                    contexts.add((node[0], member, _is_crate_root(node[0])))
-                    pairs.add((node[0], member))
-        return contexts
-
-    def stale_reads(self, files):
-        files = set(files)
-        return [(self.manifest(name), declared, name)
-                for name, reads in self.reads.items() for declared in reads
-                if (not declared or '..' in declared.split('/')
-                    or ('.' in declared.split('/') and declared != '.')
-                    or not any(covers(declared, f) for f in files))]
-
-    def parent_contexts(self, compiled, path, member):
-        if 'parent_edges' not in compiled:
-            parents = {}
-            for (node, owner), children in self.member_edges.items():
-                for child in children:
-                    parents.setdefault((child[0], owner), set()).add((node, child))
-            compiled['parent_edges'] = parents
-        parents = compiled['parent_edges']
-        chain, current = [], path
-        while current == path or member not in self.root_members.get(current, ()):
-            if current in chain or len(chain) >= 128:
-                return {}
-            chain.append(current)
-            candidates = parents.get((current, member), ())
-            if len(candidates) != 1:
-                return {}
-            (current, _), _ = next(iter(candidates))
-        root = current
-        contexts = compiled.setdefault('parent_contexts', {})
-        if (root, member) in contexts:
-            return contexts[root, member]
-        declarations = compiled.setdefault('parent_declarations', {})
-
-        def expand(node, active):
-            source_path, own = node
-            parsed = rust_unit(compiled['sources'][source_path])
-            if len(active) >= 128 or source_path in active:
-                return None
-            if node not in declarations:
-                found = []
-                list(module_paths(source_path, compiled['sources'][source_path], crate_roots=set(),
-                                  sources=compiled['sources'], path_module=own, declarations=found))
-                targets = {}
-                for target, declaration in found:
-                    targets.setdefault(target, {})[declaration.id] = declaration
-                declarations[node] = targets
-            replacements = {}
-            for child in self.member_edges.get((node, member), ()):
-                candidates = parents.get((child[0], member), ())
-                found = declarations[node].get(child[0], {})
-                if len(candidates) != 1 or len(found) != 1:
-                    continue
-                declaration = next(iter(found.values()))
-                if parsed.generated(declaration):
-                    continue
-                replacements.setdefault(declaration.id, []).append((declaration, child))
-            pieces, spans, source_maps, size, cursor = [], {}, {}, 0, 0
-            starts, offsets = [0], [0]
-            for entries in sorted(replacements.values(), key=lambda entries: entries[0][0].start_byte):
-                if len(entries) != 1:
-                    continue
-                declaration, child = entries[0]
-                expanded = expand(child, active | {source_path})
-                if expanded is None:
-                    continue
-                data, child_spans, child_maps = expanded
-                prefix = parsed.data[cursor:declaration.end_byte - 1] + b'{\n'
-                pieces.extend((prefix, data, b'\n}'))
-                size += len(prefix)
-                for target, (low, high) in child_spans.items():
-                    spans[target] = (low + size, high + size)
-                    child_starts, child_offsets = child_maps[target]
-                    source_maps[target] = (child_starts, tuple(offset + size for offset in child_offsets))
-                size += len(data) + 2
-                cursor = declaration.end_byte
-                starts.append(cursor)
-                offsets.append(size - cursor)
-                if size > 32 * 1024 * 1024:
-                    return None
-            pieces.append(parsed.data[cursor:])
-            data = b''.join(pieces)
-            if len(data) > 32 * 1024 * 1024:
-                return None
-            spans[source_path] = (0, len(data))
-            source_maps[source_path] = (tuple(starts), tuple(offsets))
-            return data, spans, source_maps
-
-        expanded = expand((root, self.own_directory(root)), set())
-        result = {}
-        if expanded is not None:
-            data, spans, source_maps = expanded
-            parsed = rust_unit(data.decode('utf-8'))
-            source_spans = tuple((low, high, target) for target, (low, high) in spans.items())
-            for target, (low, high) in spans.items():
-                result[target] = (parsed, low, high, source_spans, source_maps[target])
-        contexts[root, member] = result
-        return result
-
-    def analyze_source(self, compiled, path, member, crate_root, cwd_relative=False):
-        cache = compiled.setdefault('scope_contexts', {})
-        key = (path, member, crate_root)
-        if key not in cache:
-            context = None
-            parsed_child = rust_unit(compiled['sources'][path])
-            declaration_kinds = {'function_item', 'mod_item', 'let_declaration', 'parameter',
-                                 'const_item', 'static_item', 'type_item', 'struct_item', 'enum_item',
-                                 'trait_item', 'type_parameter'}
-            needs_parent = any(parsed_child.by_kind.get(kind)
-                               for kind in ('use_declaration', 'crate', 'super', 'self')) or any(
-                not (node.parent is not None and node.parent.type in declaration_kinds and (
-                    field(node.parent, 'name') == node or field(node.parent, 'pattern') == node))
-                and not parsed_child.visible(parsed_child.text(node), node.start_byte)
-                for kind in ('identifier', 'type_identifier')
-                for node in parsed_child.by_kind.get(kind, ()))
-            if not crate_root and needs_parent:
-                context = self.parent_contexts(compiled, path, member).get(path)
-            cache[key] = context
-        analysis = analyze(path, compiled['sources'][path], self.dirs[member],
-                           cwd_relative=cwd_relative, crate_root=crate_root, context=cache[key])
-        if cache[key] is not None and analysis.uncertainties:
-            fallback = analyze(path, compiled['sources'][path], self.dirs[member],
-                               cwd_relative=cwd_relative, crate_root=crate_root)
-            verified_fallback = analyze(path, compiled['sources'][path], self.dirs[member],
-                                        cwd_relative=cwd_relative, crate_root=crate_root,
-                                        binding_context=cache[key])
-            if any(verified_fallback.rejected_bindings.values()):
-                fallback.unverified_reads.update(fallback.reads - analysis.reads - verified_fallback.reads)
-            fallback.reads.update(analysis.resolved_reads)
-            fallback.resolved_reads.difference_update(fallback.unverified_reads)
-            fallback.resolved_reads.update(analysis.resolved_reads)
-            fallback.uncertainties.update(analysis.uncertainties)
-            return fallback
-        return analysis
+        return {'sources': sources, 'codes': codes, 'graph': graph, 'nodes': nodes, 'compilers': compilers}
 
     def undeclared_reads(self, files, compiled=None, docs=()):
         """(file, path, member) for each path into another member's directory that a tracked Rust
@@ -1241,7 +1898,14 @@ class Workspace:
         member but the root package, plus (manifest, path, member) for each declared read that
         matches no tracked file."""
         files = set(files)
-        problems = self.stale_reads(files)
+        problems = []
+        for name, reads in self.reads.items():
+            for declared in reads:
+                parts = declared.split('/')
+                # `.` alone declares a read of the repository root.
+                if (not declared or '..' in parts or ('.' in parts and declared != '.')
+                        or not any(covers(declared, f) for f in files)):
+                    problems.append((self.manifest(name), declared, name))
         if compiled is None:
             compiled = self.compiled_sources(files)
         sources, codes, graph = compiled['sources'], compiled['codes'], compiled['graph']
@@ -1249,39 +1913,22 @@ class Workspace:
         reads = {}
         for node, readers in compiled['nodes'].items():
             path = node[0]
+            targets = {target for target, _ in graph[node]}
             for reader in readers:
-                targets = {target for target, _ in self.member_edges.get((node, reader), graph[node])}
                 reads.setdefault((path, reader), set()).update(targets)
         owners = {}
         run_sources = self.run_sources(graph, compiled['nodes'], codes)
         for (path, reader) in sorted(reads):
             text = sources[path]
             code = codes.get(path)
-            include_context = None
-            if (reader not in self.root_members.get(path, ())
-                    and any(rust_unit(text).by_kind.get(kind)
-                            for kind in ('macro_invocation', 'macro_definition'))):
-                include_context = self.parent_contexts(compiled, path, reader).get(path)
-            found = reads[(path, reader)] | set(include_paths(
-                path, text, code, directory=self.dirs[reader], uncertainties=self.uncertainties,
-                context=include_context, invocation_paths=self.macro_invocation_paths(path, reader)))
-            found.update(self.dependency_macro_reads(path, reader, sources))
-            resolved = self.resolved_reads.setdefault((path, reader), set())
-            resolved.update(found)
-            # Target metadata names the crate roots; a member without it falls back to file names.
-            contexts = compiled['context_index'].get((path, reader), ())
-            for crate_root in contexts:
-                analysis = self.analyze_source(compiled, path, reader, crate_root)
-                found.update(analysis.reads - analysis.unverified_reads)
-                resolved.update(analysis.resolved_reads)
-                self.uncertainties.update(analysis.uncertainties)
-                if self.runs_from_member(path, text, reader, run_sources):
-                    analysis = self.analyze_source(compiled, path, reader, crate_root, cwd_relative=True)
-                    found.update(read for read in analysis.reads - analysis.unverified_reads
-                                 if any(covers(read, f) for f in files))
-                    resolved.update(read for read in analysis.resolved_reads if any(covers(read, f) for f in files))
-                    self.uncertainties.update(analysis.uncertainties)
-            for read in sorted(found | resolved):
+            found = reads[(path, reader)] | set(include_paths(path, text, code))
+            found.update(relative_paths(path, text, self.dirs[reader], code))
+            if self.runs_from_member(path, code if code is not None else text, reader, run_sources):
+                # Literals in build scripts and tests count only when they name tracked files:
+                # many are data that the tests feed to parsers.
+                found.update(read for read in relative_paths(path, text, self.dirs[reader], code, cwd_relative=True)
+                             if any(covers(read, f) for f in files))
+            for read in sorted(found):
                 if read not in owners:
                     owners[read] = self.owner(read + '/')
                 owner = owners[read]
@@ -1363,13 +2010,6 @@ class Repository:
         return self._compiled
 
 
-def read_source(path):
-    source = Path(path)
-    if source.stat().st_size > 32 * 1024 * 1024:
-        raise OSError('Source exceeds the 32 MiB analysis limit')
-    return source.read_text(encoding='utf-8', errors='replace')
-
-
 def platform_change(changed, paths, crates, docs, repo):
     """(platform, reason) for the changed files of a pull request."""
     for path in changed:
@@ -1380,16 +2020,7 @@ def platform_change(changed, paths, crates, docs, repo):
     unknown = sorted(set(crates) - set(workspace.dirs))
     if unknown:
         raise SystemExit(f'select-crates names crates that are not workspace members: {", ".join(unknown)}')
-    compiled = repo.compiled
-    for source, member, root in compiled['contexts']:
-        analysis = workspace.analyze_source(compiled, source, member, root,
-                           cwd_relative=workspace.runs_from_member(source, compiled['sources'][source], member))
-        workspace.uncertainties.update(analysis.uncertainties)
-    if workspace.uncertainties:
-        return True, 'Rust analysis is uncertain; every platform is selected'
     affected = workspace.with_dependents(workspace.platform_crates(repo.tracked, repo.compiled) | set(crates))
-    if workspace.uncertainties:
-        return True, 'Rust analysis is uncertain; every platform is selected'
     for path in changed:
         owner = workspace.owner(path)
         if owner is None:
@@ -1400,9 +2031,6 @@ def platform_change(changed, paths, crates, docs, repo):
         compilers = sorted(repo.compiled['compilers'].get(path, set()) & affected)
         if compilers:
             return True, f'{path} compiles in {compilers[0]}, which has platform code or depends on a crate that does'
-        readers = sorted(workspace.readers(path) & affected)
-        if readers:
-            return True, f'{path} is read by {readers[0]}, which has platform code or depends on a crate that does'
     return False, f'none of the {len(changed)} changed files can change platform behaviour'
 
 
@@ -1410,8 +2038,6 @@ def test_selection(changed, paths, docs, workspace, compilers=None):
     """(tests, reason, selected members) for the changed files of a pull request. `compilers` ({file:
     the members that compile it}, from compiled_sources) defaults to the members whose targets name
     each crate root."""
-    if workspace.uncertainties:
-        return 'all', 'Rust analysis is uncertain; every test is selected', None
     if compilers is None:
         compilers = workspace.root_members
     seeds, tree_readers = set(), set()
@@ -1459,43 +2085,21 @@ def test_selection(changed, paths, docs, workspace, compilers=None):
     return 'some', reason, selected
 
 
-def validate_reads(workspace, problems):
-    if problems:
-        for where, read, member in problems:
-            print(f'::error file={where}::{where}: {read} is not declared in {workspace.manifest(member)} '
-                  'under [package.metadata.craft] reads, or a declared read matches no tracked file')
-        raise SystemExit(f'{len(problems)} undeclared or stale cross-member reads; a member that reads another '
-                         "member's files lists them in its Cargo.toml under [package.metadata.craft] reads")
-
-
 def decide(event, labels, label, paths, crates, docs=(), select_tests=False, base='HEAD^1'):
     """A dict with platform, reason, tests, tests_reason, selected and members for the run in the
     current directory. `selected` is None when every test runs."""
     result = {'tests': 'all', 'tests_reason': 'test selection is off', 'selected': None, 'members': []}
     if event != 'pull_request':
         return {**result, 'platform': True, 'reason': f'event {event}', 'tests_reason': f'event {event}'}
-    if IMPORT_ERROR is not None:
-        if event == 'pull_request' and (select_tests or crates):
-            repo = Repository()
-            unknown = sorted(set(crates) - set(repo.workspace.dirs))
-            if unknown:
-                raise SystemExit(f'select-crates names crates that are not workspace members: {", ".join(unknown)}')
-            if select_tests:
-                if any(repo.workspace.reads.values()):
-                    validate_reads(repo.workspace, repo.workspace.stale_reads(repo.tracked))
-                result['members'] = sorted(repo.workspace.dirs)
-        print('::warning::Rust parser could not be imported; selecting every platform and every test'
-              + ('; the undeclared-read check did not run' if select_tests else ''))
-        return {**result, 'platform': True, 'reason': 'Rust parser is unavailable',
-                'tests_reason': 'Rust parser is unavailable'}
     repo = Repository()
     if select_tests:
         problems = repo.workspace.undeclared_reads(repo.tracked, repo.compiled, docs)
-        if repo.workspace.uncertainties:
-            problems = [(where, read, member) for where, read, member in problems
-                        if where == repo.workspace.manifest(member)
-                        or read in repo.workspace.resolved_reads.get((where, member), ())]
-        validate_reads(repo.workspace, problems)
+        if problems:
+            for where, read, member in problems:
+                print(f'::error file={where}::{where}: {read} is not declared in {repo.workspace.manifest(member)} '
+                      'under [package.metadata.craft] reads, or a declared read matches no tracked file')
+            raise SystemExit(f'{len(problems)} undeclared or stale cross-member reads; a member that reads another '
+                             "member's files lists them in its Cargo.toml under [package.metadata.craft] reads")
         result['members'] = sorted(repo.workspace.dirs)
     if label and label in labels:
         return {**result, 'platform': True, 'reason': f'label {label}',
