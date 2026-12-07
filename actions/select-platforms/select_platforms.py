@@ -1484,7 +1484,8 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
                 if any(repo.workspace.reads.values()):
                     validate_reads(repo.workspace, repo.workspace.stale_reads(repo.tracked))
                 result['members'] = sorted(repo.workspace.dirs)
-        print('::warning::Rust parser could not be imported; selecting every platform and every test')
+        print('::warning::Rust parser could not be imported; selecting every platform and every test'
+              + ('; the undeclared-read check did not run' if select_tests else ''))
         return {**result, 'platform': True, 'reason': 'Rust parser is unavailable',
                 'tests_reason': 'Rust parser is unavailable'}
     repo = Repository()

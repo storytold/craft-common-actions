@@ -12757,7 +12757,9 @@ class SelectPlatformsInstallEventTests(unittest.TestCase):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
         script = action['runs']['steps'][0]['run']
         self.assertIn('python3 -m venv --system-site-packages "$RUNNER_TEMP/select-platforms-venv"', script)
-        self.assertIn('"$selector_python" -m pip install --only-binary=:all: --require-hashes', script)
+        self.assertIn('$pip_limit "$selector_python" -m pip install --timeout 30 --retries 2 '
+                      '--only-binary=:all: --require-hashes', script)
+        self.assertIn("pip_limit='timeout 120'", script)
         self.assertIn('"$selector_python" "$SCRIPT"', script)
 
     def test_virtual_environment_python_installs_and_runs_the_selector(self):
@@ -12783,16 +12785,26 @@ function /select-platforms-venv/bin/python {
   fi
   printf '%s\\n' 'ISOLATED_SELECTOR'
 }
+timeout() {
+  printf '%s\\n' "LIMIT:$1"
+  if [ "$TIMED_OUT" = 1 ]; then return 124; fi
+  shift
+  "$@"
+}
 '''
-        for status in ('0', '23'):
-            with self.subTest(install_status=status):
+        for status, timed_out in (('0', '0'), ('23', '0'), ('0', '1')):
+            with self.subTest(install_status=status, timed_out=timed_out):
                 result = subprocess.run(
                     [bash, '--noprofile', '--norc', '-eo', 'pipefail', '-c', stub + script],
                     env={**os.environ, 'EVENT': 'pull_request', 'RUNNER_TEMP': '',
-                         'INSTALL_STATUS': status}, capture_output=True, text=True)
+                         'INSTALL_STATUS': status, 'TIMED_OUT': timed_out},
+                    capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('VENV:/select-platforms-venv', result.stdout)
-                self.assertIn('ISOLATED_INSTALL', result.stdout)
+                self.assertIn('LIMIT:120', result.stdout)
+                self.assertEqual('ISOLATED_INSTALL' in result.stdout, timed_out == '0')
+                if timed_out == '1':
+                    status = '124'
                 self.assertIn('ISOLATED_SELECTOR', result.stdout)
                 self.assertNotIn('SYSTEM_PYTHON_USED', result.stdout)
                 self.assertEqual('::warning::Parser installation failed' in result.stdout, status != '0')
