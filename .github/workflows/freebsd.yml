@@ -29,8 +29,13 @@ on:
         type: number
         required: false
         default: 4
+      test-runner:
+        description: "Runner for the default tests: nextest (each test in its own process, then cargo test --doc) or cargo-test (one cargo test run)"
+        type: string
+        required: false
+        default: "nextest"
       cargo-test-extra-args:
-        description: "Extra arguments to append to cargo test (shell-style quoting, no shell expansion)"
+        description: "Extra arguments to append to cargo test (shell-style quoting, no shell expansion). With nextest, -j/--jobs becomes --build-jobs, --profile becomes --cargo-profile, --message-format becomes --cargo-message-format, and -q/--quiet becomes --cargo-quiet. Each -v/--verbose becomes --cargo-verbose, including two for -vv. A --test-threads after -- becomes nextest's --test-threads. The doc tests get the arguments unchanged, and --doc or --no-run runs only cargo test."
         type: string
         required: false
         default: ""
@@ -50,7 +55,7 @@ on:
         required: false
         default: false
       custom-test-command:
-        description: "Custom test commands to run instead of default cargo test"
+        description: "Custom test commands to run instead of the default tests; with test-runner nextest, cargo nextest is installed for them"
         type: string
         required: false
         default: ""
@@ -78,6 +83,7 @@ jobs:
       CARGO_BUILD_EXTRA_ARGS: ${{ inputs.cargo-build-extra-args }}
       CARGO_TEST_EXTRA_ARGS: ${{ inputs.cargo-test-extra-args }}
       CUSTOM_TEST_COMMAND: ${{ inputs.custom-test-command }}
+      CRAFT_TEST_RUNNER: ${{ inputs.test-runner }}
       CARGO_HOME: /var/tmp/craft-cargo
       CARGO_TARGET_DIR: /var/tmp/craft-target
       CARGO_INCREMENTAL: 0
@@ -113,6 +119,13 @@ jobs:
           case "$CARGO_BUILD_JOBS" in
             1|2|3|4) ;;
             *) echo "::error::build-jobs must be an integer from 1 to 4"; exit 1 ;;
+          esac
+      - name: Validate the test runner
+        shell: bash
+        run: |
+          case "$CRAFT_TEST_RUNNER" in
+            nextest|cargo-test) ;;
+            *) echo "::error::test-runner must be nextest or cargo-test"; exit 1 ;;
           esac
       # The VM action apt-installs QEMU on the host: give it the mirrors outside ubuntu.com, and
       # drop the image's Microsoft source, which this job never installs from.
@@ -173,7 +186,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND ARCH"
+          envs: "CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR
@@ -338,6 +351,26 @@ jobs:
         run: |
           df -B1 / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
           df -i / "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+      # One cargo test process runs a test binary's tests in threads and keeps what each test
+      # leaves allocated until the binary ends; a large UI test binary grew past the guest's memory
+      # and swap. nextest runs every test in a process of its own. The release's checksum is pinned.
+      - name: Install cargo-nextest in the guest
+        if: matrix.arch == 'x86_64' && !inputs.skip-tests && inputs.test-runner == 'nextest'
+        timeout-minutes: 10
+        shell: freebsd {0}
+        run: |
+          set -eu
+          version=0.9.150
+          sha256=7f75971eb6e0d44dfa76e75a936b438140e69292793d630e6c02331a9c6b3c31
+          archive=$(mktemp -d)/cargo-nextest.tar.gz
+          curl -fLsS --proto =https --proto-redir =https --retry 3 --connect-timeout 20 --max-time 300 -o "$archive" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-x86_64-unknown-freebsd.tar.gz"
+          if [ "$(sha256 -q "$archive")" != "$sha256" ]; then
+            echo "error: the cargo-nextest $version archive does not match its pinned checksum" >&2
+            exit 1
+          fi
+          tar -xzf "$archive" -C /usr/local/bin cargo-nextest
+          /usr/local/bin/cargo-nextest nextest --version
       # Ends 40 minutes before the job's 300, which leaves time to stop the guest build and
       # save the Cargo cache when the build runs out of time.
       - name: Build and test
@@ -410,8 +443,147 @@ jobs:
           import os
           import shlex
 
-          os.execvp("cargo", ["cargo", "test", "--workspace", "--locked",
-                              *shlex.split(os.environ["CARGO_TEST_EXTRA_ARGS"])])
+          import fnmatch
+          import json
+          import subprocess
+          import sys
+
+          args = shlex.split(os.environ["CARGO_TEST_EXTRA_ARGS"])
+          # cargo test's arguments before --, then the test harness's after it.
+          split = args.index("--") if "--" in args else len(args)
+          cargo_args, harness_args = args[:split], args[split + 1:]
+
+          def cargo_test(reason=None):
+              if reason:
+                  print(f"{reason}: running cargo test instead of cargo-nextest", flush=True)
+              os.execvp("cargo", ["cargo", "test", "--workspace", "--locked", *args])
+
+          # Keep doc tests alone and compile-only requests on the cargo test path.
+          if os.environ["CRAFT_TEST_RUNNER"] != "nextest" or "--doc" in cargo_args or "--no-run" in cargo_args:
+              cargo_test()
+
+          def value(options, i, name):
+              if i + 1 >= len(options):
+                  sys.exit(f"error: {name} in cargo-test-extra-args needs a value")
+              return options[i + 1]
+
+          # cargo test options whose nextest spelling differs.
+          renamed = {"-j": "--build-jobs", "--jobs": "--build-jobs", "--profile": "--cargo-profile",
+                     "--message-format": "--cargo-message-format"}
+          # cargo test options that take the next argument as their value, and those whose value is optional.
+          valued = {"-p", "--package", "--exclude", "-F", "--features", "--target", "--target-dir", "--artifact-dir",
+                    "--manifest-path", "--lockfile-path", "--color", "--config", "-Z"}
+          optional = {"--bin", "--example", "--test", "--bench"}
+          nextest, testname, i = [], [], 0
+          while i < len(cargo_args):
+              arg = cargo_args[i]
+              name = arg.split("=", 1)[0]
+              if arg in renamed:
+                  nextest += [renamed[arg], value(cargo_args, i, arg)]
+                  i += 1
+              elif name in renamed and "=" in arg:
+                  nextest += [renamed[name], arg.split("=", 1)[1]]
+              elif arg.startswith("-j"):
+                  nextest += ["--build-jobs", arg[2:]]
+              elif arg in ("-q", "--quiet"):
+                  nextest.append("--cargo-quiet")
+              elif arg == "--verbose" or (arg.startswith("-v") and set(arg[1:]) == {"v"}):
+                  nextest += ["--cargo-verbose"] * (1 if arg == "--verbose" else len(arg) - 1)
+              elif arg in valued:
+                  nextest += [arg, value(cargo_args, i, arg)]
+                  i += 1
+              elif arg in optional and i + 1 < len(cargo_args) and not cargo_args[i + 1].startswith("-"):
+                  nextest += [arg, cargo_args[i + 1]]
+                  i += 1
+              elif not arg.startswith("-"):
+                  # cargo test's TESTNAME: cargo passes it to the harness ahead of the arguments after --.
+                  testname.append(arg)
+              else:
+                  nextest.append(arg)
+              i += 1
+          if len(testname) > 1:
+              cargo_test("more than one test name")
+          # The libtest arguments nextest emulates; it refuses every other harness option.
+          filters, i = list(testname), 0
+          while i < len(harness_args):
+              arg = harness_args[i]
+              if arg == "--test-threads":
+                  nextest += ["--test-threads", value(harness_args, i, arg)]
+                  i += 1
+              elif arg.startswith("--test-threads="):
+                  nextest += ["--test-threads", arg.split("=", 1)[1]]
+              elif arg == "--skip":
+                  filters += [arg, value(harness_args, i, arg)]
+                  i += 1
+              elif arg.startswith("--skip="):
+                  filters += ["--skip", arg.split("=", 1)[1]]
+              elif arg in ("--exact", "--ignored", "--include-ignored", "--nocapture") or not arg.startswith("-"):
+                  filters.append(arg)
+              else:
+                  cargo_test(f"cargo-nextest does not accept the test harness option {arg}")
+              i += 1
+          if filters:
+              nextest += ["--", *filters]
+          no_fail_fast = "--no-fail-fast" in cargo_args
+          # With --workspace, cargo selects every member except those --exclude names, in the
+          # workspace that --manifest-path and --config choose.
+          excluded, workspace = [], []
+          for i, arg in enumerate(cargo_args):
+              name = arg.split("=", 1)[0]
+              if arg == "--exclude":
+                  excluded.append(value(cargo_args, i, arg))
+              elif name == "--exclude":
+                  excluded.append(arg.split("=", 1)[1])
+              elif arg in ("--manifest-path", "--config"):
+                  workspace += [arg, value(cargo_args, i, arg)]
+              elif name in ("--manifest-path", "--config"):
+                  workspace.append(arg)
+
+          status = subprocess.call(["cargo", "nextest", "run", "--workspace", "--locked", "--no-tests=warn", *nextest])
+          if status and not no_fail_fast:
+              sys.exit(status)
+
+          # cargo test runs the doc tests only when no target and no TESTNAME is given.
+          targets = ("--lib", "--bins", "--bin", "--tests", "--test", "--benches", "--bench",
+                     "--examples", "--example", "--all-targets", "--doc")
+          if testname or any(arg.split("=", 1)[0] in targets for arg in cargo_args):
+              sys.exit(status)
+
+          def excludes(spec, package):
+              # A Cargo package ID specification: [URL#]NAME[@|:VERSION], or URL#VERSION.
+              url, version = None, None
+              if "://" in spec:
+                  url, _, spec = spec.partition("#")
+                  if not spec or spec[0].isdigit():
+                      spec, version = url.rstrip("/").rsplit("/", 1)[-1], spec or None
+              if version is None and ("@" in spec or ":" in spec):
+                  spec, version = spec.replace(":", "@", 1).split("@", 1)
+              if not fnmatch.fnmatchcase(package["name"], spec):
+                  return False
+              if version and package["version"].split(".")[:len(version.split("."))] != version.split("."):
+                  return False
+              return url is None or source(url) == source(package["id"].partition("#")[0])
+
+          def source(url):
+              kind = url.split("+", 1)
+              return kind[1] if len(kind) == 2 and kind[0] in ("path", "git", "registry", "sparse") else url
+
+          metadata = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked",
+                                                *workspace], check=True, capture_output=True, text=True).stdout)
+          selected = [p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]
+                      and not any(excludes(spec, p) for spec in excluded)]
+          # A library's doctest flag is false for doctest = false and for crate types rustdoc cannot test.
+          # cargo test --doc ignores doctest = false, so libraries without doc tests are excluded by name.
+          library = ("lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro")
+          if not any(t.get("doctest") for p in selected for t in p["targets"]):
+              print("No library targets with doc tests: no doc tests to run")
+              sys.exit(status)
+          skipped = [p["name"] for p in selected if not any(t.get("doctest") for t in p["targets"])
+                     and any(kind in library for t in p["targets"] for kind in t["kind"])]
+          skip = [option for name in skipped for option in ("--exclude", name)]
+          tail = ["--", *harness_args] if split < len(args) else []
+          doc = subprocess.call(["cargo", "test", "--workspace", "--locked", "--doc", *cargo_args, *skip, *tail])
+          sys.exit(status or doc)
           PY
           CRAFT_TESTS
             fi
