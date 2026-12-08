@@ -39,6 +39,7 @@ class CoverageSamplingTests(unittest.TestCase):
                         env={**env, 'PATH': f'{tmp}{os.pathsep}{env["PATH"]}', 'SAMPLED_RUST_TESTS': sampled,
                              'GITHUB_STEP_SUMMARY': str(root / 'summary'), 'SHARD': '1', 'TOTAL_SHARDS': '4',
                              'GITHUB_OUTPUT': str(root / 'output'), 'CARGO_FEATURES': '',
+                             'NEXTEST_EXTRACT_DIR': str(root / 'nextest-archive'),
                              'SQLX_OFFLINE_INPUT': 'false', 'RUST_TEST_THREADS_INPUT': '', 'COVERAGE_IGNORE': ''},
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)

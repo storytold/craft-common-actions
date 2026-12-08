@@ -49,6 +49,7 @@ class ShardStatusTests(unittest.TestCase):
                 result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', shard_step['run']],
                                         cwd=tmp, env={**os.environ, 'SHARD': '1', 'TOTAL_SHARDS': '2',
                                                      'FAKE_EXIT': str(status), 'PATH': f"{tmp}:{os.environ['PATH']}",
+                                                     'NEXTEST_EXTRACT_DIR': str(root / 'nextest-archive'),
                                                      'GITHUB_STEP_SUMMARY': str(summary)},
                                         capture_output=True, text=True)
                 if status in (0, 100):
