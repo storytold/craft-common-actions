@@ -106,7 +106,7 @@ def release_base(registry, rows):
         body = previous.get("body")
         n.require(isinstance(body, str) and body.count(MARKER_V2) == 1 and MARKER not in body,
                   "initial nightly version requires recorded publication history")
-        prior = loads(body.split(MARKER_V2, 1)[1].encode())
+        prior = loads(pub.publication_text(body, MARKER_V2).encode())
         n.require(isinstance(prior, dict) and isinstance(prior.get("plan"), dict)
                   and prior["plan"].get("stable_base") == initial,
                   "initial nightly base differs from recorded history")
