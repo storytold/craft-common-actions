@@ -60,7 +60,7 @@ on:
         required: false
         default: ""
       runtime-library-check:
-        description: "With run-package-check: fail (default; stop the job when a binary in the package needs a shared library that a FreeBSD base system with runtime-packages lacks), warn (report the library and pass) or off (skip the check)"
+        description: "With run-package-check, the check reports shared libraries missing from a FreeBSD base system with runtime-packages installed. It also reports ELF executables without execute permission. Use fail (default) to fail the job on these findings, warn to report them as warnings, or off to skip the check. The job fails in both fail and warn modes if no ELF file can be checked."
         type: string
         required: false
         default: "fail"
@@ -823,7 +823,7 @@ jobs:
               return False
 
 
-          def elf_files(directory):
+          def elf_files(directory, skipped):
               for current, subdirs, names in os.walk(directory):
                   subdirs.sort()
                   for name in sorted(names):
@@ -844,8 +844,11 @@ jobs:
                       # which needs execute permission.
                       if e_type == ET_DYN and not pie:
                           yield path
-                      elif e_type in (ET_EXEC, ET_DYN) and os.access(path, os.X_OK):
-                          yield path
+                      elif e_type in (ET_EXEC, ET_DYN):
+                          if os.access(path, os.X_OK):
+                              yield path
+                          else:
+                              skipped.append(os.path.relpath(path, directory))
 
 
           # The build guest's library directories, from its hints file.
@@ -867,9 +870,20 @@ jobs:
               return None
 
 
-          files = list(elf_files(root + top))
+          def escape(text):
+              return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+          skipped = []
+          files = list(elf_files(root + top, skipped))
+          if skipped:
+              skipped_message = "ldd could not run " + ", ".join(skipped) + " due to missing execute permission."
           if not files:
-              print("::error title=FreeBSD runtime libraries::the FreeBSD package holds no ELF executable or shared library")
+              if skipped:
+                  message = "No ELF file could be checked. " + skipped_message
+              else:
+                  message = "the FreeBSD package holds no ELF executable or shared library"
+              print("::error title=FreeBSD runtime libraries::" + escape(message))
               sys.exit(1)
           needed_by, unreadable = {}, []
           for path in files:
@@ -886,17 +900,19 @@ jobs:
                   needed_by.setdefault(library, []).append(shown)
 
 
-          def escape(text):
-              return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-
-
           print(f"Checked {len(files)} ELF files on FreeBSD base with runtime-packages: {' '.join(declared) or '(none)'}")
           # A file ldd could not read stops the job after the missing libraries of the others are reported.
           status = 2 if unreadable else 0
           if unreadable:
               print("::error title=FreeBSD runtime libraries::" + escape("ldd could not read " + "; ".join(unreadable)))
+          level = "error" if fail else "warning"
+          if skipped:
+              message = skipped_message + " Their libraries were not checked."
+              print(f"::{level} title=FreeBSD runtime libraries::" + escape(message))
+              if fail:
+                  status = status or 1
           if not needed_by:
-              if not unreadable:
+              if not unreadable and not skipped:
                   print("Every shared library they link is in base or in runtime-packages")
               sys.exit(status)
           owners = {library: package_of(library) for library in needed_by}
@@ -909,7 +925,7 @@ jobs:
           install = sorted({owner for owner in owners.values() if owner})
           if install:
               message += ". Add to runtime-packages: " + " ".join(install)
-          print(f"::{'error' if fail else 'warning'} title=FreeBSD runtime libraries::" + escape(message))
+          print(f"::{level} title=FreeBSD runtime libraries::" + escape(message))
           sys.exit(status or (1 if fail else 0))
           PY
       # A timed-out step ends only the host's ssh session, and cargo, rustc, linkers and build

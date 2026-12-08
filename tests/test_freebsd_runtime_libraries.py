@@ -459,7 +459,11 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
                  "app-1.0/lib/broken.so": (0o444, ET_DYN, "little", False, 2**62)}
         result, _ = self.run_check(needed=needed, file_kinds=kinds)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        [annotation] = self.annotations(result)
+        skipped, annotation = self.annotations(result)
+        self.assertTrue(skipped.startswith("::error title=FreeBSD runtime libraries::"), skipped)
+        self.assertIn("app-1.0-freebsd-x86_64/app-1.0/share/tool.bin", skipped)
+        self.assertIn("app-1.0-freebsd-x86_64/app-1.0/share/pie.bin", skipped)
+        self.assertNotIn("stub.o", skipped)
         self.assertIn("libgone.so.1 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/lib/plugins/filter", annotation)
         self.assertIn("libmissing.so.2 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/bin/tool", annotation)
         self.assertIn("libpie.so.1 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/bin/pie", annotation)
@@ -468,6 +472,38 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
         self.assertIn("libbroken.so.1 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/lib/broken.so", annotation)
         self.assertNotIn("pie.bin", annotation)
         self.assertIn("Checked 4 ELF files", result.stdout)
+
+    def test_warn_reports_an_executable_without_execute_permission_and_passes(self):
+        path = "app-1.0/share/tool.bin"
+        kinds = {path: (0o644, ET_EXEC, "little")}
+        needed = {path: "unreadable", "app-1.0/bin/app": ["libc.so.7"]}
+        result, _ = self.run_check(needed=needed, mode="warn", file_kinds=kinds)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        [annotation] = self.annotations(result)
+        self.assertTrue(annotation.startswith("::warning title=FreeBSD runtime libraries::"), annotation)
+        self.assertIn(f"ldd could not run app-1.0-freebsd-x86_64/{path} due to missing execute permission", annotation)
+        self.assertIn("Their libraries were not checked.", annotation)
+
+    def test_warn_fails_when_the_only_elf_file_lacks_execute_permission(self):
+        path = "app-1.0/share/tool.bin"
+        kinds = {path: (0o644, ET_EXEC, "little")}
+        result, _ = self.run_check(needed={path: "unreadable"}, mode="warn", file_kinds=kinds)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        [annotation] = self.annotations(result)
+        self.assertTrue(annotation.startswith("::error title=FreeBSD runtime libraries::"), annotation)
+        self.assertIn("No ELF file could be checked.", annotation)
+        self.assertIn(f"ldd could not run app-1.0-freebsd-x86_64/{path} due to missing execute permission", annotation)
+        self.assertNotIn("holds no ELF", result.stdout)
+
+    def test_fail_reports_an_executable_without_execute_permission_as_the_only_elf_file(self):
+        path = "app-1.0/share/tool.bin"
+        kinds = {path: (0o644, ET_EXEC, "little")}
+        result, _ = self.run_check(needed={path: "unreadable"}, file_kinds=kinds)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        [annotation] = self.annotations(result)
+        self.assertTrue(annotation.startswith("::error title=FreeBSD runtime libraries::"), annotation)
+        self.assertIn(f"ldd could not run app-1.0-freebsd-x86_64/{path} due to missing execute permission", annotation)
+        self.assertNotIn("holds no ELF", result.stdout)
 
     def test_an_unreadable_file_still_reports_the_libraries_other_files_miss(self):
         needed = {"app-1.0/bin/app": ["libc.so.7", "libasound.so.2"], "app-1.0/bin/app-cli": "unreadable"}
