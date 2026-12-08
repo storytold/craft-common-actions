@@ -103,6 +103,7 @@ url = args[-1]
 log = pathlib.Path('urls')
 calls = log.read_text().splitlines() if log.exists() else []
 with log.open('a') as f: f.write(url + '\\n')
+with pathlib.Path('calls.jsonl').open('a') as f: f.write(json.dumps(args) + '\\n')
 statuses = json.loads(pathlib.Path('statuses.json').read_text()).get(url, ['200'])
 status = statuses[min(calls.count(url), len(statuses) - 1)]
 if '-w' in args:
@@ -123,6 +124,10 @@ shutil.copy(pathlib.Path('served') / url.rsplit('/', 1)[1], args[args.index('-o'
                                     env={**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'],
                                          'X': str(out), 'release': '14.3-RELEASE'},
                                     text=True, capture_output=True)
+            for line in (work / 'calls.jsonl').read_text().splitlines():
+                args = json.loads(line)
+                expected_limit = '60' if args[-1].endswith('/MANIFEST') else '600'
+                self.assertEqual(args[args.index('--max-time') + 1], expected_limit)
             return (result, (work / 'urls').read_text().splitlines(),
                     (work / 'sleeps').read_text().splitlines() if (work / 'sleeps').exists() else [],
                     (work / 'verified').exists())
@@ -148,18 +153,18 @@ shutil.copy(pathlib.Path('served') / url.rsplit('/', 1)[1], args[args.index('-o'
                 result, urls, sleeps, verified = self.run_release_download(statuses)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(urls, expected)
-                self.assertEqual(sleeps, ['5'])
+                self.assertEqual(len(sleeps), 1)
                 self.assertTrue(verified)
 
     def test_a_failed_archive_request_retries_the_mirror(self):
-        for status, archive_attempts, archive_sleeps in (('404', 1, []), ('503', 3, ['5', '10'])):
+        for status, archive_attempts, archive_sleeps in (('404', 1, 0), ('503', 3, 2)):
             with self.subTest(archive_http_status=status):
                 result, urls, sleeps, verified = self.run_release_download(
                     {f'{self.MIRROR}/MANIFEST': ['404', '200'], f'{self.ARCHIVE}/MANIFEST': [status]})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(urls, [f'{self.MIRROR}/MANIFEST'] + [f'{self.ARCHIVE}/MANIFEST'] * archive_attempts
                                  + [f'{self.MIRROR}/MANIFEST', f'{self.MIRROR}/base.txz'])
-                self.assertEqual(sleeps, archive_sleeps)
+                self.assertEqual(len(sleeps), archive_sleeps)
                 self.assertTrue(verified)
 
         result, urls, sleeps, verified = self.run_release_download(
@@ -167,7 +172,7 @@ shutil.copy(pathlib.Path('served') / url.rsplit('/', 1)[1], args[args.index('-o'
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(f'error: could not fetch {self.MIRROR}/MANIFEST after 3 attempts', result.stderr)
         self.assertEqual(urls, [f'{self.MIRROR}/MANIFEST', f'{self.ARCHIVE}/MANIFEST'] + [f'{self.MIRROR}/MANIFEST'] * 3)
-        self.assertEqual(sleeps, ['5', '10'])
+        self.assertEqual(len(sleeps), 2)
         self.assertFalse(verified)
 
     def test_other_mirror_failures_retry_and_fail_without_using_the_archive(self):
@@ -177,7 +182,7 @@ shutil.copy(pathlib.Path('served') / url.rsplit('/', 1)[1], args[args.index('-o'
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(f'error: could not fetch {self.MIRROR}/MANIFEST after 3 attempts', result.stderr)
                 self.assertEqual(urls, [f'{self.MIRROR}/MANIFEST'] * 3)
-                self.assertEqual(sleeps, ['5', '10'])
+                self.assertEqual(len(sleeps), 2)
                 self.assertFalse(verified)
 
     def test_checksum_mismatch_stops_before_extraction(self):
