@@ -385,20 +385,33 @@ The release workflow builds FreeBSD for `freebsd-architectures`, which defaults 
 `packaging/freebsd/package.sh` must build with `CARGO_BUILD_TARGET`, read binaries
 from `$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release` and name its archive
 `*-freebsd-<arch>.tar.gz` for each listed architecture: the guest's `uname -m` is
-always `amd64`. The release job fails if an archive does not match its matrix
+always `amd64`. On FreeBSD 15.1 a release also needs the version in the name,
+`<app>-<version>-freebsd-<arch>.tar.gz` (for example `loopcraft-0.1.1-freebsd-x86_64.tar.gz`),
+because the native package takes its name and version from it; a name without
+`-<digits>.<digit>` after the app name, such as `v1.2.3`, fails the release job. The release job fails if an archive does not match its matrix
 architecture. Apps without a `package.sh` use the built-in packager, which already
 handles the cross target.
 
 FreeBSD 15.1 releases include a native `.pkg` beside each architecture’s `.tar.gz`.
 Both contain the same application build. The native package installs under
 `/usr/local` and records the ports packages that supply its linked libraries.
+The packager reads the archive's layout as follows. A single top-level directory
+is stripped unless it is named `bin`, and the rest is installed under `/usr/local`.
+If the result has a `bin/` directory, the tree is kept as it is. Otherwise it is
+a flat archive: only `<app>`, `<app>-cli`, `*.desktop` files and `icons` are placed
+(in `bin`, `share/applications` and `share/icons`), and every other file goes to
+`share/doc/<app>`. An archive that nests its tree as `usr/local/bin/<app>` is not
+unpacked into the prefix and fails with "contains no binaries"; put `bin/` at the
+archive's top level instead.
 To declare additional runtime packages, such as a sound server or a library
 loaded with `dlopen`, list their FreeBSD package names in
 `packaging/freebsd/runtime-deps`, separated by whitespace. The packages must be
 installed in the build guest or present in the ARM64 package cache.
 With the runtime dependencies installed, use `pkg add ./<asset>.pkg` to install
 the downloaded package and `pkg delete <name>` to remove it. The optional
-x86_64 package check also builds and inspects the native package.
+x86_64 package check also builds and inspects the native package, except for a
+validated tarball whose name has no version: the check accepts it, prints a message
+and builds no package, whereas a release fails on such a name.
 
 For signed nightly GitHub Releases, set `freebsd-packages: true` in the app's
 `nightly-unsigned.yml` caller and include `freebsd` in the protected signing
@@ -418,7 +431,9 @@ or explicitly request both architectures until that policy is approved. Main/rel
 manual runs keep their existing full coverage.
 
 Both this workflow and the FreeBSD jobs in `release.yml` cache Cargo registry/git
-data and compiled targets through `actions/freebsd-cargo-cache`. The VM starts
+data and compiled targets through `actions/freebsd-cargo-cache`. The exception is a
+signed nightly build (`nightly-app` set): it disables the VM cache, skips the cache
+restore and so never saves one. The VM starts
 first; the action fingerprints its actual Rust compiler, FreeBSD kernel/userland,
 architecture and installed package versions. Inputs (including font refs and
 feature/test options), manifests, lockfiles, build scripts, Cargo configuration,
@@ -1274,6 +1289,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/checkout-craft-fonts`: Checks out `storytold/craft-fonts` at a designated ref.
 - `actions/checkout-craft-i18n`: Checks out `storytold/craft-i18n` at the caller's `craft-i18n.rev`, if any, and sets `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`.
 - `actions/resolve-version`: Slices version from `packaging/env.sh` and validates format.
+- `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`).
 - `actions/install-wix`: Installs WiX toolset and UI/Util extensions.
 - `actions/install-nfpm`: Installs `nfpm` with strict SHA256 checksum verification.
 - `actions/install-linux-deps`: Installs Linux system build libraries and nfpm.

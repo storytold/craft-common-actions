@@ -105,7 +105,10 @@ def dependencies(libs, arch, extras, cross):
             name, origin, version, *provided = row.split()
             record(name, origin, version, provided)
         for name in sorted(extras - deps.keys()):
-            origin, version = output('pkg', 'query', '%o %v', name).split()
+            try:
+                origin, version = output('pkg', 'query', '%o %v', name).split()
+            except (subprocess.CalledProcessError, ValueError):
+                continue  # reported below with the other missing names
             record(name, origin, version, [])
     missing = (ports - owners.keys()) | (extras - deps.keys())
     if missing:

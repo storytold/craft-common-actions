@@ -5,7 +5,8 @@
 #   *.rpm                 embedded signature (rpmsign), checked by `rpm -K` and dnf's gpgcheck
 #   *.deb                 embedded _gpgorigin member (debsigs), checked by debsig-verify
 #   *.pkg.tar.zst         <file>.sig, the detached signature pacman looks for
-#   other *-linux-* files <file>.asc (AppImage, tar.gz, flatpak, deb, zsync)
+#   other *-linux-* files <file>.asc (AppImage, tar.gz, flatpak, deb, zsync); with
+#                         --include-freebsd, also *-freebsd-*.pkg and *-freebsd-*.tar.gz
 #   *.oci-manifest.json   <base>.oci.sig, the containers/image signature Flatpak checks for
 #                         $OCI_REGISTRY@<manifest digest> (served from the remote's
 #                         signature lookaside, <lookaside>/<repository>@sha256=<hex>/signature-1)

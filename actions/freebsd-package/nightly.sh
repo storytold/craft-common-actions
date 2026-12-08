@@ -26,6 +26,6 @@ if [ "$ARCH" = x86_64 ]; then
   test "$("$prefix/bin/$APP-nightly" --version)" = "$APP_DISPLAY $VERSION (nightly-v1)"
 fi
 for notice in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
-  install -m 644 "$notice" "$prefix/share/doc/$APP-nightly/"
+  if [ -f "$notice" ]; then install -m 644 "$notice" "$prefix/share/doc/$APP-nightly/"; fi
 done
 tar -C "$prefix" -czf "dist/release/$APP-$VERSION-freebsd-$ARCH.tar.gz" bin libexec share
