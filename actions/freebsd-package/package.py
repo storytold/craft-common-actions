@@ -28,11 +28,14 @@ def stage(archive, root, name):
     if len(entries) == 1 and entries[0].is_dir() and not entries[0].is_symlink() and entries[0].name != 'bin':
         tree = entries[0]
     # Stripping the wrapper changes the root against which symlinks must be safe.
+    flat = not (tree / 'bin').is_dir()
     for path in tree.rglob('*'):
         if path.is_symlink() and not path.resolve().is_relative_to(tree.resolve()):
             raise ValueError(f'link outside package prefix: {path}')
+        if flat and path.is_symlink():
+            raise ValueError(f'flat archive contains a symlink: {path}; stage a bin directory to preserve link targets')
     tree.rename(prefix)
-    if not (prefix / 'bin').is_dir():
+    if flat:
         (prefix / 'bin').mkdir()
         for path in list(prefix.iterdir()):
             if path.name in {'bin', 'share', 'lib', 'libexec', 'etc', 'include'} and path.is_dir():

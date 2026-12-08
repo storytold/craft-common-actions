@@ -39,6 +39,18 @@ class NativePackageTests(unittest.TestCase):
                           ('icons/hicolor/icon.png', 'share/icons/hicolor/icon.png')]:
             self.assertEqual((prefix / dest).read_bytes(), files[src])
 
+    def test_flat_symlink_requires_a_staged_prefix(self):
+        with tarfile.open(self.archive, 'w:gz') as tar:
+            tar.addfile(tarfile.TarInfo('libexec/studio/gui'))
+            link = tarfile.TarInfo('studio')
+            link.type = tarfile.SYMTYPE
+            link.linkname = 'libexec/studio/gui'
+            tar.addfile(link)
+        root = self.work / 'stage'
+        with self.assertRaisesRegex(ValueError, 'stage a bin directory'):
+            pkg.stage(self.archive, root, 'studio')
+        self.assertFalse((root / 'usr/local').exists())
+
     def test_app_staging_preserves_paths_and_rejects_wrong_target_elf(self):
         elf = b'\x7fELF\x02\x01' + bytes(12) + (62).to_bytes(2, 'little')
         prefix = self.stage({'bin/studio': elf, 'share/studio/preset one': b'music'})
