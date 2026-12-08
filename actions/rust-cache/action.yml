@@ -309,40 +309,26 @@ runs:
         esac
         # rust-cache read a relative CARGO_HOME from the checkout; the link must reach the same place.
         case "$home" in /*) ;; *) home=$checkout/$home ;; esac
-        # The directory holding both links is claimed whole with one rename, which fails when the
-        # directory exists, so two jobs that start at once cannot both win and nothing stays locked
-        # after a crash. A claim whose checkout is gone (an earlier job's), or this job's own, is
-        # renamed away first; a live claim of another job keeps this job on its own paths.
+        # One lock (flock, released by the kernel when this step's shell exits, so a crash leaves
+        # nothing held) covers the check and the change, so two jobs on one machine cannot both
+        # claim the links. A claim whose checkout is gone (an earlier job's), or this job's own, is
+        # replaced; a live claim of another job keeps this job on its own paths.
         parent=$(dirname "$shared")
         mkdir -p "$parent"
-        ours() { [ "$(readlink "$shared/ws" 2>/dev/null)" = "$checkout" ]; }
-        claim() {
-          local stage
-          stage=$(mktemp -d "$parent/.claim.XXXXXX")
-          ln -s "$checkout" "$stage/ws"
-          ln -s "$home" "$stage/cargo-home"
-          if mv -T "$stage" "$shared" 2>/dev/null; then return 0; fi
-          rm -rf "$stage"
-          return 1
-        }
-        if ! { ours && [ "$(readlink "$shared/cargo-home")" = "$home" ]; } && ! claim; then
-          if ours || ! [ -d "$shared/ws/" ]; then
-            old=$(mktemp -u "$parent/.old.XXXXXX")
-            if mv -T "$shared" "$old" 2>/dev/null; then
-              # Another job may have claimed it between the test and the rename: give a live claim back.
-              if [ -d "$old/ws/" ] && [ "$(readlink "$old/ws")" != "$checkout" ]; then
-                mv -T "$old" "$shared" 2>/dev/null || true
-              else
-                rm -rf "$old"
-              fi
-            fi
-            claim || true
-          fi
-          if ! { ours && [ "$(readlink "$shared/cargo-home")" = "$home" ]; }; then
-            echo "::warning::$shared belongs to another job on this machine ($(readlink "$shared/ws" 2>/dev/null || echo 'no checkout')), so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
-            exit 0
-          fi
+        exec 9>"$parent/.lock"
+        flock 9
+        owner=$(readlink "$shared/ws" 2>/dev/null || true)
+        if [ -n "$owner" ] && [ "$owner" != "$checkout" ] && [ -d "$shared/ws/" ]; then
+          echo "::warning::$shared belongs to another job on this machine ($owner), so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
+          exit 0
         fi
+        if [ "$owner" != "$checkout" ] || [ "$(readlink "$shared/cargo-home" 2>/dev/null)" != "$home" ]; then
+          rm -rf "$shared"
+          mkdir "$shared"
+          ln -s "$checkout" "$shared/ws"
+          ln -s "$home" "$shared/cargo-home"
+        fi
+        exec 9>&-
         if [ "$MODE" = runner ]; then
           hosted=$HOME/.cargo
           runner=$(physical "$CARGO_HOME")

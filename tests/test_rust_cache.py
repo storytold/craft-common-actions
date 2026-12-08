@@ -932,7 +932,7 @@ class SharedCachePathsTests(unittest.TestCase):
         self.assertEqual((self.shared / 'ws').resolve(), (self.root / 'work/app/app').resolve())
 
     def test_a_job_that_loses_the_claim_keeps_its_own_paths(self):
-        # Jobs that start together: the claim is one rename, so only one of them gets the links.
+        # Jobs that start together: the claim holds one lock, so only one of them gets the links.
         home = self.root / 'hosted-home'
         (home / '.cargo').mkdir(parents=True)
         jobs = []
