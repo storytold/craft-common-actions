@@ -401,6 +401,14 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
         [annotation] = self.annotations(result)
         self.assertIn("needed by app-1.0-freebsd-x86_64/app-1.0/bin/app.", annotation)
 
+    def test_the_default_mode_fails_on_a_missing_library(self):
+        mode = DATA["on"]["workflow_call"]["inputs"]["runtime-library-check"]["default"]
+        result, _ = self.run_check(needed=self.APP, mode=mode, owners={"libasound.so.2": "alsa-lib-1.2.14"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        [annotation] = self.annotations(result)
+        self.assertTrue(annotation.startswith("::error "), annotation)
+        self.assertIn("libasound.so.2", annotation)
+
     def test_warn_reports_the_missing_library_without_failing(self):
         result, _ = self.run_check(needed=self.APP, mode="warn", owners={"libasound.so.2": "alsa-lib-1.2.14"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

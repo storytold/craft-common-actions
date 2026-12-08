@@ -500,8 +500,8 @@ there with `pkg -r`, and runs [`ldd`](https://man.freebsd.org/cgi/man.cgi?query=
 every ELF executable and shared library in the archives. When a library is not found, one
 annotation lists each missing library, the files that need it, and the package that holds it in
 the build guest ([`pkg which`](https://man.freebsd.org/cgi/man.cgi?query=pkg-which&sektion=8)), for
-example `libasound.so.2 (package alsa-lib)`. `runtime-library-check` sets what happens then: `warn`
-(the default) reports the libraries and passes, `fail` fails the job, and `off` skips the check.
+example `libasound.so.2 (package alsa-lib)`. `runtime-library-check` sets what happens then: `fail`
+(the default) fails the job, `warn` reports the libraries and passes, and `off` skips the check.
 In `warn` and `fail` mode, the job fails when the check itself cannot finish: a failed download or
 `MANIFEST` check, a failed package install, or a file that `ldd` cannot read.
 If the release mirror returns HTTP 404 for `MANIFEST`, the check downloads both `MANIFEST` and
@@ -514,7 +514,6 @@ ones it opens with `dlopen(3)` at run time.
     with:
       run-package-check: true
       runtime-packages: alsa-lib
-      runtime-library-check: fail
 ```
 
 #### Caller Example:

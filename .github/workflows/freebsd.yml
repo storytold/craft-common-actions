@@ -60,10 +60,10 @@ on:
         required: false
         default: ""
       runtime-library-check:
-        description: "With run-package-check: warn (default; report a shared library that a binary in the package needs and a FreeBSD base system with runtime-packages lacks), fail (stop the job then) or off"
+        description: "With run-package-check: fail (default; stop the job when a binary in the package needs a shared library that a FreeBSD base system with runtime-packages lacks), warn (report the library and pass) or off (skip the check)"
         type: string
         required: false
-        default: "warn"
+        default: "fail"
       custom-test-command:
         description: "Custom test commands to run instead of the default tests; with test-runner nextest, cargo nextest is installed for them"
         type: string
