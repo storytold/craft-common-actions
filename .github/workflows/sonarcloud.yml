@@ -367,6 +367,8 @@ jobs:
             nextest-archive.tar.zst
             rustc-release.txt
             target-dir.txt
+          # The test archive is already Zstandard-compressed, as in the Workspace gate.
+          compression-level: 0
           retention-days: 1
 
   coverage:
