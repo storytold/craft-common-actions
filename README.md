@@ -399,11 +399,18 @@ The packager reads the archive's layout as follows. A single top-level directory
 is stripped unless it is named `bin`, and the rest is installed under `/usr/local`.
 If the result has a `bin/` directory, the tree is kept as it is. Otherwise it is
 a flat archive: only `<app>`, `<app>-cli`, `*.desktop` files and `icons` are placed
-in `bin`, `share/applications` and `share/icons`. Standard documentation and
-license files go in `share/doc/<app>`. For additional helper binaries, data or
-symlinks, supply the installed layout with a top-level `bin/` directory. An archive that nests its tree as `usr/local/bin/<app>` is not
-unpacked into the prefix and fails with "contains no binaries"; put `bin/` at the
-archive's top level instead.
+in `bin`, `share/applications` and `share/icons`. Top-level `share`, `lib`,
+`libexec`, `etc` and `include` directories are kept where they are. Documentation
+and license files go in `share/doc/<app>`: names starting with `README`, `LICENSE`,
+`LICENCE`, `NOTICE`, `ATTRIBUTION`, `COPYING`, `CHANGELOG`, `CHANGES`, `AUTHORS`,
+`CREDITS` or `THIRD-PARTY`, optionally followed by a license name such as `-MIT`
+or `_APACHE-2.0` and a documentation extension such as `.txt` or `.md`, and a
+`LICENSES/` directory. Any other top-level entry, such as a helper binary, makes the
+job fail with "unrecognized flat archive entry". For additional helper binaries,
+data or symlinks, supply the installed layout with a top-level `bin/` directory.
+An archive that nests its tree as `usr/local/bin/<app>` is not unpacked into the
+prefix and fails with "unrecognized flat archive entry: usr" (or `local`); put
+`bin/` at the archive's top level instead.
 To declare additional runtime packages, such as a sound server or a library
 loaded with `dlopen`, list their FreeBSD package names in
 `packaging/freebsd/runtime-deps`, separated by whitespace. The packager also looks up declared packages in the target FreeBSD repository

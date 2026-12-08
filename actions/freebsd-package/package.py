@@ -10,6 +10,14 @@ import tempfile
 from pathlib import Path
 
 ARCHES = {'x86_64': ('amd64', 62), 'aarch64': ('aarch64', 183)}
+# Documentation and licence files of a flat archive: a known name, then optionally a
+# licence qualifier (LICENSE-MIT, LICENSE_APACHE-2.0, THIRD-PARTY-LICENSES) and a
+# documentation extension. A helper such as license-server matches neither part.
+DOC_FILE = re.compile(
+    r'(?:README|LICEN[CS]E|NOTICE|ATTRIBUTIONS?|COPYING|CHANGELOG|CHANGES|AUTHORS|CREDITS|THIRD[-_]PARTY)'
+    r'(?:[-_](?:LICEN[CS]ES?|NOTICES?|MIT|APACHE|BSD|GPL|LGPL|AGPL|MPL|ISC|ZLIB|CC0|OFL|BSL|UNLICENSE|\d)[\w.+-]*)?'
+    r'(?:\.(?:txt|md|markdown|rst|adoc|html?|pdf))?',
+    re.I)
 
 
 def output(*args):
@@ -46,7 +54,7 @@ def stage(archive, root, name):
                 dest = prefix / 'share/applications' / path.name
             elif path.name == 'icons':
                 dest = prefix / 'share/icons'
-            elif path.is_file() and re.fullmatch(r'(README|LICENSE|NOTICE|ATTRIBUTION|COPYING|CHANGELOG)(?:[-.].+)?', path.name, re.I):
+            elif (path.is_file() and DOC_FILE.fullmatch(path.name)) or (path.is_dir() and path.name.lower() == 'licenses'):
                 dest = prefix / 'share/doc' / name / path.name
             else:
                 raise ValueError(f'unrecognized flat archive entry: {path.name}; stage a bin directory and the runtime layout')
