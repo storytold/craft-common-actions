@@ -175,6 +175,16 @@ shutil.copy(pathlib.Path('served') / url.rsplit('/', 1)[1], args[args.index('-o'
         self.assertEqual(len(sleeps), 2)
         self.assertFalse(verified)
 
+    def test_a_failed_archive_base_download_retries_both_files_from_the_mirror(self):
+        result, urls, sleeps, verified = self.run_release_download(
+            {f'{self.MIRROR}/MANIFEST': ['404', '200'], f'{self.ARCHIVE}/base.txz': ['503']})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(urls, [f'{self.MIRROR}/MANIFEST', f'{self.ARCHIVE}/MANIFEST']
+                         + [f'{self.ARCHIVE}/base.txz'] * 3
+                         + [f'{self.MIRROR}/MANIFEST', f'{self.MIRROR}/base.txz'])
+        self.assertEqual(len(sleeps), 2)
+        self.assertTrue(verified)
+
     def test_other_mirror_failures_retry_and_fail_without_using_the_archive(self):
         for status in ('503', '000'):
             with self.subTest(http_status=status):
