@@ -3,6 +3,18 @@ name: "FreeBSD"
 on:
   workflow_call:
     inputs:
+      nightly-app:
+        description: Reviewed app name for the signed nightly producer
+        type: string
+        default: ""
+      nightly-version:
+        description: Immutable same-run nightly version
+        type: string
+        default: ""
+      nightly-date:
+        description: Original nightly build date in UTC
+        type: string
+        default: ""
       architectures:
         description: 'JSON architecture array; empty selects x86_64 for PRs and both architectures otherwise'
         type: string
@@ -213,7 +225,7 @@ jobs:
           copyback: false
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
-          disable-cache: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
+          disable-cache: ${{ inputs.nightly-app != '' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
           envs: "CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
@@ -365,6 +377,7 @@ jobs:
           rustc --print target-libdir --target "$target"
       - name: Restore FreeBSD Cargo cache
         id: cargo-cache
+        if: inputs.nightly-app == ''
         continue-on-error: true
         timeout-minutes: 10
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
@@ -403,6 +416,7 @@ jobs:
       # save the Cargo cache when the build runs out of time.
       - name: Build and test
         id: build
+        if: inputs.nightly-app == ''
         timeout-minutes: 260
         shell: freebsd {0}
         env:
@@ -928,6 +942,26 @@ jobs:
           print(f"::{level} title=FreeBSD runtime libraries::" + escape(message))
           sys.exit(status or (1 if fail else 0))
           PY
+      - name: Sync nightly source and dependencies into the FreeBSD guest
+        if: inputs.nightly-app != ''
+        shell: freebsd {0}
+        run: test -f Cargo.lock && test -d craft-fonts
+      - name: Create FreeBSD 15.1 native packages
+        if: inputs.nightly-app != '' || (inputs.run-package-check && matrix.arch != 'aarch64')
+        uses: $/actions/freebsd-package
+        with:
+          arch: ${{ matrix.arch }}
+          package-check: ${{ inputs.run-package-check }}
+          nightly-app: ${{ inputs.nightly-app }}
+          nightly-date: ${{ inputs.nightly-date }}
+          nightly-version: ${{ inputs.nightly-version }}
+      - name: Upload unsigned FreeBSD nightly assets
+        if: inputs.nightly-app != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-freebsd-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .craft-nightly/output/
+          if-no-files-found: error
       # A timed-out step ends only the host's ssh session, and cargo, rustc, linkers and build
       # scripts can keep writing the target directory in the guest while the save copies it.
       # The step kills the process group of every cargo and rustc and waits until each is empty.

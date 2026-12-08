@@ -106,7 +106,7 @@ def release_base(registry, rows):
         body = previous.get("body")
         n.require(isinstance(body, str) and body.count(MARKER_V2) == 1 and MARKER not in body,
                   "initial nightly version requires recorded publication history")
-        prior = loads(body.split(MARKER_V2, 1)[1].encode())
+        prior = loads(pub.publication_text(body, MARKER_V2).encode())
         n.require(isinstance(prior, dict) and isinstance(prior.get("plan"), dict)
                   and prior["plan"].get("stable_base") == initial,
                   "initial nightly base differs from recorded history")
@@ -431,7 +431,7 @@ def linux_package_paths(pkg_dir, version, *, app=None, formats=None):
     for entry in sorted(root.iterdir()):
         if entry.is_dir() and not entry.is_symlink():
             continue
-        n.require(n.NAME.fullmatch(entry.name) and f"-{version}-linux-" in entry.name and
+        n.require(n.NAME.fullmatch(entry.name) and any(f"-{version}-{os_name}-" in entry.name for os_name in ("linux", "freebsd")) and
             entry.name.endswith(r.PACKAGE_SUPPORT_SUFFIXES), f"invalid Linux package {entry.name}")
         present[entry.name] = entry
     if formats is not None:

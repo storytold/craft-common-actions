@@ -886,7 +886,7 @@ class NightlyOciAndPackagesTests(unittest.TestCase):
             self.assertNotIn("LINUX_SIGNING_KEY", kwargs["env"])
             calls.append((argv[0], kwargs.get("input")))
             if argv[0] == "bash":
-                (Path(argv[-1]) / (pkg.name + ".asc")).write_bytes(b"synthetic package signature")
+                (Path(argv[2]) / (pkg.name + ".asc")).write_bytes(b"synthetic package signature")
 
         with ExitStack() as mocks:
             for owner, name, options in (

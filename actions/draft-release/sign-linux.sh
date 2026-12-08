@@ -5,14 +5,15 @@
 #   *.rpm                 embedded signature (rpmsign), checked by `rpm -K` and dnf's gpgcheck
 #   *.deb                 embedded _gpgorigin member (debsigs), checked by debsig-verify
 #   *.pkg.tar.zst         <file>.sig, the detached signature pacman looks for
-#   other *-linux-* files <file>.asc (AppImage, tar.gz, flatpak, deb, zsync)
+#   other *-linux-* files <file>.asc (AppImage, tar.gz, flatpak, deb, zsync); with
+#                         --include-freebsd, also *-freebsd-*.pkg and *-freebsd-*.tar.gz
 #   *.oci-manifest.json   <base>.oci.sig, the containers/image signature Flatpak checks for
 #                         $OCI_REGISTRY@<manifest digest> (served from the remote's
 #                         signature lookaside, <lookaside>/<repository>@sha256=<hex>/signature-1)
 #
 # It also writes release-signing-key.asc and verifies every signature before it returns.
 #
-# Usage: sign-linux.sh DIR
+# Usage: sign-linux.sh DIR [--include-freebsd] (the nightly signer passes its validated inventory)
 set -euo pipefail
 
 dir="${1:?usage: sign-linux.sh DIR}"
@@ -51,7 +52,11 @@ for f in *.deb; do
     || { echo "::error::bad signature: $f (_gpgorigin)" >&2; exit 1; }
 done
 
-for f in *-linux-*; do
+packages=(*-linux-*)
+if [[ ${2:-} == --include-freebsd ]]; then
+  packages+=(*-freebsd-*.pkg *-freebsd-*.tar.gz)
+fi
+for f in "${packages[@]}"; do
   case "$f" in
     *.asc | *.sig | *.oci-manifest.json) ;;
     *.pkg.tar.zst)

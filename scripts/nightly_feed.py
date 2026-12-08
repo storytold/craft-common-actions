@@ -37,6 +37,8 @@ LINUX_PACKAGE_FORMATS = {
     "appimage": (".AppImage", ".asc", False),
     "arch_pkg": (".pkg.tar.zst", ".sig", True),
 }
+FREEBSD_PACKAGE_FORMATS = {"freebsd_pkg": (".pkg", ".asc", False), "tar_gz": (".tar.gz", ".asc", False)}
+PACKAGE_FORMATS = {"linux": LINUX_PACKAGE_FORMATS, "freebsd": FREEBSD_PACKAGE_FORMATS}
 LINUX_SIGNED_FORMATS = {
     "tar_gz": (".tar.gz", ".asc", False),
     **LINUX_PACKAGE_FORMATS,
@@ -321,19 +323,18 @@ def _linux_signature(artifacts, asset_name, asset_url, sig_suffix, binary):
     return {'name': name, 'url': asset_url + sig_suffix, 'size': size, 'sha256': digest}
 
 
-def _parse_linux_package_asset(app, version, name):
-    """Return (arch, format_name) if name is a canonical Linux distro package for app/version."""
+def _parse_package_asset(app, version, name):
+    """Match a signed package filename to its OS, architecture and format."""
     if not isinstance(name, str) or not NAME.fullmatch(name):
         return None
-    prefix = f"{app}-{version}-linux-"
-    if not name.startswith(prefix):
-        return None
-    rest = name[len(prefix):]
-    for fmt, (suffix, _, _) in LINUX_PACKAGE_FORMATS.items():
-        if rest.endswith(suffix):
-            arch = rest[:-len(suffix)]
-            if arch in TARGET_ARCH:
-                return arch, fmt
+    for system, formats in PACKAGE_FORMATS.items():
+        prefix = f"{app}-{version}-{system}-"
+        if name.startswith(prefix):
+            rest = name[len(prefix):]
+            arches = TARGET_ARCH if system == 'linux' else ('x86_64', 'aarch64')
+            for fmt, (suffix, _, _) in formats.items():
+                if rest.endswith(suffix) and rest[:-len(suffix)] in arches:
+                    return system, rest[:-len(suffix)], fmt
     return None
 
 
@@ -360,15 +361,15 @@ def build_feed_v2(registry, ident, version, artifacts, *, extra_assets=()):
             if target['format'] == 'tar_gz' and linux_isolation is None:
                 linux_isolation = dict(row['isolation'])
     for name in sorted(set(extra_assets)):
-        parsed = _parse_linux_package_asset(ident['app'], version, name)
+        parsed = _parse_package_asset(ident['app'], version, name)
         if parsed is None:
             continue
-        arch, fmt = parsed
+        system, arch, fmt = parsed
         require(linux_isolation is not None, 'Linux package artifacts require a reviewed Linux tar_gz target')
-        key = ('linux', arch, fmt)
+        key = (system, arch, fmt)
         require(key not in existing_targets, 'duplicate signed Linux target')
         require(name not in existing_names and 'nightly' in name, 'invalid or duplicate signed Linux package name')
-        _, sig_suffix, binary = LINUX_PACKAGE_FORMATS[fmt]
+        _, sig_suffix, binary = PACKAGE_FORMATS[system][fmt]
         size, digest = digest_file(artifacts, name)
         url = _download_url(ident, name)
         sig = _linux_signature(artifacts, name, url, sig_suffix, binary)
@@ -376,7 +377,7 @@ def build_feed_v2(registry, ident, version, artifacts, *, extra_assets=()):
         total += size + sig['size']
         require(total <= MAX_TOTAL_BYTES, 'aggregate signed artifact bytes exceed limit')
         feed['artifacts'].append({
-            'target': {'os': 'linux', 'arch': arch, 'format': fmt},
+            'target': {'os': system, 'arch': arch, 'format': fmt},
             'asset': {'name': name, 'url': url, 'size': size, 'sha256': digest},
             'signature': sig,
             'isolation': dict(linux_isolation),
@@ -413,7 +414,7 @@ def validate_feed_v2(registry, ident, version, feed):
         require(isinstance(row, dict) and isinstance(row.get('target'), dict), 'invalid signed artifact')
         target = row['target']; fields(target, {'os', 'arch', 'format'}, 'signed target')
         key = tuple(target[k] for k in ('os', 'arch', 'format'))
-        require(key not in seen and target['os'] in {'windows', 'macos', 'linux'} and target['arch'] in TARGET_ARCH,
+        require(key not in seen and target['os'] in TARGET_OS and target['arch'] in TARGET_ARCH,
                 'unreviewed/duplicate signed target')
         if key in expected:
             reviewed = expected[key]
@@ -426,13 +427,14 @@ def validate_feed_v2(registry, ident, version, feed):
                 require(target['format'] in PORTABLE_FORMATS, 'unsupported signed format')
                 suffix, sig_suffix = PORTABLE_FORMATS[target['format']], None
         else:
-            require(target['os'] == 'linux' and target['format'] in LINUX_PACKAGE_FORMATS and linux_isolation is not None,
+            require(target['format'] in PACKAGE_FORMATS.get(target['os'], {}) and linux_isolation is not None and
+                    (target['os'] != 'freebsd' or target['arch'] in ('x86_64', 'aarch64')),
                     'unreviewed/duplicate signed target')
             expected_isolation = linux_isolation
-            suffix, sig_suffix, _ = LINUX_PACKAGE_FORMATS[target['format']]
-            name = f"{ident['app']}-{version}-linux-{target['arch']}{suffix}"
+            suffix, sig_suffix, _ = PACKAGE_FORMATS[target['os']][target['format']]
+            name = f"{ident['app']}-{version}-{target['os']}-{target['arch']}{suffix}"
         seen.add(key)
-        fields(row, {'target', 'asset', 'isolation'} | ({'signature'} if target['os'] == 'linux' else set()), 'signed artifact')
+        fields(row, {'target', 'asset', 'isolation'} | ({'signature'} if sig_suffix else set()), 'signed artifact')
         require(row['isolation'] == expected_isolation, 'signed isolation mismatch')
         require(isinstance(row['isolation'].get('package_identity'), str) and
                 NAME.fullmatch(row['isolation']['package_identity']) and
@@ -441,7 +443,7 @@ def validate_feed_v2(registry, ident, version, feed):
         require(NAME.fullmatch(name) and name.endswith(suffix) and 'nightly' in name, 'invalid signed asset name')
         require(target['os'] != 'windows' or target['format'] == 'portable_zip', 'Windows format mismatch')
         downloads = [(row['asset'], name, MAX_ASSET_BYTES)]
-        if target['os'] == 'linux':
+        if sig_suffix:
             downloads.append((row['signature'], name + sig_suffix, 16384))
         for download, actual_name, cap in downloads:
             fields(download, {'name', 'url', 'size', 'sha256'}, 'signed download')
