@@ -669,7 +669,6 @@ jobs:
       # a binary links; libraries it opens at run time with dlopen(3) are not checked.
       - name: Check the package's shared libraries on a base system
         if: inputs.run-package-check && matrix.arch != 'aarch64' && inputs.runtime-library-check != 'off'
-        continue-on-error: ${{ inputs.runtime-library-check == 'warn' }}
         timeout-minutes: 20
         shell: freebsd {0}
         env:

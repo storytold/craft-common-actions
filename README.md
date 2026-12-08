@@ -502,6 +502,8 @@ annotation lists each missing library, the files that need it, and the package t
 the build guest ([`pkg which`](https://man.freebsd.org/cgi/man.cgi?query=pkg-which&sektion=8)), for
 example `libasound.so.2 (package alsa-lib)`. `runtime-library-check` sets what happens then: `warn`
 (the default) reports the libraries and passes, `fail` fails the job, and `off` skips the check.
+In `warn` and `fail` mode, the job fails when the check itself cannot finish: a failed download or
+`MANIFEST` check, a failed package install, or a file that `ldd` cannot read.
 `runtime-packages` takes package names separated by whitespace, for example `alsa-lib gtk3`; any
 other word fails the job before the VM starts. `ldd` lists the libraries a binary links, not the
 ones it opens with `dlopen(3)` at run time.

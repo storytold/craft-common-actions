@@ -231,6 +231,9 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
     def annotations(self, result):
         return [line for line in result.stdout.splitlines() if line.startswith("::")]
 
+    def test_check_failures_are_not_tolerated(self):
+        self.assertNotIn("continue-on-error", CHECK)
+
     def test_a_library_missing_from_base_fails_with_the_package_that_provides_it(self):
         result, calls = self.run_check(needed=self.APP, owners={"libasound.so.2": "alsa-lib-1.2.14"})
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
