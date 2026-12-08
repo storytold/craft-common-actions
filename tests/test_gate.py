@@ -394,7 +394,9 @@ class GateWorkflowTests(unittest.TestCase):
         for name, step in trims:
             with self.subTest(job=name):
                 self.assertEqual(step.get('with', {}).get('max-size'), '${{ inputs.cache-max-size }}')
+                self.assertEqual(step.get('with', {}).get('drop-executables'), '${{ inputs.cache-drop-executables }}')
         self.assertEqual(INPUTS['cache-max-size']['default'], '15')
+        self.assertEqual(INPUTS['cache-drop-executables']['default'], '')
 
     def test_first_party_actions_share_reviewed_revision(self):
         expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge'}
