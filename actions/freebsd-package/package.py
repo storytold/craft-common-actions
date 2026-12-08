@@ -15,7 +15,7 @@ ARCHES = {'x86_64': ('amd64', 62), 'aarch64': ('aarch64', 183)}
 # documentation extension. A helper such as license-server matches neither part.
 DOC_FILE = re.compile(
     r'(?:README|LICEN[CS]E|NOTICE|ATTRIBUTIONS?|COPYING|CHANGELOG|CHANGES|AUTHORS|CREDITS|THIRD[-_]PARTY)'
-    r'(?:[-_](?:LICEN[CS]ES?|NOTICES?|MIT|APACHE|BSD|GPL|LGPL|AGPL|MPL|ISC|ZLIB|CC0|OFL|BSL|UNLICENSE|\d)[\w.+-]*)?'
+    r'(?:[-_](?:LICEN[CS]ES?|NOTICES?|MIT|APACHE|BSD|GPL|LGPL|AGPL|MPL|ISC|ZLIB|CC0|OFL|BSL|UNLICENSE|\d)[\w+-]*(?:\.\d+[\w+-]*)*)?'
     r'(?:\.(?:txt|md|markdown|rst|adoc|html?|pdf))?',
     re.I)
 

@@ -401,11 +401,17 @@ If the result has a `bin/` directory, the tree is kept as it is. Otherwise it is
 a flat archive: only `<app>`, `<app>-cli`, `*.desktop` files and `icons` are placed
 in `bin`, `share/applications` and `share/icons`. Top-level `share`, `lib`,
 `libexec`, `etc` and `include` directories are kept where they are. Documentation
-and license files go in `share/doc/<app>`: names starting with `README`, `LICENSE`,
-`LICENCE`, `NOTICE`, `ATTRIBUTION`, `COPYING`, `CHANGELOG`, `CHANGES`, `AUTHORS`,
-`CREDITS` or `THIRD-PARTY`, optionally followed by a license name such as `-MIT`
-or `_APACHE-2.0` and a documentation extension such as `.txt` or `.md`, and a
-`LICENSES/` directory. Any other top-level entry, such as a helper binary, makes the
+and license files go in `share/doc/<app>`, including the `LICENSES/` directory.
+File names must match in full, ignoring case. The base name is `README`,
+`LICENSE`, `LICENCE`, `NOTICE`, `ATTRIBUTION`, `ATTRIBUTIONS`, `COPYING`,
+`CHANGELOG`, `CHANGES`, `AUTHORS`, `CREDITS`, `THIRD-PARTY` or `THIRD_PARTY`.
+An optional qualifier starts with a hyphen or underscore followed by LICENSE,
+LICENCE, LICENSES, LICENCES, NOTICE, NOTICES, MIT, APACHE, BSD, GPL, LGPL,
+AGPL, MPL, ISC, ZLIB, CC0, OFL, BSL, UNLICENSE or a digit. It can include
+letters, digits, underscores, plus signs, hyphens and dotted version numbers.
+The optional extension is `.txt`, `.md`, `.markdown`, `.rst`, `.adoc`, `.htm`,
+`.html` or `.pdf`. For example, `LICENSE_APACHE-2.0.txt` is accepted;
+`README-notes.md` and `LICENSE-MIT.sh` are rejected. Any other top-level entry, such as a helper binary, makes the
 job fail with "unrecognized flat archive entry". For additional helper binaries,
 data or symlinks, supply the installed layout with a top-level `bin/` directory.
 An archive that nests its tree as `usr/local/bin/<app>` is not unpacked into the

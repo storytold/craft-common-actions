@@ -89,6 +89,11 @@ class NativePackageTests(unittest.TestCase):
         self.assertIn(f'PKG_DBDIR={self.work / "db"}', query.call_args.args)
         self.assertIn('rquery', query.call_args.args)
 
+    def test_qualified_license_cannot_hide_an_executable_extension(self):
+        prefix = self.stage({'studio': b'gui', 'LICENSE-APACHE-2.0.txt': b'terms'})
+        self.assertEqual((prefix / 'share/doc/studio/LICENSE-APACHE-2.0.txt').read_bytes(), b'terms')
+        self.assertIsNone(pkg.DOC_FILE.fullmatch('LICENSE-MIT.sh'))
+
     def test_flat_helper_requires_an_explicit_install_path(self):
         with self.assertRaisesRegex(ValueError, 'stage a bin directory'):
             self.stage({'studio': b'gui', 'studio-server': b'helper'})
