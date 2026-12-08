@@ -21,7 +21,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 NEXTEST = ["nextest", "run", "--workspace", "--locked", "--no-tests=warn"]
 DOC = ["test", "--workspace", "--locked", "--doc"]
-WORKFLOW =Path(os.environ.get("FREEBSD_WORKFLOW", ROOT / ".github/workflows/freebsd.yml"))
+WORKFLOW = Path(os.environ.get("FREEBSD_WORKFLOW", ROOT / ".github/workflows/freebsd.yml"))
 DATA = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
 STEPS = DATA["jobs"]["freebsd"]["steps"]
 BUILD_STEP = next(step for step in STEPS if step.get("name") == "Build and test")
@@ -72,12 +72,17 @@ class FreeBSDRunTests(unittest.TestCase):
             if fonts:
                 (work / "craft-fonts").mkdir()
             cargo = tools / "cargo"
-            # The doc-test check reads the workspace's targets from `cargo metadata`.
+            # The doc-test check reads the workspace's targets from `cargo metadata`. Cargo sets a
+            # target's doctest flag for lib, rlib and proc-macro targets; "nodoc" stands for doctest = false.
             members = {"app": ["bin"], "app-core": ["lib"]} if members is None else members
+            ids = {name: f"path+file:///work/{name}#0.1.0" for name in members}
             (work / "metadata.json").write_text(json.dumps({
-                "packages": [{"id": f"{name} 0.1.0", "name": name, "targets": [{"kind": kinds}]}
+                "packages": [{"id": ids[name], "name": name, "version": "0.1.0",
+                              "targets": [{"kind": [kind], "doctest": kind in ("lib", "rlib", "proc-macro")}
+                                          if kind != "nodoc" else {"kind": ["lib"], "doctest": False}
+                                          for kind in kinds]}
                              for name, kinds in members.items()],
-                "workspace_members": [f"{name} 0.1.0" for name in members],
+                "workspace_members": list(ids.values()),
             }))
             cargo.write_text("""#!/bin/sh
 set -eu
@@ -190,7 +195,8 @@ fi
         value = '--features "feature one"\n\t-p path\\ with\\ spaces --config \'say "hi"\' ""'
         expected = ["--features", "feature one", "-p", "path with spaces", "--config", 'say "hi"', ""]
         build = ["build", "--workspace", "--all-targets", "--locked", *expected]
-        for runner, tests in (("nextest", [NEXTEST + expected, DOC + expected]),
+        # The empty argument is cargo test's TESTNAME: nextest gets it as a filter, and no doc tests run.
+        for runner, tests in (("nextest", [NEXTEST + expected[:-1] + ["--", ""]]),
                               ("cargo-test", [["test", "--workspace", "--locked", *expected]])):
             with self.subTest(runner=runner):
                 result = self.run_vm(build_extra_args=value, test_extra_args=value, root=True, package_check=False,
@@ -222,7 +228,11 @@ fi
                     if index == 0:
                         self.assertEqual(result["args"][0], ["build", "--workspace", "--all-targets", "--locked", *expected])
                     else:
-                        self.assertEqual(result["args"][1:], [NEXTEST + expected, DOC + expected])
+                        # One test name goes to nextest as a filter; cargo test takes two or more.
+                        names = [arg for arg in expected if not arg.startswith("-") and arg != "fixture"]
+                        tests = ([NEXTEST + [*expected[:-1], "--", *names]] if len(names) == 1
+                                 else [["test", "--workspace", "--locked", *expected]])
+                        self.assertEqual(result["args"][1:], tests)
 
     def test_extra_args_malformed_quotes_stop_before_cargo(self):
         for key, calls in (("build_extra_args", []),
@@ -489,6 +499,68 @@ fi
                 self.assertEqual(result["code"], 0, result)
                 self.assertEqual([call[:2] for call in result["args"][1:]],
                                  [["nextest", "run"], *([["test", "--workspace"]] if doc else [])], result)
+
+    def test_test_name_is_a_harness_filter_and_skips_the_doc_tests(self):
+        # cargo test passes TESTNAME to the harness ahead of the arguments after --, where nextest
+        # applies --exact, and runs no doc tests for it.
+        cases = [
+            ("smoke", ["--", "smoke"]),
+            ("smoke -- --exact", ["--", "smoke", "--exact"]),
+            ("-p app-core smoke -- --exact", ["-p", "app-core", "--", "smoke", "--exact"]),
+            ("--features x --bin app smoke", ["--features", "x", "--bin", "app", "--", "smoke"]),
+            ("-- smoke --skip=slow --nocapture --include-ignored",
+             ["--", "smoke", "--skip", "slow", "--nocapture", "--include-ignored"]),
+        ]
+        for value, translated in cases:
+            with self.subTest(value=value):
+                result = self.run_vm(test_extra_args=value, package_check=False)
+                self.assertEqual(result["code"], 0, result)
+                doc = [] if "--" not in value.split()[:1] else [DOC + shlex.split(value)]
+                self.assertEqual(result["args"][1:], [NEXTEST + translated, *doc])
+
+    def test_arguments_nextest_cannot_take_run_under_cargo_test(self):
+        for value in ("-- --show-output", "-- --format=terse", "--release -- --list", "one two"):
+            with self.subTest(value=value):
+                result = self.run_vm(test_extra_args=value, package_check=False)
+                self.assertEqual(result["code"], 0, result)
+                self.assertEqual(result["args"][1:], [["test", "--workspace", "--locked", *shlex.split(value)]])
+                self.assertIn("running cargo test instead of cargo-nextest", result["output"], result)
+
+    def test_doc_tests_skip_libraries_without_doc_tests(self):
+        # "nodoc" is doctest = false, which an explicit --doc would otherwise run; a cdylib has no doc tests.
+        cases = [
+            ({"app": ["bin"], "cdy": ["cdylib"]}, None),
+            ({"app": ["bin"], "nodoc": ["nodoc"]}, None),
+            ({"app-core": ["lib"], "nodoc": ["nodoc"], "app": ["bin"]}, ["--exclude", "nodoc"]),
+            ({"app-core": ["lib"], "cdy": ["cdylib"]}, ["--exclude", "cdy"]),
+            ({"macros": ["proc-macro"], "cdy": ["staticlib"]}, ["--exclude", "cdy"]),
+        ]
+        for members, skip in cases:
+            with self.subTest(members=members):
+                result = self.run_vm(test_extra_args="-- --test-threads=1", members=members, package_check=False)
+                self.assertEqual(result["code"], 0, result)
+                doc = [] if skip is None else [DOC + skip + ["--", "--test-threads=1"]]
+                self.assertEqual(result["args"][1:], [NEXTEST + ["--test-threads", "1"], *doc])
+
+    def test_exclusions_follow_package_id_specifications(self):
+        cases = [
+            ("app-core:0.1.0", False),
+            ("app-core@0.1.0", False),
+            ("app-core@0.1", False),
+            ("app-*@0", False),
+            ("path+file:///work/app-core#0.1.0", False),
+            ("file:///work/app-core", False),
+            ("file:///work/app-core#app-core@0.1.0", False),
+            ("app-core@0.2.0", True),
+            ("app-core:1", True),
+            ("file:///elsewhere/app-core", True),
+            ("app-cor", True),
+        ]
+        for spec, doc in cases:
+            with self.subTest(spec=spec):
+                result = self.run_vm(test_extra_args=f"--exclude {spec}", package_check=False)
+                self.assertEqual(result["code"], 0, result)
+                self.assertEqual(len(result["args"][1:]), 2 if doc else 1, result)
 
     def test_doc_test_check_reads_the_locked_workspace_the_tests_use(self):
         base = ["metadata", "--no-deps", "--format-version", "1", "--locked"]
