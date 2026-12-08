@@ -87,6 +87,18 @@ class InitialNightlyVersionTests(unittest.TestCase):
         with patch.object(b, "app_name", return_value="stencilcraft"):
             self.assertEqual(b.release_base(self.registry, [release]), initial)
 
+    def test_subsequent_nightly_keeps_the_initial_version_with_published_metadata(self):
+        for app, version in (("stencilcraft", "0.1.0"), ("loopcraft", "0.1.1")):
+            with self.subTest(app=app), patch.object(b, "app_name", return_value=app):
+                initial = {"kind": "initial-nightly", "version": version}
+                release = {
+                    "id": 24, "tag_name": f"v{version}-nightly.20261129.123.1.g123456789abc",
+                    "draft": False, "prerelease": True,
+                    "body": "Nightly notes.\n\n" + b.pub.hidden_publication(
+                        b.MARKER_V2, {"plan": {"stable_base": initial}}),
+                }
+                self.assertEqual(b.release_base(self.registry, [release]), initial)
+
     def test_first_stable_release_takes_precedence(self):
         stable = {"id": 23, "tag_name": "v0.2.0", "draft": False, "prerelease": False,
                   "published_at": "2026-11-29T00:00:00Z"}
