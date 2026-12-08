@@ -64,6 +64,11 @@ url = args[-1]
 destination = args[args.index("-o") + 1]
 log("curl", url)
 status = fixture["mirror_http_status"] if url.startswith("https://download.freebsd.org/") else "200"
+statuses = fixture.get("http_statuses", {}).get(url)
+if statuses:
+    with open(os.environ["LOG"]) as f:
+        attempt = sum(line.rstrip("\\n") == "curl " + url for line in f)
+    status = statuses[min(attempt - 1, len(statuses) - 1)]
 if "-w" in args:
     sys.stdout.write(status)
 if status != "200":
@@ -163,7 +168,7 @@ def add(tar, name, data, mode):
 
 class RuntimeLibraryCheckTests(unittest.TestCase):
     def run_check(self, *, needed, packages="", mode="fail", installable=None, owners=None, manifest_matches=True,
-                  more_archives=None, file_kinds=None, mirror_http_status="200"):
+                  more_archives=None, file_kinds=None, mirror_http_status="200", http_statuses=None):
         # file_kinds: name in the archive -> (mode, e_type, byte order[, PIE]); by default a name holding
         # ".so" is a mode-0444 shared object and any other name a mode-0755 executable.
         file_kinds = file_kinds or {}
@@ -206,6 +211,7 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
             fixture.write_text(json.dumps({
                 "downloads": str(downloads),
                 "mirror_http_status": mirror_http_status,
+                "http_statuses": http_statuses or {},
                 "build_libraries": ["/lib", "/usr/lib", str(build_libraries)],
                 "packages": installable or {},
                 "owners": owners or {},
@@ -265,6 +271,44 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
                 ] * 3)
                 self.assertEqual([call for call in calls if call.startswith("sleep ")], ["sleep 5", "sleep 10"])
                 self.assertFalse([call for call in calls if call.startswith(("chroot", "mount"))])
+
+    def test_a_missing_base_txz_on_the_mirror_is_retried_without_using_the_archive(self):
+        base_url = "https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/base.txz"
+        result, calls = self.run_check(needed={"app-1.0/bin/app": ["libc.so.7"]},
+                                       http_statuses={base_url: ["404", "200"]})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.annotations(result), [])
+        self.assertEqual([call for call in calls if call.startswith("curl ")], [
+            "curl https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/MANIFEST",
+            "curl " + base_url,
+            "curl " + base_url,
+        ])
+        self.assertEqual([call for call in calls if call.startswith("sleep ")], ["sleep 5"])
+
+    def test_a_missing_base_txz_on_the_archive_is_retried(self):
+        base_url = "https://archive.freebsd.org/old-releases/amd64/amd64/15.1-RELEASE/base.txz"
+        result, calls = self.run_check(needed={"app-1.0/bin/app": ["libc.so.7"]}, mirror_http_status="404",
+                                       http_statuses={base_url: ["404", "200"]})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.annotations(result), [])
+        self.assertEqual([call for call in calls if call.startswith("curl ")], [
+            "curl https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/MANIFEST",
+            "curl https://archive.freebsd.org/old-releases/amd64/amd64/15.1-RELEASE/MANIFEST",
+            "curl " + base_url,
+            "curl " + base_url,
+        ])
+        self.assertEqual([call for call in calls if call.startswith("sleep ")], ["sleep 5"])
+
+    def test_a_persistently_missing_base_txz_on_the_mirror_fails_without_using_the_archive(self):
+        base_url = "https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/base.txz"
+        result, calls = self.run_check(needed=self.APP, http_statuses={base_url: ["404"]})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("error: could not fetch " + base_url + " after 3 attempts", result.stderr)
+        self.assertEqual([call for call in calls if call.startswith("curl ")], [
+            "curl https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/MANIFEST",
+        ] + ["curl " + base_url] * 3)
+        self.assertEqual([call for call in calls if call.startswith("sleep ")], ["sleep 5", "sleep 10"])
+        self.assertFalse([call for call in calls if call.startswith(("chroot", "mount"))])
 
     def test_a_library_missing_from_base_fails_with_the_package_that_provides_it(self):
         result, calls = self.run_check(needed=self.APP, owners={"libasound.so.2": "alsa-lib-1.2.14"})

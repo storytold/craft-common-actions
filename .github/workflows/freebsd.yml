@@ -694,8 +694,8 @@ jobs:
               else
                 curl_status=$?
               fi
-              # Return 4 for HTTP 404 so the caller can select the release archive.
-              if [ "$curl_status" -eq 22 ] && [ "$http_code" = 404 ]; then
+              # Return 4 for HTTP 404 only when the caller passes archived-on-404.
+              if [ "${3-}" = archived-on-404 ] && [ "$curl_status" -eq 22 ] && [ "$http_code" = 404 ]; then
                 rm -f "$destination.part"
                 return 4
               fi
@@ -708,7 +708,7 @@ jobs:
               attempt=$((attempt + 1))
             done
           }
-          if fetch_release_file "$base/MANIFEST" "$X/MANIFEST"; then
+          if fetch_release_file "$base/MANIFEST" "$X/MANIFEST" archived-on-404; then
             :
           else
             fetch_status=$?
