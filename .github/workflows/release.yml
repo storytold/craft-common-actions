@@ -1262,10 +1262,17 @@ jobs:
             destination=$2
             attempt=1
             while [ "$attempt" -le 3 ]; do
-              if curl -fL --proto =https --proto-redir =https --connect-timeout 20 --max-time 600 \
-                -C - -o "$destination.part" "$url"; then
-                mv "$destination.part" "$destination"
+              if http_code=$(curl -fL --proto =https --proto-redir =https --connect-timeout 20 --max-time 600 \
+                -C - -w '%{http_code}' -o "$destination.part" "$url"); then
+                mv "$destination.part" "$destination" || return 1
                 return 0
+              else
+                curl_status=$?
+              fi
+              # Return 4 for HTTP 404 only when the caller passes archived-on-404.
+              if [ "${3-}" = archived-on-404 ] && [ "$curl_status" -eq 22 ] && [ "$http_code" = 404 ]; then
+                rm -f "$destination.part"
+                return 4
               fi
               if [ "$attempt" -eq 3 ]; then
                 echo "error: could not fetch $url after $attempt attempts" >&2
@@ -1276,7 +1283,21 @@ jobs:
               attempt=$((attempt + 1))
             done
           }
-          fetch_release_file "$base/MANIFEST" "$X/MANIFEST"
+          if fetch_release_file "$base/MANIFEST" "$X/MANIFEST" archived-on-404; then
+            :
+          else
+            fetch_status=$?
+            if [ "$fetch_status" -ne 4 ]; then exit "$fetch_status"; fi
+            # download.freebsd.org drops older releases; archived releases are at
+            # https://archive.freebsd.org/old-releases/arm64/aarch64/. Use the same source
+            # for MANIFEST and base.txz. When the archive request fails, retry the mirror.
+            archive=https://archive.freebsd.org/old-releases/arm64/aarch64/$release
+            if fetch_release_file "$archive/MANIFEST" "$X/MANIFEST" archived-on-404; then
+              base=$archive
+            else
+              fetch_release_file "$base/MANIFEST" "$X/MANIFEST"
+            fi
+          fi
           fetch_release_file "$base/base.txz" "$X/base.txz"
           if [ "$(awk '$1 == "base.txz" { print $2 }' "$X/MANIFEST")" != "$(sha256 -q "$X/base.txz")" ]; then
             echo "error: arm64 base.txz does not match its MANIFEST" >&2
