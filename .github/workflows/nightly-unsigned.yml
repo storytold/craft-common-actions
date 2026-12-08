@@ -20,7 +20,7 @@ on:
         type: string
         default: '["windows-x86_64"]'
       freebsd-packages:
-        description: Build FreeBSD 15.1 nightly packages and tarballs for the OpenPGP signer
+        description: Deprecated compatibility input. OpenPGP nightlies always build the FreeBSD tarballs and native packages.
         type: boolean
         default: false
       linux-package-formats:
@@ -148,7 +148,6 @@ jobs:
       - name: Require a JSON array of distinct supported platform IDs
         id: select
         env:
-          FREEBSD_PACKAGES: ${{ inputs.freebsd-packages }}
           PLATFORMS: ${{ inputs.platforms }}
         run: |
           python3 -I -B - <<'PY'
@@ -160,8 +159,6 @@ jobs:
               sys.exit('platforms must be a JSON array of supported platform IDs')
           if not (isinstance(value, list) and value and all(isinstance(item, str) and item in supported for item in value)):
               sys.exit('platforms must be a non-empty JSON array of supported platform IDs')
-          if os.environ.get('FREEBSD_PACKAGES') == 'true' and 'linux-x86_64' not in value:
-              sys.exit('freebsd-packages requires the OpenPGP signer on linux-x86_64')
           if len(set(value)) != len(value):
               sys.exit('platforms must not repeat a platform')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
@@ -1196,7 +1193,6 @@ jobs:
 
   build-freebsd-packages:
     needs: [build-linux]
-    if: inputs.freebsd-packages
     uses: $/.github/workflows/freebsd.yml
     permissions:
       contents: read
@@ -1212,8 +1208,7 @@ jobs:
     needs: [admit-app, select-platforms, build-linux-packages, build-linux-flatpak, build-linux-arch-arm, build-freebsd-packages]
     if: >-
       !cancelled() && contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') &&
-      (needs.select-platforms.outputs.linux-package-formats != '[]' || inputs.freebsd-packages) &&
-      (!inputs.freebsd-packages || needs.build-freebsd-packages.result == 'success') &&
+      needs.build-freebsd-packages.result == 'success' &&
       (needs.select-platforms.outputs.linux-package-formats == '[]' || needs.build-linux-packages.result == 'success') &&
       (!(contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') || contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci')) || needs.build-linux-flatpak.result == 'success') &&
       (!contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch') || needs.build-linux-arch-arm.result == 'success') &&
@@ -1241,14 +1236,12 @@ jobs:
           path: .nightly-tools
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: inputs.freebsd-packages
         with:
           name: nightly-freebsd-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: .linux-packages
           merge-multiple: true
           digest-mismatch: error
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: inputs.freebsd-packages
         with:
           name: nightly-freebsd-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
           path: .linux-packages
@@ -1285,13 +1278,10 @@ jobs:
         env:
           DEFINING_SHA: ${{ job.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
-          FREEBSD_PACKAGES: ${{ inputs.freebsd-packages }}
           LINUX_PACKAGE_FORMATS: ${{ needs.select-platforms.outputs.linux-package-formats }}
         run: |
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
-          if [[ "$FREEBSD_PACKAGES" == true ]]; then
-            LINUX_PACKAGE_FORMATS=$(jq -c '. + ["freebsd"]' <<< "$LINUX_PACKAGE_FORMATS")
-          fi
+          LINUX_PACKAGE_FORMATS=$(jq -c '. + ["freebsd"]' <<< "$LINUX_PACKAGE_FORMATS")
           python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-packages-subject --platform linux-x86_64 --directory .linux-packages --formats "$LINUX_PACKAGE_FORMATS"
       - name: Attest Linux package payloads
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
