@@ -25,7 +25,16 @@ STEPS = DATA["jobs"]["freebsd"]["steps"]
 CHECK = next(step for step in STEPS if step.get("name") == "Check the package's shared libraries on a base system")
 VALIDATE = next(step for step in STEPS if step.get("name") == "Validate the runtime library check")
 
-ELF = b"\x7fELF\x02\x01\x01" + bytes(9)
+ET_REL, ET_EXEC, ET_DYN = 1, 2, 3
+
+
+def elf_header(e_type, byte_order="little"):
+    """A 64-bit ELF identification in the given byte order, followed by e_type."""
+    return b"\x7fELF\x02" + (b"\x01" if byte_order == "little" else b"\x02") + b"\x01" + bytes(9) + e_type.to_bytes(2, byte_order)
+
+
+# A shared object for the base system and the build guest's library directory.
+ELF = elf_header(ET_DYN)
 
 # Each stand-in reads the fixture from $FIXTURE and appends its arguments to $LOG.
 SHIMS = {
@@ -71,9 +80,22 @@ if command == "/sbin/ldconfig":
         json.dump([a for a in args if a.startswith("/")], f)
     sys.exit(0)
 assert command == "/usr/bin/ldd", command
+formats = []
+while args[0] == "-f":
+    formats.append(args[1])
+    args = args[2:]
 path = args[0]
+# ld-elf.so.1's trace formats: ldd -f sets the first, then the second; unset ones keep rtld's defaults,
+# and the second applies to needed names that do not start with "lib".
+fmt1 = formats[0] if formats else "\\\\t%o => %p (%x)\\\\n"
+fmt2 = formats[1] if len(formats) > 1 else "\\\\t%o (%x)\\\\n"
 with open(os.path.join(root, path.lstrip("/")), "rb") as f:
-    needed = fixture["needed"][f.read()[16:].decode()]
+    data = f.read()
+needed = fixture["needed"][data[18:].decode()]
+# ldd runs a file that is not a shared object through ld-elf.so.1, which requires execute permission.
+if int.from_bytes(data[16:18], "little" if data[5] == 1 else "big") != 3 and not os.access(os.path.join(root, path.lstrip("/")), os.X_OK):
+    sys.stderr.write(f"{path}: No execute permission\\n")
+    sys.exit(1)
 if needed == "static":
     sys.stderr.write(f"ldd: {path}: not a dynamic ELF executable\\n")
     sys.exit(1)
@@ -84,10 +106,14 @@ dirs = ["/lib", "/usr/lib"]
 hints = os.path.join(root, ".ldconfig-dirs")
 if os.path.exists(hints):
     dirs += json.load(open(hints))
-print(path + ":")
+if not formats:
+    print(path + ":")
 for library in needed:
     found = [d for d in dirs if os.path.exists(os.path.join(root, d.lstrip("/"), library))]
-    print(f"\\t{library} => {found[0] + '/' + library if found else 'not found'} (0)")
+    line = fmt1 if library.startswith("lib") else fmt2
+    line = line.replace("%o", library).replace("%p", found[0] + "/" + library if found else "not found")
+    line = line.replace("%x", "0x0" if not found else "0x800000000").replace("\\\\n", "\\n").replace("\\\\t", "\\t")
+    sys.stdout.write(line)
 """,
 }
 
@@ -109,7 +135,10 @@ def add(tar, name, data, mode):
 
 class RuntimeLibraryCheckTests(unittest.TestCase):
     def run_check(self, *, needed, packages="", mode="fail", installable=None, owners=None, manifest_matches=True,
-                  more_archives=None):
+                  more_archives=None, file_kinds=None):
+        # file_kinds: name in the archive -> (mode, e_type, byte order); by default a name holding
+        # ".so" is a mode-0444 shared object and any other name a mode-0755 executable.
+        file_kinds = file_kinds or {}
         with tempfile.TemporaryDirectory(prefix="freebsd-runtime-libraries-") as directory:
             work = Path(directory)
             downloads = work / "downloads"
@@ -135,7 +164,9 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
                 with tarfile.open(release / f"{archive}.tar.gz", "w:gz") as tar:
                     for name in files:
                         # The ldd stand-in reads which file this is from its contents, not its path.
-                        add(tar, name, ELF + f"{archive}/{name}".encode(), 0o444 if ".so" in name else 0o755)
+                        default = (0o444, ET_DYN, "little") if ".so" in name else (0o755, ET_EXEC, "little")
+                        file_mode, e_type, byte_order = file_kinds.get(name, default)
+                        add(tar, name, elf_header(e_type, byte_order) + f"{archive}/{name}".encode(), file_mode)
                     add(tar, "app-1.0/share/README", b"text", 0o644)
                     add(tar, "app-1.0/bin/launch.sh", b"#!/bin/sh\n", 0o755)
 
@@ -226,6 +257,49 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
         [annotation] = self.annotations(result)
         self.assertIn("libgone.so.1 (no build package holds it)", annotation)
         self.assertNotIn("Add to runtime-packages", annotation)
+
+    def test_a_missing_library_whose_name_does_not_start_with_lib_fails(self):
+        # With rtld's default formats, ldd prints such a name without "=> not found".
+        for library in ("plugin-helper.so.1", "plugin helper.so.1"):
+            with self.subTest(library=library):
+                result, calls = self.run_check(needed={"app-1.0/bin/app": ["libc.so.7", library]})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                [annotation] = self.annotations(result)
+                self.assertIn(f"{library} (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/bin/app", annotation)
+                self.assertIn(r"chroot /usr/bin/ldd -f %o => %p\n -f %o => %p\n /craft-app/app-1.0-freebsd-x86_64/app-1.0/bin/app",
+                              calls)
+
+    def test_shared_objects_and_executables_are_found_by_their_elf_type(self):
+        needed = {
+            # A mode-0644 shared object without ".so" in its name.
+            "app-1.0/lib/plugins/filter": ["libgone.so.1"],
+            # A big-endian executable.
+            "app-1.0/bin/tool": ["libmissing.so.2"],
+            # An executable without execute permission, which ld-elf.so.1 would not run.
+            "app-1.0/share/tool.bin": "unreadable",
+            # A relocatable object is never loaded, so ldd is not run on it.
+            "app-1.0/lib/stub.o": "unreadable",
+        }
+        kinds = {"app-1.0/lib/plugins/filter": (0o644, ET_DYN, "little"),
+                 "app-1.0/bin/tool": (0o755, ET_EXEC, "big"),
+                 "app-1.0/share/tool.bin": (0o644, ET_EXEC, "little"),
+                 "app-1.0/lib/stub.o": (0o644, ET_REL, "little")}
+        result, _ = self.run_check(needed=needed, file_kinds=kinds)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        [annotation] = self.annotations(result)
+        self.assertIn("libgone.so.1 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/lib/plugins/filter", annotation)
+        self.assertIn("libmissing.so.2 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/bin/tool", annotation)
+        self.assertNotIn("stub.o", annotation)
+        self.assertNotIn("tool.bin", annotation)
+        self.assertIn("Checked 2 ELF files", result.stdout)
+
+    def test_an_unreadable_file_still_reports_the_libraries_other_files_miss(self):
+        needed = {"app-1.0/bin/app": ["libc.so.7", "libasound.so.2"], "app-1.0/bin/app-cli": "unreadable"}
+        result, _ = self.run_check(needed=needed, mode="warn", owners={"libasound.so.2": "alsa-lib-1.2.14"})
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        unreadable, missing = self.annotations(result)
+        self.assertTrue(unreadable.startswith("::error ") and "bin/app-cli: ldd:" in unreadable, unreadable)
+        self.assertTrue(missing.startswith("::warning ") and "Add to runtime-packages: alsa-lib" in missing, missing)
 
     def test_static_files_are_skipped_and_an_unreadable_file_stops_the_check(self):
         needed = {"app-1.0/bin/app": "static", "app-1.0/bin/app-cli": "unreadable"}
