@@ -302,6 +302,15 @@ runs:
             exit 0
             ;;
         esac
+        # The archive stores each path relative to GITHUB_WORKSPACE, so the links come back at the same
+        # place only from a checkout five levels below / (/home/runner/work/<repo>/<repo> hosted,
+        # /home/runner/_work/<repo>/<repo> on the cluster). Another depth would match the path list and
+        # unpack elsewhere without an error.
+        depth=$(realpath -m "$GITHUB_WORKSPACE" | tr -cd / | wc -c)
+        if [ "$depth" -ne 5 ]; then
+          echo "::notice::the checkout $GITHUB_WORKSPACE is not five levels below /, so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
+          exit 0
+        fi
         case "$MODE" in
           runner) home=$RUNNER_HOME; mkdir -p "$home" ;;
           aligned) home=$HOME/.cargo ;;

@@ -838,7 +838,8 @@ class SharedCachePathsTests(unittest.TestCase):
         self.shared = Path('/tmp/craft-rust-cache', self.repository)
         self.addCleanup(shutil.rmtree, self.shared, True)
 
-    def run_step(self, checkout, home, mode='', runner_home='', cargo_home=None, workspaces='. -> target'):
+    def run_step(self, checkout, home, mode='', runner_home='', cargo_home=None, workspaces='. -> target',
+                 workspace='/home/runner/work/app/app'):
         """The exit status and log; the outputs land in self.outputs, GITHUB_ENV lines in self.exported."""
         checkout = self.root / checkout
         checkout.mkdir(parents=True, exist_ok=True)
@@ -846,7 +847,7 @@ class SharedCachePathsTests(unittest.TestCase):
         for path in (output, exported):
             path.write_text('')
         env = {**os.environ, 'HOME': str(home), 'MODE': mode, 'RUNNER_HOME': runner_home,
-               'WORKSPACES': workspaces, 'GITHUB_REPOSITORY': self.repository,
+               'WORKSPACES': workspaces, 'GITHUB_REPOSITORY': self.repository, 'GITHUB_WORKSPACE': workspace,
                'GITHUB_OUTPUT': str(output), 'GITHUB_ENV': str(exported)}
         env.pop('CARGO_HOME', None)
         if cargo_home is not None:
@@ -942,7 +943,8 @@ class SharedCachePathsTests(unittest.TestCase):
             output = self.root / f'output-{name}'
             output.write_text('')
             env = {**os.environ, 'HOME': str(home), 'MODE': '', 'RUNNER_HOME': '', 'WORKSPACES': '. -> target',
-                   'GITHUB_REPOSITORY': self.repository, 'GITHUB_OUTPUT': str(output),
+                   'GITHUB_REPOSITORY': self.repository, 'GITHUB_WORKSPACE': f'/home/runner/work/{name}/{name}',
+                   'GITHUB_OUTPUT': str(output),
                    'GITHUB_ENV': str(self.root / 'env')}
             env.pop('CARGO_HOME', None)
             jobs.append((checkout, output, subprocess.Popen(
@@ -960,6 +962,20 @@ class SharedCachePathsTests(unittest.TestCase):
         home = self.root / 'hosted-home'
         self.assertEqual(self.run_step('work/app/app', home, cargo_home='cargo-cache')[0], 0)
         self.assertEqual(os.readlink(self.shared / 'cargo-home'), str((self.root / 'work/app/app').resolve() / 'cargo-cache'))
+
+    def test_a_checkout_at_another_depth_keeps_its_own_paths(self):
+        # The archive is relative to the checkout, so only the depth both runner kinds share brings the
+        # links back at the same place; a container job's /__w/<repo>/<repo> would unpack elsewhere.
+        home = self.root / 'hosted-home'
+        for workspace in ('/__w/app/app', '/home/runner/work/extra/app/app'):
+            with self.subTest(workspace=workspace):
+                status, out = self.run_step('work/app/app', home, workspace=workspace)
+                self.assertEqual(status, 0)
+                self.assertIn('::notice::', out)
+                self.assertEqual(self.outputs, {})
+                self.assertFalse(self.shared.exists())
+        self.assertEqual(self.run_step('work/app/app', home, workspace='/home/runner/_work/app/app')[0], 0)
+        self.assertIn('workspaces', self.outputs)
 
     def test_a_target_outside_the_checkout_keeps_its_own_paths(self):
         home = self.root / 'hosted-home'
