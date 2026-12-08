@@ -504,6 +504,8 @@ example `libasound.so.2 (package alsa-lib)`. `runtime-library-check` sets what h
 (the default) reports the libraries and passes, `fail` fails the job, and `off` skips the check.
 In `warn` and `fail` mode, the job fails when the check itself cannot finish: a failed download or
 `MANIFEST` check, a failed package install, or a file that `ldd` cannot read.
+If the release mirror returns HTTP 404 for `MANIFEST`, the check downloads both `MANIFEST` and
+`base.txz` from [the FreeBSD archive](https://archive.freebsd.org/old-releases/amd64/amd64/).
 `runtime-packages` takes package names separated by whitespace, for example `alsa-lib gtk3`; any
 other word fails the job before the VM starts. `ldd` lists the libraries a binary links, not the
 ones it opens with `dlopen(3)` at run time.

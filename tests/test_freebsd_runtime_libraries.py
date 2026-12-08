@@ -63,8 +63,14 @@ args = sys.argv[1:]
 url = args[-1]
 destination = args[args.index("-o") + 1]
 log("curl", url)
+status = fixture["mirror_http_status"] if url.startswith("https://download.freebsd.org/") else "200"
+if "-w" in args:
+    sys.stdout.write(status)
+if status != "200":
+    sys.exit(28 if status == "000" else 22)
 shutil.copy(os.path.join(fixture["downloads"], url.rsplit("/", 1)[1]), destination)
 """,
+    "sleep": 'log("sleep", *sys.argv[1:])',
     "sha256": """
 print(hashlib.sha256(open(sys.argv[-1], "rb").read()).hexdigest())
 """,
@@ -157,7 +163,7 @@ def add(tar, name, data, mode):
 
 class RuntimeLibraryCheckTests(unittest.TestCase):
     def run_check(self, *, needed, packages="", mode="fail", installable=None, owners=None, manifest_matches=True,
-                  more_archives=None, file_kinds=None):
+                  more_archives=None, file_kinds=None, mirror_http_status="200"):
         # file_kinds: name in the archive -> (mode, e_type, byte order[, PIE]); by default a name holding
         # ".so" is a mode-0444 shared object and any other name a mode-0755 executable.
         file_kinds = file_kinds or {}
@@ -199,6 +205,7 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
             fixture = work / "fixture.json"
             fixture.write_text(json.dumps({
                 "downloads": str(downloads),
+                "mirror_http_status": mirror_http_status,
                 "build_libraries": ["/lib", "/usr/lib", str(build_libraries)],
                 "packages": installable or {},
                 "owners": owners or {},
@@ -232,7 +239,32 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
         return [line for line in result.stdout.splitlines() if line.startswith("::")]
 
     def test_check_failures_are_not_tolerated(self):
-        self.assertNotIn("continue-on-error", CHECK)
+        self.assertIn(CHECK.get("continue-on-error", False), (False, "false"))
+
+    def test_a_missing_release_on_the_mirror_uses_the_archive_for_both_files(self):
+        result, calls = self.run_check(needed={"app-1.0/bin/app": ["libc.so.7"]}, mode="warn",
+                                       mirror_http_status="404")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.annotations(result), [])
+        self.assertEqual([call for call in calls if call.startswith("curl ")], [
+            "curl https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/MANIFEST",
+            "curl https://archive.freebsd.org/old-releases/amd64/amd64/15.1-RELEASE/MANIFEST",
+            "curl https://archive.freebsd.org/old-releases/amd64/amd64/15.1-RELEASE/base.txz",
+        ])
+        self.assertFalse([call for call in calls if call.startswith("sleep ")])
+
+    def test_other_mirror_failures_retry_and_fail_without_using_the_archive(self):
+        for status in ("503", "000"):
+            with self.subTest(http_status=status):
+                result, calls = self.run_check(needed=self.APP, mode="warn", mirror_http_status=status)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("could not fetch", result.stderr)
+                self.assertIn("after 3 attempts", result.stderr)
+                self.assertEqual([call for call in calls if call.startswith("curl ")], [
+                    "curl https://download.freebsd.org/releases/amd64/amd64/15.1-RELEASE/MANIFEST",
+                ] * 3)
+                self.assertEqual([call for call in calls if call.startswith("sleep ")], ["sleep 5", "sleep 10"])
+                self.assertFalse([call for call in calls if call.startswith(("chroot", "mount"))])
 
     def test_a_library_missing_from_base_fails_with_the_package_that_provides_it(self):
         result, calls = self.run_check(needed=self.APP, owners={"libasound.so.2": "alsa-lib-1.2.14"})
@@ -351,10 +383,12 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
         self.assertEqual(self.annotations(result), [])
 
     def test_a_base_txz_that_does_not_match_its_manifest_is_never_extracted(self):
-        result, calls = self.run_check(needed=self.APP, manifest_matches=False)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("does not match its MANIFEST", result.stderr)
-        self.assertFalse([call for call in calls if call.startswith(("chroot", "mount"))])
+        for status in ("200", "404"):
+            with self.subTest(mirror_http_status=status):
+                result, calls = self.run_check(needed=self.APP, manifest_matches=False, mirror_http_status=status)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("does not match its MANIFEST", result.stderr)
+                self.assertFalse([call for call in calls if call.startswith(("chroot", "mount"))])
 
     def validate(self, mode="fail", packages=""):
         env = dict(os.environ, CRAFT_RUNTIME_LIBRARY_CHECK=mode, CRAFT_RUNTIME_PACKAGES=packages)
