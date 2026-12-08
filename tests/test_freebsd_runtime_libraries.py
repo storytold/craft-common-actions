@@ -26,11 +26,30 @@ CHECK = next(step for step in STEPS if step.get("name") == "Check the package's 
 VALIDATE = next(step for step in STEPS if step.get("name") == "Validate the runtime library check")
 
 ET_REL, ET_EXEC, ET_DYN = 1, 2, 3
+PT_DYNAMIC, DT_FLAGS_1, DF_1_PIE = 2, 0x6FFFFFFB, 0x08000000
+# Where elf_header's dynamic segment ends; the ldd stand-in reads the file's name from there on.
+ELF_HEADER_SIZE = 152
 
 
-def elf_header(e_type, byte_order="little"):
-    """A 64-bit ELF identification in the given byte order, followed by e_type."""
-    return b"\x7fELF\x02" + (b"\x01" if byte_order == "little" else b"\x02") + b"\x01" + bytes(9) + e_type.to_bytes(2, byte_order)
+def elf_header(e_type, byte_order="little", pie=False, dynamic_size=32):
+    """A 64-bit ELF header, one PT_DYNAMIC program header and its DT_FLAGS_1 and DT_NULL entries.
+
+    dynamic_size is the segment size the program header states; any other value than 32 makes it lie.
+    """
+    def n(value, size):
+        return value.to_bytes(size, byte_order)
+
+    ident = b"\x7fELF\x02" + (b"\x01" if byte_order == "little" else b"\x02") + b"\x01" + bytes(9)
+    # e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags, e_ehsize, e_phentsize, e_phnum, e_shentsize,
+    # e_shnum, e_shstrndx.
+    header = ident + n(e_type, 2) + n(62, 2) + n(1, 4) + n(0, 8) + n(64, 8) + n(0, 8) + n(0, 4) + n(64, 2) + n(56, 2) \
+        + n(1, 2) + n(0, 2) + n(0, 2) + n(0, 2)
+    # p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align.
+    phdr = n(PT_DYNAMIC, 4) + n(6, 4) + n(120, 8) + n(0, 8) + n(0, 8) + n(dynamic_size, 8) + n(dynamic_size, 8) + n(8, 8)
+    dynamic = n(DT_FLAGS_1, 8) + n(DF_1_PIE if pie else 0, 8) + n(0, 8) + n(0, 8)
+    data = header + phdr + dynamic
+    assert len(data) == ELF_HEADER_SIZE
+    return data
 
 
 # A shared object for the base system and the build guest's library directory.
@@ -91,9 +110,12 @@ fmt1 = formats[0] if formats else "\\\\t%o => %p (%x)\\\\n"
 fmt2 = formats[1] if len(formats) > 1 else "\\\\t%o (%x)\\\\n"
 with open(os.path.join(root, path.lstrip("/")), "rb") as f:
     data = f.read()
-needed = fixture["needed"][data[18:].decode()]
-# ldd runs a file that is not a shared object through ld-elf.so.1, which requires execute permission.
-if int.from_bytes(data[16:18], "little" if data[5] == 1 else "big") != 3 and not os.access(os.path.join(root, path.lstrip("/")), os.X_OK):
+needed = fixture["needed"][data[152:].decode()]
+# ldd runs an executable (ET_EXEC, or ET_DYN whose DT_FLAGS_1 holds DF_1_PIE) with execve(2), which needs
+# execute permission, and loads a shared object with ld-elf.so.1.
+order = "little" if data[5] == 1 else "big"
+shared_object = int.from_bytes(data[16:18], order) == 3 and not int.from_bytes(data[128:136], order) & 0x08000000
+if not shared_object and not os.access(os.path.join(root, path.lstrip("/")), os.X_OK):
     sys.stderr.write(f"{path}: No execute permission\\n")
     sys.exit(1)
 if needed == "static":
@@ -136,7 +158,7 @@ def add(tar, name, data, mode):
 class RuntimeLibraryCheckTests(unittest.TestCase):
     def run_check(self, *, needed, packages="", mode="fail", installable=None, owners=None, manifest_matches=True,
                   more_archives=None, file_kinds=None):
-        # file_kinds: name in the archive -> (mode, e_type, byte order); by default a name holding
+        # file_kinds: name in the archive -> (mode, e_type, byte order[, PIE]); by default a name holding
         # ".so" is a mode-0444 shared object and any other name a mode-0755 executable.
         file_kinds = file_kinds or {}
         with tempfile.TemporaryDirectory(prefix="freebsd-runtime-libraries-") as directory:
@@ -165,8 +187,8 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
                     for name in files:
                         # The ldd stand-in reads which file this is from its contents, not its path.
                         default = (0o444, ET_DYN, "little") if ".so" in name else (0o755, ET_EXEC, "little")
-                        file_mode, e_type, byte_order = file_kinds.get(name, default)
-                        add(tar, name, elf_header(e_type, byte_order) + f"{archive}/{name}".encode(), file_mode)
+                        file_mode, e_type, byte_order, *pie = file_kinds.get(name, default)
+                        add(tar, name, elf_header(e_type, byte_order, *pie) + f"{archive}/{name}".encode(), file_mode)
                     add(tar, "app-1.0/share/README", b"text", 0o644)
                     add(tar, "app-1.0/bin/launch.sh", b"#!/bin/sh\n", 0o755)
 
@@ -260,7 +282,7 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
 
     def test_a_missing_library_whose_name_does_not_start_with_lib_fails(self):
         # With rtld's default formats, ldd prints such a name without "=> not found".
-        for library in ("plugin-helper.so.1", "plugin helper.so.1"):
+        for library in ("plugin-helper.so.1", "plugin helper.so.1", "\tplugin.so.1"):
             with self.subTest(library=library):
                 result, calls = self.run_check(needed={"app-1.0/bin/app": ["libc.so.7", library]})
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -279,19 +301,30 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
             "app-1.0/share/tool.bin": "unreadable",
             # A relocatable object is never loaded, so ldd is not run on it.
             "app-1.0/lib/stub.o": "unreadable",
+            # A PIE executable, which ldd runs only with execute permission.
+            "app-1.0/bin/pie": ["libpie.so.1"],
+            "app-1.0/share/pie.bin": "unreadable",
+            # A shared object whose PT_DYNAMIC size runs past the end of the file.
+            "app-1.0/lib/broken.so": ["libbroken.so.1"],
         }
         kinds = {"app-1.0/lib/plugins/filter": (0o644, ET_DYN, "little"),
                  "app-1.0/bin/tool": (0o755, ET_EXEC, "big"),
                  "app-1.0/share/tool.bin": (0o644, ET_EXEC, "little"),
-                 "app-1.0/lib/stub.o": (0o644, ET_REL, "little")}
+                 "app-1.0/lib/stub.o": (0o644, ET_REL, "little"),
+                 "app-1.0/bin/pie": (0o755, ET_DYN, "big", True),
+                 "app-1.0/share/pie.bin": (0o644, ET_DYN, "little", True),
+                 "app-1.0/lib/broken.so": (0o444, ET_DYN, "little", False, 2**62)}
         result, _ = self.run_check(needed=needed, file_kinds=kinds)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         [annotation] = self.annotations(result)
         self.assertIn("libgone.so.1 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/lib/plugins/filter", annotation)
         self.assertIn("libmissing.so.2 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/bin/tool", annotation)
+        self.assertIn("libpie.so.1 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/bin/pie", annotation)
         self.assertNotIn("stub.o", annotation)
         self.assertNotIn("tool.bin", annotation)
-        self.assertIn("Checked 2 ELF files", result.stdout)
+        self.assertIn("libbroken.so.1 (no build package holds it), needed by app-1.0-freebsd-x86_64/app-1.0/lib/broken.so", annotation)
+        self.assertNotIn("pie.bin", annotation)
+        self.assertIn("Checked 4 ELF files", result.stdout)
 
     def test_an_unreadable_file_still_reports_the_libraries_other_files_miss(self):
         needed = {"app-1.0/bin/app": ["libc.so.7", "libasound.so.2"], "app-1.0/bin/app-cli": "unreadable"}

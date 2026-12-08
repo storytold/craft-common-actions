@@ -747,9 +747,49 @@ jobs:
           # with "lib". ldd -f sets both of its trace formats (rtld(1)), so every needed name is
           # printed as "<name> => <path>", and "<name> => not found" when ld-elf.so.1 cannot find it.
           trace_format = r"%o => %p\n"
-          missing_line = re.compile(r"^\s*(.+?) => not found\s*$")
-          # ELF e_type values from elf(5).
+          # The format adds no indentation, so everything before " => not found" is the needed name.
+          missing_line = re.compile(r"^(.+?) => not found$")
+          # ELF values from elf(5).
           ET_EXEC, ET_DYN = 2, 3
+          PT_DYNAMIC = 2
+          DT_NULL, DT_FLAGS_1 = 0, 0x6FFFFFFB
+          DF_1_PIE = 0x08000000
+
+
+          def is_pie(f, header):
+              """Whether DT_FLAGS_1 in the file's PT_DYNAMIC segment holds DF_1_PIE."""
+              order = "little" if header[5] == 1 else "big"
+              wide = header[4] == 2
+
+              def number(data, start, size):
+                  return int.from_bytes(data[start:start + size], order)
+
+              if wide:
+                  phoff, phentsize, phnum = number(header, 32, 8), number(header, 54, 2), number(header, 56, 2)
+              else:
+                  phoff, phentsize, phnum = number(header, 28, 4), number(header, 42, 2), number(header, 44, 2)
+              # Offsets and sizes come from the file, so each read is kept inside it.
+              file_size = os.fstat(f.fileno()).st_size
+              if phentsize < (56 if wide else 32) or phoff > file_size or phnum * phentsize > file_size - phoff:
+                  return False
+              for index in range(phnum):
+                  f.seek(phoff + index * phentsize)
+                  phdr = f.read(phentsize)
+                  if number(phdr, 0, 4) != PT_DYNAMIC:
+                      continue
+                  offset, size = (number(phdr, 8, 8), number(phdr, 32, 8)) if wide else (number(phdr, 4, 4), number(phdr, 16, 4))
+                  if offset > file_size or size > file_size - offset:
+                      return False
+                  f.seek(offset)
+                  dynamic = f.read(size)
+                  half = 8 if wide else 4
+                  for start in range(0, len(dynamic) - 2 * half + 1, 2 * half):
+                      tag = number(dynamic, start, half)
+                      if tag == DT_NULL:
+                          break
+                      if tag == DT_FLAGS_1:
+                          return bool(number(dynamic, start + half, half) & DF_1_PIE)
+              return False
 
 
           def elf_files(directory):
@@ -760,14 +800,20 @@ jobs:
                       if os.path.islink(path) or not os.path.isfile(path):
                           continue
                       with open(path, "rb") as f:
-                          header = f.read(18)
-                      if len(header) < 18 or header[:4] != b"\x7fELF" or header[5] not in (1, 2):
-                          continue
-                      # EI_DATA (byte 5) gives the byte order of e_type (bytes 16 and 17). Shared objects
-                      # (and PIE executables) are ET_DYN, whatever their mode. ldd runs an ET_EXEC file
-                      # through ld-elf.so.1, which requires execute permission for it.
-                      e_type = int.from_bytes(header[16:18], "little" if header[5] == 1 else "big")
-                      if e_type == ET_DYN or (e_type == ET_EXEC and os.access(path, os.X_OK)):
+                          header = f.read(64)
+                          if len(header) < 18 or header[:4] != b"\x7fELF" or header[4] not in (1, 2) or header[5] not in (1, 2):
+                              continue
+                          if len(header) < (64 if header[4] == 2 else 52):
+                              continue
+                          # EI_CLASS (byte 4) and EI_DATA (byte 5) give the word size and byte order.
+                          e_type = int.from_bytes(header[16:18], "little" if header[5] == 1 else "big")
+                          pie = e_type == ET_DYN and is_pie(f, header)
+                      # ldd(1) loads a shared object (ET_DYN without DF_1_PIE) with ld-elf.so.1, whatever
+                      # its mode. It runs an executable (ET_EXEC, or ET_DYN with DF_1_PIE) with execve(2),
+                      # which needs execute permission.
+                      if e_type == ET_DYN and not pie:
+                          yield path
+                      elif e_type in (ET_EXEC, ET_DYN) and os.access(path, os.X_OK):
                           yield path
 
 
