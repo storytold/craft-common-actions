@@ -76,6 +76,10 @@ class RequestTests(unittest.TestCase):
         self.pkg_x86_item = {**copy.deepcopy(self.item), 'id': 306, 'name': 'nightly-linux-packages-x86_64-100-1', 'digest': 'sha256:'+'6'*64}
         self.pkg_arm_item = {**copy.deepcopy(self.item), 'id': 308, 'name': 'nightly-linux-packages-aarch64-100-1', 'digest': 'sha256:'+'8'*64}
         self.pkg_arch_item = {**copy.deepcopy(self.item), 'id': 310, 'name': 'nightly-linux-arch-aarch64-100-1', 'digest': 'sha256:'+'9'*64}
+        self.freebsd_items = [
+            {**self.item, 'id': 312 + index, 'name': f'nightly-freebsd-{arch}-100-1'}
+            for index, arch in enumerate(('x86_64', 'aarch64'))
+        ]
         rows = {'/actions/runs/100': producer, '/actions/runs/100/attempts/1': copy.deepcopy(producer),
             '/actions/runs/200': signer, '/actions/runs/200/attempts/1': copy.deepcopy(signer),
             '/actions/workflows/91': {'id': 91, 'path': producer['path'], 'state': 'active'},
@@ -89,6 +93,7 @@ class RequestTests(unittest.TestCase):
             '/actions/artifacts/308': copy.deepcopy(self.pkg_arm_item),
             '/actions/artifacts/310': copy.deepcopy(self.pkg_arch_item),
             'newest': {'workflow_runs': [copy.deepcopy(producer)]}}
+        rows.update({f"/actions/artifacts/{item['id']}": copy.deepcopy(item) for item in self.freebsd_items})
         self.api = API(rows)
         self.now = r.p.timestamp('2026-11-22T01:00:00Z')
 
@@ -770,7 +775,9 @@ class RequestTests(unittest.TestCase):
                          ['nightly-linux-arch-aarch64', 'nightly-linux-packages-x86_64'])
         r.request_contract(arch_policy, arch_req)
 
-        # All 6 formats require all 3 package artifacts and refuse missing or substituted ones.
+        # Every configured format and architecture has a same-attempt authenticated artifact.
+        self.api.rows[key]['artifacts'].extend(self.freebsd_items)
+        self.api.rows[key]['total_count'] += len(self.freebsd_items)
         all_policy = copy.deepcopy(self.policy)
         all_policy['platforms']['linux-x86_64']['package_formats'] = list(r.SUPPORTED_LINUX_PACKAGE_FORMATS)
         all_req = r.validate_request(all_policy, self.env, '100', '1', self.api, now=self.now)

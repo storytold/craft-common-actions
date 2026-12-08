@@ -1,5 +1,6 @@
 """Build native packages from the app tarballs inside the FreeBSD release guest."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -8,7 +9,6 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-CROSS = Path('/var/tmp/craft-cross')
 ARCHES = {'x86_64': ('amd64', 62), 'aarch64': ('aarch64', 183)}
 
 
@@ -35,7 +35,7 @@ def stage(archive, root, name):
     if not (prefix / 'bin').is_dir():
         (prefix / 'bin').mkdir()
         for path in list(prefix.iterdir()):
-            if path.name == 'bin':
+            if path.name in {'bin', 'share', 'lib', 'libexec', 'etc', 'include'} and path.is_dir():
                 continue
             if path.name in {name, name + '-cli'}:
                 dest = prefix / 'bin' / path.name
@@ -63,15 +63,17 @@ def linked_libraries(files, machine):
             continue
         if header[4:6] != b'\x02\x01' or int.from_bytes(header[18:20], 'little') != machine:
             raise ValueError(f'ELF architecture differs from package target: {path}')
-        dynamic = output('readelf', '-d', path)
-        needed.update(re.findall(r'\bNEEDED\b.*?\[([^\]]+)\]', dynamic))
-        bundled.update(re.findall(r'\bSONAME\b.*?\[([^\]]+)\]', dynamic))
+        for line in output('readelf', '-d', path).splitlines():
+            fields = line.split(maxsplit=2)
+            if len(fields) == 3 and fields[1].strip('()') in {'NEEDED', 'SONAME'}:
+                lib = fields[2].split('[')[1].split(']')[0]
+                (needed if fields[1].strip('()') == 'NEEDED' else bundled).add(lib)
     return needed - bundled
 
 
-def dependencies(libs, arch, extras):
+def dependencies(libs, arch, extras, cross):
     """Look up ports deps in the installed packages or the actual cross-build cache."""
-    sysroot = CROSS / 'sysroot' if arch == 'aarch64' else Path('/')
+    sysroot = cross / 'sysroot' if arch == 'aarch64' else Path('/')
     ports = {lib for lib in libs if not any((sysroot / base / lib).exists() for base in ('lib', 'usr/lib'))}
     deps = {}
     owners = {}
@@ -85,15 +87,20 @@ def dependencies(libs, arch, extras):
         if name in extras or matches:
             deps[name] = {'origin': origin, 'version': version}
 
-    if arch == 'aarch64':
-        for archive in sorted({p.resolve() for p in (CROSS / 'cache').glob('*.pkg')}):
+    if arch == 'aarch64' and (ports or extras):
+        owner = cross.stat()
+        if cross.resolve() != cross or owner.st_mode & 0o022 or owner.st_uid not in (0, os.geteuid()):
+            raise ValueError(f'expected a trusted cross toolchain directory: {cross}')
+        for archive in sorted({p.resolve() for p in (cross / 'cache').glob('*.pkg')}):
+            if archive.parent != cross / 'cache':
+                raise ValueError(f'package cache symlink leaves build cache: {archive}')
             meta = json.loads(output('tar', '-xOqf', archive, '+COMPACT_MANIFEST'))
             if meta['abi'] == 'FreeBSD:15:aarch64':
                 record(meta['name'], meta['origin'], meta['version'], meta.get('shlibs_provided', []))
-    else:
+    elif arch != 'aarch64':
         for row in output('pkg', 'query', '-a', '%n %o %v %b').splitlines():
-            name, origin, version, lib = row.split()
-            record(name, origin, version, [lib])
+            name, origin, version, *provided = row.split()
+            record(name, origin, version, provided)
         for name in sorted(extras - deps.keys()):
             origin, version = output('pkg', 'query', '%o %v', name).split()
             record(name, origin, version, [])
@@ -103,13 +110,15 @@ def dependencies(libs, arch, extras):
     return deps
 
 
-def build(archive, arch, repository, extras):
+def build(archive, arch, repository, extras, cross):
     stem = archive.name.removesuffix('.tar.gz')
     identity = stem.removesuffix(f'-freebsd-{arch}')
-    match = re.fullmatch(r'([a-zA-Z0-9][a-zA-Z0-9_.+-]*?)-(\d+\.\d+(?:\.\d+)*(?:[-+][a-zA-Z0-9.+-]+)?)', identity)
-    if not match:
+    parts = re.split(r'-(?=[0-9]+\.[0-9])', identity, maxsplit=1)
+    if len(parts) != 2 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+-]*', parts[0]) or not re.fullmatch(r'[0-9][0-9A-Za-z.+-]*', parts[1]):
         raise ValueError(f'cannot determine package name and version from {archive.name}')
-    name, version = match.groups()
+    name, version = parts
+    if '-nightly.' in version:
+        name += '-nightly'
     pkg_arch, machine = ARCHES[arch]
     abi = f'FreeBSD:15:{pkg_arch}'
     with tempfile.TemporaryDirectory() as tmp:
@@ -121,7 +130,7 @@ def build(archive, arch, repository, extras):
         www = f'https://github.com/{repository}'
         manifest = dict(name=name, version=version, origin=f'local/{name}', prefix='/usr/local',
                         abi=abi, comment=f'{name} for FreeBSD', desc=f'{name} release from {www}',
-                        maintainer=www + '/issues', www=www, deps=dependencies(libs, arch, extras),
+                        maintainer=www + '/issues', www=www, deps=dependencies(libs, arch, extras, cross),
                         shlibs_required=sorted(libs),
                         files={'/' + str(p.relative_to(root)): '-' for p in files})
         metadata = work / 'manifest.json'
@@ -135,9 +144,11 @@ def build(archive, arch, repository, extras):
         shutil.move(package, archive.with_suffix('').with_suffix('.pkg'))
 
 
-def main(arch, repository):
-    if not re.fullmatch(r'15\.1(?:-.*)?', output('freebsd-version', '-u').strip()):
-        raise ValueError('expected FreeBSD 15.1 userland')
+def main(arch, repository, cross):
+    release = output('freebsd-version', '-u').strip()
+    if not re.fullmatch(r'15\.1(?:-.*)?', release):
+        print(f'Keeping the tarball-only release for FreeBSD {release}.')
+        return
     extra_file = Path('packaging/freebsd/runtime-deps')
     extras = set(extra_file.read_text().split()) if extra_file.exists() else set()
     if any(not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.+-]*', name) for name in extras):
@@ -146,7 +157,7 @@ def main(arch, repository):
     if not archives:
         raise ValueError(f'no FreeBSD {arch} tarball to package')
     for archive in archives:
-        build(archive, arch, repository, extras)
+        build(archive, arch, repository, extras, Path(cross))
 
 
 if __name__ == '__main__':

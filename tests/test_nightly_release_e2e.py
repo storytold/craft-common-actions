@@ -139,12 +139,14 @@ class ThreePlatformRunTests(unittest.TestCase):
     def test_linux_packages_run_end_to_end_through_verify_publish_and_history(self):
         import copy
         bt = self.bt
-        formats = ['appimage', 'flatpak', 'arch']
+        formats = ['appimage', 'flatpak', 'arch', 'freebsd']
         bt.fx.policy['platforms'][LINUX]['package_formats'] = formats
         key = '/actions/runs/100/artifacts?per_page=20&page=1'
         bt.fx.api.rows[key] = {'total_count': 6, 'artifacts': [
             bt.fx.item, bt.fx.mac_item, bt.fx.linux_item,
             bt.fx.pkg_x86_item, bt.fx.pkg_arm_item, bt.fx.pkg_arch_item]}
+        bt.fx.api.rows[key]['artifacts'].extend(bt.fx.freebsd_items)
+        bt.fx.api.rows[key]['total_count'] += len(bt.fx.freebsd_items)
         bt.policy = bt.fx.policy
         bt.request = bt.fx.invoke()
         bt.state = {'request': bt.request, 'quality': bt.state['quality'], 'plan': bt.plan}
@@ -264,6 +266,8 @@ class ThreePlatformRunTests(unittest.TestCase):
         bt.fx.api.rows[key] = {'total_count': 6, 'artifacts': [
             bt.fx.item, bt.fx.mac_item, bt.fx.linux_item,
             bt.fx.pkg_x86_item, bt.fx.pkg_arm_item, bt.fx.pkg_arch_item]}
+        bt.fx.api.rows[key]['artifacts'].extend(bt.fx.freebsd_items)
+        bt.fx.api.rows[key]['total_count'] += len(bt.fx.freebsd_items)
         new_request = b.r.validate_request(new_policy, bt.fx.env, '100', '1', bt.fx.api, now=bt.fx.now)
         with patch.object(b, 'prior_policy', return_value=old_policy):
             prior = b.previous_publication(api, bt.registry, new_policy, new_request, [api.release])

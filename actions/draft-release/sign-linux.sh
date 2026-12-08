@@ -51,7 +51,7 @@ for f in *.deb; do
     || { echo "::error::bad signature: $f (_gpgorigin)" >&2; exit 1; }
 done
 
-for f in *-linux-*; do
+for f in *-linux-* *-freebsd-*.pkg *-freebsd-*.tar.gz; do
   case "$f" in
     *.asc | *.sig | *.oci-manifest.json) ;;
     *.pkg.tar.zst)

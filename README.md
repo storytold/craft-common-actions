@@ -400,6 +400,14 @@ With the runtime dependencies installed, use `pkg add ./<asset>.pkg` to install
 the downloaded package and `pkg delete <name>` to remove it. The optional
 x86_64 package check also builds and inspects the native package.
 
+For signed nightly GitHub Releases, set `freebsd-packages: true` in the app's
+`nightly-unsigned.yml` caller and include `freebsd` in the protected signing
+policy's `platforms.linux-x86_64.package_formats` array. The existing OpenPGP
+signer verifies same-run provenance and signs both the FreeBSD tarball and the
+native package for amd64 and arm64. Each download has a detached `.asc`
+signature and a checksum in the release. The native nightly installs the
+`<app>-nightly` command and uses the app's nightly profile.
+
 The optional `architectures` input overrides the check matrix with a JSON array,
 for example `'["aarch64"]'` for a dedicated ARM check or
 `'["x86_64","aarch64"]'` for an explicit full check. Existing callers need no
