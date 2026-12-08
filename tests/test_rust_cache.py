@@ -922,6 +922,45 @@ class SharedCachePathsTests(unittest.TestCase):
         self.assertEqual(self.outputs, {})
         self.assertEqual((self.shared / 'ws').resolve(), (self.root / 'work/other/other').resolve())
 
+    def test_an_earlier_job_s_claim_is_replaced(self):
+        # A persistent runner keeps the links of a job whose checkout is gone.
+        self.hosted(checkout='work/gone/gone')
+        shutil.rmtree(self.root / 'work/gone')
+        (status, out), _ = self.hosted()
+        self.assertEqual(status, 0)
+        self.assertNotIn('::warning::', out)
+        self.assertEqual((self.shared / 'ws').resolve(), (self.root / 'work/app/app').resolve())
+
+    def test_a_job_that_loses_the_claim_keeps_its_own_paths(self):
+        # Jobs that start together: the claim is one rename, so only one of them gets the links.
+        home = self.root / 'hosted-home'
+        (home / '.cargo').mkdir(parents=True)
+        jobs = []
+        for name in ('one', 'two', 'three', 'four'):
+            checkout = self.root / 'work' / name / name
+            checkout.mkdir(parents=True)
+            output = self.root / f'output-{name}'
+            output.write_text('')
+            env = {**os.environ, 'HOME': str(home), 'MODE': '', 'RUNNER_HOME': '', 'WORKSPACES': '. -> target',
+                   'GITHUB_REPOSITORY': self.repository, 'GITHUB_OUTPUT': str(output),
+                   'GITHUB_ENV': str(self.root / 'env')}
+            env.pop('CARGO_HOME', None)
+            jobs.append((checkout, output, subprocess.Popen(
+                ['bash', '--noprofile', '--norc', '-euo', 'pipefail', '-c', self.STEP['run']],
+                cwd=checkout, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
+        winners = []
+        for checkout, output, process in jobs:
+            self.assertEqual(process.wait(), 0)
+            if output.read_text():
+                winners.append(checkout)
+        self.assertEqual(len(winners), 1)
+        self.assertEqual((self.shared / 'ws').resolve(), winners[0].resolve())
+
+    def test_a_relative_cargo_home_is_the_checkout_s(self):
+        home = self.root / 'hosted-home'
+        self.assertEqual(self.run_step('work/app/app', home, cargo_home='cargo-cache')[0], 0)
+        self.assertEqual(os.readlink(self.shared / 'cargo-home'), str((self.root / 'work/app/app').resolve() / 'cargo-cache'))
+
     def test_a_target_outside_the_checkout_keeps_its_own_paths(self):
         home = self.root / 'hosted-home'
         self.assertEqual(self.run_step('work/app/app', home, workspaces='. -> ../../../t')[0], 0)
