@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -63,6 +64,13 @@ args = sys.argv[1:]
 url = args[-1]
 destination = args[args.index("-o") + 1]
 log("curl", url)
+max_time = int(args[args.index("--max-time") + 1])
+log("max-time", str(max_time))
+with open(os.environ["LOG"]) as f:
+    attempt = sum(line.startswith("curl ") for line in f)
+durations = fixture["curl_durations"]
+duration = durations[min(attempt - 1, len(durations) - 1)] if durations else 0
+log("elapsed", str(max_time if duration == "max-time" else min(duration, max_time)))
 status = fixture["mirror_http_status"] if url.startswith("https://download.freebsd.org/") else "200"
 statuses = fixture.get("http_statuses", {}).get(url)
 if statuses:
@@ -76,6 +84,12 @@ if status != "200":
 shutil.copy(os.path.join(fixture["downloads"], url.rsplit("/", 1)[1]), destination)
 """,
     "sleep": 'log("sleep", *sys.argv[1:])',
+    "date": """
+assert sys.argv[1:] == ["+%s"]
+with open(os.environ["LOG"]) as f:
+    elapsed = sum(int(line.split()[1]) for line in f if line.startswith(("elapsed ", "sleep ")))
+print(1700000000 + elapsed)
+""",
     "sha256": """
 print(hashlib.sha256(open(sys.argv[-1], "rb").read()).hexdigest())
 """,
@@ -168,7 +182,8 @@ def add(tar, name, data, mode):
 
 class RuntimeLibraryCheckTests(unittest.TestCase):
     def run_check(self, *, needed, packages="", mode="fail", installable=None, owners=None, manifest_matches=True,
-                  more_archives=None, file_kinds=None, mirror_http_status="200", http_statuses=None):
+                  more_archives=None, file_kinds=None, mirror_http_status="200", http_statuses=None,
+                  curl_durations=()):
         # file_kinds: name in the archive -> (mode, e_type, byte order[, PIE]); by default a name holding
         # ".so" is a mode-0444 shared object and any other name a mode-0755 executable.
         file_kinds = file_kinds or {}
@@ -212,6 +227,7 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
                 "downloads": str(downloads),
                 "mirror_http_status": mirror_http_status,
                 "http_statuses": http_statuses or {},
+                "curl_durations": curl_durations,
                 "build_libraries": ["/lib", "/usr/lib", str(build_libraries)],
                 "packages": installable or {},
                 "owners": owners or {},
@@ -246,6 +262,46 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
 
     def test_check_failures_are_not_tolerated(self):
         self.assertIn(CHECK.get("continue-on-error", False), (False, "false"))
+
+    def test_download_budget_leaves_five_minutes_for_the_remaining_work(self):
+        budget = int(re.search(r"^download_budget=(\d+)$", CHECK["run"], re.MULTILINE).group(1))
+        self.assertGreater(budget, 0)
+        self.assertLessEqual(budget, int(CHECK["timeout-minutes"]) * 60 - 300)
+
+    def test_stalled_downloads_stop_within_the_shared_budget(self):
+        budget = int(re.search(r"^download_budget=(\d+)$", CHECK["run"], re.MULTILINE).group(1))
+        result, calls = self.run_check(needed=self.APP, mirror_http_status="000",
+                                       curl_durations=("max-time",))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"the download time budget of {budget} s is used up", result.stderr)
+        max_times = [int(call.split()[1]) for call in calls if call.startswith("max-time ")]
+        sleeps = [int(call.split()[1]) for call in calls if call.startswith("sleep ")]
+        self.assertTrue(max_times)
+        self.assertTrue(all(0 < seconds <= 600 for seconds in max_times))
+        self.assertLessEqual(sum(max_times) + sum(sleeps), budget)
+        self.assertEqual(len([call for call in calls if call.startswith("curl ")]), 2)
+        self.assertFalse([call for call in calls if call.startswith(("chroot", "mount"))])
+
+    def test_retry_sleep_cannot_extend_past_the_download_budget(self):
+        budget = int(re.search(r"^download_budget=(\d+)$", CHECK["run"], re.MULTILINE).group(1))
+        result, calls = self.run_check(needed=self.APP, mirror_http_status="000",
+                                       curl_durations=(600, budget - 600 - 5 - 6))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("download time budget", result.stderr)
+        self.assertEqual([call for call in calls if call.startswith("sleep ")], ["sleep 5"])
+        self.assertEqual(len([call for call in calls if call.startswith("curl ")]), 2)
+
+    def test_archive_fallback_and_base_download_share_the_budget(self):
+        budget = int(re.search(r"^download_budget=(\d+)$", CHECK["run"], re.MULTILINE).group(1))
+        base_url = "https://archive.freebsd.org/old-releases/amd64/amd64/15.1-RELEASE/base.txz"
+        result, calls = self.run_check(needed=self.APP, mirror_http_status="404",
+                                       http_statuses={base_url: ["000"]}, curl_durations=(200, 200, "max-time"))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("download time budget", result.stderr)
+        max_times = [int(call.split()[1]) for call in calls if call.startswith("max-time ")]
+        self.assertEqual(len(max_times), 3)
+        self.assertEqual(max_times[-1], budget - 400)
+        self.assertFalse([call for call in calls if call.startswith("sleep ")])
 
     def test_a_missing_release_on_the_mirror_uses_the_archive_for_both_files(self):
         result, calls = self.run_check(needed={"app-1.0/bin/app": ["libc.so.7"]}, mode="warn",

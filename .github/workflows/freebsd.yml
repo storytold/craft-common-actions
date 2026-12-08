@@ -677,9 +677,20 @@ jobs:
           set -eu
           R=/var/tmp/craft-runtime-root
           X=/var/tmp/craft-runtime-base
+          # Downloads use 900 s; the remaining work has 300 s within timeout-minutes: 20.
+          download_budget=900
           mkdir -p "$R" "$X"
           release=$(freebsd-version -u | sed 's/-p[0-9]*$//')
           base=https://download.freebsd.org/releases/amd64/amd64/$release
+          download_start=$(date +%s)
+          check_download_budget() {
+            download_remaining=$((download_budget - ($(date +%s) - download_start)))
+            if [ "$download_remaining" -le 0 ] || [ "$download_remaining" -lt "$1" ]; then
+              echo "error: could not fetch $url: the download time budget of $download_budget s is used up" >&2
+              rm -f "$destination.part"
+              return 1
+            fi
+          }
           # As in "Set up the aarch64 cross toolchain": resume a partial download, and never
           # extract an unverified file.
           fetch_release_file() {
@@ -687,7 +698,10 @@ jobs:
             destination=$2
             attempt=1
             while [ "$attempt" -le 3 ]; do
-              if http_code=$(curl -fL --proto =https --proto-redir =https --connect-timeout 20 --max-time 600 \
+              check_download_budget 0 || return 1
+              max_time=$download_remaining
+              if [ "$max_time" -gt 600 ]; then max_time=600; fi
+              if http_code=$(curl -fL --proto =https --proto-redir =https --connect-timeout 20 --max-time "$max_time" \
                 -C - -w '%{http_code}' -o "$destination.part" "$url"); then
                 mv "$destination.part" "$destination" || return 1
                 return 0
@@ -699,11 +713,13 @@ jobs:
                 rm -f "$destination.part"
                 return 4
               fi
+              check_download_budget 0 || return 1
               if [ "$attempt" -eq 3 ]; then
                 echo "error: could not fetch $url after $attempt attempts" >&2
                 rm -f "$destination.part"
                 return 1
               fi
+              check_download_budget "$((attempt * 5))" || return 1
               sleep "$((attempt * 5))"
               attempt=$((attempt + 1))
             done
