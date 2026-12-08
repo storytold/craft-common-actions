@@ -631,6 +631,11 @@ jobs:
             fi
             tar -tzf "$archive"
           done
+      - name: Create FreeBSD 15.1 native packages
+        if: inputs.run-package-check && matrix.arch != 'aarch64' && (inputs.freebsd-release == '15.1' || startsWith(inputs.freebsd-release, '15.1-'))
+        uses: $/actions/freebsd-package
+        with:
+          arch: ${{ matrix.arch }}
       # A timed-out step ends only the host's ssh session, and cargo, rustc, linkers and build
       # scripts can keep writing the target directory in the guest while the save copies it.
       # The step kills the process group of every cargo and rustc and waits until each is empty.

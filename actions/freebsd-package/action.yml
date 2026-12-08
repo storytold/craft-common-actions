@@ -1,0 +1,17 @@
+name: FreeBSD native package
+description: Create pkg(8) packages beside the release tarballs in the existing FreeBSD 15.1 guest
+inputs:
+  arch:
+    description: Target architecture (x86_64 or aarch64)
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+      run: |
+        set -euo pipefail
+        [[ "$ARCH" == x86_64 || "$ARCH" == aarch64 ]]
+        [[ "$GITHUB_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
+        ssh freebsd "cd \"\$GITHUB_WORKSPACE\" && python3 - '$ARCH' '$GITHUB_REPOSITORY'" < "$GITHUB_ACTION_PATH/package.py"

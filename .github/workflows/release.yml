@@ -1413,6 +1413,11 @@ jobs:
             echo "error: no FreeBSD $ARCH archive was produced" >&2
             exit 1
           fi
+      - name: Create FreeBSD 15.1 native packages
+        if: (inputs.freebsd-release == '15.1' || startsWith(inputs.freebsd-release, '15.1-'))
+        uses: $/actions/freebsd-package
+        with:
+          arch: ${{ matrix.arch }}
       - name: Copy release archives from the VM
         run: |
           mkdir -p dist/release

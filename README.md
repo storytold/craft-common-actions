@@ -389,6 +389,17 @@ always `amd64`. The release job fails if an archive does not match its matrix
 architecture. Apps without a `package.sh` use the built-in packager, which already
 handles the cross target.
 
+FreeBSD 15.1 releases include a native `.pkg` beside each architecture’s `.tar.gz`.
+Both contain the same application build. The native package installs under
+`/usr/local` and records the ports packages that supply its linked libraries.
+To declare additional runtime packages, such as a sound server or a library
+loaded with `dlopen`, list their FreeBSD package names in
+`packaging/freebsd/runtime-deps`, separated by whitespace. The packages must be
+installed in the build guest or present in the ARM64 package cache.
+With the runtime dependencies installed, use `pkg add ./<asset>.pkg` to install
+the downloaded package and `pkg delete <name>` to remove it. The optional
+x86_64 package check also builds and inspects the native package.
+
 The optional `architectures` input overrides the check matrix with a JSON array,
 for example `'["aarch64"]'` for a dedicated ARM check or
 `'["x86_64","aarch64"]'` for an explicit full check. Existing callers need no
