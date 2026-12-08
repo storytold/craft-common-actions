@@ -430,8 +430,8 @@ and builds no package, whereas a release fails on such a name.
 The shared nightly producer builds both FreeBSD formats whenever it builds the
 Linux OpenPGP target. Both architectures are available as Actions artifacts.
 Existing callers can remove the deprecated `freebsd-packages` input.
-The protected signing policy authorizes publication to GitHub Releases through
-the `freebsd` entry in `platforms.linux-x86_64.package_formats`. The existing OpenPGP
+The shared signing workflow publishes both FreeBSD formats to GitHub Releases
+for every app with the Linux OpenPGP signing target. The existing OpenPGP
 signer verifies same-run provenance and signs both the FreeBSD tarball and the
 native package for amd64 and arm64. Each download has a detached `.asc`
 signature and a checksum in the release. The native nightly installs the

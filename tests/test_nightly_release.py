@@ -362,10 +362,10 @@ class BridgeTests(unittest.TestCase):
         git("-c", "user.name=Synthetic Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Synthetic policy fixture")
         env = {**self.env, "GITHUB_SHA": b.git_head(source), "TOOLING_REVISION": policy["signer_tooling_revision"]}
         with patch.object(b.signing, "command", side_effect=AssertionError("native executable allowlist must stay unchanged")):
-            self.assertEqual(b.source_policy(source, env), policy)
+            self.assertEqual(b.source_policy(source, env), b.r.shared_nightly_policy(policy))
         # A modified/untracked worktree JSON cannot replace the committed protected root.
         (source/".github/nightly-signing-policy.json").write_text("{}")
-        self.assertEqual(b.source_policy(source, env), policy)
+        self.assertEqual(b.source_policy(source, env), b.r.shared_nightly_policy(policy))
         with self.assertRaises(ValueError): b.source_policy(source, {**env, "GITHUB_SHA": "f"*40})
         with self.assertRaises(ValueError): b.git_read(source, ["push"])
 
@@ -383,8 +383,8 @@ class BridgeTests(unittest.TestCase):
         git("add", ".github/nightly-signing-policy.json")
         git("-c", "user.name=Synthetic Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Main policy fixture")
         env = {**self.env, "GITHUB_SHA": b.git_head(source), "TOOLING_REVISION": "main"}
-        self.assertEqual(b.source_policy(source, env), policy)
-        self.assertEqual(b.source_policy(source, {**env, "DEFINING_SHA": b.git_head(ROOT)}), policy)
+        self.assertEqual(b.source_policy(source, env), b.r.shared_nightly_policy(policy))
+        self.assertEqual(b.source_policy(source, {**env, "DEFINING_SHA": b.git_head(ROOT)}), b.r.shared_nightly_policy(policy))
         with self.assertRaisesRegex(ValueError, "defining workflow SHA"):
             b.source_policy(source, {**env, "DEFINING_SHA": "f"*40})
         with self.assertRaisesRegex(ValueError, "reviewed signer pin"):

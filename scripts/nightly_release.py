@@ -285,7 +285,8 @@ def prior_policy(api, policy, request, current_request):
         0 < blob["size"] <= n.MAX_JSON_BYTES and isinstance(blob.get("content"), str), "missing bounded prior protected policy")
     raw = base64.b64decode(blob["content"].replace("\n", ""), validate=True)
     n.require(len(raw) == blob["size"], "prior policy size differs")
-    old_policy = loads(raw); r.request_contract(old_policy, request)
+    old_policy = r.recorded_nightly_policy(loads(raw), request.get("policy_sha256"))
+    r.request_contract(old_policy, request)
     n.require(old_policy["repository"] == policy["repository"] and old_policy["repository_id"] == policy["repository_id"] and
         old_policy["signer_workflow_path"] == policy["signer_workflow_path"], "historical trust root differs")
     return old_policy
@@ -803,7 +804,7 @@ def source_policy(source, environment):
         n.require(tooling_head ==
             policy["signer_tooling_revision"] == environment.get("TOOLING_REVISION"),
             "executing tooling checkout differs from reviewed signer pin")
-    return policy
+    return r.shared_nightly_policy(policy)
 
 
 def main():

@@ -161,6 +161,28 @@ def policy_linux_package_formats(policy):
     return tuple(sorted(entry.get('package_formats') or ()))
 
 
+def shared_nightly_policy(policy):
+    """Resolve the protected OpenPGP target's shared FreeBSD formats before binding a new request."""
+    validate_policy(policy)
+    if policy['schema'] != LIVE_POLICY or 'linux-x86_64' not in policy['platforms']:
+        return policy
+    formats = policy_linux_package_formats(policy)
+    if 'freebsd' in formats:
+        return policy
+    resolved = copy.deepcopy(policy)
+    resolved['platforms']['linux-x86_64']['package_formats'] = [*formats, 'freebsd']
+    return resolved
+
+
+def recorded_nightly_policy(policy, recorded_digest):
+    """Reconstruct the policy bound by a historical publisher, including pre-default releases."""
+    if digest(policy) == recorded_digest:
+        return policy
+    resolved = shared_nightly_policy(policy)
+    n.require(digest(resolved) == recorded_digest, 'request policy binding differs')
+    return resolved
+
+
 def required_linux_package_artifact_kinds(policy):
     """Exact Linux package artifact kinds required for the policy's configured package_formats."""
     formats = set(policy_linux_package_formats(policy))
