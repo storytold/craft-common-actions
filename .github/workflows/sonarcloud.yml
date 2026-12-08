@@ -682,8 +682,9 @@ jobs:
           cpd='**/i18n/**'
           own=""
           if [[ -f sonar-project.properties ]]; then
-            # Properties syntax: optional blanks around `=` or `:`, and a CRLF file leaves a trailing \r.
-            own=$(sed -n 's/^[ \t]*sonar\.cpd\.exclusions[ \t]*[=:][ \t]*//p' sonar-project.properties | tail -n 1 | sed 's/[ \t\r]*$//')
+            # Use portable blank matching and strip the CRLF carriage return before trailing blanks.
+            own=$(sed -n 's/^[[:blank:]]*sonar\.cpd\.exclusions[[:blank:]]*[=:][[:blank:]]*//p' sonar-project.properties \
+              | tail -n 1 | sed -e $'s/\r$//' -e 's/[[:blank:]]*$//')
           fi
           if [[ -n "$own" ]]; then
             if [[ ! "$own" =~ ^[a-zA-Z0-9_.*?/,-]+$ ]]; then
