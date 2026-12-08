@@ -305,17 +305,24 @@ class DefinitionTests(unittest.TestCase):
             self.assertEqual(s['with']['cache-on-failure'], '${{ inputs.cache-on-failure }}')
 
     def test_the_aligned_cache_steps_differ_only_in_cargo_home(self):
-        pairs = ((PLAIN, ALIGNED, "steps.cargo-home.outputs.mode == ''", "steps.cargo-home.outputs.mode != ''"),
-                 (NEWEST, NEWEST_ALIGNED, "steps.cargo-home.outputs.mode == ''", "steps.cargo-home.outputs.mode != ''"),
-                 (RUN_ENTRY, RUN_ENTRY_RUNNER, "steps.cargo-home.outputs.mode != 'runner'",
-                  "steps.cargo-home.outputs.mode == 'runner'"))
-        for plain, aligned, plain_mode, aligned_mode in pairs:
+        shared = "steps.shared.outputs.cargo-home"
+        pairs = ((PLAIN, ALIGNED, "steps.cargo-home.outputs.mode == ''", "steps.cargo-home.outputs.mode != ''",
+                  '${{ steps.cargo-home.outputs.cargo-home }}'),
+                 # The rolling entry's steps also take the cargo home from the shared cache paths.
+                 (NEWEST, NEWEST_ALIGNED, f"steps.cargo-home.outputs.mode == '' && {shared} == ''",
+                  f"(steps.cargo-home.outputs.mode != '' || {shared} != '')",
+                  '${{ steps.shared.outputs.cargo-home || steps.cargo-home.outputs.cargo-home }}'),
+                 (RUN_ENTRY, RUN_ENTRY_RUNNER, f"steps.cargo-home.outputs.mode != 'runner' && {shared} == ''",
+                  f"(steps.cargo-home.outputs.mode == 'runner' || {shared} != '')",
+                  '${{ steps.shared.outputs.cargo-home || steps.cargo-home.outputs.cargo-home }}'))
+        for plain, aligned, plain_mode, aligned_mode, cargo_home in pairs:
             with self.subTest(step=plain['name']):
                 self.assertIn(plain_mode, plain['if'])
+                self.assertIn(aligned_mode, aligned['if'])
                 self.assertEqual(plain['if'].replace(plain_mode, ''), aligned['if'].replace(aligned_mode, ''))
                 self.assertEqual(plain['with'], aligned['with'])
                 self.assertEqual(plain.get('env'), None)
-                self.assertEqual(aligned['env'], {'CARGO_HOME': '${{ steps.cargo-home.outputs.cargo-home }}'})
+                self.assertEqual(aligned['env'], {'CARGO_HOME': cargo_home})
 
     def test_save_mode_is_post_or_approved(self):
         # tests/test_gate.py evaluates the save-if expressions for both modes.
@@ -339,7 +346,9 @@ class DefinitionTests(unittest.TestCase):
         names = [s.get('name') for s in STEPS]
         self.assertLess(names.index(NEWEST_ALIGNED['name']), names.index('Run entry'))
         self.assertLess(names.index('Run entry'), names.index(RUN_ENTRY['name']))
-        self.assertEqual(step('Run entry')['if'] + " && steps.cargo-home.outputs.mode != 'runner'", RUN_ENTRY['if'])
+        self.assertEqual(step('Run entry')['if']
+                         + " && steps.cargo-home.outputs.mode != 'runner' && steps.shared.outputs.cargo-home == ''",
+                         RUN_ENTRY['if'])
         self.assertEqual(RUN_ENTRY['with']['cache-workspace-crates'], 'true')
         # The same paths, so the saved entries match the restore's cache version.
         for s in (NEWEST, NEWEST_ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER):
@@ -510,8 +519,12 @@ class TargetDirectoryTests(unittest.TestCase):
         self.assertEqual(self.resolve('build/out'), (0, 'workspaces=. -> build/out\n'))
 
     def test_every_cache_step_uses_it(self):
-        for s in CACHES:
+        for s in (PLAIN, ALIGNED):
             self.assertEqual(s['with']['workspaces'], '${{ steps.target.outputs.workspaces }}')
+        # The rolling entry reaches the same target through the shared cache paths when they apply.
+        for s in (NEWEST, NEWEST_ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER):
+            self.assertEqual(s['with']['workspaces'],
+                             '${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}')
 
 
 class SavePolicyTests(unittest.TestCase):
@@ -810,6 +823,112 @@ class AlignEnvironmentTests(unittest.TestCase):
         self.assertEqual(INPUTS['align-environment']['default'], 'false')
         self.assertEqual(self.run_step(None), (0, ''))
         self.assertEqual(self.outputs, {'mode': 'aligned', 'cargo-home': ''})
+
+
+class SharedCachePathsTests(unittest.TestCase):
+    """The rolling entry a cluster leg saves is the one a GitHub-hosted leg restores: GitHub matches
+    an entry only by the same path list, and Cargo keeps a dependency fresh only when its source
+    path (under CARGO_HOME) is spelled the same."""
+    STEP = step('Shared cache paths')
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.repository = f'craft-tests/{self.root.name}'
+        self.shared = Path('/tmp/craft-rust-cache', self.repository)
+        self.addCleanup(shutil.rmtree, self.shared, True)
+
+    def run_step(self, checkout, home, mode='', runner_home='', cargo_home=None, workspaces='. -> target'):
+        """The exit status and log; the outputs land in self.outputs, GITHUB_ENV lines in self.exported."""
+        checkout = self.root / checkout
+        checkout.mkdir(parents=True, exist_ok=True)
+        output, exported = self.root / 'output', self.root / 'env'
+        for path in (output, exported):
+            path.write_text('')
+        env = {**os.environ, 'HOME': str(home), 'MODE': mode, 'RUNNER_HOME': runner_home,
+               'WORKSPACES': workspaces, 'GITHUB_REPOSITORY': self.repository,
+               'GITHUB_OUTPUT': str(output), 'GITHUB_ENV': str(exported)}
+        env.pop('CARGO_HOME', None)
+        if cargo_home is not None:
+            env['CARGO_HOME'] = str(cargo_home)
+        result = subprocess.run(['bash', '--noprofile', '--norc', '-euo', 'pipefail', '-c', self.STEP['run']],
+                                cwd=checkout, capture_output=True, text=True, env=env)
+        self.outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.exported = exported.read_text().splitlines()
+        return result.returncode, result.stdout + result.stderr
+
+    def hosted(self, checkout='work/app/app'):
+        home = self.root / 'hosted-home'
+        (home / '.cargo').mkdir(parents=True, exist_ok=True)
+        return self.run_step(checkout, home), home
+
+    def cluster(self, checkout='_work/app/app'):
+        home, cache = self.root / 'cluster-home', self.root / 'cache/cargo'
+        home.mkdir(exist_ok=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        private = self.root / '_work/_temp/rust-cache-cargo-home'
+        return self.run_step(checkout, home, mode='runner', runner_home=str(private), cargo_home=cache), home, cache
+
+    def test_runs_for_the_rolling_entry_on_linux(self):
+        self.assertEqual(self.STEP['if'], "inputs.cache-workspace-crates == 'true' && runner.os == 'Linux'")
+        names = [s.get('name') for s in STEPS]
+        self.assertLess(names.index('Align the cache environment'), names.index(self.STEP['name']))
+        self.assertLess(names.index(self.STEP['name']), names.index(NEWEST['name']))
+
+    def test_a_cluster_leg_and_a_hosted_leg_name_the_same_paths(self):
+        (status, _), _ = self.hosted()
+        self.assertEqual(status, 0)
+        hosted = self.outputs
+        shutil.rmtree(self.shared)  # another machine
+        (status, _), _, _ = self.cluster()
+        self.assertEqual(status, 0)
+        self.assertEqual(self.outputs, hosted)
+        self.assertEqual(hosted, {'cargo-home': f'{self.shared}/cargo-home', 'workspaces': f'{self.shared}/ws -> target'})
+
+    def test_the_links_reach_the_checkout_and_the_cargo_home_rust_cache_would_use(self):
+        (_, _), home = self.hosted()
+        self.assertEqual((self.shared / 'ws').resolve(), (self.root / 'work/app/app').resolve())
+        self.assertEqual((self.shared / 'cargo-home').resolve(), (home / '.cargo').resolve())
+        self.assertEqual(self.exported, [])
+        shutil.rmtree(self.shared)
+        # On a runner-provided cargo home rust-cache still gets the job-private directory.
+        self.cluster()
+        self.assertEqual((self.shared / 'cargo-home').resolve(), (self.root / '_work/_temp/rust-cache-cargo-home').resolve())
+
+    def test_cargo_builds_with_the_hosted_spelling_of_a_runner_cargo_home(self):
+        (status, _), home, cache = self.cluster()
+        self.assertEqual(status, 0)
+        self.assertEqual(self.exported, [f'CARGO_HOME={home}/.cargo'])
+        self.assertEqual((home / '.cargo').resolve(), cache.resolve())
+        # A second call in the same job finds its own link.
+        (status, out), _, _ = self.cluster()
+        self.assertEqual((status, self.exported), (0, [f'CARGO_HOME={home}/.cargo']))
+        self.assertNotIn('::warning::', out)
+
+    def test_an_existing_cargo_directory_is_left_alone(self):
+        home = self.root / 'cluster-home'
+        (home / '.cargo').mkdir(parents=True)
+        (status, out), _, _ = self.cluster()
+        self.assertEqual(status, 0)
+        self.assertIn('::warning::', out)
+        self.assertEqual(self.exported, [])
+        self.assertTrue((home / '.cargo').is_dir() and not (home / '.cargo').is_symlink())
+
+    def test_another_job_s_link_keeps_this_job_on_its_own_paths(self):
+        self.hosted(checkout='work/other/other')
+        (status, out), _ = self.hosted()
+        self.assertEqual(status, 0)
+        self.assertIn('::warning::', out)
+        self.assertEqual(self.outputs, {})
+        self.assertEqual((self.shared / 'ws').resolve(), (self.root / 'work/other/other').resolve())
+
+    def test_a_target_outside_the_checkout_keeps_its_own_paths(self):
+        home = self.root / 'hosted-home'
+        self.assertEqual(self.run_step('work/app/app', home, workspaces='. -> ../../../t')[0], 0)
+        self.assertEqual(self.outputs, {})
+        self.assertFalse(self.shared.exists())
+        self.assertEqual(self.run_step('work/app/app', home, workspaces='. -> build/out')[0], 0)
+        self.assertEqual(self.outputs['workspaces'], f'{self.shared}/ws -> build/out')
 
 
 class GateTests(unittest.TestCase):
