@@ -654,6 +654,7 @@ jobs:
         uses: $/actions/freebsd-package
         with:
           arch: ${{ matrix.arch }}
+          package-check: ${{ inputs.run-package-check }}
           nightly-app: ${{ inputs.nightly-app }}
           nightly-date: ${{ inputs.nightly-date }}
           nightly-version: ${{ inputs.nightly-version }}

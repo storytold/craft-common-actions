@@ -12,7 +12,7 @@
 #
 # It also writes release-signing-key.asc and verifies every signature before it returns.
 #
-# Usage: sign-linux.sh DIR
+# Usage: sign-linux.sh DIR [--include-freebsd] (the nightly signer passes its validated inventory)
 set -euo pipefail
 
 dir="${1:?usage: sign-linux.sh DIR}"
@@ -51,7 +51,11 @@ for f in *.deb; do
     || { echo "::error::bad signature: $f (_gpgorigin)" >&2; exit 1; }
 done
 
-for f in *-linux-* *-freebsd-*.pkg *-freebsd-*.tar.gz; do
+packages=(*-linux-*)
+if [[ ${2:-} == --include-freebsd ]]; then
+  packages+=(*-freebsd-*.pkg *-freebsd-*.tar.gz)
+fi
+for f in "${packages[@]}"; do
   case "$f" in
     *.asc | *.sig | *.oci-manifest.json) ;;
     *.pkg.tar.zst)

@@ -1197,7 +1197,7 @@ jobs:
   build-freebsd-packages:
     needs: [build-linux]
     if: inputs.freebsd-packages
-    uses: ./.github/workflows/freebsd.yml
+    uses: $/.github/workflows/freebsd.yml
     permissions:
       contents: read
     with:

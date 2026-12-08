@@ -110,21 +110,23 @@ def dependencies(libs, arch, extras, cross):
     return deps
 
 
-def build(archive, arch, repository, extras, cross):
+def build(archive, arch, repository, extras, cross, mode="release"):
     stem = archive.name.removesuffix('.tar.gz')
     identity = stem.removesuffix(f'-freebsd-{arch}')
     parts = re.split(r'-(?=[0-9]+\.[0-9])', identity, maxsplit=1)
+    if len(parts) == 1 and mode == 'check':
+        print(f'Validated tarball {archive.name} has no version for pkg(8).')
+        return
     if len(parts) != 2 or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+-]*', parts[0]) or not re.fullmatch(r'[0-9][0-9A-Za-z.+-]*', parts[1]):
         raise ValueError(f'cannot determine package name and version from {archive.name}')
-    name, version = parts
-    if '-nightly.' in version:
-        name += '-nightly'
+    app, version = parts
+    name = app + '-nightly' if '-nightly.' in version else app
     pkg_arch, machine = ARCHES[arch]
     abi = f'FreeBSD:15:{pkg_arch}'
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         root = work / 'stage'
-        prefix = stage(archive, root, name)
+        prefix = stage(archive, root, app)
         files = sorted(p for p in prefix.rglob('*') if p.is_symlink() or p.is_file())
         libs = linked_libraries(files, machine)
         www = f'https://github.com/{repository}'
@@ -144,7 +146,7 @@ def build(archive, arch, repository, extras, cross):
         shutil.move(package, archive.with_suffix('').with_suffix('.pkg'))
 
 
-def main(arch, repository, cross):
+def main(arch, repository, cross, mode="release"):
     release = output('freebsd-version', '-u').strip()
     if not re.fullmatch(r'15\.1(?:-.*)?', release):
         print(f'Keeping the tarball-only release for FreeBSD {release}.')
@@ -157,7 +159,7 @@ def main(arch, repository, cross):
     if not archives:
         raise ValueError(f'no FreeBSD {arch} tarball to package')
     for archive in archives:
-        build(archive, arch, repository, extras, Path(cross))
+        build(archive, arch, repository, extras, Path(cross), mode)
 
 
 if __name__ == '__main__':

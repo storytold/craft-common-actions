@@ -70,14 +70,31 @@ class NativePackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'libunknown.so'):
                 pkg.dependencies({'libunknown.so'}, 'aarch64', set(), self.work)
 
+    def test_versionless_archive_is_accepted_only_for_tarball_validation(self):
+        archive = self.work / 'studio-freebsd-x86_64.tar.gz'
+        with tarfile.open(archive, 'w:gz') as tar:
+            tar.addfile(tarfile.TarInfo('studio'))
+        pkg.build(archive, 'x86_64', 'storytold/studio', set(), None, 'check')
+        self.assertTrue(archive.is_file())
+        self.assertFalse(list(self.work.glob('*.pkg')))
+        with self.assertRaisesRegex(ValueError, 'package name and version'):
+            pkg.build(archive, 'x86_64', 'storytold/studio', set(), None)
+
     def test_native_manifest_and_asset_round_trip(self):
+        self.check_round_trip('1.2.3', 'studio', flat=False)
+
+    def test_flat_nightly_has_its_own_package_identity_and_finds_the_app_binary(self):
+        self.check_round_trip('1.2.3-nightly.1', 'studio-nightly', flat=True)
+
+    def check_round_trip(self, version, package, flat):
+        self.archive = self.work / f'studio-{version}-freebsd-x86_64.tar.gz'
         # pkg is only available inside the VM. Capture its manifest at the command
         # boundary to check what users would install, including the real file map.
         contents = {'bin/studio': b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\0',
                     'share/applications/studio.desktop': b'desktop'}
         with tarfile.open(self.archive, 'w:gz') as tar:
             for path, data in contents.items():
-                entry = tarfile.TarInfo(f'{self.archive.name[:-7]}/{path}')
+                entry = tarfile.TarInfo(f'{self.archive.name[:-7]}/{Path(path).name if flat else path}')
                 entry.size = len(data)
                 tar.addfile(entry, io.BytesIO(data))
         original = self.archive.read_bytes()
@@ -86,7 +103,7 @@ class NativePackageTests(unittest.TestCase):
             if args[0] == 'readelf':
                 return ' 0x0001 NEEDED Shared library: [libstudio.so.1]\n'
             if '-F' in args:
-                return 'studio 1.2.3 FreeBSD:15:amd64\n'
+                return f'{package} {version} FreeBSD:15:amd64\n'
             if '-a' in args:
                 return 'studio-lib audio/studio-lib 3.2 libstudio.so.1\n'
             return 'audio/server 1.5\n'
@@ -97,12 +114,13 @@ class NativePackageTests(unittest.TestCase):
                                                 'server': {'origin': 'audio/server', 'version': '1.5'}})
             self.assertEqual(manifest['shlibs_required'], ['libstudio.so.1'])
             self.assertEqual(manifest['abi'], 'FreeBSD:15:amd64')
+            self.assertEqual(manifest['name'], package)
             root = Path(command[command.index('-r') + 1])
             self.assertEqual({p: (root / p.lstrip('/')).read_bytes() for p in manifest['files']},
                              {'/usr/local/' + p: data for p, data in contents.items()})
-            (Path(command[-1]) / 'studio-1.2.3.pkg').write_bytes(b'package')
+            (Path(command[-1]) / f'{package}-{version}.pkg').write_bytes(b'package')
 
         with patch.object(pkg, 'output', side_effect=read), patch.object(pkg.subprocess, 'run', side_effect=create):
             pkg.build(self.archive, 'x86_64', 'storytold/studio', {'server'}, None)
         self.assertEqual(self.archive.read_bytes(), original)
-        self.assertEqual(self.archive.with_name('studio-1.2.3-freebsd-x86_64.pkg').read_bytes(), b'package')
+        self.assertEqual(self.work.joinpath(f'studio-{version}-freebsd-x86_64.pkg').read_bytes(), b'package')

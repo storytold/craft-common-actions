@@ -201,7 +201,7 @@ def sign(trust, unsigned, output, source, environment, version):
                 raw_key = pkg_env.pop("LINUX_SIGNING_KEY")
                 subprocess.run(["gpg", "--batch", "--import"], input=raw_key.encode("utf-8"),
                                env=pkg_env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["bash", str(sign_script), str(pkg_stage)], env=pkg_env, check=True)
+                subprocess.run(["bash", str(sign_script), str(pkg_stage), "--include-freebsd"], env=pkg_env, check=True)
             finally:
                 signing.stop_gpg_agent(sign_home)
             for item in sorted(pkg_stage.iterdir()):

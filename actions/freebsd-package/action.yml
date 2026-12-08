@@ -4,6 +4,9 @@ inputs:
   arch:
     description: Target architecture (x86_64 or aarch64)
     required: true
+  package-check:
+    description: Permit validated tarballs without a package version in CI checks
+    default: "false"
   nightly-app:
     description: App name for an isolated nightly build
     default: ""
@@ -18,6 +21,7 @@ runs:
   steps:
     - shell: bash
       env:
+        PACKAGE_CHECK: ${{ inputs.package-check }}
         APP: ${{ inputs.nightly-app }}
         VERSION: ${{ inputs.nightly-version }}
         BUILD_DATE: ${{ inputs.nightly-date }}
@@ -46,7 +50,9 @@ runs:
           scp -rq .craft-nightly "freebsd:$GITHUB_WORKSPACE/"
           ssh freebsd "cd '$GITHUB_WORKSPACE' && sh -s" < "$GITHUB_ACTION_PATH/nightly.sh"
         fi
-        ssh freebsd "cd '$GITHUB_WORKSPACE' && python3 - '$ARCH' '$GITHUB_REPOSITORY' /var/tmp/craft-cross" < "$GITHUB_ACTION_PATH/package.py"
+        mode=release
+        if [[ "$PACKAGE_CHECK" == true && -z "$APP" ]]; then mode=check; fi
+        ssh freebsd "cd '$GITHUB_WORKSPACE' && python3 - '$ARCH' '$GITHUB_REPOSITORY' /var/tmp/craft-cross '$mode'" < "$GITHUB_ACTION_PATH/package.py"
         if [[ -n "$APP" ]]; then
           mkdir .craft-nightly/output
           stem="$APP-$VERSION-freebsd-$ARCH"
