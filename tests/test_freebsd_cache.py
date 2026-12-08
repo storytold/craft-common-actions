@@ -429,8 +429,10 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                 index = lambda name: next(i for i, step in enumerate(steps) if step.get("name") == name)
                 vm = next(step for step in steps if step.get("uses", "").startswith("step-security/freebsd-vm@"))
                 self.assertEqual(vm["with"]["copyback"], "false")
-                self.assertEqual(vm["with"]["disable-cache"],
-                                 "${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}")
+                exclusions = "github.event_name == 'pull_request' || github.event_name == 'pull_request_target'"
+                if filename == "freebsd.yml":
+                    exclusions = "inputs.nightly-app != '' || " + exclusions
+                self.assertEqual(vm["with"]["disable-cache"], "${{ " + exclusions + " }}")
                 for variable in ("CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS"):
                     self.assertIn(variable, vm["with"]["envs"].split())
                 cache_steps = [step for step in steps if "/freebsd-cargo-cache@" in step.get("uses", "")]
