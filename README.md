@@ -493,6 +493,25 @@ succeed, then requires at least one readable `*-freebsd-<arch>.tar.gz` in
 `dist/release` for each matrix architecture. Each archive is checked separately. The app's package script
 retains responsibility for its required binaries, metadata and licence files.
 
+With `run-package-check: true`, the `x86_64` job then checks the archives' shared libraries on a
+FreeBSD base system. It downloads the guest release's `base.txz`, checks it against the release's
+`MANIFEST`, extracts it into an empty root, installs the packages listed in `runtime-packages`
+there with `pkg -r`, and runs [`ldd`](https://man.freebsd.org/cgi/man.cgi?query=ldd&sektion=1) on
+every ELF executable and shared library in the archives. When a library is not found, one
+annotation lists each missing library, the files that need it, and the package that holds it in
+the build guest ([`pkg which`](https://man.freebsd.org/cgi/man.cgi?query=pkg-which&sektion=8)), for
+example `libasound.so.2 (package alsa-lib)`. `runtime-library-check` sets what happens then: `fail`
+(the default) fails the job, `warn` reports the libraries and passes, and `off` skips the check.
+`runtime-packages` takes package names separated by whitespace, for example `alsa-lib gtk3`; any
+other word fails the job before the VM starts. `ldd` lists the libraries a binary links, not the
+ones it opens with `dlopen(3)` at run time.
+
+```yaml
+    with:
+      run-package-check: true
+      runtime-packages: alsa-lib
+```
+
 #### Caller Example:
 ```yaml
 name: FreeBSD
