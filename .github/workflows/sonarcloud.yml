@@ -81,6 +81,11 @@ on:
         type: number
         required: false
         default: 4
+      sampled-rust-tests:
+        description: "Use the Craft Workspace gate budgets for Rust coverage: one eighth of the hostile-input cases and 64 proptest cases."
+        type: boolean
+        required: false
+        default: false
       build-cache:
         description: >-
           Restore and save the instrumented archive build's dependency cache (about 1.3 GB, saved on
@@ -503,10 +508,15 @@ jobs:
           LLVM_PROFILE_FILE: ${{ github.workspace }}/profraw/shard-${{ matrix.shard }}-%4m.profraw
           SHARD: ${{ matrix.shard }}
           TOTAL_SHARDS: ${{ inputs.shards }}
+          SAMPLED_RUST_TESTS: ${{ inputs.sampled-rust-tests }}
           # The previous step links the build's target directory here.
           NEXTEST_EXTRACT_DIR: ${{ runner.temp }}/nextest-archive
         run: |
           mkdir -p profraw
+          if [ "${SAMPLED_RUST_TESTS:-false}" = true ]; then
+            export CRAFT_HOSTILE_DIVISOR=8 PROPTEST_CASES=64
+            echo 'Rust coverage uses the Workspace gate case budgets (hostile divisor 8, proptest cases 64).'
+          fi
           # nextest exits 100 when tests fail. A red test must not hide the static analysis, so
           # record that status for the scan job to fail after uploading analysis. Any other exit
           # means the shard could not run its tests at all (for example a test binary nextest cannot list): fail the job, because a
@@ -789,6 +799,7 @@ jobs:
           SQLX_OFFLINE_INPUT: ${{ inputs.sqlx-offline }}
           CARGO_FEATURES: ${{ inputs.cargo-features }}
           RUST_TEST_THREADS_INPUT: ${{ inputs.rust-test-threads }}
+          SAMPLED_RUST_TESTS: ${{ inputs.sampled-rust-tests }}
         run: |
           # Opt-in build settings; validated because they reach the cargo command line.
           if [[ ! "$CARGO_FEATURES" =~ ^[A-Za-z0-9_/,-]*$ ]]; then
@@ -801,6 +812,10 @@ jobs:
           fi
           if [ "$SQLX_OFFLINE_INPUT" = true ]; then export SQLX_OFFLINE=true; fi
           if [ -n "$RUST_TEST_THREADS_INPUT" ]; then export RUST_TEST_THREADS="$RUST_TEST_THREADS_INPUT"; fi
+          if [ "${SAMPLED_RUST_TESTS:-false}" = true ]; then
+            export CRAFT_HOSTILE_DIVISOR=8 PROPTEST_CASES=64
+            echo 'Rust coverage uses the Workspace gate case budgets (hostile divisor 8, proptest cases 64).'
+          fi
           features=()
           if [ -n "$CARGO_FEATURES" ]; then features=(--features "$CARGO_FEATURES"); fi
           # Run every instrumented test and remember failures, but still create coverage so
