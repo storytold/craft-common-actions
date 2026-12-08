@@ -664,6 +664,7 @@ jobs:
         with:
           name: nightly-freebsd-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .craft-nightly/output/
+          retention-days: 14
           if-no-files-found: error
       # A timed-out step ends only the host's ssh session, and cargo, rustc, linkers and build
       # scripts can keep writing the target directory in the guest while the save copies it.

@@ -399,14 +399,15 @@ The packager reads the archive's layout as follows. A single top-level directory
 is stripped unless it is named `bin`, and the rest is installed under `/usr/local`.
 If the result has a `bin/` directory, the tree is kept as it is. Otherwise it is
 a flat archive: only `<app>`, `<app>-cli`, `*.desktop` files and `icons` are placed
-(in `bin`, `share/applications` and `share/icons`), and every other file goes to
-`share/doc/<app>`. An archive that nests its tree as `usr/local/bin/<app>` is not
+in `bin`, `share/applications` and `share/icons`. Standard documentation and
+license files go in `share/doc/<app>`. For additional helper binaries, data or
+symlinks, supply the installed layout with a top-level `bin/` directory. An archive that nests its tree as `usr/local/bin/<app>` is not
 unpacked into the prefix and fails with "contains no binaries"; put `bin/` at the
 archive's top level instead.
 To declare additional runtime packages, such as a sound server or a library
 loaded with `dlopen`, list their FreeBSD package names in
-`packaging/freebsd/runtime-deps`, separated by whitespace. The packages must be
-installed in the build guest or present in the ARM64 package cache.
+`packaging/freebsd/runtime-deps`, separated by whitespace. The packager also looks up declared packages in the target FreeBSD repository
+when they are absent from the guest or ARM64 build cache.
 With the runtime dependencies installed, use `pkg add ./<asset>.pkg` to install
 the downloaded package and `pkg delete <name>` to remove it. The optional
 x86_64 package check also builds and inspects the native package, except for a

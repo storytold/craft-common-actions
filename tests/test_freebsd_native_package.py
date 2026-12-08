@@ -82,6 +82,17 @@ class NativePackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'libunknown.so'):
                 pkg.dependencies({'libunknown.so'}, 'aarch64', set(), self.work)
 
+    def test_missing_runtime_package_uses_the_arm_catalogue(self):
+        with patch.object(pkg, 'output', return_value='server audio/server 2.0') as query:
+            deps = pkg.dependencies(set(), 'aarch64', {'server'}, self.work)
+        self.assertEqual(deps, {'server': {'origin': 'audio/server', 'version': '2.0'}})
+        self.assertIn(f'PKG_DBDIR={self.work / "db"}', query.call_args.args)
+        self.assertIn('rquery', query.call_args.args)
+
+    def test_flat_helper_requires_an_explicit_install_path(self):
+        with self.assertRaisesRegex(ValueError, 'stage a bin directory'):
+            self.stage({'studio': b'gui', 'studio-server': b'helper'})
+
     def test_versionless_archive_is_accepted_only_for_tarball_validation(self):
         archive = self.work / 'studio-freebsd-x86_64.tar.gz'
         with tarfile.open(archive, 'w:gz') as tar:

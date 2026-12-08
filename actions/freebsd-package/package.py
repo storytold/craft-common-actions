@@ -46,8 +46,10 @@ def stage(archive, root, name):
                 dest = prefix / 'share/applications' / path.name
             elif path.name == 'icons':
                 dest = prefix / 'share/icons'
-            else:
+            elif path.is_file() and re.fullmatch(r'(README|LICENSE|NOTICE|ATTRIBUTION|COPYING|CHANGELOG)(?:[-.].+)?', path.name, re.I):
                 dest = prefix / 'share/doc' / name / path.name
+            else:
+                raise ValueError(f'unrecognized flat archive entry: {path.name}; stage a bin directory and the runtime layout')
             dest.parent.mkdir(parents=True, exist_ok=True)
             path.rename(dest)
     if not any(p.is_file() for p in (prefix / 'bin').iterdir()):
@@ -98,7 +100,7 @@ def dependencies(libs, arch, extras, cross):
             if archive.parent != cross / 'cache':
                 raise ValueError(f'package cache symlink leaves build cache: {archive}')
             meta = json.loads(output('tar', '-xOqf', archive, '+COMPACT_MANIFEST'))
-            if meta['abi'] == 'FreeBSD:15:aarch64':
+            if meta['abi'] in {'FreeBSD:15:aarch64', 'FreeBSD:15:*'}:
                 record(meta['name'], meta['origin'], meta['version'], meta.get('shlibs_provided', []))
     elif arch != 'aarch64':
         for row in output('pkg', 'query', '-a', '%n %o %v %b').splitlines():
@@ -109,6 +111,16 @@ def dependencies(libs, arch, extras, cross):
                 origin, version = output('pkg', 'query', '%o %v', name).split()
             except (subprocess.CalledProcessError, ValueError):
                 continue  # reported below with the other missing names
+            record(name, origin, version, [])
+    # Runtime-only dependencies may be absent from the build image. Query the
+    # same target catalogue used to populate the build sysroot.
+    for name in sorted(extras - deps.keys()):
+        target = ['-o', 'ABI=FreeBSD:15:aarch64', '-o', f'PKG_DBDIR={cross / "db"}'] if arch == 'aarch64' else []
+        try:
+            actual, origin, version = output('pkg', *target, 'rquery', '%n %o %v', name).split()
+        except (subprocess.CalledProcessError, ValueError):
+            continue
+        if actual == name:
             record(name, origin, version, [])
     missing = (ports - owners.keys()) | (extras - deps.keys())
     if missing:
