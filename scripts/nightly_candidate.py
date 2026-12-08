@@ -48,6 +48,13 @@ RETRIES = 3          # collections per admission or revalidation when a new main
 RETRY_DELAY = 20     # seconds between them
 
 
+class PendingWorkflow(n.Unavailable):
+    # A fully identified workflow is still executing, not an approval.
+    def __init__(self, facts):
+        super().__init__('identified required workflow is still running')
+        self.facts = facts
+
+
 class Retry(n.Unavailable):
     """A new Sonar main analysis landed during collection: collect again, never a refusal by itself."""
 # Revalidation's fixed reads, one page each, on the normal path where main's latest analysis L is a
@@ -182,9 +189,9 @@ def contract(policy, producer):
 
 class Reads:
     """Shared aggregate accounting across both fixed-host API transports."""
-    def __init__(self, github, sonar, now=None):
+    def __init__(self, github, sonar, now=None, deadline=None):
         self.github = github; self.sonar = sonar
-        self.remaining = MAX_READS; self.deadline = time.monotonic() + 120
+        self.remaining = MAX_READS; self.deadline = min(time.monotonic() + 120, deadline) if deadline is not None else time.monotonic() + 120
         self.base = now; self.started = time.monotonic()
 
     def observed(self):
@@ -271,10 +278,38 @@ def _run(reads, policy, producer, wanted):
     n.require(all(r.get('status') == 'completed' and r.get('conclusion') == 'success' for r in rows if r['run_number'] > newest), 'newer exact-C run not successful')
     run = reads.get('github', f"/actions/runs/{selected[0]['id']}")
     n.require(run == selected[0], 'quality run/attempt changed during selection')
-    n.require(run.get('status') == 'completed' and run.get('conclusion') == 'success', 'newest required workflow not successful')
+    n.require(legacy.timestamp(run.get('created_at')) <= reads.observed(), 'future quality run')
     if 'workflow_blob' in wanted:
         blob = reads.get('github', '/contents/' + wanted['workflow_path'] + '?ref=' + producer['source_commit'])
         n.require(blob.get('type') == 'file' and blob.get('path') == wanted['workflow_path'] and blob.get('sha') == wanted['workflow_blob'], 'narrow manual applicability configuration changed')
+    if run.get('status') in ('queued', 'in_progress', 'waiting', 'requested', 'pending') and run.get('conclusion') is None:
+        # Only wait for a real, uniquely linked official required check. Missing or
+        # ambiguous evidence, completed failures and mismatched identities still refuse.
+        jobs = reads.rows('github', f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?filter=all", 'jobs')
+        _require_unique_evidence_jobs(jobs, {item['name'] for item in wanted['jobs']})
+        evidence = []; pending = False; used = set()
+        for item in wanted['jobs']:
+            matches = [job for job in jobs if job['name'] == item['name']]
+            n.require(len(matches) == 1, 'missing/ambiguous required pending job')
+            job = matches[0]
+            n.positive(job.get('id'), 'pending job ID')
+            match = re.fullmatch(r'https://api.github.com/repos/' + re.escape(policy['repository']) + r'/check-runs/([1-9][0-9]*)', job.get('check_run_url', ''))
+            n.require(match is not None, 'missing pending job/check linkage')
+            check_id = int(match.group(1)); check = reads.get('github', '/check-runs/' + str(check_id))
+            n.require(check_id not in used, 'duplicate pending check linkage'); used.add(check_id)
+            n.require(job.get('run_id') == run['id'] and ('run_attempt' not in job or (type(job['run_attempt']) is int and job['run_attempt'] == run['run_attempt'])) and job.get('head_sha') == producer['source_commit'], 'pending job source/attempt differs')
+            n.require(type(check.get('id')) is int and check.get('id') == check_id and check.get('name') == item['name'] and check.get('head_sha') == producer['source_commit'] and check.get('app', {}).get('id') == 15368 and check.get('details_url') == f"https://github.com/{policy['repository']}/actions/runs/{run['id']}/job/{job['id']}", 'pending official check linkage differs')
+            if job.get('status') in ('queued', 'in_progress', 'waiting', 'requested', 'pending') and job.get('conclusion') is None:
+                n.require(check.get('status') in ('queued', 'in_progress', 'waiting', 'requested', 'pending') and check.get('conclusion') is None, 'pending job/check status differs')
+                n.require(item['applicability'] == 'required', 'manual-only check cannot establish readiness')
+                pending = True
+            else:
+                expected = 'skipped' if item['applicability'] == 'manual-input-only' else 'success'
+                n.require(job.get('status') == 'completed' and job.get('conclusion') == expected and check.get('status') == 'completed' and check.get('conclusion') == expected, 'completed required job/check not successful')
+            evidence.append({'name': item['name'], 'job_id': job['id'], 'check_id': check_id})
+        n.require(pending and reads.get('github', f"/actions/runs/{run['id']}") == run, 'pending workflow changed during collection')
+        raise PendingWorkflow({'workflow_id': wanted['workflow_id'], 'workflow_path': wanted['workflow_path'], 'run_id': run['id'], 'run_attempt': run['run_attempt'], 'jobs': evidence})
+    n.require(run.get('status') == 'completed' and run.get('conclusion') == 'success', 'newest required workflow not successful')
     return run
 
 
@@ -298,9 +333,13 @@ def _require_unique_evidence_jobs(jobs, required):
 
 
 def _workflows(reads, policy, producer, now):
-    facts = []
+    facts = []; pending = False
     for wanted in policy['required_workflows']:
-        run = _run(reads, policy, producer, wanted)
+        try:
+            run = _run(reads, policy, producer, wanted)
+        except PendingWorkflow as exc:
+            facts.append(exc.facts); pending = True
+            continue
         created = legacy.timestamp(run.get('created_at'))
         n.require(created <= reads.observed(), 'future quality run')
         jobs = reads.rows('github', f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?filter=all", 'jobs')
@@ -326,6 +365,8 @@ def _workflows(reads, policy, producer, now):
         n.require(_run(reads, policy, producer, wanted) == run, 'newer quality run supersedes selection')
         n.require(reads.rows('github', f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?filter=all", 'jobs') == jobs, 'job inventory changed during collection')
         facts.append({'workflow_id': wanted['workflow_id'], 'workflow_path': wanted['workflow_path'], 'run_id': run['id'], 'run_attempt': run['run_attempt'], 'run_number': run['run_number'], 'jobs': evidence})
+    if pending:
+        raise PendingWorkflow(facts)
     return facts
 
 
@@ -624,34 +665,62 @@ def _final_rereads(reads, s, policy, producer, snapshot, workflows, now, stage):
             _fresh_workflows(reads, policy, producer, workflows)
 
 
-def _retrying(collect, now):
+def _retrying(collect, now, deadline=None):
     """Run a whole collection again when a new main analysis lands; give up after RETRIES.
 
     Each attempt gets a fresh `now` (the caller's time plus time spent so far) for its age checks.
     """
     started = time.monotonic()
     for attempt in range(1, RETRIES + 1):
+        n.require(deadline is None or time.monotonic() < deadline, 'pending workflow wait timed out')
         try:
-            return collect(now + (time.monotonic() - started))
+            result = collect(now + (time.monotonic() - started))
+            n.require(deadline is None or time.monotonic() < deadline, 'pending workflow wait timed out')
+            return result
         except Retry:
             if attempt == RETRIES:
                 raise
+            if deadline is not None:
+                n.require(time.monotonic() + RETRY_DELAY < deadline, 'pending workflow wait timed out')
             time.sleep(RETRY_DELAY)
 
 
+def _workflow_identity(facts):
+    return [(f['workflow_id'], f['workflow_path'], f['run_id'], f['run_attempt'],
+             [(j['name'], j['job_id'], j['check_id']) for j in f['jobs']]) for f in facts]
+
+
 def admit_candidate(policy, producer, github, sonar, *, now):
-    return _retrying(lambda when: _admit_once(policy, producer, github, sonar, now=when), now)
+    # At most ten minutes of waiting for previously identified in-flight checks.
+    # No Sonar refusal is retried here; every attempt redoes the whole admission.
+    started = time.monotonic(); identity = None
+    while True:
+        elapsed = time.monotonic() - started
+        n.require(elapsed < 600, 'pending workflow wait timed out')
+        try:
+            result = _retrying(lambda when: _admit_once(policy, producer, github, sonar, now=when, deadline=started + 600), now + elapsed, deadline=started + 600)
+        except PendingWorkflow as pending:
+            current = _workflow_identity(pending.facts)
+            n.require(identity is None or identity == current, 'pending workflow identity changed')
+            identity = current
+            remaining = 600 - (time.monotonic() - started)
+            n.require(remaining > 0, 'pending workflow wait timed out')
+            time.sleep(min(60, remaining))
+            continue
+        n.require(identity is None or identity == _workflow_identity(result['workflows']), 'pending workflow identity changed')
+        n.require(identity is None or time.monotonic() - started <= 600, 'pending workflow wait timed out')
+        return result
 
 
 def revalidate_candidate(policy, producer, receipt, github, sonar, *, now):
     return _retrying(lambda when: _revalidate_once(policy, producer, receipt, github, sonar, now=when), now)
 
 
-def _admit_once(policy, producer, github, sonar, *, now):
+def _admit_once(policy, producer, github, sonar, *, now, deadline=None):
     """Read candidate quality first; caller must separately admit P/bootstrap."""
     s = contract(policy, producer)
     n.require(type(now) in (int, float) and now >= legacy.timestamp(producer['created_at']), 'invalid current admission time')
-    reads = Reads(github, sonar, now)
+    reads = Reads(github, sonar, now, deadline)
     snapshot = _snapshot(reads, s, producer, now)
     ancestry = _ancestry(reads, producer['source_commit'], None)
     workflows = _workflows(reads, policy, producer, now)

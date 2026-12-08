@@ -934,5 +934,120 @@ class CandidateTests(unittest.TestCase):
                 c.contract(self.f.policy, self.f.producer)
         self.assertEqual(per_workflow(shape(64)), c.MAX_READS)  # workflow reads of exactly 640 refuse once fixed reads are added
 
+class PendingAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture()
+        self.clock = 0.0
+        self.sleeps = 0
+        self.p1 = patch.object(c.time, 'monotonic', side_effect=lambda: self.clock)
+        self.p2 = patch.object(c.time, 'sleep', side_effect=self.sleep)
+        self.p1.start(); self.p2.start()
+        self.addCleanup(self.p1.stop); self.addCleanup(self.p2.stop)
+        self.change = lambda: None
+
+    def sleep(self, seconds):
+        self.clock += seconds; self.sleeps += 1
+        self.change()
+
+    def pending(self):
+        for item in (self.f.run, self.f.job, self.f.check):
+            item.update(status='in_progress', conclusion=None)
+
+    def finish(self):
+        for item in (self.f.run, self.f.job, self.f.check):
+            item.update(status='completed', conclusion='success')
+
+    def admit(self):
+        return c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=NOW)
+
+    def test_matching_pending_job_can_finish_and_full_admission_runs(self):
+        self.pending(); self.change = self.finish
+        result = self.admit()
+        self.assertEqual(self.sleeps, 1)
+        self.assertEqual(result['workflows'][0]['jobs'][0]['check_id'], 602)
+        self.assertEqual(result['source_commit'], self.f.producer['source_commit'])
+
+    def test_completed_red_never_waits(self):
+        self.f.run['conclusion'] = 'failure'
+        with self.assertRaises(c.n.InvalidNightly): self.admit()
+        self.assertEqual(self.sleeps, 0)
+
+    def test_missing_job_never_waits(self):
+        self.pending(); self.f.job['name'] = 'Other'
+        with self.assertRaises(c.n.InvalidNightly): self.admit()
+        self.assertEqual(self.sleeps, 0)
+
+    def test_foreign_official_app_never_waits(self):
+        self.pending(); self.f.check['app']['id'] = 123
+        with self.assertRaises(c.n.InvalidNightly): self.admit()
+        self.assertEqual(self.sleeps, 0)
+
+    def test_mismatched_sha_never_waits(self):
+        self.pending(); self.f.check['head_sha'] = 'f' * 40
+        with self.assertRaises(c.n.InvalidNightly): self.admit()
+        self.assertEqual(self.sleeps, 0)
+
+    def test_pending_then_failed_stops(self):
+        self.pending()
+        self.change = lambda: self.f.run.update(status='completed', conclusion='failure')
+        with self.assertRaises(c.n.InvalidNightly): self.admit()
+        self.assertEqual(self.sleeps, 1)
+
+    def test_changed_pending_job_identity_stops(self):
+        self.pending()
+        def change():
+            self.f.job['id'] = 603
+            self.f.check['details_url'] = 'https://github.com/' + self.f.policy['repository'] + '/actions/runs/600/job/603'
+        self.change = change
+        with self.assertRaisesRegex(c.n.InvalidNightly, 'identity changed'): self.admit()
+        self.assertEqual(self.sleeps, 1)
+
+    def test_pending_never_finishes_stops_at_ten_minutes(self):
+        self.pending()
+        with self.assertRaisesRegex(c.n.InvalidNightly, 'timed out'): self.admit()
+        self.assertEqual(self.clock, 600)
+
+    def test_pending_with_completed_red_job_never_waits(self):
+        self.pending()
+        self.f.job.update(status='completed', conclusion='failure')
+        self.f.check.update(status='completed', conclusion='failure')
+        with self.assertRaises(c.n.InvalidNightly): self.admit()
+        self.assertEqual(self.sleeps, 0)
+
+    def test_duplicate_required_job_never_waits(self):
+        self.pending(); original = self.f.reply
+        def reply(provider, suffix):
+            if provider == 'github' and '/attempts/1/jobs?' in suffix:
+                return {'total_count': 2, 'jobs': [self.f.job, {**self.f.job, 'id': 603}]}
+            return original(provider, suffix)
+        self.f.reply = reply
+        with self.assertRaises(c.n.InvalidNightly): self.admit()
+        self.assertEqual(self.sleeps, 0)
+
+    def test_changed_run_attempt_stops(self):
+        self.pending(); original = self.f.reply
+        def reply(provider, suffix):
+            return original(provider, suffix.replace('/attempts/2/jobs?', '/attempts/1/jobs?'))
+        self.f.reply = reply
+        def change():
+            self.f.run['run_attempt'] = 2
+            self.f.job['run_attempt'] = 2
+        self.change = change
+        with self.assertRaisesRegex(c.n.InvalidNightly, 'identity changed'): self.admit()
+        self.assertEqual(self.sleeps, 1)
+
+    def test_stale_sonar_does_not_trigger_pending_wait(self):
+        self.pending(); self.f.analysis['date'] = '2026-11-20T11:59:00+0000'
+        with self.assertRaises(c.n.InvalidNightly): self.admit()
+        self.assertEqual(self.sleeps, 0)
+
+    def test_revalidation_does_not_wait(self):
+        receipt = self.admit()
+        self.pending()
+        with self.assertRaises(c.n.InvalidNightly): c.revalidate_candidate(self.f.policy, self.f.producer, receipt, self.f.github, self.f.sonar, now=NOW)
+        self.assertEqual(self.sleeps, 0)
+
+
+
 if __name__ == '__main__':
     unittest.main()
