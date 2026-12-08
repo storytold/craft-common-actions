@@ -372,7 +372,7 @@ def artifact(policy, row, producer, now, platform='windows-x86_64', *, expected_
         'wrapper_sha256': hash_value(wrapper[7:]), 'created_at': row['created_at'], 'expires_at': row['expires_at']}
 
 
-def validate_request(policy, environment, producer_run_id, producer_run_attempt, api, *, now, before_artifacts=None):
+def validate_request(policy, environment, producer_run_id, producer_run_attempt, api, *, now, before_artifacts=None, already_published=None):
     """Authenticate fixed-repository GET metadata; inputs never select ref/code/URL.
 
     Manual dispatch/re-run authority is separate from first-attempt signer-only
@@ -404,6 +404,11 @@ def validate_request(policy, environment, producer_run_id, producer_run_attempt,
     n.require(0 <= now-p.timestamp(producer['created_at']) <= policy['max_age_seconds'] and
         p.timestamp(signer['run_started_at']) <= now, 'producer stale or run timestamp future')
     active(api, producer); active(api, signer)
+    if already_published is not None:
+        n.require(callable(already_published), 'already-published callback must be callable')
+        # Both roles are authenticated here, so this can end a run whose commit already shipped
+        # before quality is asked about it: a quiet main is not a failure to age-check.
+        already_published({'producer': copy.deepcopy(producer), 'signer': copy.deepcopy(signer)})
     if before_artifacts is not None:
         n.require(callable(before_artifacts), 'pre-artifact snapshot callback must be callable')
         before_artifacts(copy.deepcopy(producer))  # Failure prevents all artifact reads.

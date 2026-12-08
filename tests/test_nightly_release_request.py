@@ -599,6 +599,31 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(request['producer']['source_commit'],'a'*40)
         self.assertEqual(r.artifact_name(self.policy,request['producer']),self.item['name'])
 
+    def test_already_published_callback_sees_both_roles_before_quality_or_artifacts(self):
+        order=[]
+        def published(roles):
+            order.append('published')
+            self.assertEqual(sorted(roles),['producer','signer'])
+            self.assertEqual(roles['producer']['source_commit'],'a'*40)
+            self.assertEqual(roles['signer']['source_commit'],'d'*40)
+            self.assertFalse(any('/artifacts' in path for _,path in self.api.calls))
+            roles['producer']['source_commit']='9'*40  # Callback cannot alter authenticated identity.
+        request=r.validate_request(self.policy,self.env,100,1,self.api,now=self.now,
+            before_artifacts=lambda producer: order.append('quality'),already_published=published)
+        self.assertEqual(order,['published','quality'])
+        self.assertEqual(request['producer']['source_commit'],'a'*40)
+
+    def test_already_published_callback_ends_admission_before_any_artifact_read(self):
+        class Done(Exception): pass
+        def published(roles): raise Done()
+        def forbidden(producer): raise AssertionError('quality asked about an already published commit')
+        with self.assertRaises(Done):
+            r.validate_request(self.policy,self.env,100,1,self.api,now=self.now,before_artifacts=forbidden,already_published=published)
+        self.assertFalse(any('/artifacts' in path for _,path in self.api.calls))
+        self.api.calls.clear(); self.modify_run(100,'conclusion','failure')
+        with self.assertRaises(ValueError):  # Unauthenticated runs never reach the callback.
+            r.validate_request(self.policy,self.env,100,1,self.api,now=self.now,already_published=published)
+
     def test_failed_or_inadmissible_snapshot_never_reads_artifacts(self):
         def refuse(producer): raise ValueError('quality snapshot unavailable')
         with self.assertRaisesRegex(ValueError,'snapshot unavailable'):

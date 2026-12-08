@@ -392,7 +392,17 @@ def initial_admission(policy, environment, run_id, attempt, api, sonar, registry
     quality = {}
     def before_artifacts(producer):
         quality.update(c.admit_candidate(policy["candidate_policy"], producer, api, sonar, now=now))
-    request = r.validate_request(policy, environment, run_id, attempt, api, now=now, before_artifacts=before_artifacts)
+    def already_published(roles):
+        # Only an authenticated "this commit is the newest published nightly" ends the run here.
+        # Any other outcome carries on to the full admission below, which decides it as before.
+        try:
+            publication_state(api, registry, policy, roles)
+        except UpToDate:
+            raise
+        except (n.Unavailable, pub.APIError, http.client.HTTPException, OSError, ValueError, KeyError, TypeError):
+            return
+    request = r.validate_request(policy, environment, run_id, attempt, api, now=now,
+        before_artifacts=before_artifacts, already_published=already_published)
     n.require(bool(quality), "early candidate snapshot missing")
     return {"request": request, "quality": quality, "plan": publication_state(api, registry, policy, request)}
 
