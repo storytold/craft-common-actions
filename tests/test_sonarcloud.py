@@ -243,7 +243,7 @@ class SonarCloudTests(unittest.TestCase):
         coverage = next(step for step in self.steps if step.get('id') == 'coverage')
         failure = next(step for step in self.steps
                        if step.get('name') == 'Fail on Rust coverage generation failure')
-        self.assertEqual(failure['if'], 'steps.coverage.outcome == \'failure\'')
+        self.assertEqual(failure['if'], "${{ !cancelled() && steps.coverage.outcome == 'failure' }}")
         self.assertGreater(self.steps.index(failure), self.steps.index(self.scan))
         self.assertIn('cargo llvm-cov failed to build the test archive or write lcov.info', failure['run'])
         self.assertTrue(coverage['continue-on-error'], 'the scan still runs to publish diagnostics')
@@ -254,12 +254,20 @@ class SonarCloudTests(unittest.TestCase):
                        if step.get('name') == 'Fail on Rust instrumented test failures')
         self.assertEqual(
             failure['if'],
-            "steps.coverage.outputs.test_status != '' && steps.coverage.outputs.test_status != '0'",
+            "${{ !cancelled() && steps.coverage.outputs.test_status != '' && steps.coverage.outputs.test_status != '0' }}",
         )
         self.assertGreater(self.steps.index(failure), self.steps.index(self.scan))
         self.assertGreater(self.steps.index(failure), self.steps.index(coverage))
         self.assertEqual(failure['env']['RUST_TEST_STATUS'], '${{ steps.coverage.outputs.test_status }}')
         self.assertIn('instrumented Rust tests exited with status', failure['run'])
+
+    def test_node_test_failure_is_reported_even_when_scan_fails(self):
+        failure = next(step for step in self.steps if step.get('name') == 'Fail on JavaScript/TypeScript test failures')
+        self.assertGreater(self.steps.index(failure), self.steps.index(self.scan))
+        self.assertEqual(
+            failure['if'],
+            "${{ !cancelled() && steps.node-coverage.outputs.status != '' && steps.node-coverage.outputs.status != '0' }}",
+        )
 
     def test_coverage_actions_track_main_and_pin_external_actions(self):
         workflow = yaml.load(

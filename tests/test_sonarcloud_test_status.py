@@ -65,8 +65,11 @@ class ShardStatusTests(unittest.TestCase):
     def test_scan_precedes_failure_and_status_survives_profile_cleanup(self):
         scan = next(s for s in self.steps if s.get('name') == 'SonarCloud Scan')
         self.assertLess(self.steps.index(scan), self.steps.index(self.check))
-        self.assertIn("steps.token.outputs.available == 'true'", self.check['if'])
-        self.assertIn('inputs.shards > 1', self.check['if'])
+        download = next(s for s in self.steps if s.get('id') == 'shard-profiles')
+        self.assertLess(self.steps.index(download), self.steps.index(scan))
+        self.assertIn("steps.token.outputs.available == 'true'", download['if'])
+        self.assertIn('inputs.shards > 1', download['if'])
+        self.assertEqual(self.check['if'], "${{ !cancelled() && steps.shard-profiles.outcome == 'success' }}")
         combine = next(s for s in self.steps if s.get('name') == 'Combine shard coverage')
         self.assertIn('rm -f profdata/*.profdata', combine['run'])
         shard = next(s for s in self.workflow['jobs']['coverage']['steps']
