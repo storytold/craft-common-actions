@@ -146,6 +146,12 @@ if not shared_object and not os.access(os.path.join(root, path.lstrip("/")), os.
 if needed == "static":
     sys.stderr.write(f"ldd: {path}: not a dynamic ELF executable\\n")
     sys.exit(1)
+if needed == "static_other_path":
+    sys.stderr.write("ldd: /other: not a dynamic ELF executable\\n")
+    sys.exit(1)
+if needed == "static_dependency":
+    sys.stdout.write("\\tlibfoo.so.1: not a dynamic ELF executable\\n")
+    sys.exit(1)
 if needed == "unreadable":
     sys.stderr.write(f"ldd: {path}: Exec format error\\n")
     sys.exit(1)
@@ -525,6 +531,16 @@ class RuntimeLibraryCheckTests(unittest.TestCase):
         result, _ = self.run_check(needed={"app-1.0/bin/app": "static"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.annotations(result), [])
+
+    def test_static_diagnostic_for_another_path_or_dependency_is_unreadable(self):
+        path = "app-1.0/bin/app"
+        for diagnostic in ("static_other_path", "static_dependency"):
+            with self.subTest(diagnostic=diagnostic):
+                result, _ = self.run_check(needed={path: diagnostic})
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                [annotation] = self.annotations(result)
+                self.assertTrue(annotation.startswith("::error title=FreeBSD runtime libraries::"), annotation)
+                self.assertIn(f"ldd could not read app-1.0-freebsd-x86_64/{path}:", annotation)
 
     def test_a_base_txz_that_does_not_match_its_manifest_is_never_extracted(self):
         for status in ("200", "404"):

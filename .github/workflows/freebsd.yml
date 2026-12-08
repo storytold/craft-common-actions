@@ -893,7 +893,7 @@ jobs:
               if result.returncode and not found:
                   output = (result.stderr + result.stdout).strip()
                   # A statically linked file needs no shared library.
-                  if "not a dynamic" not in output:
+                  if output != f"ldd: {path[len(root):]}: not a dynamic ELF executable":
                       unreadable.append(f"{shown}: {output}")
                   continue
               for library in found:
