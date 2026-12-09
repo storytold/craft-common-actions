@@ -543,6 +543,33 @@ succeed, then requires at least one readable `*-freebsd-<arch>.tar.gz` in
 `dist/release` for each matrix architecture. Each archive is checked separately. The app's package script
 retains responsibility for its required binaries, metadata and licence files.
 
+With `run-package-check: true`, the `x86_64` job then checks the archives' shared libraries on a
+FreeBSD base system. It downloads the guest release's `base.txz`, checks it against the release's
+`MANIFEST`, extracts it into an empty root, and installs the packages listed in `runtime-packages`
+there with `pkg -r`. The check runs [`ldd`](https://man.freebsd.org/cgi/man.cgi?query=ldd&sektion=1) on
+regular ELF shared library files regardless of execute permission and on regular ELF executable
+files with execute permission. One annotation lists each missing library, the files that need it,
+and the package that holds it in the build guest ([`pkg which`](https://man.freebsd.org/cgi/man.cgi?query=pkg-which&sektion=8)),
+for example `libasound.so.2 (package alsa-lib)`. A separate annotation lists ELF executables whose
+libraries the check skipped because the files lack execute permission. With `runtime-library-check`
+set to `fail` (the default), either finding produces an error and fails the job. With `warn`, either
+finding produces a warning and allows the job to pass. The `off` setting skips the check.
+If the package contains ELF executables but none of its ELF files can be checked because those
+executables lack execute permission, the job fails in both `warn` and `fail` modes.
+In `warn` and `fail` mode, the job fails when the check itself cannot finish: a failed download or
+`MANIFEST` check, a failed package install, or a file that `ldd` cannot read.
+If the release mirror returns HTTP 404 for `MANIFEST`, the check downloads both `MANIFEST` and
+`base.txz` from [the FreeBSD archive](https://archive.freebsd.org/old-releases/amd64/amd64/).
+`runtime-packages` takes package names separated by whitespace, for example `alsa-lib gtk3`; any
+other word fails the job before the VM starts. `ldd` lists the libraries a binary links, not the
+ones it opens with `dlopen(3)` at run time.
+
+```yaml
+    with:
+      run-package-check: true
+      runtime-packages: alsa-lib
+```
+
 #### Caller Example:
 ```yaml
 name: FreeBSD

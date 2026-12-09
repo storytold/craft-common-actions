@@ -66,6 +66,16 @@ on:
         type: boolean
         required: false
         default: false
+      runtime-packages:
+        description: "FreeBSD packages the app needs at run time, separated by whitespace. With run-package-check, they are installed on a FreeBSD base system before the package's binaries are checked there for missing shared libraries"
+        type: string
+        required: false
+        default: ""
+      runtime-library-check:
+        description: "With run-package-check, the check reports shared libraries missing from a FreeBSD base system with runtime-packages installed. It also reports ELF executables without execute permission. Use fail (default) to fail the job on these findings, warn to report them as warnings, or off to skip the check. The job fails in both fail and warn modes if no ELF file can be checked."
+        type: string
+        required: false
+        default: "fail"
       custom-test-command:
         description: "Custom test commands to run instead of the default tests; with test-runner nextest, cargo nextest is installed for them"
         type: string
@@ -96,6 +106,8 @@ jobs:
       CARGO_TEST_EXTRA_ARGS: ${{ inputs.cargo-test-extra-args }}
       CUSTOM_TEST_COMMAND: ${{ inputs.custom-test-command }}
       CRAFT_TEST_RUNNER: ${{ inputs.test-runner }}
+      CRAFT_RUNTIME_PACKAGES: ${{ inputs.runtime-packages }}
+      CRAFT_RUNTIME_LIBRARY_CHECK: ${{ inputs.runtime-library-check }}
       CARGO_HOME: /var/tmp/craft-cargo
       CARGO_TARGET_DIR: /var/tmp/craft-target
       CARGO_INCREMENTAL: 0
@@ -139,6 +151,22 @@ jobs:
             nextest|cargo-test) ;;
             *) echo "::error::test-runner must be nextest or cargo-test"; exit 1 ;;
           esac
+      - name: Validate the runtime library check
+        shell: bash
+        run: |
+          case "$CRAFT_RUNTIME_LIBRARY_CHECK" in
+            fail|warn|off) ;;
+            *) echo "::error::runtime-library-check must be fail, warn or off"; exit 1 ;;
+          esac
+          # The guest passes each word to pkg install unquoted: allow package names only.
+          while read -r -a words; do
+            for word in "${words[@]}"; do
+              if ! [[ "$word" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+                echo "::error::runtime-packages holds '$word', which is not a FreeBSD package name"
+                exit 1
+              fi
+            done
+          done <<<"$CRAFT_RUNTIME_PACKAGES"
       # The VM action apt-installs QEMU on the host: give it the mirrors outside ubuntu.com, and
       # drop the image's Microsoft source, which this job never installs from.
       - name: Configure apt mirrors
@@ -198,7 +226,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ inputs.nightly-app != '' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER ARCH"
+          envs: "CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR
@@ -645,6 +673,275 @@ jobs:
             fi
             tar -tzf "$archive"
           done
+      # The build guest has every build dependency installed, so a binary that needs a library
+      # missing from a user's system still starts there. This step extracts the package into a
+      # root that holds only FreeBSD's base.txz and the caller's runtime-packages, and runs
+      # ldd(1) on each ELF file in it (https://man.freebsd.org/cgi/man.cgi?query=ldd&sektion=1).
+      # pkg -r installs into that root (https://man.freebsd.org/cgi/man.cgi?query=pkg&sektion=8),
+      # and pkg which names the build guest's package that holds each missing library
+      # (https://man.freebsd.org/cgi/man.cgi?query=pkg-which&sektion=8). ldd lists the libraries
+      # a binary links; libraries it opens at run time with dlopen(3) are not checked.
+      - name: Check the package's shared libraries on a base system
+        if: inputs.run-package-check && matrix.arch != 'aarch64' && inputs.runtime-library-check != 'off'
+        timeout-minutes: 20
+        shell: freebsd {0}
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          R=/var/tmp/craft-runtime-root
+          X=/var/tmp/craft-runtime-base
+          # Downloads use 900 s; the remaining work has 300 s within timeout-minutes: 20.
+          download_budget=900
+          mkdir -p "$R" "$X"
+          release=$(freebsd-version -u | sed 's/-p[0-9]*$//')
+          base=https://download.freebsd.org/releases/amd64/amd64/$release
+          download_start=$(date +%s)
+          check_download_budget() {
+            download_remaining=$((download_budget - ($(date +%s) - download_start)))
+            if [ "$download_remaining" -le 0 ] || [ "$download_remaining" -lt "$1" ]; then
+              echo "error: could not fetch $url: the download time budget of $download_budget s is used up" >&2
+              rm -f "$destination.part"
+              return 1
+            fi
+          }
+          # As in "Set up the aarch64 cross toolchain": resume a partial download, and never
+          # extract an unverified file.
+          fetch_release_file() {
+            url=$1
+            destination=$2
+            attempt=1
+            while [ "$attempt" -le 3 ]; do
+              check_download_budget 0 || return 1
+              max_time=$download_remaining
+              if [ "$max_time" -gt 600 ]; then max_time=600; fi
+              if http_code=$(curl -fL --proto =https --proto-redir =https --connect-timeout 20 --max-time "$max_time" \
+                -C - -w '%{http_code}' -o "$destination.part" "$url"); then
+                mv "$destination.part" "$destination" || return 1
+                return 0
+              else
+                curl_status=$?
+              fi
+              # Return 4 for HTTP 404 only when the caller passes archived-on-404.
+              if [ "${3-}" = archived-on-404 ] && [ "$curl_status" -eq 22 ] && [ "$http_code" = 404 ]; then
+                rm -f "$destination.part"
+                return 4
+              fi
+              check_download_budget 0 || return 1
+              if [ "$attempt" -eq 3 ]; then
+                echo "error: could not fetch $url after $attempt attempts" >&2
+                rm -f "$destination.part"
+                return 1
+              fi
+              check_download_budget "$((attempt * 5))" || return 1
+              sleep "$((attempt * 5))"
+              attempt=$((attempt + 1))
+            done
+          }
+          if fetch_release_file "$base/MANIFEST" "$X/MANIFEST" archived-on-404; then
+            :
+          else
+            fetch_status=$?
+            if [ "$fetch_status" -ne 4 ]; then exit "$fetch_status"; fi
+            # Archived releases are at https://archive.freebsd.org/old-releases/amd64/amd64/.
+            # Use the same source for MANIFEST and base.txz.
+            base=https://archive.freebsd.org/old-releases/amd64/amd64/$release
+            fetch_release_file "$base/MANIFEST" "$X/MANIFEST"
+          fi
+          fetch_release_file "$base/base.txz" "$X/base.txz"
+          if [ "$(awk '$1 == "base.txz" { print $2 }' "$X/MANIFEST")" != "$(sha256 -q "$X/base.txz")" ]; then
+            echo "error: amd64 base.txz does not match its MANIFEST" >&2
+            exit 1
+          fi
+          tar -xf "$X/base.txz" -C "$R"
+          rm -f "$X/base.txz"
+          # Package install scripts expect /dev.
+          mount -t devfs devfs "$R/dev"
+          trap 'umount "$R/dev" 2>/dev/null || true' EXIT
+          # "Validate the runtime library check" allows package names only; no word is a glob.
+          if [ -n "$(printf '%s' "$CRAFT_RUNTIME_PACKAGES" | tr -d '[:space:]')" ]; then
+            set -f
+            pkg -r "$R" install -y $CRAFT_RUNTIME_PACKAGES
+            set +f
+          fi
+          # The directories /etc/rc.d/ldconfig adds at boot: its defaults and those packages list
+          # in /usr/local/libdata/ldconfig. Without hints, ld-elf.so.1 searches /lib and /usr/lib.
+          dirs=
+          for d in /usr/lib/compat /usr/local/lib /usr/local/lib/compat/pkg $(cat "$R"/usr/local/libdata/ldconfig/* 2>/dev/null || true); do
+            if [ -d "$R$d" ]; then dirs="$dirs $d"; fi
+          done
+          if [ -n "$dirs" ]; then
+            chroot "$R" /sbin/ldconfig -elf $dirs
+          fi
+          # One directory per archive, so a file in one archive cannot replace a file in another.
+          for archive in dist/release/*-freebsd-$ARCH.tar.gz; do
+            name=$(basename "$archive" .tar.gz)
+            mkdir -p "$R/craft-app/$name"
+            tar -xzf "$archive" -C "$R/craft-app/$name"
+          done
+          python3 - "$R" /craft-app <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          root, top = sys.argv[1], sys.argv[2]
+          fail = os.environ["CRAFT_RUNTIME_LIBRARY_CHECK"] == "fail"
+          declared = os.environ["CRAFT_RUNTIME_PACKAGES"].split()
+          # By default ld-elf.so.1 prints the path (or "not found") only for needed names that start
+          # with "lib". ldd -f sets both of its trace formats (rtld(1)), so every needed name is
+          # printed as "<name> => <path>", and "<name> => not found" when ld-elf.so.1 cannot find it.
+          trace_format = r"%o => %p\n"
+          # The format adds no indentation, so everything before " => not found" is the needed name.
+          missing_line = re.compile(r"^(.+?) => not found$")
+          # ELF values from elf(5).
+          ET_EXEC, ET_DYN = 2, 3
+          PT_DYNAMIC = 2
+          DT_NULL, DT_FLAGS_1 = 0, 0x6FFFFFFB
+          DF_1_PIE = 0x08000000
+
+
+          def is_pie(f, header):
+              """Whether DT_FLAGS_1 in the file's PT_DYNAMIC segment holds DF_1_PIE."""
+              order = "little" if header[5] == 1 else "big"
+              wide = header[4] == 2
+
+              def number(data, start, size):
+                  return int.from_bytes(data[start:start + size], order)
+
+              if wide:
+                  phoff, phentsize, phnum = number(header, 32, 8), number(header, 54, 2), number(header, 56, 2)
+              else:
+                  phoff, phentsize, phnum = number(header, 28, 4), number(header, 42, 2), number(header, 44, 2)
+              # Offsets and sizes come from the file, so each read is kept inside it.
+              file_size = os.fstat(f.fileno()).st_size
+              if phentsize < (56 if wide else 32) or phoff > file_size or phnum * phentsize > file_size - phoff:
+                  return False
+              for index in range(phnum):
+                  f.seek(phoff + index * phentsize)
+                  phdr = f.read(phentsize)
+                  if number(phdr, 0, 4) != PT_DYNAMIC:
+                      continue
+                  offset, size = (number(phdr, 8, 8), number(phdr, 32, 8)) if wide else (number(phdr, 4, 4), number(phdr, 16, 4))
+                  if offset > file_size or size > file_size - offset:
+                      return False
+                  f.seek(offset)
+                  dynamic = f.read(size)
+                  half = 8 if wide else 4
+                  for start in range(0, len(dynamic) - 2 * half + 1, 2 * half):
+                      tag = number(dynamic, start, half)
+                      if tag == DT_NULL:
+                          break
+                      if tag == DT_FLAGS_1:
+                          return bool(number(dynamic, start + half, half) & DF_1_PIE)
+              return False
+
+
+          def elf_files(directory, skipped):
+              for current, subdirs, names in os.walk(directory):
+                  subdirs.sort()
+                  for name in sorted(names):
+                      path = os.path.join(current, name)
+                      if os.path.islink(path) or not os.path.isfile(path):
+                          continue
+                      with open(path, "rb") as f:
+                          header = f.read(64)
+                          if len(header) < 18 or header[:4] != b"\x7fELF" or header[4] not in (1, 2) or header[5] not in (1, 2):
+                              continue
+                          if len(header) < (64 if header[4] == 2 else 52):
+                              continue
+                          # EI_CLASS (byte 4) and EI_DATA (byte 5) give the word size and byte order.
+                          e_type = int.from_bytes(header[16:18], "little" if header[5] == 1 else "big")
+                          pie = e_type == ET_DYN and is_pie(f, header)
+                      # ldd(1) loads a shared object (ET_DYN without DF_1_PIE) with ld-elf.so.1, whatever
+                      # its mode. It runs an executable (ET_EXEC, or ET_DYN with DF_1_PIE) with execve(2),
+                      # which needs execute permission.
+                      if e_type == ET_DYN and not pie:
+                          yield path
+                      elif e_type in (ET_EXEC, ET_DYN):
+                          if os.access(path, os.X_OK):
+                              yield path
+                          else:
+                              skipped.append(os.path.relpath(path, directory))
+
+
+          # The build guest's library directories, from its hints file.
+          hints = subprocess.run(["ldconfig", "-r"], capture_output=True, text=True).stdout
+          search = re.search(r"search directories:\s*(\S+)", hints)
+          directories = [d for d in search.group(1).split(":") if d] if search else []
+
+
+          def package_of(library):
+              for directory in directories:
+                  path = os.path.join(directory, library)
+                  if not os.path.exists(path):
+                      continue
+                  owner = subprocess.run(["pkg", "which", "-q", path], capture_output=True, text=True)
+                  name = owner.stdout.strip()
+                  if owner.returncode == 0 and name:
+                      # pkg which prints <name>-<version>; a version holds no "-".
+                      return name.rsplit("-", 1)[0]
+              return None
+
+
+          def escape(text):
+              return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+          skipped = []
+          files = list(elf_files(root + top, skipped))
+          if skipped:
+              skipped_message = "ldd could not run " + ", ".join(skipped) + " due to missing execute permission."
+          if not files:
+              if skipped:
+                  message = "No ELF file could be checked. " + skipped_message
+              else:
+                  message = "the FreeBSD package holds no ELF executable or shared library"
+              print("::error title=FreeBSD runtime libraries::" + escape(message))
+              sys.exit(1)
+          needed_by, unreadable = {}, []
+          for path in files:
+              shown = os.path.relpath(path, root + top)
+              result = subprocess.run(["chroot", root, "/usr/bin/ldd", "-f", trace_format, "-f", trace_format, path[len(root):]], capture_output=True, text=True)
+              found = [m.group(1) for line in result.stdout.splitlines() if (m := missing_line.match(line))]
+              if result.returncode and not found:
+                  output = (result.stderr + result.stdout).strip()
+                  # A statically linked file needs no shared library.
+                  if output != f"ldd: {path[len(root):]}: not a dynamic ELF executable":
+                      unreadable.append(f"{shown}: {output}")
+                  continue
+              for library in found:
+                  needed_by.setdefault(library, []).append(shown)
+
+
+          print(f"Checked {len(files)} ELF files on FreeBSD base with runtime-packages: {' '.join(declared) or '(none)'}")
+          # A file ldd could not read stops the job after the missing libraries of the others are reported.
+          status = 2 if unreadable else 0
+          if unreadable:
+              print("::error title=FreeBSD runtime libraries::" + escape("ldd could not read " + "; ".join(unreadable)))
+          level = "error" if fail else "warning"
+          if skipped:
+              message = skipped_message + " Their libraries were not checked."
+              print(f"::{level} title=FreeBSD runtime libraries::" + escape(message))
+              if fail:
+                  status = status or 1
+          if not needed_by:
+              if not unreadable and not skipped:
+                  print("Every shared library they link is in base or in runtime-packages")
+              sys.exit(status)
+          owners = {library: package_of(library) for library in needed_by}
+          lines = []
+          for library in sorted(needed_by):
+              source = f"package {owners[library]}" if owners[library] else "no build package holds it"
+              lines.append(f"{library} ({source}), needed by {', '.join(needed_by[library])}")
+          message = (f"Shared libraries missing on FreeBSD base with runtime-packages "
+                     f"{' '.join(declared) or '(none)'}: " + "; ".join(lines))
+          install = sorted({owner for owner in owners.values() if owner})
+          if install:
+              message += ". Add to runtime-packages: " + " ".join(install)
+          print(f"::{level} title=FreeBSD runtime libraries::" + escape(message))
+          sys.exit(status or (1 if fail else 0))
+          PY
       - name: Sync nightly source and dependencies into the FreeBSD guest
         if: inputs.nightly-app != ''
         shell: freebsd {0}
