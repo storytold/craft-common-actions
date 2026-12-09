@@ -27,6 +27,10 @@ on:
         type: string
         required: false
         default: ""
+      mysql-test-url-env:
+        description: "Opt in to a disposable socket-only MySQL service and export its test URL under this environment variable"
+        type: string
+        default: ""
       pdf-test-fonts:
         description: "Provision the caller's pinned PDF test fonts with scripts/fetch-pdf-test-fonts.py"
         type: boolean
@@ -385,6 +389,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    services:
+      test-mysql:
+        image: ${{ inputs.mysql-test-url-env != '' && 'mysql:8.4.11' || '' }}
+        command: &test-mysql-command >-
+          --skip-networking --mysqlx=OFF
+          --socket=/var/run/mysqld/mysqld.sock --pid-file=/var/run/mysqld/mysqld.pid
+        env: &test-mysql-env
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+          MYSQL_ROOT_HOST: localhost
+        volumes: &test-mysql-volumes
+          - /tmp/craft-sonar-mysql:/var/run/mysqld
+        options: &test-mysql-health >-
+          --health-cmd="grep -qx 1 /var/run/mysqld/mysqld.pid && mysqladmin --socket=/var/run/mysqld/mysqld.sock ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -500,6 +520,20 @@ jobs:
           mkdir -p "$(dirname "$target_dir")" "$NEXTEST_EXTRACT_DIR"
           ln -s "$NEXTEST_EXTRACT_DIR/target" "$target_dir"
           echo "$target_dir -> $NEXTEST_EXTRACT_DIR/target"
+      - name: Configure socket-only test MySQL
+        if: inputs.mysql-test-url-env != ''
+        shell: bash
+        env: &test-mysql-url-env
+          MYSQL_TEST_URL_ENV: ${{ inputs.mysql-test-url-env }}
+        run: &configure-test-mysql |
+          if [[ ! "$MYSQL_TEST_URL_ENV" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+            echo '::error::mysql-test-url-env must be an uppercase environment variable name'
+            exit 1
+          fi
+          socket=/tmp/craft-sonar-mysql/mysqld.sock
+          test -S "$socket"
+          ln -s "$socket" /tmp/mysql.sock
+          printf '%s=%s\n' "$MYSQL_TEST_URL_ENV" 'mysql://root@localhost/coverage_test?socket=/tmp/mysql.sock&ssl-mode=DISABLED' >> "$GITHUB_ENV"
       - name: Run this shard's tests
         env:
           # nextest runs each test in its own process. %4m merges the profiles of every process of
@@ -609,6 +643,13 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
+    services:
+      test-mysql:
+        image: ${{ inputs.shards <= 1 && inputs.mysql-test-url-env != '' && 'mysql:8.4.11' || '' }}
+        command: *test-mysql-command
+        env: *test-mysql-env
+        volumes: *test-mysql-volumes
+        options: *test-mysql-health
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -787,6 +828,11 @@ jobs:
             1|2|3|4) ;;
             *) echo "::error::build-jobs must be an integer from 1 to 4, got '$CARGO_BUILD_JOBS'"; exit 1 ;;
           esac
+      - name: Configure socket-only test MySQL
+        if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1 && inputs.mysql-test-url-env != ''
+        shell: bash
+        env: *test-mysql-url-env
+        run: *configure-test-mysql
       - name: Generate Rust coverage
         id: coverage
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
