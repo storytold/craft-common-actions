@@ -278,8 +278,9 @@ runs:
     #   would otherwise use (the job-private one for a runner-provided cargo home). The archive
     #   stores the paths relative to the checkout, which sits at the same depth on both kinds.
     #   Cargo still builds in the checkout: it keys workspace crates relative to the workspace root.
-    # - The same CARGO_HOME spelling. A GitHub-hosted runner builds with $HOME/.cargo. A runner
-    #   cargo home is therefore reached as $HOME/.cargo too, a link to it, for the rest of the job.
+    # - The same CARGO_HOME spelling. The job builds with CARGO_HOME=<that directory>/cargo for the
+    #   rest of the job, a link to its real cargo home ($HOME/.cargo hosted, the runner's crate cache
+    #   on the cluster). $HOME/.cargo itself cannot serve: the cluster image has one of its own.
     # Another job on the same machine whose link is in the way keeps its own paths, as before.
     # Outputs (empty when the shared paths are not used): `cargo-home` and `workspaces`.
     - name: Shared cache paths
@@ -318,6 +319,10 @@ runs:
         esac
         # rust-cache read a relative CARGO_HOME from the checkout; the link must reach the same place.
         case "$home" in /*) ;; *) home=$checkout/$home ;; esac
+        # The cargo home Cargo builds with: the same directory as rust-cache's, except on a runner
+        # cargo home, which rust-cache never touches.
+        build=$home
+        if [ "$MODE" = runner ]; then build=$(physical "$CARGO_HOME"); fi
         # One lock (flock, released by the kernel when this step's shell exits, so a crash leaves
         # nothing held) covers the check and the change, so two jobs on one machine cannot both
         # claim the links. A claim whose checkout is gone (an earlier job's), or this job's own, is
@@ -331,29 +336,16 @@ runs:
           echo "::warning::$shared belongs to another job on this machine ($owner), so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
           exit 0
         fi
-        if [ "$owner" != "$checkout" ] || [ "$(readlink "$shared/cargo-home" 2>/dev/null)" != "$home" ]; then
+        if [ "$owner" != "$checkout" ] || [ "$(readlink "$shared/cargo-home" 2>/dev/null)" != "$home" ]           || [ "$(readlink "$shared/cargo" 2>/dev/null)" != "$build" ]; then
           rm -rf "$shared"
           mkdir "$shared"
           ln -s "$checkout" "$shared/ws"
           ln -s "$home" "$shared/cargo-home"
+          ln -s "$build" "$shared/cargo"
         fi
         exec 9>&-
-        if [ "$MODE" = runner ]; then
-          hosted=$HOME/.cargo
-          runner=$(physical "$CARGO_HOME")
-          if [ -L "$hosted" ] && [ "$(physical "$hosted" 2>/dev/null)" = "$runner" ]; then
-            :
-          elif [ -e "$hosted" ] || [ -L "$hosted" ]; then
-            echo "::warning::$hosted exists and is not the runner's cargo home, so Cargo keeps CARGO_HOME=$CARGO_HOME: a GitHub-hosted leg that restores this entry rebuilds every dependency"
-            hosted=""
-          else
-            ln -s "$runner" "$hosted"
-          fi
-          if [ -n "$hosted" ]; then
-            echo "CARGO_HOME=$hosted" >>"$GITHUB_ENV"
-            echo "Cargo builds with CARGO_HOME=$hosted, a link to $runner, as a GitHub-hosted runner spells it"
-          fi
-        fi
+        echo "CARGO_HOME=$shared/cargo" >>"$GITHUB_ENV"
+        echo "Cargo builds with CARGO_HOME=$shared/cargo, a link to $build, spelled the same on every runner kind"
         echo "cargo-home=$shared/cargo-home" >>"$GITHUB_OUTPUT"
         echo "workspaces=$shared/ws -> $target" >>"$GITHUB_OUTPUT"
 
