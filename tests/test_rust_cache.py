@@ -910,6 +910,17 @@ class SharedCachePathsTests(unittest.TestCase):
         self.assertEqual((status, self.exported), (0, [f'CARGO_HOME={self.shared}/cargo']))
         self.assertNotIn('::warning::', out)
 
+    def test_a_second_hosted_call_inherits_the_exported_cargo_home(self):
+        # The first call exports CARGO_HOME=<shared>/cargo; a second call in the job sees it.
+        (status, _), home = self.hosted()
+        self.assertEqual(status, 0)
+        status, out = self.run_step('work/app/app', home, cargo_home=f'{self.shared}/cargo')
+        self.assertEqual(status, 0)
+        self.assertNotIn('::warning::', out)
+        self.assertEqual(self.exported, [f'CARGO_HOME={self.shared}/cargo'])
+        for link in ('cargo', 'cargo-home'):
+            self.assertEqual((self.shared / link).resolve(), (home / '.cargo').resolve(), link)
+
     def test_the_cluster_image_s_own_cargo_directory_does_not_matter(self):
         # The cluster image has a /home/runner/.cargo of its own (main run 48306319544).
         home = self.root / 'cluster-home'

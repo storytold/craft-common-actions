@@ -295,6 +295,11 @@ runs:
         set -euo pipefail
         physical() { (cd "$1" && pwd -P); }
         shared="/tmp/craft-rust-cache/$GITHUB_REPOSITORY"
+        # A second call in the same job inherits the CARGO_HOME the first one exported: resolve that
+        # link to the real cargo home, or the links below would point at themselves.
+        if [ "${CARGO_HOME:-}" = "$shared/cargo" ] && [ -L "$shared/cargo" ]; then
+          CARGO_HOME=$(readlink "$shared/cargo")
+        fi
         checkout=$(pwd -P)
         target=${WORKSPACES#*-> }
         case "$target" in
