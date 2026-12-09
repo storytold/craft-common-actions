@@ -65,7 +65,7 @@ class CacheTests(unittest.TestCase):
 
     def test_sccache_v020_basedirs_s3(self):
         install_sc = next(s for s in STEPS if s.get('name') == 'Install sccache')
-        self.assertEqual(install_sc['with']['version'], 'v0.20.1')
+        self.assertEqual(install_sc['with']['version'], 'v0.21.0')
         use_sc = next(s for s in STEPS if s.get('name') == 'Use sccache')
         self.assertIn("hashFiles('**/Cargo.toml', '**/build.rs')", use_sc['env']['VERSION'])
         self.assertIn('SCCACHE_BASEDIRS=$GITHUB_WORKSPACE', use_sc['run'])

@@ -456,6 +456,8 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
             'nightly-linux-packages-x86_64',
             'nightly-linux-packages-aarch64',
             'nightly-linux-arch-aarch64',
+            'nightly-freebsd-x86_64',
+            'nightly-freebsd-aarch64',
         )
         self.assertEqual(len(downloads), len(platforms) + len(pkg_kinds))
         for platform in platforms:

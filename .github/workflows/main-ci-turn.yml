@@ -1,0 +1,65 @@
+name: "Main CI turn"
+
+# The turn gate.yml takes before its legs, for an app's own jobs outside the gate (jobs on cluster
+# runners above all), so they wait and skip with it. Call it as a job and gate each job on it:
+#
+#   turn:
+#     uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+#   my-job:
+#     needs: turn
+#     if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' }}
+#
+# Waiting happens here, on a GitHub-hosted runner, never on the job's own runner. A newer push
+# cancels a waiting turn, so the run concludes cancelled. On every event but a push to the default
+# branch the job is skipped and `run` is empty, so the jobs run as before.
+on:
+  workflow_call:
+    inputs:
+      interval-minutes:
+        description: "Least time between the starts of two main CI runs of the calling workflow; 0 skips the turn, so every push runs at once. Use the value the workflow's gate.yml call has"
+        type: number
+        required: false
+        default: 30
+      key:
+        description: "Tells two calls of this workflow in one calling workflow apart, so their turns do not cancel each other; one call needs none"
+        type: string
+        required: false
+        default: ""
+    outputs:
+      run:
+        description: "'false' when a newer commit supersedes this run; otherwise 'true', or empty when the turn did not run"
+        value: ${{ jobs.turn.outputs.run }}
+
+# Inherit the caller's permissions: a reusable workflow cannot elevate them.
+
+jobs:
+  turn:
+    # Other runs find this job and its `Start main CI` step by name (actions/main-ci-turn).
+    name: main CI turn
+    if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.interval-minutes > 0
+    # As gate.yml's turn: a newer push cancels a waiting turn, a re-run waits behind it, and where
+    # the turn does not apply the group is the run's own.
+    concurrency:
+      group: >-
+        ${{ format('main-ci-jobs-turn-{0}-{1}-{2}', github.workflow,
+        (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.interval-minutes > 0) && github.ref || github.run_id,
+        inputs.key) }}
+      cancel-in-progress: ${{ github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    # Above the action's wait-minutes, so a long wait ends in a run rather than a timeout.
+    timeout-minutes: 320
+    outputs:
+      run: ${{ steps.turn.outputs.run }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Wait for the turn
+        id: turn
+        uses: storytold/craft-common-actions/actions/main-ci-turn@main
+        with:
+          interval-minutes: ${{ inputs.interval-minutes }}
+      - name: Start main CI
+        if: steps.turn.outputs.run == 'true'
+        run: echo "Main CI starts for ${GITHUB_SHA::7}."

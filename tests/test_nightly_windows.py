@@ -76,7 +76,7 @@ class WindowsCandidateTests(unittest.TestCase):
         live = self.live_registry["apps"]["photocraft"]["targets"]
         self.assertEqual([row for row in live if row["target"]["os"] == "windows"], [golden])
         self.assertEqual(sorted(row["target"]["os"] for row in live), ["linux", "macos", "windows"])
-        self.assertEqual(len(self.live_registry["apps"]), 20)
+        self.assertEqual(len(self.live_registry["apps"]), 21)
         # Other apps' Windows rows are each their own exact row, never PhotoCraft's golden one.
         for app, record in self.live_registry["apps"].items():
             if app == "photocraft" or not record["targets"]: continue

@@ -16,6 +16,26 @@ import nightly_feed as n
 
 # GitHub rejects longer release bodies with 422 ("maximum is 125000 characters").
 MAX_RELEASE_BODY_CHARACTERS = 125000
+# The publication record stays in the release body for the next nightly to authenticate,
+# inside an HTML comment so the release page does not show it.
+COMMENT_OPEN, COMMENT_CLOSE = "<!-- ", " -->"
+
+
+def hidden_publication(marker, policy):
+    """`>` only occurs inside JSON strings, so escaping it keeps `-->` out of the comment."""
+    text = json.dumps(policy, sort_keys=True, separators=(',', ':')).replace(">", "\\u003e")
+    return COMMENT_OPEN + marker + text + COMMENT_CLOSE
+
+
+def publication_text(body, marker):
+    """The record after the one `marker` in a release body, with or without the comment around it."""
+    n.require(isinstance(body, str) and body.count(marker) == 1, "missing or ambiguous release publication marker")
+    head, tail = body.split(marker, 1)
+    if head.endswith(COMMENT_OPEN):
+        n.require(tail.endswith(COMMENT_CLOSE), "unclosed release publication comment")
+        tail = tail[:-len(COMMENT_CLOSE)]
+    return tail
+
 
 class APIError(Exception):
     def __init__(self, status):
@@ -150,7 +170,10 @@ def publish_packet(api, ident, metadata, directory, guard=None, policy=None, *, 
     body="Nightly build identity (not stable). Source: " + ident["source_commit"] + "\nNIGHTLY.json SHA256: " + metadata["NIGHTLY.json"][1]
     if policy is not None:
         import nightly_policy as v6
-        body+='\n'+(v6.MARKER if policy_marker is None else policy_marker)+json.dumps(policy,sort_keys=True,separators=(',',':'))
+        if policy_marker is None:
+            body+='\n'+v6.MARKER+json.dumps(policy,sort_keys=True,separators=(',',':'))  # Read line by line by body_policy.
+        else:
+            body+='\n'+hidden_publication(policy_marker,policy)
     # Check the complete body before the exclusive tag reservation: a draft
     # refused after the tag exists cannot be retried by this flow.
     n.require(len(body)<=MAX_RELEASE_BODY_CHARACTERS and len(body.encode())<=n.MAX_JSON_BYTES,"publication policy body exceeds bound")

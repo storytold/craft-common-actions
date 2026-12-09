@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+import re
 import sys
 import types
 import unittest
@@ -269,6 +270,23 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(result["id"], 7)
         posted = next(data for method, target, data in self.api.calls if (method, target) == ("POST", "/releases"))
         self.assertEqual(len(posted["body"]), LIMIT)
+
+    def test_publication_record_is_hidden_in_a_comment_that_no_value_can_close(self):
+        marker = "craft-nightly-release-publication/v2:"
+        record = {"schema": marker[:-1], "x": "1 --> after-close", "y": "2 --!> after-bang-close"}
+        p.publish_packet(self.api, self.ident, self.metadata, "UNUSED_FAKE_PATH", guard=lambda: True,
+            policy=record, policy_marker=marker)
+        body = next(data for method, target, data in self.api.calls if (method, target) == ("POST", "/releases"))["body"]
+        # What GitHub renders: everything outside HTML comments.
+        visible = re.sub(r"<!--.*?--!?>", "", body, flags=re.S)
+        self.assertIn(self.ident["source_commit"], visible)
+        for hidden in (marker, "after-close", "after-bang-close"):
+            self.assertNotIn(hidden, visible)
+        self.assertEqual(json.loads(p.publication_text(body, marker)), record)
+        # Records published before the comment still read.
+        self.assertEqual(json.loads(p.publication_text("Notes\n" + marker + json.dumps(record), marker)), record)
+        with self.assertRaisesRegex(ValueError, "unclosed"):
+            p.publication_text(body[:-len(p.COMMENT_CLOSE)], marker)
 
 class V4ReservationCases(unittest.TestCase):
     def setUp(self):

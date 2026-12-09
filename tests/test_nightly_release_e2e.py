@@ -139,12 +139,16 @@ class ThreePlatformRunTests(unittest.TestCase):
     def test_linux_packages_run_end_to_end_through_verify_publish_and_history(self):
         import copy
         bt = self.bt
-        formats = ['appimage', 'flatpak', 'arch']
-        bt.fx.policy['platforms'][LINUX]['package_formats'] = formats
+        formats = ['appimage', 'flatpak', 'arch', 'freebsd']
+        bt.fx.policy['platforms'][LINUX]['package_formats'] = [fmt for fmt in formats if fmt != 'freebsd']
+        committed_policy = copy.deepcopy(bt.fx.policy)
+        bt.fx.policy = b.r.shared_nightly_policy(committed_policy)
         key = '/actions/runs/100/artifacts?per_page=20&page=1'
         bt.fx.api.rows[key] = {'total_count': 6, 'artifacts': [
             bt.fx.item, bt.fx.mac_item, bt.fx.linux_item,
             bt.fx.pkg_x86_item, bt.fx.pkg_arm_item, bt.fx.pkg_arch_item]}
+        bt.fx.api.rows[key]['artifacts'].extend(bt.fx.freebsd_items)
+        bt.fx.api.rows[key]['total_count'] += len(bt.fx.freebsd_items)
         bt.policy = bt.fx.policy
         bt.request = bt.fx.invoke()
         bt.state = {'request': bt.request, 'quality': bt.state['quality'], 'plan': bt.plan}
@@ -214,6 +218,10 @@ class ThreePlatformRunTests(unittest.TestCase):
         expected_support = b.r.expected_signed_linux_support_names('photocraft', version, formats)
         self.assertTrue(expected_support <= uploads)
 
+        raw = b.json.dumps(committed_policy).encode()
+        api.rows['/contents/.github/nightly-signing-policy.json?ref=' + bt.request['signer']['source_commit']] = {
+            'encoding': 'base64', 'size': len(raw), 'content': b.base64.b64encode(raw).decode(),
+        }
         prior = b.previous_publication(api, bt.registry, policy, bt.request, [api.release])
         self.assertEqual(prior['identity'], bt.plan['identity'])
         api.assets[:] = [asset for asset in api.assets if asset['name'] != missing_arm+'.sig']
@@ -264,6 +272,8 @@ class ThreePlatformRunTests(unittest.TestCase):
         bt.fx.api.rows[key] = {'total_count': 6, 'artifacts': [
             bt.fx.item, bt.fx.mac_item, bt.fx.linux_item,
             bt.fx.pkg_x86_item, bt.fx.pkg_arm_item, bt.fx.pkg_arch_item]}
+        bt.fx.api.rows[key]['artifacts'].extend(bt.fx.freebsd_items)
+        bt.fx.api.rows[key]['total_count'] += len(bt.fx.freebsd_items)
         new_request = b.r.validate_request(new_policy, bt.fx.env, '100', '1', bt.fx.api, now=bt.fx.now)
         with patch.object(b, 'prior_policy', return_value=old_policy):
             prior = b.previous_publication(api, bt.registry, new_policy, new_request, [api.release])

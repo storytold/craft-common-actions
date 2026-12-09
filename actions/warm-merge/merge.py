@@ -1,9 +1,11 @@
 """Unpacks the split warm legs' files into the target directory (actions/warm-merge).
 
 Reads DIRECTORY (the downloaded artifacts), PREFIX (their names before the shard number),
-SHARDS (the expected count), CARGO_TARGET_DIR (default `target`) and CRAFT_CACHE_UNITS
-(the record actions/cache-trim reads).
+SHARDS (the expected count), CARGO_TARGET_DIR (default `target`), CRAFT_CACHE_UNITS
+(the record actions/cache-trim reads) and REPORT_SKIP (`true`: a replaced base exits 0 and
+writes `skip=true` to GITHUB_OUTPUT instead of failing; a merge writes `skip=false`).
 """
+import hashlib
 import itertools
 import json
 import math
@@ -18,6 +20,7 @@ from pathlib import Path, PurePosixPath
 
 META = Path('.ci-cache-meta/commit')
 COMMIT = re.compile(r'[0-9a-f]{40}')
+UNIT = re.compile(r'[0-9a-f]{16}')
 WINDOWS = os.name == 'nt'
 
 
@@ -40,16 +43,48 @@ def text(path):
     return path.read_text(encoding='utf-8').strip() if path.is_file() else ''
 
 
+class BaseReplaced(ValueError):
+    """The merge leg restored another entry in the warm legs' cache lineage."""
+
+
+# actions/rust-cache's digest of an empty restored target directory (SHA-256 of zero entries).
+EMPTY_TARGET = hashlib.sha256().hexdigest()
+
+
+def restored_nothing(identity):
+    """A leg whose cache download missed or failed: no commit, and no entry or an empty target's."""
+    base, entry = identity
+    return not base and (not entry or re.fullmatch(rf'deps-false-[^\r\n]+-restored-{EMPTY_TARGET}', entry))
+
+
 def check_base(legs, restored):
-    """Requires matching commits and entries, except for empty workspace cache metadata."""
+    """Requires matching identities or empty legs; reports replacements in the same cache lineage."""
     if restored == legs:
         return
     if legs == ('', ''):
         # Dependency cache-hit=false can include a fallback restore, so only empty metadata
         # identifies legs that restored nothing and built every unit they use.
         return
-    raise ValueError('another run saved an entry in between; this run saves nothing '
-                     '(the next main run saves)')
+    workspace = r'[0-9]+(?:-[0-9]+)?'
+    dependencies = r'deps-(?:true|false)-([^\r\n]+)'
+    old, new = (re.fullmatch(dependencies, entry) for _, entry in (legs, restored))
+    if (all(re.fullmatch(workspace, entry) for _, entry in (legs, restored))
+            or (old and new and re.sub(r'-restored-[0-9a-f]{64}$', '', old[1])
+                == re.sub(r'-restored-[0-9a-f]{64}$', '', new[1]))):
+        raise BaseReplaced('another run saved an entry in between; this run saves nothing '
+                           '(the next main run saves)')
+    raise ValueError('the merge leg restored a different cache identity than the warm legs; '
+                     'this run saves nothing')
+
+
+def report_skip(skip):
+    """Writes `skip=true` or `skip=false` for the workflow's save step, which runs only on an
+    explicit false: without GITHUB_OUTPUT the step reads no output and saves nothing."""
+    output = os.environ.get('GITHUB_OUTPUT')
+    if not output:
+        return
+    with open(output, 'a', encoding='utf-8') as file:
+        file.write(f'skip={"true" if skip else "false"}\n')
 
 
 def junction(path):
@@ -95,13 +130,160 @@ def unlink(path, target):
                 os.chmod(remaining, stat.S_IMODE(info.st_mode))
 
 
-def unpack(archive, target, kept):
-    """Extracts `archive` into `target`, keeping the older copy of a file an earlier leg wrote."""
+def unit_key(name):
+    """The `<profile>/build/<package>/<hash>` unit directory an archive member lies in, or None."""
+    parts = PurePosixPath(name).parts
+    for i in range(len(parts) - 2):
+        if parts[i] == 'build' and UNIT.fullmatch(parts[i + 2]):
+            return PurePosixPath(*parts[:i + 3]).as_posix()
+    return None
+
+
+def units(archive):
+    """Each unit directory in `archive`, with its member names, its oldest file's mtime, its own
+    fingerprint hashes, the fingerprint hashes of the units it was built against, and a digest of
+    its crate metadata (`.rmeta`, or a proc macro's shared library), which holds the crate's SVH."""
+    found = {}
+    with tarfile.open(archive) as tar:
+        for member in tar:
+            key = unit_key(member.name)
+            if key is None:
+                continue
+            unit = found.setdefault(key, {'names': set(), 'mtime': math.inf, 'own': set(), 'deps': set(),
+                                          'meta': {}})
+            unit['names'].add(member.name)
+            if member.islnk() and unit_key(member.linkname) is None:
+                # The profile-level copy tar stored first goes with the unit it was uplifted from.
+                unit['names'].add(member.linkname)
+            # A hard link's data is its target's, which extractfile reads.
+            if not (member.isfile() or member.islnk()):
+                continue
+            unit['mtime'] = min(unit['mtime'], member.mtime)
+            inner = PurePosixPath(member.name).relative_to(PurePosixPath(key)).parts
+            if len(inner) != 2:
+                continue
+            folder, file = inner
+            if folder == 'fingerprint':
+                if file.endswith('.json'):
+                    data = tar.extractfile(member)
+                    try:
+                        fingerprint = json.loads(data.read().decode('utf-8'))
+                    except ValueError:
+                        continue
+                    deps = fingerprint.get('deps') if isinstance(fingerprint, dict) else None
+                    for dep in deps if isinstance(deps, list) else []:
+                        if isinstance(dep, list) and len(dep) == 4 and isinstance(dep[3], int) \
+                                and 0 <= dep[3] < 1 << 64:
+                            # Cargo writes a fingerprint file as the hash's little-endian bytes in hex.
+                            unit['deps'].add(dep[3].to_bytes(8, 'little').hex())
+                elif '.' not in file and not file.startswith(('dep-', 'output-')):
+                    value = tar.extractfile(member).read(65).decode('ascii', 'replace').strip()
+                    if UNIT.fullmatch(value):
+                        unit['own'].add(value)
+            elif folder == 'out' and file.endswith(('.rmeta', '.so', '.dylib', '.dll')):
+                digest = hashlib.sha256()
+                data = tar.extractfile(member)
+                for block in iter(lambda: data.read(1 << 20), b''):
+                    digest.update(block)
+                unit['meta'][file] = digest.hexdigest()
+    for unit in found.values():
+        meta = unit.pop('meta')
+        unit['digest'] = hashlib.sha256(json.dumps(sorted(meta.items())).encode()).hexdigest() if meta else None
+    return found
+
+
+def plan(legs_units):
+    """Picks one leg for each unit directory, so that every unit kept is extracted with all of its
+    files from one leg and was built against the copies of its dependencies that are kept.
+
+    Two legs that each built a unit can hold different metadata for it (rustc's output for one
+    unit is not always the same in two jobs). A dependent unit from one leg next to its dependency from
+    another fails to compile ("can't find crate" or "colliding StableCrateId values"). A unit is
+    taken from the leg with its oldest copy that is consistent with its dependencies' choices, and
+    a unit no leg can supply consistently is left out, so Cargo builds it again.
+
+    Only a leg that packed a unit's fingerprint built it; a leg holding only some of its files (the
+    hard-link mates of a fresh unit's profile-level files) does not supply it while another leg
+    built it. Dependencies are decided before their dependents.
+
+    Returns, for each leg, the member names not to extract, and the unit directories left out."""
+    holders, partial = {}, {}
+    for index, found in enumerate(legs_units):
+        for key, unit in found.items():
+            (holders if unit['own'] else partial).setdefault(key, []).append(index)
+    order = {key: sorted(legs, key=lambda i: (legs_units[i][key]['mtime'], i)) for key, legs in holders.items()}
+    by_hash = [{value: key for key, unit in found.items() for value in unit['own']} for found in legs_units]
+    packed = {value for found in by_hash for value in found}
+    choice = {}
+
+    def chosen(key):
+        return choice.get(key)
+
+    def consistent(key, leg):
+        for value in legs_units[leg][key]['deps']:
+            dep = by_hash[leg].get(value)
+            if dep is None:
+                # Built against the restored copy, which a copy from another leg would replace.
+                if value in packed:
+                    return False
+                continue
+            if dep == key:
+                continue
+            other = chosen(dep)
+            if other == leg:
+                continue
+            if other is None:
+                return False
+            mine, kept = legs_units[leg][dep]['digest'], legs_units[other][dep]['digest']
+            # Units without crate metadata (build-script runs, binaries) match one another.
+            if mine != kept:
+                return False
+        return True
+
+    def dependencies(key):
+        return {dep for leg in order[key]for value in legs_units[leg][key]['deps']
+                if (dep := by_hash[leg].get(value)) is not None and dep != key and dep in order}
+
+    # Depth-first, dependencies first. Cargo's unit graph has no cycles; a cycle in damaged
+    # fingerprints is cut where it is found.
+    done, active = set(), set()
+    for root in sorted(order):
+        if root in done:
+            continue
+        stack =[(root, iter(sorted(dependencies(root))))]
+        active.add(root)
+        while stack:
+            key, pending = stack[-1]
+            dep = next((d for d in pending if d not in done and d not in active), None)
+            if dep is not None:
+                active.add(dep)
+                stack.append((dep, iter(sorted(dependencies(dep)))))
+                continue
+            stack.pop()
+            active.discard(key)
+            if key in done:
+                continue
+            done.add(key)
+            choice[key] = next((leg for leg in order[key] if consistent(key, leg)), None)
+    skip = [set() for _ in legs_units]
+    for key, legs in order.items():
+        keep = chosen(key)
+        for leg in legs + partial.get(key, []):
+            if leg != keep:
+                skip[leg] |= legs_units[leg][key]['names']
+    return skip, sorted(key for key in order if chosen(key) is None)
+
+
+def unpack(archive, target, kept, skip=frozenset()):
+    """Extracts `archive` into `target`, keeping the older copy of a file an earlier leg wrote.
+    Members named in `skip`, and hard links to them, are not extracted."""
     extracted = {}
     with tarfile.open(archive) as tar:
         directories, links, files = set(), {}, set()
         if WINDOWS:
             for member in tar.getmembers():
+                if member.name in skip or (member.islnk() and member.linkname in skip):
+                    continue
                 # An entry the loop below skips keeps the earlier leg's copy on disk.
                 if member.name in kept and kept[member.name] <= member.mtime:
                     continue
@@ -192,6 +374,8 @@ def unpack(archive, target, kept):
                         link = next((waiting[key] for _, key in chain(referent) if key in waiting), None)
                     ordered.extend(reversed(dependencies))
                 deferred[:] = ordered
+                continue
+            if member.name in skip or (member.islnk() and member.linkname in skip):
                 continue
             if member.name in kept and kept[member.name] <= member.mtime:
                 continue
@@ -329,26 +513,54 @@ def main():
             records.append(rewrite((leg / 'units.jsonl').read_text(encoding='utf-8'), root, target))
         except ValueError as error:
             raise ValueError(f'{leg.name}: {error}') from error
-    if len(bases) != 1:
-        raise ValueError('the warm legs restored different commits or cache entries')
-    check_base(bases.pop(), (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY'].strip()))
+    merge_base = (text(META), os.environ['CRAFT_CACHE_RESTORED_ENTRY'].strip())
+    try:
+        if len(bases) != 1:
+            restored = {identity for identity in bases if not restored_nothing(identity)}
+            if len(restored) != 1:
+                raise ValueError('the warm legs restored different commits or cache entries')
+            if not restored_nothing(merge_base):
+                # The merge leg must still match the legs that restored an entry.
+                check_base(restored.pop(), merge_base)
+            # A leg whose cache download missed or failed restored nothing and built every unit cold.
+            raise BaseReplaced('a warm leg restored no cache entry while the others restored one; '
+                               'this run saves nothing (the next main run saves)')
+        check_base(bases.pop(), merge_base)
+    except BaseReplaced as replaced:
+        if os.environ.get('REPORT_SKIP', '').strip().lower() != 'true':
+            # A caller that saves in rust-cache's post step must fail here to save nothing.
+            raise
+        report_skip(True)
+        print(f'::notice::{replaced}')
+        return 0
     target.mkdir(parents=True, exist_ok=True)
-    removed = prune(found, target)
+    skips, dropped = plan([units(leg / 'warm.tar') for leg in found])
+    removed = prune(found, target, skips)
+    real = Path(os.path.realpath(target))
+    for key in dropped:
+        unit = target / key
+        if unit.is_dir() and not unit.is_symlink() and Path(os.path.realpath(unit)).is_relative_to(real):
+            shutil.rmtree(unit)
+            removed += 1
     record = os.environ.get('CRAFT_CACHE_UNITS', '')
     kept = {}
-    for leg, units in zip(found, records):
-        unpack(leg / 'warm.tar', target, kept)
+    for leg, lines, skip in zip(found, records, skips):
+        unpack(leg / 'warm.tar', target, kept, skip)
         (leg / 'warm.tar').unlink()
         if record:
             with open(record, 'a', encoding='utf-8') as out:
-                out.write(units if units.endswith('\n') or not units else units + '\n')
-    print(f"unpacked {len(found)} warm legs' files ({len(kept)} files, {removed} removed)")
+                out.write(lines if lines.endswith('\n') or not lines else lines + '\n')
+    print(f"unpacked {len(found)} warm legs' files ({len(kept)} files, {removed} removed, "
+          f"{len(dropped)} units left out because no leg built them against the kept dependencies)")
+    report_skip(False)
     return 0
 
 
-def prune(legs, target):
+def prune(legs, target, skips=None):
     """Removes obsolete files, symlinks and directories from each leg's `full-dirs` snapshots.
+    Members a leg's `skips` entry names are not extracted, so they do not keep a restored file.
     Returns how many it removed."""
+    skips = skips or [frozenset()] * len(legs)
     def paths(leg, name):
         # `full-dirs` has one directory per line; `links` is NUL-separated, as names can hold a newline.
         listing = leg / name
@@ -365,13 +577,16 @@ def prune(legs, target):
             yield path
 
     directories, present, packed_dirs = set(), set(), set()
-    for leg in legs:
+    for leg, skip in zip(legs, skips):
         directories.update(paths(leg, 'full-dirs'))
-        present.update(paths(leg, 'links'))
+        # A link in a unit directory this leg does not supply belongs to the skipped copy.
+        skipped = {unit_key(name) for name in skip} - {None}
+        present.update(path for path in paths(leg, 'links') if unit_key(path.as_posix()) not in skipped)
         with tarfile.open(leg / 'warm.tar') as tar:
             for member in tar:
                 path = PurePosixPath(member.name)
-                present.add(path)
+                if member.name not in skip and not (member.islnk() and member.linkname in skip):
+                    present.add(path)
                 packed_dirs.update(path.parents)
                 if member.isdir():
                     packed_dirs.add(path)

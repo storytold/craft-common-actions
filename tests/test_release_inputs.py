@@ -1,8 +1,9 @@
-"""Exercise the release workflow's app-name boundary with fixture commands."""
+"""Exercise the release workflow's app-name and codegen-units inputs with fixture commands."""
 
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,10 +16,18 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / '.github/workflows/release.yml'
 DATA = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)
 EXPRESSION = '${{ inputs.app-name }}'
+# `${{ inputs.<name> }}` and `${{ inputs.<name> || <fallback> }}`, as GitHub evaluates them in env:
+# an empty input gives the fallback.
+INPUT_EXPRESSION = re.compile(r'\$\{\{\s*inputs\.([\w-]+)\s*(?:\|\|\s*([^\s}]+)\s*)?\}\}')
+CODEGEN = 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS'
+
+
+def resolve_inputs(value, inputs):
+    return INPUT_EXPRESSION.sub(lambda m: inputs.get(m[1], '') or (m[2] or ''), value)
 
 
 class ReleaseInputTests(unittest.TestCase):
-    def run_step(self, job_name, step_name, app_name, cli=False):
+    def run_step(self, job_name, step_name, app_name, cli=False, codegen_units=''):
         job = DATA['jobs'][job_name]
         step = next(step for step in job['steps'] if step.get('name') == step_name)
         with tempfile.TemporaryDirectory() as directory:
@@ -36,6 +45,7 @@ if sys.argv[1] == 'metadata':
     print(json.dumps({'packages': [{'name': name} for name in names]}))
 else:
     Path('args.json').write_text(json.dumps(sys.argv[1:]))
+    Path('codegen.json').write_text(json.dumps(os.environ.get('CARGO_PROFILE_RELEASE_CODEGEN_UNITS')))
     sys.exit(31)  # Stop before packaging; real archives are covered separately.
 ''',
                 'tar': '''import json, sys
@@ -48,13 +58,14 @@ Path('args.json').write_text(json.dumps(sys.argv[1:]))
                 tool.chmod(0o755)
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
                        HOME=str(root), TEST_APP_NAME=app_name, TEST_CLI=str(cli).lower())
+            env.pop(CODEGEN, None)
             configured = {**job.get('env', {}), **step.get('env', {})}
             if job_name == 'freebsd':
                 vm = next(item for item in job['steps']
                           if item.get('uses', '').startswith('step-security/freebsd-vm@'))
                 forwarded = vm['with']['envs'].split()
                 configured = {key: value for key, value in configured.items() if key in forwarded}
-            env.update({key: value.replace(EXPRESSION, app_name)
+            env.update({key: resolve_inputs(value.replace(EXPRESSION, app_name), {'codegen-units': codegen_units})
                         for key, value in configured.items()})
             env.update(VERSION='1.2.3', INPUT_VERSION='')
             # Model GitHub expression replacement in source as well as env so a
@@ -67,6 +78,8 @@ Path('args.json').write_text(json.dumps(sys.argv[1:]))
             result = subprocess.run([shell, '-eu', '-c', script], cwd=root, env=env,
                                     capture_output=True, text=True, timeout=10)
             log = root / 'args.json'
+            codegen = root / 'codegen.json'
+            self.codegen_seen = json.loads(codegen.read_text()) if codegen.exists() else 'not run'
             return result, json.loads(log.read_text()) if log.exists() else None, (root / 'injected').exists()
 
     def test_freebsd_package_arguments(self):
@@ -98,6 +111,15 @@ Path('args.json').write_text(json.dumps(sys.argv[1:]))
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(args, ['-tzf', f'dist/release/{app_name}-server-1.2.3-linux-x86_64.tar.gz'])
+
+    def test_freebsd_guest_build_uses_the_codegen_units_input_or_16(self):
+        # The guest only sees the variables the VM step forwards, so this also covers its envs list.
+        for given, expected in (('', '16'), ('4', '4'), ('256', '256')):
+            with self.subTest(codegen_units=given):
+                result, args, _ = self.run_step('freebsd', 'Build and package', 'pdfcraft', codegen_units=given)
+                self.assertEqual(result.returncode, 31, result.stderr)
+                self.assertEqual(args[:2], ['build', '--release'])
+                self.assertEqual(self.codegen_seen, expected)
 
     def test_server_archive_name_is_preserved(self):
         result, args, injected = self.run_step('server', 'Check the archive', 'pdfcraft')

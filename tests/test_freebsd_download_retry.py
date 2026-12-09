@@ -109,7 +109,7 @@ sys.exit(28 if len(calls) < int(os.environ['FAILURES']) else 0)
         checksum = 'if [ "$(awk \'$1 == "base.txz" { print $2 }\' "$X/MANIFEST")" != "$(sha256 -q "$X/base.txz")" ]; then'
         self.assertIn(checksum + '\n  echo "error: arm64 base.txz does not match its MANIFEST" >&2\n  exit 1\nfi', script)
         self.assertLess(script.index(checksum), script.index('tar -xf "$X/base.txz"'))
-        self.assertIn('if [ "$host" != "$cross" ]; then', script)
+        self.assertIn('if ! rustup target add --toolchain "${sysroot##*/}" "$target"; then', script)
 
 
 if __name__ == '__main__':

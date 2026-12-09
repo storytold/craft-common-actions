@@ -38,6 +38,8 @@ LINUX_PACKAGE_ARTIFACT_KINDS = (
     'nightly-linux-packages-x86_64',
     'nightly-linux-packages-aarch64',
     'nightly-linux-arch-aarch64',
+    'nightly-freebsd-x86_64',
+    'nightly-freebsd-aarch64',
 )
 LINUX_PACKAGE_ARCHES = ('x86_64', 'aarch64')
 LINUX_PACKAGE_FORMAT_SUFFIXES = {
@@ -47,6 +49,7 @@ LINUX_PACKAGE_FORMAT_SUFFIXES = {
     'flatpak': ('.flatpak',),
     'oci': ('.oci-manifest.json',),
     'arch': ('.pkg.tar.zst',),
+    'freebsd': ('.pkg', '.tar.gz'),
 }
 SUPPORTED_LINUX_PACKAGE_FORMATS = tuple(LINUX_PACKAGE_FORMAT_SUFFIXES)
 REQUEST_V2_LINUX_FIELDS = REQUEST_V2_FIELDS | {'linux_package_artifacts'}
@@ -158,12 +161,36 @@ def policy_linux_package_formats(policy):
     return tuple(sorted(entry.get('package_formats') or ()))
 
 
+def shared_nightly_policy(policy):
+    """Resolve the protected OpenPGP target's shared FreeBSD formats before binding a new request."""
+    validate_policy(policy)
+    if policy['schema'] != LIVE_POLICY or 'linux-x86_64' not in policy['platforms']:
+        return policy
+    formats = policy_linux_package_formats(policy)
+    if 'freebsd' in formats:
+        return policy
+    resolved = copy.deepcopy(policy)
+    resolved['platforms']['linux-x86_64']['package_formats'] = [*formats, 'freebsd']
+    return resolved
+
+
+def recorded_nightly_policy(policy, recorded_digest):
+    """Reconstruct the policy bound by a historical publisher, including pre-default releases."""
+    if digest(policy) == recorded_digest:
+        return policy
+    resolved = shared_nightly_policy(policy)
+    n.require(digest(resolved) == recorded_digest, 'request policy binding differs')
+    return resolved
+
+
 def required_linux_package_artifact_kinds(policy):
     """Exact Linux package artifact kinds required for the policy's configured package_formats."""
     formats = set(policy_linux_package_formats(policy))
     if not formats:
         return ()
-    kinds = ['nightly-linux-packages-x86_64']
+    kinds = ['nightly-linux-packages-x86_64'] if formats - {'freebsd'} else []
+    if 'freebsd' in formats:
+        kinds.extend('nightly-freebsd-' + arch for arch in LINUX_PACKAGE_ARCHES)
     if formats & {'deb', 'rpm', 'appimage', 'flatpak', 'oci'}:
         kinds.append('nightly-linux-packages-aarch64')
     if 'arch' in formats:
@@ -180,7 +207,8 @@ def expected_linux_package_names(app, version, formats):
         n.require(fmt in LINUX_PACKAGE_FORMAT_SUFFIXES, f'unsupported Linux package format {fmt}')
         for arch in LINUX_PACKAGE_ARCHES:
             for suffix in LINUX_PACKAGE_FORMAT_SUFFIXES[fmt]:
-                names.add(f'{app}-{version}-linux-{arch}{suffix}')
+                system = 'freebsd' if fmt == 'freebsd' else 'linux'
+                names.add(f'{app}-{version}-{system}-{arch}{suffix}')
     return names
 
 
@@ -632,7 +660,7 @@ def release_receipt(policy, request, unsigned_sha256, final_sha256, verified_sig
 
 
 SIGNATURE_SUPPORT_SUFFIXES = ('.asc', '.sig')
-PACKAGE_SUPPORT_SUFFIXES = ('.deb', '.rpm', '.pkg.tar.zst', '.AppImage', '.AppImage.zsync', '.flatpak', '.oci-manifest.json')
+PACKAGE_SUPPORT_SUFFIXES = ('.pkg', '.tar.gz', '.deb', '.rpm', '.pkg.tar.zst', '.AppImage', '.AppImage.zsync', '.flatpak', '.oci-manifest.json')
 
 
 def support_binding(support):
