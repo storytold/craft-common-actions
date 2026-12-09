@@ -122,12 +122,18 @@ def dependencies(libs, arch, extras, cross):
             record(name, origin, version, [])
     # Runtime-only dependencies may be absent from the build image. Query the
     # same target catalogue used to populate the build sysroot.
-    for name in sorted(extras - deps.keys()):
-        target = ['-o', 'ABI=FreeBSD:15:aarch64', '-o', f'PKG_DBDIR={cross / "db"}'] if arch == 'aarch64' else []
-        try:
-            actual, origin, version = output('pkg', *target, 'rquery', '%n %o %v', name).split()
-        except (subprocess.CalledProcessError, ValueError):
+    unresolved = sorted(extras - deps.keys())
+    target, query_flags = [], []
+    if arch == 'aarch64' and unresolved:
+        osversion = output('uname', '-U').strip()
+        target = ['-o', 'ABI=FreeBSD:15:aarch64', '-o', f'OSVERSION={osversion}',
+                  '-o', f'PKG_DBDIR={cross / "db"}']
+        query_flags = ['-U']  # The cross-build already populated this catalogue.
+    for name in unresolved:
+        row = output('pkg', *target, 'rquery', *query_flags, '%n %o %v', name).strip()
+        if not row:
             continue
+        actual, origin, version = row.split()
         if actual == name:
             record(name, origin, version, [])
     missing = (ports - owners.keys()) | (extras - deps.keys())

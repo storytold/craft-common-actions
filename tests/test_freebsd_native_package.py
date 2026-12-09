@@ -83,11 +83,13 @@ class NativePackageTests(unittest.TestCase):
                 pkg.dependencies({'libunknown.so'}, 'aarch64', set(), self.work)
 
     def test_missing_runtime_package_uses_the_arm_catalogue(self):
-        with patch.object(pkg, 'output', return_value='server audio/server 2.0') as query:
+        with patch.object(pkg, 'output', side_effect=['1501000\n', 'server audio/server 2.0']) as query:
             deps = pkg.dependencies(set(), 'aarch64', {'server'}, self.work)
         self.assertEqual(deps, {'server': {'origin': 'audio/server', 'version': '2.0'}})
         self.assertIn(f'PKG_DBDIR={self.work / "db"}', query.call_args.args)
-        self.assertIn('rquery', query.call_args.args)
+        self.assertEqual(query.call_args_list[0].args, ('uname', '-U'))
+        self.assertIn('OSVERSION=1501000', query.call_args.args)
+        self.assertIn('-U', query.call_args.args)
 
     def test_qualified_license_cannot_hide_an_executable_extension(self):
         prefix = self.stage({'studio': b'gui', 'LICENSE-APACHE-2.0.txt': b'terms'})
