@@ -281,15 +281,27 @@ jobs:
           # 15.1-RELEASE base.txz is ~148 MB. A 180s cap is shorter than a typical
           # download from the FreeBSD guest, and deleting the partial on each retry
           # starts the 148 MB transfer over. Resume the .part file and allow 600s.
+          # MANIFEST requests allow 60s per attempt.
           fetch_release_file() {
             url=$1
             destination=$2
+            case "$url" in
+              */MANIFEST) max_time=60 ;;
+              *) max_time=600 ;;
+            esac
             attempt=1
             while [ "$attempt" -le 3 ]; do
-              if curl -fL --proto =https --proto-redir =https --connect-timeout 20 --max-time 600 \
-                -C - -o "$destination.part" "$url"; then
-                mv "$destination.part" "$destination"
+              if http_code=$(curl -fL --proto =https --proto-redir =https --connect-timeout 20 --max-time "$max_time" \
+                -C - -w '%{http_code}' -o "$destination.part" "$url"); then
+                mv "$destination.part" "$destination" || return 1
                 return 0
+              else
+                curl_status=$?
+              fi
+              # Return 4 for HTTP 404 only when the caller passes archived-on-404.
+              if [ "${3-}" = archived-on-404 ] && [ "$curl_status" -eq 22 ] && [ "$http_code" = 404 ]; then
+                rm -f "$destination.part"
+                return 4
               fi
               if [ "$attempt" -eq 3 ]; then
                 echo "error: could not fetch $url after $attempt attempts" >&2
@@ -300,8 +312,23 @@ jobs:
               attempt=$((attempt + 1))
             done
           }
-          fetch_release_file "$base/MANIFEST" "$X/MANIFEST"
-          fetch_release_file "$base/base.txz" "$X/base.txz"
+          if fetch_release_file "$base/MANIFEST" "$X/MANIFEST" archived-on-404; then
+            fetch_release_file "$base/base.txz" "$X/base.txz"
+          else
+            fetch_status=$?
+            if [ "$fetch_status" -ne 4 ]; then exit "$fetch_status"; fi
+            # download.freebsd.org drops older releases; archived releases are at
+            # https://archive.freebsd.org/old-releases/arm64/aarch64/. Use the same source
+            # for MANIFEST and base.txz. If either archive fetch fails, retry both from the mirror.
+            archive=https://archive.freebsd.org/old-releases/arm64/aarch64/$release
+            if fetch_release_file "$archive/MANIFEST" "$X/MANIFEST" archived-on-404 &&
+              fetch_release_file "$archive/base.txz" "$X/base.txz"; then
+              :
+            else
+              fetch_release_file "$base/MANIFEST" "$X/MANIFEST"
+              fetch_release_file "$base/base.txz" "$X/base.txz"
+            fi
+          fi
           if [ "$(awk '$1 == "base.txz" { print $2 }' "$X/MANIFEST")" != "$(sha256 -q "$X/base.txz")" ]; then
             echo "error: arm64 base.txz does not match its MANIFEST" >&2
             exit 1
