@@ -203,7 +203,7 @@ on:
         required: false
         default: false
       dev-codegen-units:
-        description: "Optional positive integer set as CARGO_PROFILE_DEV_CODEGEN_UNITS; applies whenever set, and is worth trying with CARGO_INCREMENTAL=0 (e.g. 32). Empty leaves the repository's profile alone"
+        description: "Optional positive integer set as CARGO_PROFILE_DEV_CODEGEN_UNITS; applies whenever set, and is worth trying with CARGO_INCREMENTAL=0 (e.g. 32). Empty leaves the repository's profile alone. Entries in env or linux-env/windows-env are appended after this input and override it"
         type: string
         required: false
         default: ""

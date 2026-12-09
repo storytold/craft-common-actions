@@ -525,6 +525,16 @@ class CallerEnvironmentTests(unittest.TestCase):
     def test_dev_cgu_sets_codegen_units(self):
         self.assertEqual(self.run_step(DEV_CGU='32'), (0, ['CARGO_PROFILE_DEV_CODEGEN_UNITS=32']))
 
+    def test_dev_cgu_is_overridden_by_caller_env(self):
+        rc, lines = self.run_step('Linux', DEV_CGU='32', ALL='CARGO_PROFILE_DEV_CODEGEN_UNITS=16',
+                                 LINUX='CARGO_PROFILE_DEV_CODEGEN_UNITS=8')
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines, [
+            'CARGO_PROFILE_DEV_CODEGEN_UNITS=32',
+            'CARGO_PROFILE_DEV_CODEGEN_UNITS=16',
+            'CARGO_PROFILE_DEV_CODEGEN_UNITS=8',
+        ])
+
     def test_dev_cgu_defaults_to_no_setting(self):
         rc, lines = self.run_step()
         self.assertEqual(rc, 0)

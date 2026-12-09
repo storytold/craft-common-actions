@@ -35,7 +35,7 @@ inputs:
     required: false
     default: "false"
   dev-codegen-units:
-    description: "gate.yml's dev-codegen-units (CARGO_PROFILE_DEV_CODEGEN_UNITS)"
+    description: "gate.yml's dev-codegen-units (CARGO_PROFILE_DEV_CODEGEN_UNITS; overridden if set again in env/linux-env/windows-env)"
     required: false
     default: ""
   free-disk-space:
@@ -169,6 +169,7 @@ runs:
         fi
         # Any nonempty value runs the build, so it must be a positive integer: fail closed on a
         # typo instead of exporting a value Cargo would reject (or silently treat as its default).
+        # Appended before `env` / `linux-env` / `windows-env`, so explicit caller lines take precedence.
         if [ -n "${DEV_CGU:-}" ]; then
           if ! [[ "$DEV_CGU" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::dev-codegen-units must be a positive integer (e.g. 32), got '$DEV_CGU'"
