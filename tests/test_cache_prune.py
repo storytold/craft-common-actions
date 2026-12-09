@@ -536,6 +536,94 @@ class ClearRollingTests(unittest.TestCase):
         self.assertEqual((status, deleted), (0, [1]))
 
 
+def rolling(job, run, os_='Linux', version='v2'):
+    return f'{version}-rust-{PROFILE}-{job}-crates-{os_}-x64-{run}-1-{os_}-x64-d843ffbc-3e8a8849'
+
+
+class ReplaceApi(FakeApi):
+    def __init__(self, entries, refuse=None):
+        super().__init__(entries, [])
+        self.refuse = refuse
+
+    def caches(self, ref):
+        if self.refuse:
+            raise prune.urllib.error.HTTPError('u', self.refuse, 'refused', None, None)
+        return super().caches(ref)
+
+    def run(self, run):
+        return {'run_started_at': '2026-11-19T09:30:00Z'}
+
+
+class ReplaceRollingTests(unittest.TestCase):
+    """A job after the saving job deletes the rolling entries that the run's save replaced."""
+
+    def replace(self, api, job='v2-rust-gate', dry_run=False, run_ref='refs/heads/main'):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            status = prune.replace_rolling(api, 'refs/heads/main', job, '1', dry_run, run_ref)
+        return status, out.getvalue()
+
+    def test_the_replaced_entries_go_and_the_saved_one_stays(self):
+        api = ReplaceApi([entry(1, rolling('gate', '90'), '08:00'), entry(2, rolling('gate', '95'), '09:00'),
+                          entry(3, rolling('gate', '95', 'Windows_NT'), '09:00'), entry(4, rolling('gate', '100'), '10:00')])
+        status, out = self.replace(api)
+        self.assertEqual((status, sorted(api.deleted)), (0, [1, 2]))
+        self.assertIn(f"delete {rolling('gate', '95')}", out)
+
+    def test_other_jobs_versions_and_families_are_never_touched(self):
+        others = [entry(1, rolling('gate-web', '90'), '08:00'), entry(2, rolling('gate-web', '100'), '10:00'),
+                  entry(3, rolling('gate', '90', version='v1'), '08:00'), entry(4, rolling('gate', '100', version='v1'), '10:00'),
+                  entry(5, rolling('lint', '90'), '08:00'), entry(6, rolling('lint', '100'), '10:00'),
+                  entry(7, f'v2-rust-{PROFILE}-gate-Linux-x64-304bc087-3e8a8849', '08:00'),
+                  entry(8, 'corpus-' + 'c' * 64, '08:00'), entry(9, 'corpus-' + 'd' * 64, '10:00')]
+        api = ReplaceApi(others + [entry(10, rolling('gate', '90'), '08:00'), entry(11, rolling('gate', '100'), '10:00')])
+        status, _ = self.replace(api)
+        self.assertEqual((status, api.deleted), (0, [10]))
+
+    def test_a_run_that_saved_nothing_deletes_nothing(self):
+        api = ReplaceApi([entry(1, rolling('gate', '90'), '08:00'), entry(2, rolling('gate', '95'), '09:00')])
+        status, out = self.replace(api)
+        self.assertEqual((status, api.deleted), (0, []))
+        self.assertIn('no v2-rust-gate rolling entry was replaced', out)
+
+    def test_an_overlapping_runs_newer_entry_stays_too(self):
+        api = ReplaceApi([entry(1, rolling('gate', '90'), '09:00'), entry(2, rolling('gate', '100'), '10:00'),
+                          entry(3, rolling('gate', '101'), '10:10')])
+        status, _ = self.replace(api)
+        self.assertEqual((status, api.deleted), (0, [1]))
+
+    def test_dry_run_lists_without_deleting(self):
+        api = ReplaceApi([entry(1, rolling('gate', '90'), '09:00'), entry(2, rolling('gate', '100'), '10:00')])
+        status, out = self.replace(api, dry_run=True)
+        self.assertEqual((status, api.deleted), (0, []))
+        self.assertIn(f"would delete {rolling('gate', '90')}", out)
+
+    def test_a_run_on_another_ref_or_without_a_job_deletes_nothing(self):
+        for job, run_ref in (('v2-rust-gate', 'refs/heads/feature'), ('v2-rust-gate', ''), ('', 'refs/heads/main')):
+            with self.subTest(job=job, run_ref=run_ref):
+                api = ReplaceApi([entry(1, rolling('gate', '90'), '09:00'), entry(2, rolling('gate', '100'), '10:00')])
+                status, out = self.replace(api, job=job, run_ref=run_ref)
+                self.assertEqual((status, api.deleted), (1, []))
+                self.assertIn('nothing deleted', out)
+
+    def test_a_token_without_write_permission_warns(self):
+        status, out = self.replace(ReplaceApi([], refuse=403))
+        self.assertEqual(status, 1)
+        self.assertIn('permissions: actions: write', out)
+        with self.assertRaises(prune.urllib.error.HTTPError):
+            self.replace(ReplaceApi([], refuse=500))
+
+    def test_main_runs_only_the_replacement(self):
+        api = ReplaceApi([entry(1, rolling('gate', '90'), '09:00'), entry(2, rolling('gate', '100'), '10:00'),
+                          entry(3, f'v2-rust-{PROFILE}-gate-Linux-x64-304bc087-3e8a8849', '08:00')])
+        env = {'PRUNE_REPO': 'o/r', 'GH_TOKEN': 't', 'PRUNE_REF': 'refs/heads/main', 'PRUNE_RUN': '1', 'PRUNE_ATTEMPT': '1',
+               'PRUNE_RUN_REF': 'refs/heads/main', 'PRUNE_REPLACE_ROLLING': ' v2-rust-gate\n',
+               'PRUNE_WATCH': 'true', 'PRUNE_CLEAR_ROLLING_ON_SAVE': '^gate'}
+        with unittest.mock.patch.dict(prune.os.environ, env, clear=True), \
+                unittest.mock.patch.object(prune, 'Api', return_value=api), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(prune.main(), 0)
+        self.assertEqual(api.deleted, [1])
+
+
 class DefinitionTests(unittest.TestCase):
     def test_the_action_runs_the_script_with_its_inputs(self):
         action = yaml.load((ROOT / 'actions/cache-prune/action.yml').read_text(), Loader=yaml.BaseLoader)
@@ -547,7 +635,8 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual(action['inputs']['rolling-family']['default'], '')
         self.assertEqual(action['inputs']['cache-save']['default'], 'false')
         self.assertEqual(env['PRUNE_RUN_REF'], '${{ github.ref }}')
-        for name in ('clear-rolling-on-save', 'rolling-family', 'save-step', 'cache-save', 'tolerated-steps'):
+        self.assertEqual(action['inputs']['replace-rolling']['default'], '')
+        for name in ('replace-rolling', 'clear-rolling-on-save', 'rolling-family', 'save-step', 'cache-save', 'tolerated-steps'):
             self.assertEqual(env[f"PRUNE_{name.upper().replace('-', '_')}"], f'${{{{ inputs.{name} }}}}')
         self.assertNotIn('${{', action['runs']['steps'][0]['run'])
 
