@@ -979,6 +979,8 @@ class SharedCachePathsTests(unittest.TestCase):
         home = self.root / 'hosted-home'
         self.assertEqual(self.run_step('work/app/app', home, cargo_home='cargo-cache')[0], 0)
         self.assertEqual(os.readlink(self.shared / 'cargo-home'), str((self.root / 'work/app/app').resolve() / 'cargo-cache'))
+        # An absent cargo home is created, so the exported CARGO_HOME link does not dangle.
+        self.assertTrue((self.shared / 'cargo').resolve().is_dir())
 
     def test_a_checkout_at_another_depth_keeps_its_own_paths(self):
         # The archive is relative to the checkout, so only the depth both runner kinds share brings the

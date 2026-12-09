@@ -325,9 +325,11 @@ runs:
         # rust-cache read a relative CARGO_HOME from the checkout; the link must reach the same place.
         case "$home" in /*) ;; *) home=$checkout/$home ;; esac
         # The cargo home Cargo builds with: the same directory as rust-cache's, except on a runner
-        # cargo home, which rust-cache never touches.
+        # cargo home, which rust-cache never touches. It must exist: Cargo, which would create an
+        # absent cargo home itself, fails with "File exists" on a link to a missing directory.
         build=$home
-        if [ "$MODE" = runner ]; then build=$(physical "$CARGO_HOME"); fi
+        if [ "$MODE" = runner ]; then mkdir -p "$CARGO_HOME"; build=$(physical "$CARGO_HOME"); fi
+        mkdir -p "$build"
         # One lock (flock, released by the kernel when this step's shell exits, so a crash leaves
         # nothing held) covers the check and the change, so two jobs on one machine cannot both
         # claim the links. A claim whose checkout is gone (an earlier job's), or this job's own, is
