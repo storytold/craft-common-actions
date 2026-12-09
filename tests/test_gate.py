@@ -348,6 +348,13 @@ class GateWorkflowTests(unittest.TestCase):
                 actual.add(name)
         self.assertEqual(actual, expected)
 
+    def test_lint_checkout_fetches_pr_merge_parent(self):
+        checkout = next(s for s in JOBS['lint']['steps'] if str(s.get('uses', '')).startswith('actions/checkout@'))
+        self.assertEqual(
+            checkout['with'].get('fetch-depth'),
+            "${{ github.event_name == 'pull_request' && 2 || 1 }}",
+        )
+
     def test_manual_branch_saves_require_explicit_opt_in(self):
         # The approved condition token by token, in every job that writes: substrings were the gap,
         # since appending `|| true` keeps every one of them intact. Formatting stays free; a token
