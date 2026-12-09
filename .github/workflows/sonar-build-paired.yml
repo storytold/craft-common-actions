@@ -1,0 +1,295 @@
+# Temporary compiler concurrency comparison. Do not merge this branch.
+---
+name: Craft Libraries Sonar paired compiler benchmark
+'on':
+  push:
+    branches:
+    - codex/sonar-build-benchmark-20261208
+    paths:
+    - ".github/workflows/sonar-build-paired.yml"
+permissions:
+  contents: read
+env:
+  COVERAGE_IGNORE: "(^|/)(vendor|xtask|tests|examples|benches)/|/(tests\\.rs|[0-9a-zA-Z_-]+[_-]tests\\.rs)$"
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+  SOURCE_SHA: e67d135970fa7295d76de3743a37c3b067c2d689
+jobs:
+  paired:
+    name: Paired archive builds, ${{ matrix.first }} then ${{ matrix.second }} jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      CARGO_BUILD_JOBS: "${{ matrix.first }}"
+    steps:
+    - name: Harden runner
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+      with:
+        egress-policy: block
+        allowed-endpoints: "*.amazontrust.com:80 motd.ubuntu.com:443 *.amazonaws.com:443
+          *.crates.io:443 *.s3.amazonaws.com:443 *.s3.eu-central-1.amazonaws.com:443
+          *.github.com:443 *.githubusercontent.com:443 *.microsoft.com:443 *.openpgp.org:443
+          *.pythonhosted.org:443 *.sonarcloud.io:443 *.sonarsource.com:443 api.github.com:443
+          archive.ubuntu.com:80 archive.ubuntu.com:443 azure.archive.ubuntu.com:80
+          azure.archive.ubuntu.com:443 binaries.sonarsource.com:443 crates.io:443
+          esm.ubuntu.com:443 files.pythonhosted.org:443 github.com:443 ${{ github.repository
+          == 'storytold/craft-launcher' && 'getartcraft.com:443' || '' }} index.crates.io:443
+          keys.openpgp.org:443 keyserver.ubuntu.com:443 *.dotsrc.org:443 *.kernel.org:443
+          mirrors.dotsrc.org:443 mirrors.edge.kernel.org:443 objects.githubusercontent.com:443
+          packages.microsoft.com:443 pypi.org:443 release-assets.githubusercontent.com:443
+          scanner.sonarcloud.io:443 security.ubuntu.com:80 security.ubuntu.com:443
+          sonarcloud.io:443 static.crates.io:443 static.rust-lang.org:443\n"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        repository: storytold/craft-libs
+        ref: e67d135970fa7295d76de3743a37c3b067c2d689
+    - name: Check out craft-i18n
+      uses: storytold/craft-common-actions/actions/checkout-craft-i18n@18fba6c22626f6eab1745e9059375e57a446eb45
+    - name: Free disk space
+      run: 'nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        </dev/null >/dev/null 2>&1 &
+
+'
+    - name: Add swap space
+      shell: bash
+      run: |
+        set -euo pipefail
+        free -h
+        dir=/mnt
+        if ! sudo test -w "$dir"; then dir="$RUNNER_TEMP"; fi
+        file="$dir/craft-swapfile"
+        sudo swapoff -a
+        sudo rm -f /mnt/swapfile
+        sudo fallocate -l 16G "$file"
+        sudo chmod 600 "$file"
+        sudo mkswap "$file" >/dev/null
+        sudo swapon "$file"
+        free -h
+    - name: Install Linux build dependencies
+      uses: storytold/craft-common-actions/actions/install-apt-packages@18fba6c22626f6eab1745e9059375e57a446eb45
+      with:
+        packages: pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev
+          libxrandr-dev libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev
+          libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev libgl1-mesa-dev mesa-vulkan-drivers
+    - name: Install Rust and cargo-llvm-cov
+      run: |
+        rustup toolchain install 1.100.1 --profile minimal --component llvm-tools-preview
+        rustup default 1.100.1
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: cargo-llvm-cov,cargo-nextest@0.9.150
+    - name: Provision pinned PDF test fonts
+      shell: bash
+      run: |
+        python3 scripts/fetch-pdf-test-fonts.py "$RUNNER_TEMP/craft-pdf-test-fonts"
+        echo "CRAFT_PDF_TEST_FONT_DIR=$RUNNER_TEMP/craft-pdf-test-fonts" >> "$GITHUB_ENV"
+    - name: Validate build concurrency
+      shell: bash
+      run: |
+        case "$CARGO_BUILD_JOBS" in
+          1|2|3|4) ;;
+          *) echo "::error::build-jobs must be an integer from 1 to 4, got '$CARGO_BUILD_JOBS'"; exit 1 ;;
+        esac
+    - name: Fetch the pinned dependencies once for both builds
+      run: |
+        target="$(rustc -vV | sed -n 's/^host: //p')"
+        cargo fetch --locked --target "$target"
+    - name: Build the first instrumented archive
+      env:
+        CARGO_TERM_COLOR: always
+        CARGO_PROFILE_DEV_DEBUG: '0'
+        SQLX_OFFLINE_INPUT: 'false'
+        CARGO_FEATURES: craft-image-codecs/avif,craft-image-codecs/avif-decode,craft-video/dnx,craft-video/vp8,craft-video/prores,craft-video/h264,craft-video/hevc,craft-video/vp9,craft-video/av1,craft-video/threads,craft-audio/decode,craft-audio/encode,craft-audio/peaks,craft-audio/rayon,craft-audio/serde,craft-media/matroska,craft-media/ogg,craft-media/bitstream,craft-media/serde,craft-mesh/stl,craft-mesh/obj,craft-mesh/ply,craft-mesh/gltf,craft-metafile/write,craft-image-codecs/sgi,craft-image-codecs/sunraster,craft-jsonrpc/async-lines
+      run: |
+        # Opt-in build settings; validated because they reach the cargo command line.
+        if [[ ! "$CARGO_FEATURES" =~ ^[A-Za-z0-9_/,-]*$ ]]; then
+          echo "::error::cargo-features may only hold feature names, '/', '-', '_' and ',', got '$CARGO_FEATURES'"
+          exit 1
+        fi
+        if [ "$SQLX_OFFLINE_INPUT" = true ]; then export SQLX_OFFLINE=true; fi
+        features=()
+        if [ -n "$CARGO_FEATURES" ]; then features=(--features "$CARGO_FEATURES"); fi
+        # show-env sets the instrumentation flags the same way the unsharded run gets them.
+        # shellcheck disable=SC1090 # generated by cargo-llvm-cov at runtime
+        source <(cargo llvm-cov show-env --sh)
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        metric_dir="$RUNNER_TEMP/sonar-benchmark/$CARGO_BUILD_JOBS"
+        mkdir -p "$metric_dir"
+        python3 - "$metric_dir" nextest archive --timings --workspace "${features[@]}" --archive-file nextest-archive.tar.zst <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import time
+
+        def memory():
+            stats = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                key, value = line.split(":", 1)
+                stats[key] = int(value.split()[0])
+            return stats["MemTotal"] - stats["MemAvailable"], stats["SwapTotal"] - stats["SwapFree"]
+
+        def swapped_pages():
+            stats = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+            return int(stats["pswpin"]), int(stats["pswpout"])
+
+        output = Path(sys.argv[1])
+        started = time.monotonic()
+        start_memory, start_swap = memory()
+        peak_memory, peak_swap = start_memory, start_swap
+        swap_in, swap_out = swapped_pages()
+        child = subprocess.Popen(["cargo", *sys.argv[2:]])
+        while child.poll() is None:
+            used_memory, used_swap = memory()
+            peak_memory = max(peak_memory, used_memory)
+            peak_swap = max(peak_swap, used_swap)
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        end_in, end_out = swapped_pages()
+        cpu = next(
+            (line.split(":", 1)[1].strip()
+             for line in Path("/proc/cpuinfo").read_text().splitlines()
+             if line.startswith("model name")),
+            "unknown",
+        )
+        result = {
+            "source_sha": os.environ["SOURCE_SHA"],
+            "runner_image": os.getenv("ImageVersion"),
+            "cpu": cpu,
+            "cpus": os.cpu_count(),
+            "build_jobs": int(os.environ["CARGO_BUILD_JOBS"]),
+            "archive_seconds": round(time.monotonic() - started, 2),
+            "start_used_memory_kib": start_memory,
+            "peak_used_memory_kib": peak_memory,
+            "start_swap_kib": start_swap,
+            "peak_swap_kib": peak_swap,
+            "swap_in_pages": end_in - swap_in,
+            "swap_out_pages": end_out - swap_out,
+            "exit_status": child.returncode,
+        }
+        print("BUILD_METRICS " + json.dumps(result, sort_keys=True), flush=True)
+        (output / "build-metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+        sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+        PY
+        # env!("CARGO_BIN_EXE_<name>") compiles this target directory's absolute path into
+        # every test that runs a workspace binary; the shards link it to their extracted copy.
+        cargo metadata --format-version 1 --no-deps | jq -r .target_directory > target-dir.txt
+        timing="$(cat target-dir.txt)/cargo-timings/cargo-timing.html"
+        if [ -f "$timing" ]; then cp "$timing" "$metric_dir/"; fi
+    - name: Remove the first build output before the second measurement
+      run: |
+        target_dir="$(realpath "$(<target-dir.txt)")"
+        workspace="$(realpath "$GITHUB_WORKSPACE")"
+        case "$target_dir" in
+          "$workspace"/target|"$workspace"/target/*) ;;
+          *) echo "::error::Unexpected benchmark target directory"; exit 1 ;;
+        esac
+        rm -rf -- "$target_dir"
+        rm -f -- nextest-archive.tar.zst target-dir.txt
+    - name: Build the second instrumented archive
+      env:
+        CARGO_TERM_COLOR: always
+        CARGO_PROFILE_DEV_DEBUG: '0'
+        SQLX_OFFLINE_INPUT: 'false'
+        CARGO_FEATURES: craft-image-codecs/avif,craft-image-codecs/avif-decode,craft-video/dnx,craft-video/vp8,craft-video/prores,craft-video/h264,craft-video/hevc,craft-video/vp9,craft-video/av1,craft-video/threads,craft-audio/decode,craft-audio/encode,craft-audio/peaks,craft-audio/rayon,craft-audio/serde,craft-media/matroska,craft-media/ogg,craft-media/bitstream,craft-media/serde,craft-mesh/stl,craft-mesh/obj,craft-mesh/ply,craft-mesh/gltf,craft-metafile/write,craft-image-codecs/sgi,craft-image-codecs/sunraster,craft-jsonrpc/async-lines
+        CARGO_BUILD_JOBS: "${{ matrix.second }}"
+      run: |
+        # Opt-in build settings; validated because they reach the cargo command line.
+        if [[ ! "$CARGO_FEATURES" =~ ^[A-Za-z0-9_/,-]*$ ]]; then
+          echo "::error::cargo-features may only hold feature names, '/', '-', '_' and ',', got '$CARGO_FEATURES'"
+          exit 1
+        fi
+        if [ "$SQLX_OFFLINE_INPUT" = true ]; then export SQLX_OFFLINE=true; fi
+        features=()
+        if [ -n "$CARGO_FEATURES" ]; then features=(--features "$CARGO_FEATURES"); fi
+        # show-env sets the instrumentation flags the same way the unsharded run gets them.
+        # shellcheck disable=SC1090 # generated by cargo-llvm-cov at runtime
+        source <(cargo llvm-cov show-env --sh)
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        metric_dir="$RUNNER_TEMP/sonar-benchmark/$CARGO_BUILD_JOBS"
+        mkdir -p "$metric_dir"
+        python3 - "$metric_dir" nextest archive --timings --workspace "${features[@]}" --archive-file nextest-archive.tar.zst <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import time
+
+        def memory():
+            stats = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                key, value = line.split(":", 1)
+                stats[key] = int(value.split()[0])
+            return stats["MemTotal"] - stats["MemAvailable"], stats["SwapTotal"] - stats["SwapFree"]
+
+        def swapped_pages():
+            stats = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+            return int(stats["pswpin"]), int(stats["pswpout"])
+
+        output = Path(sys.argv[1])
+        started = time.monotonic()
+        start_memory, start_swap = memory()
+        peak_memory, peak_swap = start_memory, start_swap
+        swap_in, swap_out = swapped_pages()
+        child = subprocess.Popen(["cargo", *sys.argv[2:]])
+        while child.poll() is None:
+            used_memory, used_swap = memory()
+            peak_memory = max(peak_memory, used_memory)
+            peak_swap = max(peak_swap, used_swap)
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        end_in, end_out = swapped_pages()
+        cpu = next(
+            (line.split(":", 1)[1].strip()
+             for line in Path("/proc/cpuinfo").read_text().splitlines()
+             if line.startswith("model name")),
+            "unknown",
+        )
+        result = {
+            "source_sha": os.environ["SOURCE_SHA"],
+            "runner_image": os.getenv("ImageVersion"),
+            "cpu": cpu,
+            "cpus": os.cpu_count(),
+            "build_jobs": int(os.environ["CARGO_BUILD_JOBS"]),
+            "archive_seconds": round(time.monotonic() - started, 2),
+            "start_used_memory_kib": start_memory,
+            "peak_used_memory_kib": peak_memory,
+            "start_swap_kib": start_swap,
+            "peak_swap_kib": peak_swap,
+            "swap_in_pages": end_in - swap_in,
+            "swap_out_pages": end_out - swap_out,
+            "exit_status": child.returncode,
+        }
+        print("BUILD_METRICS " + json.dumps(result, sort_keys=True), flush=True)
+        (output / "build-metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+        sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+        PY
+        # env!("CARGO_BIN_EXE_<name>") compiles this target directory's absolute path into
+        # every test that runs a workspace binary; the shards link it to their extracted copy.
+        cargo metadata --format-version 1 --no-deps | jq -r .target_directory > target-dir.txt
+        timing="$(cat target-dir.txt)/cargo-timings/cargo-timing.html"
+        if [ -f "$timing" ]; then cp "$timing" "$metric_dir/"; fi
+    - name: Upload build measurements
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: paired-build-metrics-${{ matrix.first }}-then-${{ matrix.second }}
+        path: "${{ runner.temp }}/sonar-benchmark/"
+        if-no-files-found: warn
+        retention-days: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - first: 2
+          second: 3
+        - first: 3
+          second: 2
