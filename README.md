@@ -376,8 +376,10 @@ jobs:
 Builds and runs workspace tests inside a FreeBSD 15 VM on a Linux runner.
 Pull requests default to `x86_64`; pushes, schedules and manual runs retain both
 `x86_64` and `aarch64`. Both boot a KVM-accelerated x86_64 VM; `aarch64` is
-cross-compiled in it with stable Rust (the standard library comes from FreeBSD's
-aarch64 `lang/rust` package, against an arm64 sysroot built from `base.txz`). Its
+cross-compiled in it with the rustup toolchain that `rust-toolchain.toml` names, or
+stable (rustup installs that release's `aarch64-unknown-freebsd` standard library,
+and C code links against an arm64 sysroot built from `base.txz`). rustup publishes
+that standard library from Rust 1.98.0 on, so a pinned toolchain must be 1.98.0 or later. Its
 tests are built but not run, and its package check is skipped.
 
 The release workflow builds FreeBSD for `freebsd-architectures`, which defaults to

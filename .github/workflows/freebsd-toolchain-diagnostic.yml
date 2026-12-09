@@ -51,31 +51,19 @@ jobs:
             swapctl -l || true
             sysctl -n hw.physmem || true
           fi
-          if [ "aarch64" = aarch64 ]; then
-            # The host compiler and the aarch64 standard library come from the amd64 and
-            # aarch64 lang/rust packages, which must be the same build. "latest" can build
-            # them days apart; the quarterly branch keeps them in step.
-            mkdir -p /usr/local/etc/pkg/repos
-            printf 'FreeBSD-ports: { url: "https://pkg.FreeBSD.org/${ABI}/quarterly" }\n' > /usr/local/etc/pkg/repos/FreeBSD.conf
-            pkg update -f -q
-          fi
           pkg install -y bash git curl pkgconf cmake-core python3 libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib dejavu
-          # aarch64-unknown-freebsd is a tier-3 Rust target: rustup publishes no toolchain
-          # or standard library for it ("installer for platform not found"), so use
-          # FreeBSD's lang/rust package.
-          if [ "aarch64" = aarch64 ]; then
-            pkg install -y rust
-          else
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
-          fi
-    - name: Measure complete target toolchain setup without compiling
+          # Both legs compile on the x86_64 guest with a rustup toolchain: the Rust release that
+          # the caller's rust-toolchain.toml names, or stable when it names none.
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+    - name: Measure complete target toolchain setup without building the workspace
       shell: freebsd {0}
       run: |
         date -u +%s > /var/tmp/toolchain-start-epoch
         set -eu
-        # Stable Rust, no -Zbuild-std: the aarch64 standard library is copied from FreeBSD's
-        # aarch64 lang/rust package, and C code links with base clang and lld against an
-        # arm64 sysroot (base.txz plus the libraries the prepare step installs).
+        # The workspace builds with the rustup toolchain on the x86_64 guest, and rustup
+        # installs that release's aarch64-unknown-freebsd standard library. C code links with
+        # base clang and lld against an arm64 sysroot (base.txz plus the libraries the
+        # prepare step installs).
         target=aarch64-unknown-freebsd
         X=/var/tmp/craft-cross
         S=$X/sysroot
@@ -83,28 +71,15 @@ jobs:
         release=$(freebsd-version -u | sed 's/-p[0-9]*$//')
         P="-o ABI=FreeBSD:${release%%.*}:aarch64 -o OSVERSION=$(uname -U) -o PKG_DBDIR=$X/db -o PKG_CACHEDIR=$X/cache -o IGNORE_OSVERSION=yes"
         pkg $P update -q
-        host=$(pkg query %v rust)
-        cross=$(pkg $P rquery %v rust)
-        # FreeBSD pkg versions are upstream[_PORTREVISION][,epoch]. The amd64
-        # and aarch64 lang/rust packages can land days apart with only a
-        # rebuild suffix different (for example 1.98.1_1 vs 1.98.1). rustc
-        # itself rejects an incompatible std (E0514), so a same-release
-        # rebuild is safe.
-        pkg_rust_upstream() {
-          v=${1%,*}
-          printf '%s\n' "$v" | sed 's/_[0-9][0-9]*$//'
-        }
-        if [ "$host" != "$cross" ]; then
-          echo "::notice::lang/rust is $host for amd64 but $cross for aarch64"
-        fi
-        if [ "$(pkg_rust_upstream "$host")" != "$(pkg_rust_upstream "$cross")" ]; then
-          echo "error: lang/rust is $host for amd64 but $cross for aarch64; the standard library must match the compiler" >&2
+        export PATH="$HOME/.cargo/bin:$PATH"
+        # In the checkout, rustc resolves to the toolchain rust-toolchain.toml names, and
+        # rustup installs it on first use.
+        sysroot=$(rustc --print sysroot)
+        # rustup publishes this target's standard library from Rust 1.98.0 on.
+        if ! rustup target add --toolchain "${sysroot##*/}" "$target"; then
+          echo "error: rustup could not add $target to ${sysroot##*/}. Rust 1.98.0 is the first release to publish this target's standard library." >&2
           exit 1
         fi
-        pkg $P fetch -y -q rust
-        # pkg links each name-version.pkg to its hashed file.
-        tar -xf "$X/cache/rust-$cross.pkg" -C "$X" --include "*usr/local/lib/rustlib/$target/*"
-        cp -R "$X/usr/local/lib/rustlib/$target" /usr/local/lib/rustlib/
         base=https://download.freebsd.org/releases/arm64/aarch64/$release
         # Bound transient network retries; never extract an unverified partial file.
         # 15.1-RELEASE base.txz is ~148 MB. A 180s cap is shorter than a typical
@@ -179,6 +154,9 @@ jobs:
           exit 1
         fi
         rustc --print target-libdir --target "$target"
+        # Compile and link a program against the installed standard library.
+        printf 'fn main() {}\n' > "$X/std-check.rs"
+        rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
 
         date -u +%s > /var/tmp/toolchain-end-epoch
       timeout-minutes: 20
@@ -191,12 +169,13 @@ jobs:
         cp /var/tmp/toolchain-start-epoch /var/tmp/toolchain-end-epoch "$out/"
         freebsd-version -ku > "$out/freebsd-version"
         uname -m > "$out/host-architecture"
+        export PATH="$HOME/.cargo/bin:$PATH"
         rustc -vV > "$out/compiler"
         pkg query '%n-%v' | sort > "$out/host-packages"
         sha256 -q /var/tmp/craft-cross/base.txz > "$out/base.sha256"
         sha256 -q /var/tmp/craft-cross/MANIFEST > "$out/manifest.sha256"
         sha256 /var/tmp/craft-cross/cache/*.pkg > "$out/target-package-digests"
-        find -s /usr/local/lib/rustlib/aarch64-unknown-freebsd -type f -exec sha256 {} + > "$out/target-stdlib-digests"
+        find -s "$(rustc --print target-libdir --target aarch64-unknown-freebsd)" -type f -exec sha256 {} + > "$out/target-stdlib-digests"
         find -s /var/tmp/craft-cross/sysroot -type f -exec sha256 {} + > "$out/sysroot-file-digests"
     - name: Collect enumerated phase evidence
       shell: bash
@@ -220,7 +199,7 @@ jobs:
             'cross_setup_seconds': int((root / 'toolchain-end-epoch').read_text()) - int((root / 'toolchain-start-epoch').read_text()),
             'evidence_sha256': files,
             'timing_scope': 'cross_setup_seconds excludes VM boot and host package preparation; total duration is the Actions job startedAt/completedAt',
-            'not_validated': ['cross compilation', 'application tests', 'reusable artifact consumption'],
+            'not_validated': ['application (workspace) cross-compilation', 'application tests', 'reusable artifact consumption'],
         }
         (root / 'provenance.json').write_text(json.dumps(evidence, indent=2) + '\n')
         print(json.dumps(evidence, indent=2))
