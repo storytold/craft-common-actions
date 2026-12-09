@@ -233,6 +233,11 @@ on:
         type: string
         required: false
         default: "15"
+      cache-drop-executables:
+        description: "Packages, separated by spaces or commas, whose executables the leg that saves leaves out of the entry (actions/cache-trim's drop-executables), before the cache-max-size cap applies. Suits packages that depend on nearly the whole workspace (the app shell, the binaries): almost every change rebuilds their test executables anyway, so keeping them only costs cache space and restore time. Their libraries and build scripts stay. Empty (default) leaves none out"
+        type: string
+        required: false
+        default: ""
       lint-cache:
         description: "Restore and save the lint legs' dependency-cache entry (`lint`, about 1 GB per OS). `false` runs the lint legs without a dependency cache, which frees that much of the repository's cache budget for a slower lint leg"
         type: boolean
@@ -839,6 +844,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/cache-trim@main
         with:
           max-size: ${{ inputs.cache-max-size }}
+          drop-executables: ${{ inputs.cache-drop-executables }}
 
       # The `result` job reads it: the build job's result covers every runner.
       - name: Record the build's result
@@ -1067,6 +1073,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/cache-trim@main
         with:
           max-size: ${{ inputs.cache-max-size }}
+          drop-executables: ${{ inputs.cache-drop-executables }}
 
       # The `result` job reads these, one per shard leg: a matrix job's result covers every runner,
       # so it cannot say which runner's shards passed. Each leg's marker holds that leg's latest
@@ -1523,6 +1530,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/cache-trim@main
         with:
           max-size: ${{ inputs.cache-max-size }}
+          drop-executables: ${{ inputs.cache-drop-executables }}
 
       # Setup's rust-cache uses save-mode approved: its post step saves the entry, under the key and
       # paths Setup computed, only when this step ran, so only after a merge.

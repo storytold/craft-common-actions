@@ -18,6 +18,14 @@ inputs:
       stay. A value that is not a positive number fails the step and trims nothing
     required: false
     default: ""
+  drop-executables:
+    description: >-
+      Packages, separated by spaces or commas, whose recorded executables are removed before the
+      max-size cap applies: packages that depend on nearly the whole workspace, so almost every
+      change rebuilds their executables anyway. Their libraries and build scripts stay. Empty
+      (default) removes none
+    required: false
+    default: ""
 
 runs:
   using: "composite"
@@ -27,4 +35,5 @@ runs:
       env:
         TRIM: ${{ github.action_path }}/trim.py
         CRAFT_CACHE_MAX_GB: ${{ inputs.max-size }}
+        CRAFT_CACHE_DROP_EXECUTABLES: ${{ inputs.drop-executables }}
       run: python "$TRIM"
