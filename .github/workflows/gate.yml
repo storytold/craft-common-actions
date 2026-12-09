@@ -228,6 +228,11 @@ on:
         type: boolean
         required: false
         default: false
+      cache-replace:
+        description: "With cache-workspace-crates: where the dependency cache saves, a `cache replace` job deletes the rolling entries that the new entry replaced as soon as the saving job ends (the build job, or the `cache warm (<os>)` leg; without either, after the gate legs), instead of leaving them until the caller prunes after the run. It deletes only this call's rolling entries created before the run started, and only for an OS whose rolling entry was saved during the run. The job inherits the caller's token, so the caller must grant the gate call `permissions: actions: write`; without it the job warns and deletes nothing. false (default): no such job"
+        type: boolean
+        required: false
+        default: false
       cache-max-size:
         description: "Gigabytes (10^9 bytes) the saved entry's build units may hold on disk before compression (actions/cache-trim's max-size); empty sets no cap. Over the cap, the leg that saves removes recorded executables, largest first: integration tests, benchmarks and examples before unit-test harnesses and binaries. The next run links the removed ones again. Libraries and build scripts stay"
         type: string
@@ -1538,6 +1543,43 @@ jobs:
         if: steps.unpack.outputs.skip == 'false'
         shell: bash
         run: echo "CRAFT_CACHE_SAVE_APPROVED=true" >> "$GITHUB_ENV"
+
+  # With cache-replace: once the job that saves the rolling entry ends (the build job, or a
+  # `cache warm (<os>)` leg), deletes the rolling entries the new one replaced, so the branch does
+  # not hold two rolling entries while the test legs run. Entries created since the run started
+  # stay. The job sets no permissions, so it inherits the caller's token: it needs
+  # `actions: write`, which the other jobs never get. The step warns instead of failing the run.
+  cache-replace:
+    needs: [main-ci-turn, build, warm-single, warm-superseding, warm-merge]
+    if: >-
+      ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && inputs.cache-replace && inputs.cache-workspace-crates
+      && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch'))
+      && (contains(fromJSON('["success", "failure"]'), needs.build.result) || contains(fromJSON('["success", "failure"]'), needs.warm-single.result)
+      || contains(fromJSON('["success", "failure"]'), needs.warm-superseding.result) || contains(fromJSON('["success", "failure"]'), needs.warm-merge.result)) }}
+    name: cache replace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps: &cache-replace-steps
+      - *harden-runner
+      - name: Delete the replaced rolling entries
+        uses: storytold/craft-common-actions/actions/cache-prune@main
+        continue-on-error: true
+        with:
+          ref: ${{ github.ref }}
+          replace-rolling: ${{ inputs.cache-version }}-rust-${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}
+
+  # With cache-replace, where the gate legs save the rolling entry themselves (no archive-command
+  # and no warm-command): the same deletion, once every gate leg has ended.
+  cache-replace-gate:
+    needs: [main-ci-turn, gate]
+    if: >-
+      ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && inputs.cache-replace && inputs.cache-workspace-crates
+      && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch'))
+      && inputs.archive-command == '' && inputs.warm-command == '' && contains(fromJSON('["success", "failure"]'), needs.gate.result) }}
+    name: cache replace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps: *cache-replace-steps
 
   # With test-shards, the gate's result per runner under the `gate (<os>)` name the unsharded leg
   # has, so required checks stay as they are: it passes only when every one of that runner's shards
