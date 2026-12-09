@@ -890,29 +890,46 @@ class SharedCachePathsTests(unittest.TestCase):
         (_, _), home = self.hosted()
         self.assertEqual((self.shared / 'ws').resolve(), (self.root / 'work/app/app').resolve())
         self.assertEqual((self.shared / 'cargo-home').resolve(), (home / '.cargo').resolve())
-        self.assertEqual(self.exported, [])
         shutil.rmtree(self.shared)
         # On a runner-provided cargo home rust-cache still gets the job-private directory.
         self.cluster()
         self.assertEqual((self.shared / 'cargo-home').resolve(), (self.root / '_work/_temp/rust-cache-cargo-home').resolve())
 
-    def test_cargo_builds_with_the_hosted_spelling_of_a_runner_cargo_home(self):
-        (status, _), home, cache = self.cluster()
-        self.assertEqual(status, 0)
-        self.assertEqual(self.exported, [f'CARGO_HOME={home}/.cargo'])
-        self.assertEqual((home / '.cargo').resolve(), cache.resolve())
-        # A second call in the same job finds its own link.
+    def test_both_kinds_build_with_one_cargo_home_spelling(self):
+        # Cargo fingerprints a dependency by its source path under CARGO_HOME, so a dependency built
+        # on the cluster stays fresh on a hosted runner only when CARGO_HOME is spelled the same.
+        (status, _), home = self.hosted()
+        self.assertEqual((status, self.exported), (0, [f'CARGO_HOME={self.shared}/cargo']))
+        self.assertEqual((self.shared / 'cargo').resolve(), (home / '.cargo').resolve())
+        shutil.rmtree(self.shared)  # another machine
+        (status, _), _, cache = self.cluster()
+        self.assertEqual((status, self.exported), (0, [f'CARGO_HOME={self.shared}/cargo']))
+        self.assertEqual((self.shared / 'cargo').resolve(), cache.resolve())
+        # A second call in the same job keeps its own links.
         (status, out), _, _ = self.cluster()
-        self.assertEqual((status, self.exported), (0, [f'CARGO_HOME={home}/.cargo']))
+        self.assertEqual((status, self.exported), (0, [f'CARGO_HOME={self.shared}/cargo']))
         self.assertNotIn('::warning::', out)
 
-    def test_an_existing_cargo_directory_is_left_alone(self):
+    def test_a_second_hosted_call_inherits_the_exported_cargo_home(self):
+        # The first call exports CARGO_HOME=<shared>/cargo; a second call in the job sees it.
+        (status, _), home = self.hosted()
+        self.assertEqual(status, 0)
+        status, out = self.run_step('work/app/app', home, cargo_home=f'{self.shared}/cargo')
+        self.assertEqual(status, 0)
+        self.assertNotIn('::warning::', out)
+        self.assertEqual(self.exported, [f'CARGO_HOME={self.shared}/cargo'])
+        for link in ('cargo', 'cargo-home'):
+            self.assertEqual((self.shared / link).resolve(), (home / '.cargo').resolve(), link)
+
+    def test_the_cluster_image_s_own_cargo_directory_does_not_matter(self):
+        # The cluster image has a /home/runner/.cargo of its own (main run 48306319544).
         home = self.root / 'cluster-home'
         (home / '.cargo').mkdir(parents=True)
-        (status, out), _, _ = self.cluster()
+        (status, out), _, cache = self.cluster()
         self.assertEqual(status, 0)
-        self.assertIn('::warning::', out)
-        self.assertEqual(self.exported, [])
+        self.assertNotIn('::warning::', out)
+        self.assertEqual(self.exported, [f'CARGO_HOME={self.shared}/cargo'])
+        self.assertEqual((self.shared / 'cargo').resolve(), cache.resolve())
         self.assertTrue((home / '.cargo').is_dir() and not (home / '.cargo').is_symlink())
 
     def test_another_job_s_link_keeps_this_job_on_its_own_paths(self):
@@ -962,6 +979,8 @@ class SharedCachePathsTests(unittest.TestCase):
         home = self.root / 'hosted-home'
         self.assertEqual(self.run_step('work/app/app', home, cargo_home='cargo-cache')[0], 0)
         self.assertEqual(os.readlink(self.shared / 'cargo-home'), str((self.root / 'work/app/app').resolve() / 'cargo-cache'))
+        # An absent cargo home is created, so the exported CARGO_HOME link does not dangle.
+        self.assertTrue((self.shared / 'cargo').resolve().is_dir())
 
     def test_a_checkout_at_another_depth_keeps_its_own_paths(self):
         # The archive is relative to the checkout, so only the depth both runner kinds share brings the
