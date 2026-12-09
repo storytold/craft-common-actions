@@ -1,0 +1,1017 @@
+# Temporary benchmark workflow. Do not merge this branch.
+---
+name: Sonar benchmark variant
+'on':
+  workflow_call:
+    inputs:
+      runner:
+        description: 'Hosted Ubuntu label for the whole coverage workflow: ubuntu-latest
+          (default) or ubuntu-24.04.'
+        type: string
+        default: ubuntu-latest
+      project-key:
+        description: SonarCloud project key (defaults to storytold_<repo>)
+        type: string
+        required: false
+        default: ''
+      fonts-ref:
+        description: craft-fonts commit for tests that lay out text (empty skips the
+          checkout)
+        type: string
+        required: false
+        default: ''
+      coverage-application-binaries:
+        description: Space-separated application binary names executed by integration
+          tests to include in sharded coverage
+        type: string
+        required: false
+        default: ''
+      linux-test-packages:
+        description: Additional Ubuntu packages needed to execute the caller's tests
+        type: string
+        required: false
+        default: ''
+      pdf-test-fonts:
+        description: Provision the caller's pinned PDF test fonts with scripts/fetch-pdf-test-fonts.py
+        type: boolean
+        required: false
+        default: false
+      python-coverage-source:
+        description: Optional Python source directory to measure; requires python-coverage-script
+        type: string
+        required: false
+        default: ''
+      python-coverage-script:
+        description: Optional Python test script; requires python-coverage-source
+        type: string
+        required: false
+        default: ''
+      sqlx-offline:
+        description: Build with SQLX_OFFLINE=true, so sqlx's query macros read the
+          committed .sqlx metadata instead of connecting to the DATABASE_URL a repository's
+          .env may name.
+        type: boolean
+        required: false
+        default: false
+      cargo-features:
+        description: Extra cargo features for the coverage build, e.g. some-crate/skip_database_tests
+          (comma separated; empty adds none).
+        type: string
+        required: false
+        default: ''
+      node-coverage-script:
+        description: Optional npm script that runs the JavaScript/TypeScript tests
+          with coverage (e.g. test:coverage), after `npm ci --ignore-scripts`. Point
+          sonar.javascript.lcov.reportPaths at its lcov report in sonar-project.properties.
+        type: string
+        required: false
+        default: ''
+      node-version:
+        description: Node.js version for node-coverage-script
+        type: string
+        required: false
+        default: '22'
+      timeout-minutes:
+        description: Maximum job runtime, including coverage generation and the scan
+        type: number
+        required: false
+        default: 150
+      shards:
+        description: Run the Rust tests as this many parallel partitions of one prebuilt
+          instrumented archive (1 keeps the single `cargo llvm-cov` job; default 4).
+          Doctests are not run when sharded.
+        type: number
+        required: false
+        default: 4
+      sampled-rust-tests:
+        description: 'Use the Craft Workspace gate budgets for Rust coverage: one
+          eighth of the hostile-input cases and 64 proptest cases.'
+        type: boolean
+        required: false
+        default: false
+      build-cache:
+        description: Restore and save the instrumented archive build's dependency
+          cache (about 1.3 GB, saved on main). false builds the archive without it,
+          which frees that much of the repository's cache budget for a slower build
+          on main.
+        type: boolean
+        required: false
+        default: true
+      rust-test-threads:
+        description: Optional positive Rust test-harness thread count for the single-job
+          cargo llvm-cov path (shards <= 1). Empty keeps the test harness default;
+          ignored by sharded nextest runs.
+        type: string
+        required: false
+        default: ''
+      build-jobs:
+        description: Parallel rustc jobs for the instrumented coverage build (1-4).
+          Default 2 so a cold llvm-cov workspace build stays within hosted-runner
+          memory; too many jobs can shut the runner down mid-archive (exit 143).
+        type: number
+        required: false
+        default: 2
+      variant:
+        type: string
+        required: true
+      seed-cache:
+        type: boolean
+        default: false
+      archive-only:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  COVERAGE_IGNORE: "(^|/)(vendor|xtask|tests|examples|benches)/|/(tests\\.rs|[0-9a-zA-Z_-]+[_-]tests\\.rs)$"
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+  SOURCE_SHA: e67d135970fa7295d76de3743a37c3b067c2d689
+jobs:
+  plan:
+    name: Plan coverage shards
+    if: inputs.shards > 1
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner]
+      }}
+    timeout-minutes: 5
+    outputs:
+      matrix: "${{ steps.matrix.outputs.matrix }}"
+    steps:
+    - name: Harden runner
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+      with:
+        egress-policy: block
+        allowed-endpoints: "*.amazontrust.com:80 motd.ubuntu.com:443 *.amazonaws.com:443
+          *.crates.io:443 *.s3.amazonaws.com:443 *.s3.eu-central-1.amazonaws.com:443
+          *.github.com:443 *.githubusercontent.com:443 *.microsoft.com:443 *.openpgp.org:443
+          *.pythonhosted.org:443 *.sonarcloud.io:443 *.sonarsource.com:443 api.github.com:443
+          archive.ubuntu.com:80 archive.ubuntu.com:443 azure.archive.ubuntu.com:80
+          azure.archive.ubuntu.com:443 binaries.sonarsource.com:443 crates.io:443
+          esm.ubuntu.com:443 files.pythonhosted.org:443 github.com:443 index.crates.io:443
+          keys.openpgp.org:443 keyserver.ubuntu.com:443 *.dotsrc.org:443 *.kernel.org:443
+          mirrors.dotsrc.org:443 mirrors.edge.kernel.org:443 objects.githubusercontent.com:443
+          packages.microsoft.com:443 pypi.org:443 release-assets.githubusercontent.com:443
+          scanner.sonarcloud.io:443 security.ubuntu.com:80 security.ubuntu.com:443
+          sonarcloud.io:443 static.crates.io:443 static.rust-lang.org:443\n"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        repository: storytold/craft-libs
+        ref: e67d135970fa7295d76de3743a37c3b067c2d689
+    - name: Build shard matrix
+      id: matrix
+      env:
+        SHARDS: "${{ inputs.shards }}"
+      run: |
+        # The matrix caps at 256 jobs, and nextest partitions need whole numbers.
+        case "$SHARDS" in
+          ''|*[!0-9]*) echo "::error::shards must be a whole number, got '$SHARDS'"; exit 1 ;;
+        esac
+        if [ "$SHARDS" -gt 256 ]; then
+          echo "::error::shards must be at most 256 (the GitHub Actions matrix limit), got $SHARDS"
+          exit 1
+        fi
+        # Same gate as the scan job: no token or no Rust workspace means no coverage to shard.
+        if [ -f Cargo.toml ]; then
+          echo "matrix={\"shard\":[$(seq -s, 1 "$SHARDS")]}" >>"$GITHUB_OUTPUT"
+        else
+          echo 'matrix={"shard":[]}' >>"$GITHUB_OUTPUT"
+        fi
+  build:
+    name: Build instrumented test archive
+    needs: plan
+    if: needs.plan.outputs.matrix != '{"shard":[]}'
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner]
+      }}
+    timeout-minutes: "${{ inputs.timeout-minutes }}"
+    env:
+      CARGO_BUILD_JOBS: "${{ inputs.build-jobs }}"
+    steps:
+    - name: Harden runner
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+      with:
+        egress-policy: block
+        allowed-endpoints: "*.amazontrust.com:80 motd.ubuntu.com:443 *.amazonaws.com:443
+          *.crates.io:443 *.s3.amazonaws.com:443 *.s3.eu-central-1.amazonaws.com:443
+          *.github.com:443 *.githubusercontent.com:443 *.microsoft.com:443 *.openpgp.org:443
+          *.pythonhosted.org:443 *.sonarcloud.io:443 *.sonarsource.com:443 api.github.com:443
+          archive.ubuntu.com:80 archive.ubuntu.com:443 azure.archive.ubuntu.com:80
+          azure.archive.ubuntu.com:443 binaries.sonarsource.com:443 crates.io:443
+          esm.ubuntu.com:443 files.pythonhosted.org:443 github.com:443 ${{ github.repository
+          == 'storytold/craft-launcher' && 'getartcraft.com:443' || '' }} index.crates.io:443
+          keys.openpgp.org:443 keyserver.ubuntu.com:443 *.dotsrc.org:443 *.kernel.org:443
+          mirrors.dotsrc.org:443 mirrors.edge.kernel.org:443 objects.githubusercontent.com:443
+          packages.microsoft.com:443 pypi.org:443 release-assets.githubusercontent.com:443
+          scanner.sonarcloud.io:443 security.ubuntu.com:80 security.ubuntu.com:443
+          sonarcloud.io:443 static.crates.io:443 static.rust-lang.org:443\n"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        repository: storytold/craft-libs
+        ref: e67d135970fa7295d76de3743a37c3b067c2d689
+    - name: Check out craft-fonts
+      uses: storytold/craft-common-actions/actions/checkout-craft-fonts@18fba6c22626f6eab1745e9059375e57a446eb45
+      with:
+        ref: "${{ inputs.fonts-ref }}"
+    - name: Check out craft-i18n
+      uses: storytold/craft-common-actions/actions/checkout-craft-i18n@18fba6c22626f6eab1745e9059375e57a446eb45
+    - name: Require requested craft-fonts
+      if: inputs.fonts-ref != ''
+      shell: bash
+      env:
+        CRAFT_FONTS_PATH: "${{ github.workspace }}/craft-fonts"
+      run: |
+        echo "CRAFT_FONTS_DIR=$CRAFT_FONTS_PATH" >> "$GITHUB_ENV"
+        echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+    - name: Free disk space
+      run: 'nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        </dev/null >/dev/null 2>&1 &
+
+'
+    - name: Add swap space
+      shell: bash
+      run: |
+        set -euo pipefail
+        free -h
+        dir=/mnt
+        if ! sudo test -w "$dir"; then dir="$RUNNER_TEMP"; fi
+        file="$dir/craft-swapfile"
+        sudo swapoff -a
+        sudo rm -f /mnt/swapfile
+        sudo fallocate -l 16G "$file"
+        sudo chmod 600 "$file"
+        sudo mkswap "$file" >/dev/null
+        sudo swapon "$file"
+        free -h
+    - name: Install Linux build dependencies
+      uses: storytold/craft-common-actions/actions/install-apt-packages@18fba6c22626f6eab1745e9059375e57a446eb45
+      with:
+        packages: pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev
+          libxrandr-dev libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev
+          libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev libgl1-mesa-dev mesa-vulkan-drivers
+    - name: Install Rust and cargo-llvm-cov
+      run: |
+        rustup toolchain install 1.100.1 --profile minimal --component llvm-tools-preview
+        rustup default 1.100.1
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: cargo-llvm-cov,cargo-nextest@0.9.150
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      if: inputs.build-cache
+      with:
+        prefix-key: "${{ inputs.runner == 'ubuntu-24.04' && 'v0-rust-ubuntu24' ||
+          'v0-rust' }}"
+        save-if: "${{ inputs.seed-cache }}"
+        shared-key: "${{ format('sonar-benchmark-{0}-{1}', github.run_id, github.run_attempt)
+          }}"
+      id: benchmark-cache
+    - name: Require an exact dependency cache hit
+      if: inputs.build-cache && !inputs.seed-cache
+      env:
+        CACHE_HIT: "${{ steps.benchmark-cache.outputs.cache-hit }}"
+      run: |
+        if [ "$CACHE_HIT" != true ]; then
+          echo '::error::The benchmark dependency cache was not restored exactly'
+          exit 1
+        fi
+    - name: Provision pinned PDF test fonts
+      if: inputs.pdf-test-fonts
+      shell: bash
+      run: |
+        python3 scripts/fetch-pdf-test-fonts.py "$RUNNER_TEMP/craft-pdf-test-fonts"
+        echo "CRAFT_PDF_TEST_FONT_DIR=$RUNNER_TEMP/craft-pdf-test-fonts" >> "$GITHUB_ENV"
+    - name: Validate build concurrency
+      shell: bash
+      run: |
+        case "$CARGO_BUILD_JOBS" in
+          1|2|3|4) ;;
+          *) echo "::error::build-jobs must be an integer from 1 to 4, got '$CARGO_BUILD_JOBS'"; exit 1 ;;
+        esac
+    - name: Build instrumented test archive
+      env:
+        CARGO_TERM_COLOR: always
+        CARGO_PROFILE_DEV_DEBUG: '0'
+        SQLX_OFFLINE_INPUT: "${{ inputs.sqlx-offline }}"
+        CARGO_FEATURES: "${{ inputs.cargo-features }}"
+      run: |
+        # Opt-in build settings; validated because they reach the cargo command line.
+        if [[ ! "$CARGO_FEATURES" =~ ^[A-Za-z0-9_/,-]*$ ]]; then
+          echo "::error::cargo-features may only hold feature names, '/', '-', '_' and ',', got '$CARGO_FEATURES'"
+          exit 1
+        fi
+        if [ "$SQLX_OFFLINE_INPUT" = true ]; then export SQLX_OFFLINE=true; fi
+        features=()
+        if [ -n "$CARGO_FEATURES" ]; then features=(--features "$CARGO_FEATURES"); fi
+        # show-env sets the instrumentation flags the same way the unsharded run gets them.
+        # shellcheck disable=SC1090 # generated by cargo-llvm-cov at runtime
+        source <(cargo llvm-cov show-env --sh)
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        metric_dir="$RUNNER_TEMP/sonar-benchmark"
+        mkdir -p "$metric_dir"
+        python3 - "$metric_dir" nextest archive --timings --workspace "${features[@]}" --archive-file nextest-archive.tar.zst <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import time
+
+        def memory():
+            stats = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                key, value = line.split(":", 1)
+                stats[key] = int(value.split()[0])
+            return stats["MemTotal"] - stats["MemAvailable"], stats["SwapTotal"] - stats["SwapFree"]
+
+        def swapped_pages():
+            stats = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+            return int(stats["pswpin"]), int(stats["pswpout"])
+
+        output = Path(sys.argv[1])
+        started = time.monotonic()
+        start_memory, start_swap = memory()
+        peak_memory, peak_swap = start_memory, start_swap
+        swap_in, swap_out = swapped_pages()
+        child = subprocess.Popen(["cargo", *sys.argv[2:]])
+        while child.poll() is None:
+            used_memory, used_swap = memory()
+            peak_memory = max(peak_memory, used_memory)
+            peak_swap = max(peak_swap, used_swap)
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        end_in, end_out = swapped_pages()
+        cpu = next(
+            (line.split(":", 1)[1].strip()
+             for line in Path("/proc/cpuinfo").read_text().splitlines()
+             if line.startswith("model name")),
+            "unknown",
+        )
+        result = {
+            "source_sha": os.environ["SOURCE_SHA"],
+            "runner_image": os.getenv("ImageVersion"),
+            "cpu": cpu,
+            "cpus": os.cpu_count(),
+            "build_jobs": int(os.environ["CARGO_BUILD_JOBS"]),
+            "archive_seconds": round(time.monotonic() - started, 2),
+            "start_used_memory_kib": start_memory,
+            "peak_used_memory_kib": peak_memory,
+            "start_swap_kib": start_swap,
+            "peak_swap_kib": peak_swap,
+            "swap_in_pages": end_in - swap_in,
+            "swap_out_pages": end_out - swap_out,
+            "exit_status": child.returncode,
+        }
+        print("BUILD_METRICS " + json.dumps(result, sort_keys=True), flush=True)
+        (output / "build-metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+        sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+        PY
+        # env!("CARGO_BIN_EXE_<name>") compiles this target directory's absolute path into
+        # every test that runs a workspace binary; the shards link it to their extracted copy.
+        cargo metadata --format-version 1 --no-deps | jq -r .target_directory > target-dir.txt
+        timing="$(cat target-dir.txt)/cargo-timings/cargo-timing.html"
+        if [ -f "$timing" ]; then cp "$timing" "$metric_dir/"; fi
+    - name: Record the toolchain that built the archive
+      run: 'rustc -vV | sed -n ''s/^release: //p'' > rustc-release.txt
+
+'
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: nextest-archive-${{ inputs.variant }}
+        path: |
+          nextest-archive.tar.zst
+          rustc-release.txt
+          target-dir.txt
+        compression-level: 0
+        retention-days: 1
+      if: "${{ !inputs.archive-only }}"
+    - name: Upload build measurements
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: build-metrics-${{ inputs.variant }}
+        path: "${{ runner.temp }}/sonar-benchmark/"
+        if-no-files-found: warn
+        retention-days: 7
+  coverage:
+    name: Tests ${{ matrix.shard }}/${{ inputs.shards }}
+    needs:
+    - plan
+    - build
+    if: ${{ !inputs.archive-only && needs.plan.outputs.matrix != '{"shard":[]}' }}
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner]
+      }}
+    timeout-minutes: "${{ inputs.timeout-minutes }}"
+    strategy:
+      fail-fast: false
+      matrix: "${{ fromJSON(needs.plan.outputs.matrix) }}"
+    steps:
+    - name: Harden runner
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+      with:
+        egress-policy: block
+        allowed-endpoints: "*.amazontrust.com:80 motd.ubuntu.com:443 *.amazonaws.com:443
+          *.crates.io:443 *.s3.amazonaws.com:443 *.s3.eu-central-1.amazonaws.com:443
+          *.github.com:443 *.githubusercontent.com:443 *.microsoft.com:443 *.openpgp.org:443
+          *.pythonhosted.org:443 *.sonarcloud.io:443 *.sonarsource.com:443 api.github.com:443
+          archive.ubuntu.com:80 archive.ubuntu.com:443 azure.archive.ubuntu.com:80
+          azure.archive.ubuntu.com:443 binaries.sonarsource.com:443 crates.io:443
+          esm.ubuntu.com:443 files.pythonhosted.org:443 github.com:443 index.crates.io:443
+          keys.openpgp.org:443 keyserver.ubuntu.com:443 *.dotsrc.org:443 *.kernel.org:443
+          mirrors.dotsrc.org:443 mirrors.edge.kernel.org:443 objects.githubusercontent.com:443
+          packages.microsoft.com:443 pypi.org:443 release-assets.githubusercontent.com:443
+          scanner.sonarcloud.io:443 security.ubuntu.com:80 security.ubuntu.com:443
+          sonarcloud.io:443 static.crates.io:443 static.rust-lang.org:443\n"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        repository: storytold/craft-libs
+        ref: e67d135970fa7295d76de3743a37c3b067c2d689
+    - name: Check out craft-fonts
+      uses: storytold/craft-common-actions/actions/checkout-craft-fonts@18fba6c22626f6eab1745e9059375e57a446eb45
+      with:
+        ref: "${{ inputs.fonts-ref }}"
+    - name: Check out craft-i18n
+      uses: storytold/craft-common-actions/actions/checkout-craft-i18n@18fba6c22626f6eab1745e9059375e57a446eb45
+    - name: Require requested craft-fonts
+      if: inputs.fonts-ref != ''
+      shell: bash
+      env:
+        CRAFT_FONTS_PATH: "${{ github.workspace }}/craft-fonts"
+      run: |
+        echo "CRAFT_FONTS_DIR=$CRAFT_FONTS_PATH" >> "$GITHUB_ENV"
+        echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+    - name: Free disk space
+      run: |
+        df -h . "$RUNNER_TEMP"
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h . "$RUNNER_TEMP"
+    - name: Install Linux build dependencies
+      uses: storytold/craft-common-actions/actions/install-apt-packages@18fba6c22626f6eab1745e9059375e57a446eb45
+      with:
+        packages: pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev
+          libxrandr-dev libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev
+          libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev libgl1-mesa-dev mesa-vulkan-drivers
+          ${{ inputs.linux-test-packages }}
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+      with:
+        tool: cargo-nextest@0.9.150
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: nextest-archive-${{ inputs.variant }}
+        path: archive
+    - name: Provision pinned PDF test fonts
+      if: inputs.pdf-test-fonts
+      shell: bash
+      run: |
+        python3 scripts/fetch-pdf-test-fonts.py "$RUNNER_TEMP/craft-pdf-test-fonts"
+        echo "CRAFT_PDF_TEST_FONT_DIR=$RUNNER_TEMP/craft-pdf-test-fonts" >> "$GITHUB_ENV"
+    - name: Link the build's target directory to the extracted archive
+      shell: bash
+      env:
+        NEXTEST_EXTRACT_DIR: "${{ runner.temp }}/nextest-archive"
+      run: |
+        set -euo pipefail
+        target_dir="$(cat archive/target-dir.txt)"
+        if [[ "$target_dir" != /* || "$target_dir" == *$'\n'* || "$target_dir" == */../* ]]; then
+          echo "::error::archive/target-dir.txt must hold one absolute path, got '$target_dir'"
+          exit 1
+        fi
+        if [ -e "$target_dir" ] || [ -L "$target_dir" ]; then
+          echo "::error::$target_dir already exists, so it cannot be linked to the extracted archive"
+          exit 1
+        fi
+        mkdir -p "$(dirname "$target_dir")" "$NEXTEST_EXTRACT_DIR"
+        ln -s "$NEXTEST_EXTRACT_DIR/target" "$target_dir"
+        echo "$target_dir -> $NEXTEST_EXTRACT_DIR/target"
+    - name: Run this shard's tests
+      env:
+        LLVM_PROFILE_FILE: "${{ github.workspace }}/profraw/shard-${{ matrix.shard
+          }}-%4m.profraw"
+        SHARD: "${{ matrix.shard }}"
+        TOTAL_SHARDS: "${{ inputs.shards }}"
+        SAMPLED_RUST_TESTS: "${{ inputs.sampled-rust-tests }}"
+        NEXTEST_EXTRACT_DIR: "${{ runner.temp }}/nextest-archive"
+      run: |
+        mkdir -p profraw
+        if [ "${SAMPLED_RUST_TESTS:-false}" = true ]; then
+          export CRAFT_HOSTILE_DIVISOR=8 PROPTEST_CASES=64
+          echo 'Rust coverage uses the Workspace gate case budgets (hostile divisor 8, proptest cases 64).'
+        fi
+        # nextest exits 100 when tests fail. A red test must not hide the static analysis, so
+        # record that status for the scan job to fail after uploading analysis. Any other exit
+        # means the shard could not run its tests at all (for example a test binary nextest cannot list): fail the job, because a
+        # shard that runs nothing would scan an empty coverage report.
+        rc=0
+        cargo nextest run --archive-file archive/nextest-archive.tar.zst \
+          --extract-to "$NEXTEST_EXTRACT_DIR" --extract-overwrite \
+          --partition "count:$SHARD/$TOTAL_SHARDS" --no-fail-fast || rc=$?
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+          echo "::error::nextest could not run shard $SHARD (exit $rc)"
+          exit "$rc"
+        fi
+        mkdir -p profdata
+        printf '%s\n' "$rc" > "profdata/shard-$SHARD.status"
+        if ls profraw/*.profraw >/dev/null 2>&1; then
+          profiles=true
+        else
+          profiles=false
+        fi
+
+        if [ "$rc" -eq 100 ]; then
+          echo "::warning::Coverage shard $SHARD/$TOTAL_SHARDS has failing tests; see this job's test log."
+          if [ "$profiles" = true ]; then
+            result="**Tests failed.** Coverage profiles are available, so the SonarCloud scan will continue. A green coverage job does not mean the tests passed; see this job's log for failed tests and diagnostics."
+          else
+            result='**Tests failed.** This shard produced no coverage profiles, so its tests cannot be included in the SonarCloud scan.'
+          fi
+        else
+          if [ "$profiles" = true ]; then
+            result='**Tests passed.** Coverage profiles are available for the SonarCloud scan.'
+          else
+            result='**Tests passed.** This shard produced no coverage profiles, so its tests cannot be included in the SonarCloud scan.'
+          fi
+        fi
+        printf '### Coverage shard %s/%s\n\n%s\n' "$SHARD" "$TOTAL_SHARDS" "$result" >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "$profiles" != true ]; then
+          echo "::error::shard $SHARD produced no coverage profiles"
+          exit 1
+        fi
+        # Reclaim archive + extracted binary space before llvm-profdata merge (which only needs profraw + rustc-release.txt).
+        rm -rf archive/nextest-archive.tar.zst "$NEXTEST_EXTRACT_DIR"
+    - name: Install LLVM tools for the archive's toolchain
+      run: rustup toolchain install "$(cat archive/rustc-release.txt)" --profile minimal
+        --component llvm-tools-preview
+    - name: Merge this shard's profiles
+      shell: bash
+      env:
+        SHARD: "${{ matrix.shard }}"
+      run: |
+        set -euo pipefail
+        toolchain="$(cat archive/rustc-release.txt)"
+        llvm_bin="$(rustup run "$toolchain" rustc --print sysroot)/lib/rustlib/$(rustup run "$toolchain" rustc -vV | sed -n 's/^host: //p')/bin"
+        echo "Raw profiles: $(du -sh profraw | cut -f1) in $(find profraw -name '*.profraw' | wc -l) files"
+        df -h .
+        mkdir -p profdata
+        # failure-mode=any stops on any unreadable input. A profile cut short (a test process that
+        # crashed while writing it, or a full disk) fails this shard and names the file, instead of
+        # being uploaded and failing the scan's merge later with no shard to look at.
+        status=0
+        "$llvm_bin/llvm-profdata" merge -sparse --failure-mode=any profraw/*.profraw \
+          -o "profdata/shard-$SHARD.profdata" 2>merge-errors.txt || status=$?
+        if [ "$status" -ne 0 ]; then
+          cat merge-errors.txt >&2
+          sed -n 's/^warning: \(.*\.profraw\): \(.*\)$/\1: \2/p' merge-errors.txt | while IFS= read -r bad; do
+            echo "::error::shard $SHARD wrote a truncated or corrupt coverage profile: $bad"
+          done
+          echo "::error::llvm-profdata could not merge shard $SHARD's profiles (exit $status)"
+          rm -rf profdata
+          exit "$status"
+        fi
+        rm -rf profraw merge-errors.txt
+        echo "Merged profile: $(du -sh "profdata/shard-$SHARD.profdata" | cut -f1)"
+        df -h .
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: profdata-${{ inputs.variant }}-${{ matrix.shard }}
+        path: profdata/
+        if-no-files-found: error
+        retention-days: 1
+  sonarcloud:
+    name: Combine and compare coverage
+    needs:
+    - plan
+    - build
+    - coverage
+    if: ${{ !cancelled() && !inputs.archive-only && contains(fromJSON('["success","skipped"]'),
+      needs.plan.result) && contains(fromJSON('["success","skipped"]'), needs.build.result)
+      && contains(fromJSON('["success","skipped"]'), needs.coverage.result) }}
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-latest","ubuntu-24.04":"ubuntu-24.04"}')[inputs.runner]
+      }}
+    timeout-minutes: "${{ inputs.timeout-minutes }}"
+    env:
+      CARGO_BUILD_JOBS: "${{ inputs.build-jobs }}"
+    steps:
+    - name: Harden runner
+      uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+      with:
+        egress-policy: block
+        allowed-endpoints: "*.amazontrust.com:80 motd.ubuntu.com:443 *.amazonaws.com:443
+          *.crates.io:443 *.s3.amazonaws.com:443 *.s3.eu-central-1.amazonaws.com:443
+          *.github.com:443 *.githubusercontent.com:443 *.microsoft.com:443 *.openpgp.org:443
+          *.pythonhosted.org:443 *.sonarcloud.io:443 *.sonarsource.com:443 api.github.com:443
+          archive.ubuntu.com:80 archive.ubuntu.com:443 azure.archive.ubuntu.com:80
+          azure.archive.ubuntu.com:443 binaries.sonarsource.com:443 crates.io:443
+          esm.ubuntu.com:443 files.pythonhosted.org:443 github.com:443 ${{ github.repository
+          == 'storytold/craft-launcher' && 'getartcraft.com:443' || '' }} index.crates.io:443
+          keys.openpgp.org:443 keyserver.ubuntu.com:443 *.dotsrc.org:443 *.kernel.org:443
+          mirrors.dotsrc.org:443 mirrors.edge.kernel.org:443 objects.githubusercontent.com:443
+          packages.microsoft.com:443 pypi.org:443 registry.npmjs.org:443 release-assets.githubusercontent.com:443
+          scanner.sonarcloud.io:443 security.ubuntu.com:80 security.ubuntu.com:443
+          sonarcloud.io:443 static.crates.io:443 static.rust-lang.org:443\n"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+        repository: storytold/craft-libs
+        ref: e67d135970fa7295d76de3743a37c3b067c2d689
+    - name: Enable local coverage reporting
+      id: token
+      run: 'echo ''available=true'' >>"$GITHUB_OUTPUT"
+
+'
+    - name: Check out craft-fonts
+      if: steps.token.outputs.available == 'true' && inputs.shards <= 1
+      uses: storytold/craft-common-actions/actions/checkout-craft-fonts@18fba6c22626f6eab1745e9059375e57a446eb45
+      with:
+        ref: "${{ inputs.fonts-ref }}"
+    - name: Check out craft-i18n
+      if: steps.token.outputs.available == 'true' && inputs.shards <= 1
+      id: i18n
+      uses: storytold/craft-common-actions/actions/checkout-craft-i18n@18fba6c22626f6eab1745e9059375e57a446eb45
+    - name: Require requested craft-fonts
+      if: inputs.fonts-ref != '' && steps.token.outputs.available == 'true' && inputs.shards
+        <= 1
+      shell: bash
+      env:
+        CRAFT_FONTS_PATH: "${{ github.workspace }}/craft-fonts"
+      run: |
+        echo "CRAFT_FONTS_DIR=$CRAFT_FONTS_PATH" >> "$GITHUB_ENV"
+        echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+    - name: Free disk space
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+      run: |
+        df -h . "$RUNNER_TEMP"
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h . "$RUNNER_TEMP"
+    - name: Add swap space
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+        && inputs.shards <= 1
+      shell: bash
+      run: |
+        set -euo pipefail
+        free -h
+        dir=/mnt
+        if ! sudo test -w "$dir"; then dir="$RUNNER_TEMP"; fi
+        file="$dir/craft-swapfile"
+        sudo swapoff -a
+        sudo rm -f /mnt/swapfile
+        sudo fallocate -l 16G "$file"
+        sudo chmod 600 "$file"
+        sudo mkswap "$file" >/dev/null
+        sudo swapon "$file"
+        free -h
+    - name: Install Linux build dependencies
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+        && inputs.shards <= 1
+      uses: storytold/craft-common-actions/actions/install-apt-packages@18fba6c22626f6eab1745e9059375e57a446eb45
+      with:
+        packages: pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev
+          libxrandr-dev libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev
+          libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev libgl1-mesa-dev mesa-vulkan-drivers
+          ${{ inputs.linux-test-packages }}
+    - name: Install Rust and cargo-llvm-cov
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+        && inputs.shards <= 1
+      run: |
+        rustup toolchain install stable --profile minimal --component llvm-tools-preview
+        rustup default stable
+    - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+        && inputs.shards <= 1
+      with:
+        tool: cargo-llvm-cov
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+        && inputs.shards <= 1
+      with:
+        prefix-key: "${{ inputs.runner == 'ubuntu-24.04' && 'v0-rust-ubuntu24' ||
+          'v0-rust' }}"
+        save-if: "${{ github.ref == 'refs/heads/main' }}"
+    - name: Provision pinned PDF test fonts
+      if: inputs.pdf-test-fonts && steps.token.outputs.available == 'true' && hashFiles('Cargo.toml')
+        != '' && inputs.shards <= 1
+      shell: bash
+      run: |
+        python3 scripts/fetch-pdf-test-fonts.py "$RUNNER_TEMP/craft-pdf-test-fonts"
+        echo "CRAFT_PDF_TEST_FONT_DIR=$RUNNER_TEMP/craft-pdf-test-fonts" >> "$GITHUB_ENV"
+    - name: Fetch locked Rust dependencies
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+        && inputs.shards <= 1
+      run: cargo fetch --locked
+    - name: Validate build concurrency
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+        && inputs.shards <= 1
+      shell: bash
+      run: |
+        case "$CARGO_BUILD_JOBS" in
+          1|2|3|4) ;;
+          *) echo "::error::build-jobs must be an integer from 1 to 4, got '$CARGO_BUILD_JOBS'"; exit 1 ;;
+        esac
+    - name: Generate Rust coverage
+      id: coverage
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+        && inputs.shards <= 1
+      continue-on-error: true
+      env:
+        CARGO_TERM_COLOR: always
+        CARGO_PROFILE_DEV_DEBUG: '0'
+        SQLX_OFFLINE_INPUT: "${{ inputs.sqlx-offline }}"
+        CARGO_FEATURES: "${{ inputs.cargo-features }}"
+        RUST_TEST_THREADS_INPUT: "${{ inputs.rust-test-threads }}"
+        SAMPLED_RUST_TESTS: "${{ inputs.sampled-rust-tests }}"
+      run: |
+        # Opt-in build settings; validated because they reach the cargo command line.
+        if [[ ! "$CARGO_FEATURES" =~ ^[A-Za-z0-9_/,-]*$ ]]; then
+          echo "::error::cargo-features may only hold feature names, '/', '-', '_' and ',', got '$CARGO_FEATURES'"
+          exit 1
+        fi
+        if [[ -n "$RUST_TEST_THREADS_INPUT" && ! "$RUST_TEST_THREADS_INPUT" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::rust-test-threads must be a positive integer, got '$RUST_TEST_THREADS_INPUT'"
+          exit 1
+        fi
+        if [ "$SQLX_OFFLINE_INPUT" = true ]; then export SQLX_OFFLINE=true; fi
+        if [ -n "$RUST_TEST_THREADS_INPUT" ]; then export RUST_TEST_THREADS="$RUST_TEST_THREADS_INPUT"; fi
+        if [ "${SAMPLED_RUST_TESTS:-false}" = true ]; then
+          export CRAFT_HOSTILE_DIVISOR=8 PROPTEST_CASES=64
+          echo 'Rust coverage uses the Workspace gate case budgets (hostile divisor 8, proptest cases 64).'
+        fi
+        features=()
+        if [ -n "$CARGO_FEATURES" ]; then features=(--features "$CARGO_FEATURES"); fi
+        # Run every instrumented test and remember failures, but still create coverage so
+        # SonarCloud can publish diagnostics before this workflow reports a red result.
+        set +e
+        cargo llvm-cov --workspace "${features[@]}" --no-report --no-fail-fast \
+          --ignore-filename-regex "$COVERAGE_IGNORE"
+        test_status=$?
+        set -e
+        echo "test_status=$test_status" >> "$GITHUB_OUTPUT"
+        cargo llvm-cov report --lcov --output-path lcov.info \
+          --ignore-filename-regex "$COVERAGE_IGNORE"
+    - name: Download shard profiles and archive
+      id: shard-profiles
+      if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml')
+        != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        pattern: profdata-${{ inputs.variant }}-*
+        path: profdata
+        merge-multiple: true
+    - name: Download test archive
+      if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml')
+        != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: nextest-archive-${{ inputs.variant }}
+        path: archive
+    - name: Install LLVM tools for the archive's toolchain
+      if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml')
+        != ''
+      run: rustup toolchain install "$(cat archive/rustc-release.txt)" --profile minimal
+        --component llvm-tools-preview
+    - name: Combine shard coverage
+      if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml')
+        != ''
+      shell: bash
+      env:
+        COVERAGE_APPLICATION_BINARIES: "${{ inputs.coverage-application-binaries }}"
+      run: |
+        set -euo pipefail
+        toolchain="$(cat archive/rustc-release.txt)"
+        llvm_bin="$(rustup run "$toolchain" rustc --print sysroot)/lib/rustlib/$(rustup run "$toolchain" rustc -vV | sed -n 's/^host: //p')/bin"
+        target_dir="$(cat archive/target-dir.txt)"
+        if [[ "$target_dir" != /* || "$target_dir" == *$'\n'* || "$target_dir" == */../* ]]; then
+          echo "::error::archive/target-dir.txt must hold one absolute path, got '$target_dir'"
+          exit 1
+        fi
+        # cargo llvm-cov report also leaves out dependency, standard library, toolchain and build
+        # output sources; llvm-cov export applies only the regex it is given.
+        regex_escape() { printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'; }
+        ignore="$COVERAGE_IGNORE"
+        ignore+="|^$(regex_escape "${CARGO_HOME:-$HOME/.cargo}")/(registry|git)/"
+        ignore+='|/rustc/([0-9a-f]+|[0-9]+\.[0-9]+\.[0-9]+)/'
+        ignore+="|^$(regex_escape "${RUSTUP_HOME:-$HOME/.rustup}")/toolchains(\$|/)"
+        ignore+="|^$(regex_escape "$target_dir")(\$|/)"
+        df -h . "$RUNNER_TEMP"
+        # Each shard merged its own raw profiles; combine those. Retain the shard profiles
+        # until the merge succeeds, then release them before unpacking the test binaries.
+        "$llvm_bin/llvm-profdata" merge -sparse profdata/*.profdata -o coverage.profdata
+        rm -f profdata/*.profdata
+        df -h . "$RUNNER_TEMP"
+        # Unpack outside the checkout: the scanner analyses everything under the workspace, and build
+        # output (generated sources) there would be counted as duplicated code.
+        extracted="$(mktemp -d "$RUNNER_TEMP/coverage-archive.XXXXXX")"
+        trap 'rm -rf "$extracted"' EXIT
+        tar --zstd -xf archive/nextest-archive.tar.zst -C "$extracted"
+        rm -f archive/nextest-archive.tar.zst
+        # Include the test executables, then any application targets the caller executes as children.
+        objects=()
+        while IFS= read -r name; do
+          while IFS= read -r -d '' file; do objects+=("$file"); done < <(find "$extracted" -type f -name "$name" -print0)
+        done < <(jq -r '."rust-binaries"[] | select(."build-platform" == "target") | ."binary-path" | split("/") | last' "$extracted/target/nextest/binaries-metadata.json")
+        for name in ${COVERAGE_APPLICATION_BINARIES:-}; do
+          app=$(jq -er --arg name "$name" '
+            [."rust-build-meta"."non-test-binaries"[][] | select(.name == $name and .kind == "bin-exe" and ."build-platform" == "target") | .path]
+            | unique | if length == 1 then .[0] else error("expected one target executable: " + $name) end
+          ' "$extracted/target/nextest/binaries-metadata.json")
+          objects+=("$extracted/target/$app")
+        done
+        if [ "${#objects[@]}" -eq 0 ]; then
+          echo "::error::No test binaries found in the archive metadata"
+          exit 1
+        fi
+        extra=()
+        for object in "${objects[@]:1}"; do extra+=(-object "$object"); done
+        "$llvm_bin/llvm-cov" export -format=lcov -instr-profile=coverage.profdata \
+          "${objects[0]}" "${extra[@]}" -ignore-filename-regex="$ignore" >lcov.info
+        rm -f coverage.profdata
+    - name: Prepare Rust LCOV for the sensor
+      if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != ''
+        && hashFiles('lcov.info') != ''
+      continue-on-error: true
+      uses: storytold/craft-common-actions/actions/sonar-lcov@18fba6c22626f6eab1745e9059375e57a446eb45
+      with:
+        path: lcov.info
+    - name: Generate Python coverage
+      if: steps.token.outputs.available == 'true' && (inputs.python-coverage-source
+        != '' || inputs.python-coverage-script != '')
+      shell: bash
+      env:
+        PYTHON_COVERAGE_SOURCE: "${{ inputs.python-coverage-source }}"
+        PYTHON_COVERAGE_SCRIPT: "${{ inputs.python-coverage-script }}"
+      run: |
+        set -euo pipefail
+        if [[ -z "$PYTHON_COVERAGE_SOURCE" || -z "$PYTHON_COVERAGE_SCRIPT" ]]; then
+          echo '::error::Python coverage requires both source and test script inputs'
+          exit 1
+        fi
+        if [[ ! -d "$PYTHON_COVERAGE_SOURCE" || ! -f "$PYTHON_COVERAGE_SCRIPT" ]]; then
+          echo '::error::Python coverage source directory or test script is missing'
+          exit 1
+        fi
+        source_dir=$(realpath -- "$PYTHON_COVERAGE_SOURCE")
+        test_script=$(realpath -- "$PYTHON_COVERAGE_SCRIPT")
+        workspace_dir=$(pwd -P)
+        case "$source_dir" in
+          "$workspace_dir"|"$workspace_dir"/*) ;;
+          *) echo '::error::Python coverage source must be inside the checkout'; exit 1 ;;
+        esac
+        case "$test_script" in
+          "$workspace_dir"/*) ;;
+          *) echo '::error::Python test script must be inside the checkout'; exit 1 ;;
+        esac
+        case "$source_dir$test_script" in
+          *','*|*'['*|*']'*|*'*'*|*'?'*) echo '::error::Python coverage paths must not contain commas or glob characters'; exit 1 ;;
+        esac
+        coverage_env=$(mktemp -d "$RUNNER_TEMP/python-coverage.XXXXXX")
+        python3 -m venv "$coverage_env"
+        "$coverage_env/bin/python" -m pip install --disable-pip-version-check coverage==7.10.7
+        export COVERAGE_FILE="$coverage_env/.coverage"
+        export PYTHON_COVERAGE_SOURCE_REAL="$source_dir"
+        export PYTHON_COVERAGE_SCRIPT_REAL="$test_script"
+        coverage_config="$coverage_env/coverage.ini"
+        # Environment substitution keeps paths literal and shares selection with reporting.
+        # shellcheck disable=SC2016
+        printf '%s\n' '[run]' 'branch = true' 'source = ${PYTHON_COVERAGE_SOURCE_REAL}' 'omit = ${PYTHON_COVERAGE_SCRIPT_REAL}' > "$coverage_config"
+        status=0
+        "$coverage_env/bin/python" -m coverage run --rcfile="$coverage_config" "$test_script" || status=$?
+        "$coverage_env/bin/python" -m coverage xml --rcfile="$coverage_config" -o python-coverage.xml
+        exit "$status"
+    - name: Set up Node.js for coverage
+      if: steps.token.outputs.available == 'true' && inputs.node-coverage-script !=
+        ''
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: "${{ inputs.node-version }}"
+    - name: Generate JavaScript/TypeScript coverage
+      id: node-coverage
+      if: steps.token.outputs.available == 'true' && inputs.node-coverage-script !=
+        ''
+      shell: bash
+      env:
+        NODE_COVERAGE_SCRIPT: "${{ inputs.node-coverage-script }}"
+      run: |
+        set -euo pipefail
+        # An npm script name only: the input is passed to `npm run`, never to a shell.
+        if [[ ! "$NODE_COVERAGE_SCRIPT" =~ ^[A-Za-z0-9][A-Za-z0-9:_.-]*$ ]]; then
+          echo "::error::node-coverage-script must be an npm script name, got '$NODE_COVERAGE_SCRIPT'"
+          exit 1
+        fi
+        npm ci --ignore-scripts --no-audit --no-fund
+        # Like the Rust coverage, a red test still lets the scan measure what ran; the job fails after it.
+        status=0
+        npm run --silent -- "$NODE_COVERAGE_SCRIPT" || status=$?
+        echo "status=$status" >>"$GITHUB_OUTPUT"
+    - name: Move craft-i18n outside scan workspace
+      if: steps.i18n.outputs.rev != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        destination="$(mktemp -d "$RUNNER_TEMP/craft-i18n.XXXXXX")"
+        mv -- "$GITHUB_WORKSPACE/craft-i18n" "$destination/checkout"
+    - name: Fail on Rust coverage generation failure
+      if: "${{ !cancelled() && steps.coverage.outcome == 'failure' }}"
+      shell: bash
+      run: |
+        echo "::error::cargo llvm-cov failed to build the test archive or write lcov.info"
+        exit 1
+    - name: Fail on Rust instrumented test failures
+      if: "${{ !cancelled() && steps.coverage.outputs.test_status != '' && steps.coverage.outputs.test_status
+        != '0' }}"
+      shell: bash
+      env:
+        RUST_TEST_STATUS: "${{ steps.coverage.outputs.test_status }}"
+      run: |
+        echo "::error::instrumented Rust tests exited with status $RUST_TEST_STATUS"
+        exit 1
+    - name: Fail on JavaScript/TypeScript test failures
+      if: "${{ !cancelled() && steps.node-coverage.outputs.status != '' && steps.node-coverage.outputs.status
+        != '0' }}"
+      env:
+        NODE_COVERAGE_STATUS: "${{ steps.node-coverage.outputs.status }}"
+      run: |
+        echo "::error::node-coverage-script exited with status $NODE_COVERAGE_STATUS"
+        exit 1
+    - name: Fail on Rust shard test failures
+      if: "${{ !cancelled() && steps.shard-profiles.outcome == 'success' }}"
+      shell: bash
+      env:
+        TOTAL_SHARDS: "${{ inputs.shards }}"
+      run: |
+        set -euo pipefail
+        failed=0
+        for ((shard=1; shard<=TOTAL_SHARDS; shard++)); do
+          path="profdata/shard-$shard.status"
+          if [ ! -f "$path" ]; then
+            echo "::error::Missing test status for coverage shard $shard"
+            failed=1
+            continue
+          fi
+          status="$(cat "$path")"
+          if [ "$status" != 0 ]; then
+            echo "::error::Coverage shard $shard tests failed (exit $status)"
+            failed=1
+          fi
+        done
+        exit "$failed"
+    - name: Record normalized LCOV line inventory
+      run: |
+        mkdir -p "$RUNNER_TEMP/sonar-coverage"
+        python3 - "$RUNNER_TEMP/sonar-coverage" <<'PY'
+        from collections import Counter
+        import gzip
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
+        import sys
+
+        output = Path(sys.argv[1])
+        counts = {}
+        source = None
+        profiles = Counter()
+        for raw in Path("lcov.info").read_text().splitlines():
+            if raw.startswith("SF:"):
+                source = os.path.relpath(raw[3:])
+            elif raw.startswith("DA:") and source is not None:
+                line, hit, *_ = raw[3:].split(",")
+                key = (source, int(line))
+                counts[key] = counts.get(key, False) or int(hit) > 0
+            elif raw == "end_of_record":
+                source = None
+            elif raw.startswith(("FNF:", "FNH:", "BRF:", "BRH:")):
+                key, value = raw.split(":", 1)
+                profiles[key] += int(value)
+        if not counts:
+            raise SystemExit("LCOV report contains no instrumented lines")
+        lines_hash = hashlib.sha256()
+        hits_hash = hashlib.sha256()
+        with gzip.open(output / "coverage-lines.tsv.gz", "wt") as lines:
+            for (name, line), hit in sorted(counts.items()):
+                locator = f"{name}\t{line}\n"
+                lines_hash.update(locator.encode())
+                if hit:
+                    hits_hash.update(locator.encode())
+                lines.write(f"{name}\t{line}\t{int(hit)}\n")
+        result = {
+            "source_sha": os.environ["SOURCE_SHA"],
+            "files": len({name for name, line in counts}),
+            "instrumented_lines": len(counts),
+            "covered_lines": sum(counts.values()),
+            "line_map_sha256": lines_hash.hexdigest(),
+            "covered_line_map_sha256": hits_hash.hexdigest(),
+            **profiles,
+        }
+        print("COVERAGE_METRICS " + json.dumps(result, sort_keys=True))
+        (output / "coverage-metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+        PY
+    - name: Upload coverage measurements
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: coverage-metrics-${{ inputs.variant }}
+        path: "${{ runner.temp }}/sonar-coverage/"
+        if-no-files-found: error
+        retention-days: 7

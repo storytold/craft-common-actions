@@ -1,0 +1,94 @@
+# Temporary benchmark workflow. Do not merge this branch.
+---
+name: Craft Libraries Sonar build benchmark
+'on':
+  push:
+    branches:
+    - codex/sonar-build-benchmark-20261208
+    paths:
+    - ".github/workflows/sonar-build-benchmark*.yml"
+permissions:
+  contents: read
+jobs:
+  seed:
+    uses: "./.github/workflows/sonar-build-benchmark-case.yml"
+    with:
+      pdf-test-fonts: true
+      build-cache: true
+      cargo-features: craft-image-codecs/avif,craft-image-codecs/avif-decode,craft-video/dnx,craft-video/vp8,craft-video/prores,craft-video/h264,craft-video/hevc,craft-video/vp9,craft-video/av1,craft-video/threads,craft-audio/decode,craft-audio/encode,craft-audio/peaks,craft-audio/rayon,craft-audio/serde,craft-media/matroska,craft-media/ogg,craft-media/bitstream,craft-media/serde,craft-mesh/stl,craft-mesh/obj,craft-mesh/ply,craft-mesh/gltf,craft-metafile/write,craft-image-codecs/sgi,craft-image-codecs/sunraster,craft-jsonrpc/async-lines
+      variant: seed
+      build-jobs: 2
+      sampled-rust-tests: false
+      shards: 4
+      archive-only: true
+      seed-cache: true
+  cold-2:
+    uses: "./.github/workflows/sonar-build-benchmark-case.yml"
+    with:
+      pdf-test-fonts: true
+      build-cache: false
+      cargo-features: craft-image-codecs/avif,craft-image-codecs/avif-decode,craft-video/dnx,craft-video/vp8,craft-video/prores,craft-video/h264,craft-video/hevc,craft-video/vp9,craft-video/av1,craft-video/threads,craft-audio/decode,craft-audio/encode,craft-audio/peaks,craft-audio/rayon,craft-audio/serde,craft-media/matroska,craft-media/ogg,craft-media/bitstream,craft-media/serde,craft-mesh/stl,craft-mesh/obj,craft-mesh/ply,craft-mesh/gltf,craft-metafile/write,craft-image-codecs/sgi,craft-image-codecs/sunraster,craft-jsonrpc/async-lines
+      variant: cold-2
+      build-jobs: 2
+      sampled-rust-tests: false
+      shards: 4
+      archive-only: false
+  cold-3:
+    uses: "./.github/workflows/sonar-build-benchmark-case.yml"
+    with:
+      pdf-test-fonts: true
+      build-cache: false
+      cargo-features: craft-image-codecs/avif,craft-image-codecs/avif-decode,craft-video/dnx,craft-video/vp8,craft-video/prores,craft-video/h264,craft-video/hevc,craft-video/vp9,craft-video/av1,craft-video/threads,craft-audio/decode,craft-audio/encode,craft-audio/peaks,craft-audio/rayon,craft-audio/serde,craft-media/matroska,craft-media/ogg,craft-media/bitstream,craft-media/serde,craft-mesh/stl,craft-mesh/obj,craft-mesh/ply,craft-mesh/gltf,craft-metafile/write,craft-image-codecs/sgi,craft-image-codecs/sunraster,craft-jsonrpc/async-lines
+      variant: cold-3
+      build-jobs: 3
+      sampled-rust-tests: false
+      shards: 4
+      archive-only: false
+  warm-2:
+    uses: "./.github/workflows/sonar-build-benchmark-case.yml"
+    with:
+      pdf-test-fonts: true
+      build-cache: true
+      cargo-features: craft-image-codecs/avif,craft-image-codecs/avif-decode,craft-video/dnx,craft-video/vp8,craft-video/prores,craft-video/h264,craft-video/hevc,craft-video/vp9,craft-video/av1,craft-video/threads,craft-audio/decode,craft-audio/encode,craft-audio/peaks,craft-audio/rayon,craft-audio/serde,craft-media/matroska,craft-media/ogg,craft-media/bitstream,craft-media/serde,craft-mesh/stl,craft-mesh/obj,craft-mesh/ply,craft-mesh/gltf,craft-metafile/write,craft-image-codecs/sgi,craft-image-codecs/sunraster,craft-jsonrpc/async-lines
+      variant: warm-2
+      build-jobs: 2
+      sampled-rust-tests: false
+      shards: 4
+      archive-only: false
+    needs:
+    - seed
+  cold-2-repeat:
+    uses: "./.github/workflows/sonar-build-benchmark-case.yml"
+    with:
+      pdf-test-fonts: true
+      build-cache: false
+      cargo-features: craft-image-codecs/avif,craft-image-codecs/avif-decode,craft-video/dnx,craft-video/vp8,craft-video/prores,craft-video/h264,craft-video/hevc,craft-video/vp9,craft-video/av1,craft-video/threads,craft-audio/decode,craft-audio/encode,craft-audio/peaks,craft-audio/rayon,craft-audio/serde,craft-media/matroska,craft-media/ogg,craft-media/bitstream,craft-media/serde,craft-mesh/stl,craft-mesh/obj,craft-mesh/ply,craft-mesh/gltf,craft-metafile/write,craft-image-codecs/sgi,craft-image-codecs/sunraster,craft-jsonrpc/async-lines
+      variant: cold-2-repeat
+      build-jobs: 2
+      sampled-rust-tests: false
+      shards: 4
+      archive-only: true
+  cold-3-repeat:
+    uses: "./.github/workflows/sonar-build-benchmark-case.yml"
+    with:
+      pdf-test-fonts: true
+      build-cache: false
+      cargo-features: craft-image-codecs/avif,craft-image-codecs/avif-decode,craft-video/dnx,craft-video/vp8,craft-video/prores,craft-video/h264,craft-video/hevc,craft-video/vp9,craft-video/av1,craft-video/threads,craft-audio/decode,craft-audio/encode,craft-audio/peaks,craft-audio/rayon,craft-audio/serde,craft-media/matroska,craft-media/ogg,craft-media/bitstream,craft-media/serde,craft-mesh/stl,craft-mesh/obj,craft-mesh/ply,craft-mesh/gltf,craft-metafile/write,craft-image-codecs/sgi,craft-image-codecs/sunraster,craft-jsonrpc/async-lines
+      variant: cold-3-repeat
+      build-jobs: 3
+      sampled-rust-tests: false
+      shards: 4
+      archive-only: true
+  warm-2-repeat:
+    uses: "./.github/workflows/sonar-build-benchmark-case.yml"
+    with:
+      pdf-test-fonts: true
+      build-cache: true
+      cargo-features: craft-image-codecs/avif,craft-image-codecs/avif-decode,craft-video/dnx,craft-video/vp8,craft-video/prores,craft-video/h264,craft-video/hevc,craft-video/vp9,craft-video/av1,craft-video/threads,craft-audio/decode,craft-audio/encode,craft-audio/peaks,craft-audio/rayon,craft-audio/serde,craft-media/matroska,craft-media/ogg,craft-media/bitstream,craft-media/serde,craft-mesh/stl,craft-mesh/obj,craft-mesh/ply,craft-mesh/gltf,craft-metafile/write,craft-image-codecs/sgi,craft-image-codecs/sunraster,craft-jsonrpc/async-lines
+      variant: warm-2-repeat
+      build-jobs: 2
+      sampled-rust-tests: false
+      shards: 4
+      archive-only: true
+    needs:
+    - seed
