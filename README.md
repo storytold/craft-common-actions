@@ -995,7 +995,10 @@ change, include none of `pull_request`, `pull_request_target`, `merge_group` and
 and that does not call `gate.yml`, such as a release, schedule, `workflow_dispatch` or `workflow_run`
 workflow. `select-inert-paths` names more files under `.github/` that no build or test reads, such
 as a signing policy. Such a file counts as documentation: it runs only the tests of the crates that
-declare a read of it, and no `select-os` leg. A workflow that cannot be read that way (not a regular
+declare a read of it (a crate that reads it must declare the read), and no `select-os` leg. In a
+workspace whose root is itself a package, that package owns `.github/`, so, as for documentation,
+an inert file also runs the root package's tests, and its `select-os` legs when it has platform
+code or depends on a crate that does. A workflow that cannot be read that way (not a regular
 file, over 256 KiB, not valid YAML, no readable triggers) stays build setup, and so does a path that
 matches `select-paths`. Every other change under `.github/` (actions, scripts, a workflow that runs
 on pull requests) still runs every leg, and pushes still run every leg. Both are off by default.

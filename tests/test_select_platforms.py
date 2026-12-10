@@ -503,17 +503,23 @@ class SelectPlatformsTests(unittest.TestCase):
                 self.assertIn(f'not build setup: .github/workflows/{name}', self.invoke(inert_workflows='true')[0].stdout)
 
     def test_a_workflow_that_can_run_in_a_pull_request_stays_build_setup(self):
-        for text in (self.ON_PULL_REQUESTS,
+        for number, text in enumerate((self.ON_PULL_REQUESTS,
                      'on:\n  pull_request_target:\njobs: {}\n',
                      'on: merge_group\njobs: {}\n',
                      'on:\n  workflow_call:\njobs: {}\n',
                      # A gate caller, whatever its triggers.
                      'on: workflow_dispatch\njobs:\n  gate:\n    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main\n',
+                     # A gate caller that spells the path with an escape only the loaded value shows.
+                     'on: workflow_dispatch\njobs:\n  gate:\n    uses: "storytold/craft-common-actions/.github/'
+                     'workflows/gate\\u002eyml@main"\n',
                      # Triggers that cannot be read.
-                     'on: [push\n', 'jobs: {}\n', 'on: {}\njobs: {}\n', 'on: [{push: {}}]\n', '- on\n'):
+                     'on: [push\n', 'jobs: {}\n', 'on: {}\njobs: {}\n', 'on: [{push: {}}]\n', '- on\n')):
+            # A new file each time: only this text decides, with no earlier side to lean on.
             with self.subTest(text=text):
-                self.commit({'.github/workflows/w.yml': text})
+                self.commit({f'.github/workflows/w{number}.yml': text})
                 self.assertEqual(self.inert_selection(), (ALL, 'all', 'all()'))
+        self.commit({'.github/workflows/last.yml': self.RELEASE})
+        self.assertEqual(self.inert_selection()[0], LINUX)
 
     def test_a_workflow_is_inert_only_on_both_sides_of_the_change(self):
         self.commit({'.github/workflows/w.yml': self.ON_PULL_REQUESTS})
@@ -567,6 +573,18 @@ class SelectPlatformsTests(unittest.TestCase):
         fields = self.run_select(inert_paths='.github/policy.json')
         self.assertEqual((fields['os'], fields['tests'], fields['filter']),
                          (LINUX, 'some', 'package(=geom) | package(=shape)'))
+
+    def test_a_member_that_reads_an_inert_workflow_must_declare_it(self):
+        nightly = '.github/workflows/nightly.yml'
+        self.commit({nightly: self.RELEASE,
+                     'crates/geom/src/lib.rs': 'pub const W: &str = include_str!("../../../.github/workflows/nightly.yml");\n'})
+        self.commit({nightly: self.RELEASE + '# changed\n'})
+        result, _ = self.invoke(inert_workflows='true')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('undeclared or stale cross-member reads', result.stderr)
+        self.crates['geom'] = ([], [nightly])
+        self.write_metadata()
+        self.assertEqual(self.inert_selection(), (LINUX, 'some', 'package(=geom) | package(=shape)'))
 
     def test_pushes_run_everything_with_inert_workflows(self):
         self.commit({'.github/workflows/release.yml': self.RELEASE})

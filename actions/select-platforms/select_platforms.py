@@ -41,6 +41,7 @@ GITHUB_OUTPUT.
 import argparse
 import fnmatch
 import functools
+import glob
 import json
 import os
 import posixpath
@@ -295,13 +296,28 @@ def workflow_triggers(text):
     return set(triggers)
 
 
+def names_the_gate(value):
+    """Whether a loaded YAML value holds a string that names the gate workflow, at any depth: a
+    quoted string can spell it with escapes that only the loaded value shows."""
+    if isinstance(value, str):
+        return GATE_CALL in value
+    if isinstance(value, dict):
+        return any(names_the_gate(k) or names_the_gate(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(names_the_gate(v) for v in value)
+    return False
+
+
 def workflow_is_inert(text):
-    """Whether a workflow's text can run in no pull request: it calls no gate and none of its
-    triggers runs it in, or as part of, a pull request's checks."""
+    """Whether a workflow's text can run in no pull request: it calls no gate, in its text or in
+    its loaded values, and none of its triggers runs it in, or as part of, a pull request's checks."""
     if GATE_CALL in text:
         return False
     triggers = workflow_triggers(text)
-    return triggers is not None and not triggers & PULL_REQUEST_TRIGGERS
+    if triggers is None or triggers & PULL_REQUEST_TRIGGERS:
+        return False
+    import yaml  # workflow_triggers read the triggers, so PyYAML is there and the text loads.
+    return not names_the_gate(yaml.safe_load(text))
 
 
 def changed_modes(base):
@@ -2207,8 +2223,17 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
     if event != 'pull_request':
         return {**result, 'platform': True, 'reason': f'event {event}', 'tests_reason': f'event {event}'}
     repo = Repository()
+    try:
+        changed = [p for p in git('diff', '-z', '--name-only', '--no-renames', base, 'HEAD').decode().split('\0') if p]
+    except subprocess.CalledProcessError:
+        changed = None
+    inert = {}
+    if changed is not None and (inert_workflows or inert_paths):
+        inert = inert_changes(changed, paths, inert_workflows, inert_paths, base)
     if select_tests:
-        problems = repo.workspace.undeclared_reads(repo.tracked, repo.compiled, docs)
+        # An inert file counts as documentation, so a member that reads it must declare the read.
+        problems = repo.workspace.undeclared_reads(repo.tracked, repo.compiled,
+                                                   tuple(docs) + tuple(glob.escape(p) for p in sorted(inert)))
         if problems:
             for where, read, member in problems:
                 print(f'::error file={where}::{where}: {read} is not declared in {repo.workspace.manifest(member)} '
@@ -2219,12 +2244,9 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
     if label and label in labels:
         return {**result, 'platform': True, 'reason': f'label {label}',
                 'tests_reason': f'label {label}' if select_tests else result['tests_reason']}
-    try:
-        changed = [p for p in git('diff', '-z', '--name-only', '--no-renames', base, 'HEAD').decode().split('\0') if p]
-    except subprocess.CalledProcessError:
+    if changed is None:
         return {**result, 'platform': True, 'reason': f'no diff against {base}',
                 'tests_reason': f'no diff against {base}' if select_tests else result['tests_reason']}
-    inert = inert_changes(changed, paths, inert_workflows, inert_paths, base) if inert_workflows or inert_paths else {}
     for path in sorted(inert):
         display = path.replace('\n', ' ').replace('\r', ' ')
         print(f'not build setup: {display} ({inert[path]})')
