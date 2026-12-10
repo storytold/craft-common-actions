@@ -28,7 +28,7 @@ case "$1 $2" in
     case "$2" in
       */commits/*) echo "$FAKE_TAG_SHA" ;;
       */workflows/*) printf '%s\n' $FAKE_RUN_IDS ;;
-      */artifacts*) id="${2%/artifacts*}"; id="${id##*/}"
+      */artifacts*) [[ -n "${FAKE_ARTIFACTS_FAIL:-}" ]] && exit 1; id="${2%/artifacts*}"; id="${id##*/}"
         if [[ " $FAKE_STAGED_RUNS " == *" $id "* ]]; then echo 1; else echo 0; fi ;;
       */actions/runs/*) printf '%s' "$FAKE_RUN" ;;
     esac ;;
@@ -105,6 +105,18 @@ class PublishFlatpakOciTests(unittest.TestCase):
                 result, outputs = self.locate(**kwargs)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("staged", result.stdout)
+                self.assertNotIn("run-id", outputs)
+
+    def test_a_failed_artifact_lookup_is_an_error_not_a_staged_run(self):
+        for kwargs in ({}, {"run_id": "42"}):
+            with self.subTest(**kwargs):
+                os.environ["FAKE_ARTIFACTS_FAIL"] = "1"
+                try:
+                    result, outputs = self.locate(**kwargs)
+                finally:
+                    del os.environ["FAKE_ARTIFACTS_FAIL"]
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not list the artifacts", result.stdout)
                 self.assertNotIn("run-id", outputs)
 
     def test_a_prerelease_does_not_count_as_stable(self):

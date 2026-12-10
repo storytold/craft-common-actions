@@ -80,7 +80,12 @@ jobs:
           fi
           sha="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
           staged() {
-            [ "$(gh api "repos/$GH_REPO/actions/runs/$1/artifacts?name=staged-flatpak-oci-x86_64" --jq .total_count)" != 0 ]
+            local count
+            if ! count="$(gh api "repos/$GH_REPO/actions/runs/$1/artifacts?name=staged-flatpak-oci-x86_64" --jq .total_count)"; then
+              echo "::error::could not list the artifacts of run $1"
+              exit 1
+            fi
+            [[ "$count" =~ ^[1-9][0-9]*$ ]]
           }
           if [ -z "$RUN_ID" ]; then
             # Newest first; a publish-only run (this workflow's own retry) staged nothing, so skip it.

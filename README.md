@@ -174,6 +174,11 @@ jobs:
       # ...
   flatpak-oci:
     if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''
+    # A called workflow cannot widen the caller's token.
+    permissions:
+      contents: read
+      packages: write
+      actions: read
     uses: storytold/craft-common-actions/.github/workflows/publish-flatpak-oci.yml@main
     with:
       tag: ${{ github.event.release.tag_name || inputs.flatpak-oci-tag }}
