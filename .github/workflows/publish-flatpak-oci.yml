@@ -79,11 +79,20 @@ jobs:
             exit 1
           fi
           sha="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
+          staged() {
+            [ "$(gh api "repos/$GH_REPO/actions/runs/$1/artifacts?name=staged-flatpak-oci-x86_64" --jq .total_count)" != 0 ]
+          }
           if [ -z "$RUN_ID" ]; then
-            RUN_ID="$(gh api "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&status=success&head_sha=$sha&per_page=1" \
-              --jq '.workflow_runs[0].id // empty')"
+            # Newest first; a publish-only run (this workflow's own retry) staged nothing, so skip it.
+            for id in $(gh api "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&status=success&head_sha=$sha&per_page=20" \
+              --jq '.workflow_runs[].id'); do
+              if staged "$id"; then
+                RUN_ID="$id"
+                break
+              fi
+            done
             if [ -z "$RUN_ID" ]; then
-              echo "::error::no successful $RELEASE_WORKFLOW run on the release branch at $sha ($TAG)"
+              echo "::error::no successful $RELEASE_WORKFLOW run on the release branch at $sha ($TAG) staged Flatpak OCI layouts"
               exit 1
             fi
           fi
@@ -97,6 +106,10 @@ jobs:
             || [ "$(jq -r .conclusion <<<"$run")" != success ] \
             || [ "$(jq -r .path <<<"$run")" != ".github/workflows/$RELEASE_WORKFLOW" ]; then
             echo "::error::run $RUN_ID is not a successful $RELEASE_WORKFLOW run on the release branch at $sha: $run"
+            exit 1
+          fi
+          if ! staged "$RUN_ID"; then
+            echo "::error::run $RUN_ID staged no Flatpak OCI layouts (staged-flatpak-oci-x86_64)"
             exit 1
           fi
           stable=false
@@ -191,9 +204,10 @@ jobs:
               exit 1
             fi
           }
-          registries=("${REGISTRY,,}|${GITHUB_ACTOR:-storytold}:$GITHUB_TOKEN")
+          registry_lc="${REGISTRY,,}"
+          registries=("$registry_lc|${GITHUB_ACTOR:-storytold}:$GITHUB_TOKEN")
           if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
-            registries+=("docker.io/storytold/${REGISTRY##*/}|$DOCKERHUB_USERNAME:$DOCKERHUB_TOKEN")
+            registries+=("docker.io/storytold/${registry_lc##*/}|$DOCKERHUB_USERNAME:$DOCKERHUB_TOKEN")
           fi
           for entry in "${registries[@]}"; do
             dest_registry="${entry%%|*}"

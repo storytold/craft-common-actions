@@ -177,10 +177,14 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/publish-flatpak-oci.yml@main
     with:
       tag: ${{ github.event.release.tag_name || inputs.flatpak-oci-tag }}
+    secrets:
+      # Optional: also push to docker.io/storytold/<app>, as the release run does when given them.
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 ```
 
 It refuses a draft, takes the layouts from the newest successful release-workflow run on the
-`release` branch at the tag's commit (or the `run-id` input), refuses a layout whose manifest is not
+`release` branch at the tag's commit that staged them (or the `run-id` input), refuses a layout whose manifest is not
 the one the release signed, and pushes with `--preserve-digests`; only a published stable version
 moves `stable-<arch>`. A release published with the workflow's `GITHUB_TOKEN` (the `publish` input)
 fires no `release` event, which is why staging still refuses `publish`. The staged artifact

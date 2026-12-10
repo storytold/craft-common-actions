@@ -27,7 +27,9 @@ case "$1 $2" in
   "api "*)
     case "$2" in
       */commits/*) echo "$FAKE_TAG_SHA" ;;
-      */workflows/*) echo "$FAKE_RUN_ID" ;;
+      */workflows/*) printf '%s\n' $FAKE_RUN_IDS ;;
+      */artifacts*) id="${2%/artifacts*}"; id="${id##*/}"
+        if [[ " $FAKE_STAGED_RUNS " == *" $id "* ]]; then echo 1; else echo 0; fi ;;
       */actions/runs/*) printf '%s' "$FAKE_RUN" ;;
     esac ;;
 esac
@@ -74,10 +76,10 @@ class PublishFlatpakOciTests(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
         return result, outputs
 
-    def locate(self, tag="v1.2.0", draft=False, prerelease=False, run=None, run_id=""):
+    def locate(self, tag="v1.2.0", draft=False, prerelease=False, run=None, run_id="", runs="42", staged_runs="42"):
         run = run or {"sha": SHA, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"}
         return self.run_step(LOCATE, TAG=tag, RUN_ID=run_id, RELEASE_WORKFLOW="release.yml", FAKE_TAG_SHA=SHA,
-                             FAKE_RUN_ID="42", FAKE_RUN=json.dumps(run),
+                             FAKE_RUN_IDS=runs, FAKE_STAGED_RUNS=staged_runs, FAKE_RUN=json.dumps(run),
                              FAKE_RELEASE=json.dumps({"isDraft": draft, "isPrerelease": prerelease}))
 
     def test_a_draft_is_refused(self):
@@ -91,6 +93,19 @@ class PublishFlatpakOciTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs, {"run-id": "42", "version": "1.2.0", "stable": "true", "skip": "false"})
         self.assertIn(f"head_sha={SHA}", self.log.read_text())
+
+    def test_a_newer_run_that_staged_nothing_is_passed_over(self):
+        result, outputs = self.locate(runs="50 42", staged_runs="42")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["run-id"], "42")
+
+    def test_no_run_with_staged_layouts_or_a_given_run_without_them_is_refused(self):
+        for kwargs in ({"runs": "50", "staged_runs": ""}, {"run_id": "50", "staged_runs": "42"}):
+            with self.subTest(**kwargs):
+                result, outputs = self.locate(**kwargs)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("staged", result.stdout)
+                self.assertNotIn("run-id", outputs)
 
     def test_a_prerelease_does_not_count_as_stable(self):
         for tag, prerelease in (("v1.2.0-rc.1", True), ("v1.2.0-rc.1", False), ("v1.2.0", True)):
@@ -110,7 +125,7 @@ class PublishFlatpakOciTests(unittest.TestCase):
         for key, value in (("sha", "b" * 40), ("branch", "main"), ("conclusion", "failure"),
                            ("path", ".github/workflows/ci.yml")):
             with self.subTest(key=key):
-                result, outputs = self.locate(run=dict(good, **{key: value}), run_id="7")
+                result, outputs = self.locate(run=dict(good, **{key: value}), run_id="7", staged_runs="7")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("run-id", outputs)
 
@@ -152,8 +167,8 @@ class PublishFlatpakOciTests(unittest.TestCase):
         self.stage()
         result = self.push(hub_user="user", hub_token="hub")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.pushed()[2:], ["docker://docker.io/storytold/DemoCraft:1.2.0-x86_64",
-                                             "docker://docker.io/storytold/DemoCraft:stable-x86_64"])
+        self.assertEqual(self.pushed()[2:], ["docker://docker.io/storytold/democraft:1.2.0-x86_64",
+                                             "docker://docker.io/storytold/democraft:stable-x86_64"])
 
     def test_a_layout_that_is_not_the_signed_image_is_never_pushed(self):
         self.stage(signed='{"schemaVersion":2,"config":{"other":1}}')
