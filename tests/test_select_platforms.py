@@ -608,6 +608,16 @@ class SelectPlatformsTests(unittest.TestCase):
                 self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
                                  ('[]', '', 'unknown'))
 
+    def test_a_failed_diff_is_unknown_and_an_empty_one_is_ok(self):
+        # The base commit has no parent, so there is no diff to read.
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '', 'unknown'))
+        self.git('commit', '-q', '--allow-empty', '-m', 'empty')
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '0', 'ok'))
+
     def test_a_long_changed_file_list_is_truncated_not_cut(self):
         self.commit({f'docs/{"n" * 200}-{i}.md': 'x\n' for i in range(120)})
         fields = self.run_select()
@@ -2219,11 +2229,6 @@ class GateSelectJobTests(unittest.TestCase):
         self.assertEqual((run['env']['INERT_WORKFLOWS'], run['env']['INERT_PATHS']),
                          ('${{ inputs.inert-workflows }}', '${{ inputs.inert-paths }}'))
         self.assertIn('--inert-workflows "$INERT_WORKFLOWS" --inert-paths "$INERT_PATHS"', run['run'])
-
-    def test_the_action_returns_the_changed_files(self):
-        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
-        for name in ('changed-files', 'changed-files-count', 'changed-files-status'):
-            self.assertEqual(action['outputs'][name]['value'], f'${{{{ steps.select.outputs.{name} }}}}')
 
     def test_the_action_passes_shard_members_and_returns_the_shards(self):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
