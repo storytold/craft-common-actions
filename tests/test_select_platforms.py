@@ -591,6 +591,29 @@ class SelectPlatformsTests(unittest.TestCase):
         self.write_metadata()
         self.assertEqual(self.inert_selection(), (LINUX, 'some', 'package(=geom) | package(=shape)'))
 
+    def test_the_changed_files_are_an_output(self):
+        self.commit({'crates/leaf/src/lib.rs': 'pub fn f() {}\n', 'docs/new guide.md': 'x\n', 'odd\nname.md': 'x\n'},
+                    remove=['crates/old/src/lib.rs'])
+        fields = self.run_select()
+        self.assertEqual(sorted(json.loads(fields['changed-files'])),
+                         ['crates/leaf/src/lib.rs', 'crates/old/src/lib.rs', 'docs/new guide.md', 'odd\nname.md'])
+        self.assertEqual((fields['changed-files-count'], fields['changed-files-status']), ('4', 'ok'))
+        self.assertIn('changed files: 4 (ok)', self.invoke()[0].stdout)
+
+    def test_the_changed_files_are_unknown_off_pull_requests_and_with_the_label(self):
+        self.change('crates/leaf/src/lib.rs')
+        for kwargs in ({'event': 'push'}, {'labels': ['full-ci']}):
+            with self.subTest(**kwargs):
+                fields = self.run_select(**kwargs)
+                self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                                 ('[]', '', 'unknown'))
+
+    def test_a_long_changed_file_list_is_truncated_not_cut(self):
+        self.commit({f'docs/{"n" * 200}-{i}.md': 'x\n' for i in range(120)})
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '120', 'truncated'))
+
     def test_pushes_run_everything_with_inert_workflows(self):
         self.commit({'.github/workflows/release.yml': self.RELEASE})
         self.assertEqual(self.inert_selection(event='push'), (ALL, 'all', 'all()'))
@@ -2196,6 +2219,11 @@ class GateSelectJobTests(unittest.TestCase):
         self.assertEqual((run['env']['INERT_WORKFLOWS'], run['env']['INERT_PATHS']),
                          ('${{ inputs.inert-workflows }}', '${{ inputs.inert-paths }}'))
         self.assertIn('--inert-workflows "$INERT_WORKFLOWS" --inert-paths "$INERT_PATHS"', run['run'])
+
+    def test_the_action_returns_the_changed_files(self):
+        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
+        for name in ('changed-files', 'changed-files-count', 'changed-files-status'):
+            self.assertEqual(action['outputs'][name]['value'], f'${{{{ steps.select.outputs.{name} }}}}')
 
     def test_the_action_passes_shard_members_and_returns_the_shards(self):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
