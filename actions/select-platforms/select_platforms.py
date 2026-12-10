@@ -298,13 +298,18 @@ def workflow_triggers(text):
 
 def names_the_gate(value):
     """Whether a loaded YAML value holds a string that names the gate workflow, at any depth: a
-    quoted string can spell it with escapes that only the loaded value shows."""
-    if isinstance(value, str):
-        return GATE_CALL in value
-    if isinstance(value, dict):
-        return any(names_the_gate(k) or names_the_gate(v) for k, v in value.items())
-    if isinstance(value, list):
-        return any(names_the_gate(v) for v in value)
+    quoted string can spell it with escapes that only the loaded value shows. Aliases share their
+    target, so each mapping and list is read once, which also ends a cycle such as
+    "env: &a {SELF: *a}"."""
+    seen, stack = set(), [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if GATE_CALL in item:
+                return True
+        elif isinstance(item, (dict, list)) and id(item) not in seen:
+            seen.add(id(item))
+            stack.extend([*item.keys(), *item.values()] if isinstance(item, dict) else item)
     return False
 
 

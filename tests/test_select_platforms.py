@@ -496,7 +496,12 @@ class SelectPlatformsTests(unittest.TestCase):
         for name, text in (('release.yml', self.RELEASE),
                            ('nightly.yaml', 'on:\n  schedule:\n    - cron: "0 3 * * *"\njobs: {}\n'),
                            ('notify.yml', '"on": release\njobs: {}\n'),
-                           ('dispatch.yml', 'on:\n  workflow_run:\n    workflows: [CI]\njobs: {}\n')):
+                           ('dispatch.yml', 'on:\n  workflow_run:\n    workflows: [CI]\njobs: {}\n'),
+                           # Aliases: a cycle, and nested repeats, each read once.
+                           ('cycle.yml', 'on: workflow_dispatch\nenv: &loop {SELF: *loop}\njobs: {}\n'),
+                           ('repeats.yml', 'on: workflow_dispatch\na: &a [x, x, x, x, x, x, x, x]\n'
+                            + ''.join(f'{chr(98 + i)}: &{chr(98 + i)} [' + ', '.join([f'*{chr(97 + i)}'] * 8) + ']\n'
+                                      for i in range(8)) + 'jobs: {}\n')):
             with self.subTest(name=name):
                 self.commit({f'.github/workflows/{name}': text})
                 self.assertEqual(self.inert_selection(), (LINUX, 'none', 'none()'))
