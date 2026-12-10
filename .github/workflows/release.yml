@@ -394,12 +394,35 @@ jobs:
           CRAFT_FONTS_REQUIRED: "1"
           FEATURES: ${{ inputs.macos-cargo-features }}
         run: cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME" -p "$APP_NAME-cli" ${FEATURES:+--features "$FEATURES"}
+      # The CLI's man pages and completions generator (RFC-0018 rule 1.9), for an app that has one:
+      # package.sh runs it on the packaging runner, which is Apple silicon, so the aarch64 build is
+      # enough. Its own cargo run, as package.sh does it, so its dev-dependencies' features don't
+      # reach the binaries above.
+      - name: Build the CLI's man pages and completions generator
+        if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          BUILD_TARGET: ${{ matrix.target }}
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+          FEATURES: ${{ inputs.macos-cargo-features }}
+        run: |
+          if cargo metadata --no-deps --format-version 1 --locked \
+            | jq -e --arg p "$APP_NAME-cli" '.packages[] | select(.name == $p) | .targets[]
+                | select(.name == "man-and-completions" and (.kind | index("example")))' >/dev/null; then
+            cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME-cli" ${FEATURES:+--features "$FEATURES"} --example man-and-completions
+          else
+            echo "$APP_NAME-cli has no man-and-completions example; the CLI zip gets no man pages or completions."
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-binaries-${{ matrix.target }}
+          # The example is optional: a pattern that matches nothing is skipped, and the binaries keep
+          # the artifact's root at release/, so the example lands in release/examples/.
           path: |
             target/${{ matrix.target }}/release/${{ inputs.app-name }}
             target/${{ matrix.target }}/release/${{ inputs.app-name }}-cli
+            target/${{ matrix.target }}/release/examples/man-and-completions
           if-no-files-found: error
 
   macos:
@@ -524,6 +547,9 @@ jobs:
             lipo "target/x86_64-apple-darwin/release/$binary" -verify_arch x86_64
             chmod +x "target/aarch64-apple-darwin/release/$binary" "target/x86_64-apple-darwin/release/$binary"
           done
+          # Artifacts drop the executable bit; package.sh runs the generator only when it is executable.
+          generator=target/aarch64-apple-darwin/release/examples/man-and-completions
+          if [ -f "$generator" ]; then chmod +x "$generator"; fi
       - name: Build, sign, notarize
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
