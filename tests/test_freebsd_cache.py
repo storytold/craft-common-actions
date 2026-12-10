@@ -362,7 +362,7 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
         "app-title", "web-craft-fonts", "version", "contributors-artifact", "has-web", "has-riscv64",
         "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
         "freebsd-architectures", "has-server", "dry-run", "publish", "macos-runner", "macos-split-build",
-        "save-cargo-cache", "stage-flatpak-oci",
+        "macos-cargo-features", "save-cargo-cache", "stage-flatpak-oci",
     }
 
     def test_release_cache_key_names_every_input_that_changes_the_freebsd_build(self):
