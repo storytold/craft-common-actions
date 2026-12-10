@@ -28,12 +28,23 @@ rule:
             - pattern:
                 context: type T = $R<$OK, std::string::String>;
                 selector: generic_type
-        - inside:
-            kind: source_file
-            stopBy: end
-            has:
-              stopBy: end
-              pattern: use std::result::Result as $R;
+        # Only where the import is visible: a direct item of the file, a block or a module body around the type.
+        - any:
+            - inside:
+                kind: source_file
+                stopBy: end
+                has:
+                  pattern: use std::result::Result as $R;
+            - inside:
+                kind: block
+                stopBy: end
+                has:
+                  pattern: use std::result::Result as $R;
+            - inside:
+                kind: declaration_list
+                stopBy: end
+                has:
+                  pattern: use std::result::Result as $R;
     - pattern: Err(format!($$$))
     - pattern: Err($S.to_string())
     - pattern: Err(String::from($$$))

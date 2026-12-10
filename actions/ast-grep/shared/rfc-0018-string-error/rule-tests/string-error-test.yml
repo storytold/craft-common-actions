@@ -8,7 +8,21 @@ valid:
   - |
     use std::result::Result as Outcome;
     fn ok() -> Outcome<String, PortError> { todo!() }
+  - |
+    mod a {
+        use std::result::Result as Outcome;
+        fn good() -> Outcome<(), std::io::Error> { todo!() }
+    }
+    mod b {
+        type Outcome<T, E> = (T, E);
+        fn good() -> Outcome<(), String> { todo!() }
+    }
 invalid:
+  - |
+    mod a {
+        use std::result::Result as Outcome;
+        fn fail() -> Outcome<(), String> { todo!() }
+    }
   - |
     use std::result::Result as Outcome;
     fn fail() -> Outcome<(), std::string::String> { todo!() }

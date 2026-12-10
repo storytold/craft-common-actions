@@ -20,19 +20,49 @@ rule:
                 stopBy: end
                 has:
                   kind: use_declaration
-                  regex: std::env::(args\s*;|\{(?:[^}]*,)?\s*args\s*[,}])
+                  any:
+                    - regex: std::env::args\s*;
+                    # A group naming args itself; `args_os as args` is a use_as_clause, not a direct item.
+                    - all:
+                        - regex: std::env::\{
+                        - has:
+                            kind: use_list
+                            stopBy: end
+                            has:
+                              kind: identifier
+                              regex: ^args$
             - inside:
                 kind: block
                 stopBy: end
                 has:
                   kind: use_declaration
-                  regex: std::env::(args\s*;|\{(?:[^}]*,)?\s*args\s*[,}])
+                  any:
+                    - regex: std::env::args\s*;
+                    # A group naming args itself; `args_os as args` is a use_as_clause, not a direct item.
+                    - all:
+                        - regex: std::env::\{
+                        - has:
+                            kind: use_list
+                            stopBy: end
+                            has:
+                              kind: identifier
+                              regex: ^args$
             - inside:
                 kind: declaration_list
                 stopBy: end
                 has:
                   kind: use_declaration
-                  regex: std::env::(args\s*;|\{(?:[^}]*,)?\s*args\s*[,}])
+                  any:
+                    - regex: std::env::args\s*;
+                    # A group naming args itself; `args_os as args` is a use_as_clause, not a direct item.
+                    - all:
+                        - regex: std::env::\{
+                        - has:
+                            kind: use_list
+                            stopBy: end
+                            has:
+                              kind: identifier
+                              regex: ^args$
     # The renamed import: the call binds $F, then a visible import must bring std::env::args in as
     # $F, alone or in a group.
     - all:

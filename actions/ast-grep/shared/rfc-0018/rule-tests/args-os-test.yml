@@ -29,6 +29,9 @@ valid:
     use std::env::{var, args_os as args};
     fn main() { let _ = args(); }
 invalid:
+  - |
+    use std::env::{/* CLI */ args};
+    fn main() { let _ = args(); }
   - "let args: Vec<String> = std::env::args().collect();"
   - for a in env::args().skip(1) {}
   - |
