@@ -1,0 +1,180 @@
+"""publish-flatpak-oci.yml: pushes a staged Flatpak OCI layout only for a published release."""
+from pathlib import Path
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = yaml.load((ROOT / ".github/workflows/publish-flatpak-oci.yml").read_text(), Loader=yaml.BaseLoader)
+LOCATE = next(s for s in WORKFLOW["jobs"]["locate"]["steps"] if s.get("id") == "find")
+PUSH = next(s for s in WORKFLOW["jobs"]["push"]["steps"] if s.get("name") == "Push the layout the release signed")
+BASH = shutil.which("bash")
+SHA = "a" * 40
+MANIFEST = '{"schemaVersion":2,"config":{}}'
+
+# Answers the calls the locate step makes, after its --jq, from FAKE_* variables.
+GH = """#!/usr/bin/env bash
+echo "gh $*" >>"$FAKE_LOG"
+case "$1 $2" in
+  "release view") printf '%s' "$FAKE_RELEASE" ;;
+  "api "*)
+    case "$2" in
+      */commits/*) echo "$FAKE_TAG_SHA" ;;
+      */workflows/*) echo "$FAKE_RUN_ID" ;;
+      */actions/runs/*) printf '%s' "$FAKE_RUN" ;;
+    esac ;;
+esac
+"""
+SKOPEO = """#!/usr/bin/env bash
+echo "skopeo $*" >>"$FAKE_LOG"
+if [[ "$1" == inspect ]]; then
+  case "${@: -1}" in
+    oci:*) printf '%s' "$FAKE_LAYOUT_MANIFEST" ;;
+    docker://*) printf '%s' "${FAKE_REMOTE_MANIFEST-$FAKE_LAYOUT_MANIFEST}" ;;
+  esac
+fi
+"""
+
+
+def executable(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+@unittest.skipUnless(BASH and shutil.which("jq"), "needs bash and jq")
+class PublishFlatpakOciTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.temp.name)
+        self.work = self.dir / "work"
+        self.work.mkdir()
+        self.log = self.dir / "calls.log"
+        self.log.touch()
+        executable(self.dir / "bin/gh", GH)
+        executable(self.dir / "bin/skopeo", SKOPEO)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_step(self, step, **env):
+        out = self.dir / "output"
+        out.write_text("")
+        full = dict(os.environ, PATH=f"{self.dir / 'bin'}{os.pathsep}{os.environ['PATH']}", FAKE_LOG=str(self.log),
+                    GITHUB_OUTPUT=str(out), GITHUB_STEP_SUMMARY=str(self.dir / "summary"), GH_REPO="storytold/democraft",
+                    **env)
+        result = subprocess.run([BASH, "-e", "-c", step["run"]], cwd=self.work, env=full, capture_output=True, text=True)
+        outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+        return result, outputs
+
+    def locate(self, tag="v1.2.0", draft=False, prerelease=False, run=None, run_id=""):
+        run = run or {"sha": SHA, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"}
+        return self.run_step(LOCATE, TAG=tag, RUN_ID=run_id, RELEASE_WORKFLOW="release.yml", FAKE_TAG_SHA=SHA,
+                             FAKE_RUN_ID="42", FAKE_RUN=json.dumps(run),
+                             FAKE_RELEASE=json.dumps({"isDraft": draft, "isPrerelease": prerelease}))
+
+    def test_a_draft_is_refused(self):
+        result, outputs = self.locate(draft=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("still a draft", result.stdout)
+        self.assertNotIn("run-id", outputs)
+
+    def test_a_published_stable_release_finds_its_release_branch_run(self):
+        result, outputs = self.locate()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs, {"run-id": "42", "version": "1.2.0", "stable": "true", "skip": "false"})
+        self.assertIn(f"head_sha={SHA}", self.log.read_text())
+
+    def test_a_prerelease_does_not_count_as_stable(self):
+        for tag, prerelease in (("v1.2.0-rc.1", True), ("v1.2.0-rc.1", False), ("v1.2.0", True)):
+            with self.subTest(tag=tag, prerelease=prerelease):
+                result, outputs = self.locate(tag=tag, prerelease=prerelease)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(outputs["stable"], "false")
+
+    def test_a_nightly_is_skipped_without_looking_it_up(self):
+        result, outputs = self.locate(tag="v1.2.0-nightly.20261210.1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs, {"skip": "true"})
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_run_from_another_commit_branch_or_workflow_is_refused(self):
+        good = {"sha": SHA, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"}
+        for key, value in (("sha", "b" * 40), ("branch", "main"), ("conclusion", "failure"),
+                           ("path", ".github/workflows/ci.yml")):
+            with self.subTest(key=key):
+                result, outputs = self.locate(run=dict(good, **{key: value}), run_id="7")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("run-id", outputs)
+
+    def stage(self, version="1.2.0", signed=MANIFEST):
+        base = f"democraft-{version}-linux-x86_64"
+        layout = self.dir / "layout" / f"{base}-oci"
+        layout.mkdir(parents=True)
+        (layout / "index.json").write_text("{}")
+        (self.work / "staged").mkdir()
+        with tarfile.open(self.work / "staged" / f"{base}.oci-layout.tar", "w") as tar:
+            tar.add(layout, arcname=f"{base}-oci")
+        (self.work / "signed").mkdir()
+        (self.work / "signed" / f"{base}.oci-manifest.json").write_text(signed)
+
+    def push(self, version="1.2.0", stable="true", hub_user="", hub_token="", **env):
+        return self.run_step(PUSH, RELEASE_VERSION=version, STABLE=stable, ARCH="x86_64",
+                             REGISTRY="ghcr.io/storytold/DemoCraft", GITHUB_TOKEN="token", GITHUB_ACTOR="bot",
+                             DOCKERHUB_USERNAME=hub_user, DOCKERHUB_TOKEN=hub_token,
+                             FAKE_LAYOUT_MANIFEST=MANIFEST, **env)[0]
+
+    def pushed(self):
+        return [line.split()[-1] for line in self.log.read_text().splitlines() if line.startswith("skopeo copy")]
+
+    def test_a_stable_release_pushes_its_version_then_moves_stable_keeping_the_digest(self):
+        self.stage()
+        result = self.push()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.pushed(), ["docker://ghcr.io/storytold/democraft:1.2.0-x86_64",
+                                         "docker://ghcr.io/storytold/democraft:stable-x86_64"])
+        self.assertIn("--preserve-digests", self.log.read_text())
+
+    def test_a_prerelease_leaves_stable_alone(self):
+        self.stage(version="1.2.0-rc.1")
+        result = self.push(version="1.2.0-rc.1", stable="false")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.pushed(), ["docker://ghcr.io/storytold/democraft:1.2.0-rc.1-x86_64"])
+
+    def test_docker_hub_gets_the_same_tags_when_configured(self):
+        self.stage()
+        result = self.push(hub_user="user", hub_token="hub")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.pushed()[2:], ["docker://docker.io/storytold/DemoCraft:1.2.0-x86_64",
+                                             "docker://docker.io/storytold/DemoCraft:stable-x86_64"])
+
+    def test_a_layout_that_is_not_the_signed_image_is_never_pushed(self):
+        self.stage(signed='{"schemaVersion":2,"config":{"other":1}}')
+        result = self.push()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is not the image the release signed", result.stdout)
+        self.assertEqual(self.pushed(), [])
+
+    def test_a_registry_that_changed_the_digest_stops_before_stable_moves(self):
+        self.stage()
+        result = self.push(FAKE_REMOTE_MANIFEST='{"rewritten":true}')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.pushed(), ["docker://ghcr.io/storytold/democraft:1.2.0-x86_64"])
+
+    def test_a_missing_staged_layout_fails_before_pushing(self):
+        (self.work / "staged").mkdir()
+        result = self.push()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected one staged layout", result.stdout)
+        self.assertEqual(self.pushed(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -146,6 +146,47 @@ of the script does with `--push`. When `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN
 (e.g. as organization secrets), the job dual-pushes the OCI layout to `docker.io/storytold/<app>`
 with the same version and stable architecture tags.
 
+With `stage-flatpak-oci: true` the release run pushes nothing: each Flatpak job builds the OCI layout,
+attaches its manifest to the draft (signed like the push path) and keeps the layout as the
+`staged-flatpak-oci-<arch>` artifact. `publish-flatpak-oci.yml` pushes those layouts once the
+release is published, so no `<version>-<arch>` tag appears and `stable-<arch>` does not move while
+the release is a draft. Call it from the app's release workflow on `release: published` and on
+`workflow_dispatch` with the tag, and skip the build jobs for those events:
+
+```yaml
+on:
+  push:
+    branches: [release]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      flatpak-oci-tag:
+        description: "Push the staged Flatpak OCI images of this published release, e.g. v1.2.3 (empty: build)"
+        type: string
+        default: ""
+jobs:
+  release:
+    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@main
+    with:
+      stage-flatpak-oci: true
+      # ...
+  flatpak-oci:
+    if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''
+    uses: storytold/craft-common-actions/.github/workflows/publish-flatpak-oci.yml@main
+    with:
+      tag: ${{ github.event.release.tag_name || inputs.flatpak-oci-tag }}
+```
+
+It refuses a draft, takes the layouts from the newest successful release-workflow run on the
+`release` branch at the tag's commit (or the `run-id` input), refuses a layout whose manifest is not
+the one the release signed, and pushes with `--preserve-digests`; only a published stable version
+moves `stable-<arch>`. A release published with the workflow's `GITHUB_TOKEN` (the `publish` input)
+fires no `release` event, which is why staging still refuses `publish`. The staged artifact
+expires with the repository's artifact retention (90 days by default): publish before then, or
+rebuild. An app that sets neither keeps pushing during the release run, as above.
+
 The key must sign without a passphrase. Keep the primary key offline and store only a signing
 subkey:
 

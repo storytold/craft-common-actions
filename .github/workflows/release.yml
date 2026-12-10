@@ -119,7 +119,8 @@ on:
       stage-flatpak-oci:
         description: >-
           Build the Flatpak OCI layout and stage it with its signable manifest without pushing
-          tags to any registry. Requires a non-publishing run.
+          tags to any registry; publish-flatpak-oci.yml pushes it once the release is published.
+          Requires a non-publishing run.
         type: boolean
         default: false
       dry-run:
