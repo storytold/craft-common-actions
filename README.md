@@ -989,6 +989,25 @@ when a changed file is
   `.cargo/`, `.config/`) or matches `select-paths`;
 - outside every workspace crate and not documentation (`*.md`, `docs/`, `LICENSE*`).
 
+With `select-inert-workflows: true`, a changed workflow that cannot run in the pull request is not
+build setup: a `.github/workflows/<name>.yml` (or `.yaml`) whose triggers, before and after the
+change, include none of `pull_request`, `pull_request_target`, `merge_group` and `workflow_call`,
+and that does not call `gate.yml`, such as a release, schedule, `workflow_dispatch` or `workflow_run`
+workflow. `select-inert-paths` names more files under `.github/` that no build or test reads, such
+as a signing policy. Such a file counts as documentation: it runs only the tests of the crates that
+declare a read of it, and no `select-os` leg. A workflow that cannot be read that way (not a regular
+file, over 256 KiB, not valid YAML, no readable triggers) stays build setup, and so does a path that
+matches `select-paths`. Every other change under `.github/` (actions, scripts, a workflow that runs
+on pull requests) still runs every leg, and pushes still run every leg. Both are off by default.
+
+```yaml
+    with:
+      select-os: '["windows-latest"]'
+      select-inert-workflows: true
+      select-inert-paths: |
+        .github/nightly-signing-policy.json
+```
+
 A pull request labelled `select-label` (`full-ci` by default) runs every leg. The label is read
 when the run starts: after adding it, push or re-run from a new event (a manual run of the
 branch) to get the other legs. Legs that are not selected don't appear in the checks; a platform

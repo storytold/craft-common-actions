@@ -136,6 +136,16 @@ on:
         type: string
         required: false
         default: "full-ci"
+      select-inert-workflows:
+        description: "With select-os or select-tests: a changed workflow file (.github/workflows/<name>.yml or .yaml) that runs in no pull request (before and after the change, none of its triggers is pull_request, pull_request_target, merge_group or workflow_call, and it does not call gate.yml) is not build setup, so a release, nightly or notify workflow change alone no longer runs every leg and test (actions/select-platforms inert-workflows). false (default): every change under .github/ runs every leg and test"
+        type: boolean
+        required: false
+        default: false
+      select-inert-paths:
+        description: "With select-os or select-tests: globs, one per line, of more files under .github/ that no build or test reads (a signing policy, say); each must start with .github/, and `*` also matches /. They are not build setup either (actions/select-platforms inert-paths). A path matching select-paths stays build setup. Empty (default): none"
+        type: string
+        required: false
+        default: ""
       markdown-only-skips-tests:
         description: "With test-shards: a pull request that changes only files ending in `.md` (regular files outside any `src/`, `tests/`, `benches/` or `examples/` directory) runs no build or test shards, and `gate (<os>)` passes. The `select-label` label, or a changed path matching build setup or `select-paths`, still runs them. Pushes run them always. With select-tests, the test selection decides instead and this input has no effect. false (default): turns off only this shortcut"
         type: boolean
@@ -392,6 +402,8 @@ jobs:
           label: ${{ inputs.select-label }}
           select-tests: ${{ inputs.select-tests }}
           shard-members: ${{ inputs.shard-members }}
+          inert-workflows: ${{ inputs.select-inert-workflows }}
+          inert-paths: ${{ inputs.select-inert-paths }}
       # The gate job's `shard` dimension, and the warm leg it must not repeat: that keeps one leg
       # per runner, as shard 1. With shard-members, the shards the selection needs.
       - name: Shards
