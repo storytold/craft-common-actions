@@ -593,6 +593,19 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(receipt['workflows'][0]['jobs'][0]['name'], 'Test')
             self.assertEqual(self.revalidate(receipt), receipt)
 
+    def test_mutually_exclusive_non_required_jobs_with_one_skipped_sibling_are_admitted(self):
+        # Mutually exclusive non-required helper jobs (e.g. gate / cache replace) can have
+        # one executed sibling and one skipped sibling sharing a display name.
+        ran = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'gate / cache replace',
+               'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
+               'status': 'completed', 'conclusion': 'success', 'completed_at': DONE}
+        skipped = {**ran, 'id': 703, 'conclusion': 'skipped',
+                   'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/704'}
+        with self._jobs_reply([ran, skipped]):
+            receipt = self.admit()
+            self.assertEqual(receipt['workflows'][0]['jobs'][0]['name'], 'Test')
+            self.assertEqual(self.revalidate(receipt), receipt)
+
     def test_duplicate_non_skipped_or_required_job_names_still_refuse(self):
         skipped = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'Other',
                    'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
