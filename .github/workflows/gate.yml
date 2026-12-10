@@ -1588,7 +1588,7 @@ jobs:
       ${{ !cancelled() && needs.main-ci-turn.outputs.run != 'false' && inputs.cache-replace && inputs.cache-workspace-crates
       && github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch'))
       && inputs.archive-command == '' && inputs.warm-command == '' && contains(fromJSON('["success", "failure"]'), needs.gate.result) }}
-    name: cache replace
+    name: cache replace (gate)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps: *cache-replace-steps

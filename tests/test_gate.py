@@ -3671,6 +3671,7 @@ class CacheReplaceTests(unittest.TestCase):
                                    **ARCHIVED, **REPLACING), {'cache-replace'})
 
     def test_deletes_only_this_calls_rolling_entries_with_the_callers_token(self):
+        self.assertEqual(len({JOBS[name]['name'] for name in REPLACE_JOBS}), len(REPLACE_JOBS))
         for name in REPLACE_JOBS:
             with self.subTest(job=name):
                 job = JOBS[name]
