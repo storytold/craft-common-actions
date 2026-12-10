@@ -35,8 +35,10 @@ A pull request labelled `--label`, and every other event, runs every leg and eve
 
 Writes `os` (a JSON array for the matrix), `platform` (true/false), `reason`, `tests`
 (all/some/none), `filter` (a nextest filterset), `skip` (the members whose tests do not run),
-`tests-reason` and `shards` (a JSON array of shard numbers, empty without `--shard-members`) to
-GITHUB_OUTPUT.
+`tests-reason`, `shards` (a JSON array of shard numbers, empty without `--shard-members`) and the
+pull request's changed files (`changed-files`, a JSON array; `changed-files-count`; `changed-files-status`: ok,
+truncated when the array would be longer than CHANGED_FILES_LIMIT characters, or unknown for other
+events, the label and a failed diff, both with an empty array) to GITHUB_OUTPUT.
 """
 import argparse
 import fnmatch
@@ -63,6 +65,9 @@ GATE_CALL = 'craft-common-actions/.github/workflows/gate.yml'
 WORKFLOW_SIZE_LIMIT = 256 * 1024
 REGULAR_FILE_MODES = ('100644', '100755')
 ABSENT_MODE = '000000'
+# The longest changed-files output, in characters of JSON: well under GitHub's limits for an output
+# and for an environment variable on Windows.
+CHANGED_FILES_LIMIT = 20000
 # Files outside every workspace member that no build reads.
 DOCUMENTATION = ('*.md', 'docs/*', 'LICENSE*')
 
@@ -2224,7 +2229,8 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
            inert_workflows=False, inert_paths=()):
     """A dict with platform, reason, tests, tests_reason, selected and members for the run in the
     current directory. `selected` is None when every test runs."""
-    result = {'tests': 'all', 'tests_reason': 'test selection is off', 'selected': None, 'members': []}
+    result = {'tests': 'all', 'tests_reason': 'test selection is off', 'selected': None, 'members': [],
+              'changed': None}
     if event != 'pull_request':
         return {**result, 'platform': True, 'reason': f'event {event}', 'tests_reason': f'event {event}'}
     repo = Repository()
@@ -2252,6 +2258,7 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
     if changed is None:
         return {**result, 'platform': True, 'reason': f'no diff against {base}',
                 'tests_reason': f'no diff against {base}' if select_tests else result['tests_reason']}
+    result['changed'] = changed
     for path in sorted(inert):
         display = path.replace('\n', ' ').replace('\r', ' ')
         print(f'not build setup: {display} ({inert[path]})')
@@ -2273,6 +2280,17 @@ def test_outputs(result):
     if not selected:
         return 'none()', skip
     return ' | '.join(f'package(={m})' for m in sorted(selected)), skip
+
+
+def changed_files_outputs(changed):
+    """(changed-files, changed-files-count, changed-files-status) for decide's `changed` (None when
+    unknown)."""
+    if changed is None:
+        return '[]', '', 'unknown'
+    files = json.dumps(changed, ensure_ascii=False, separators=(',', ':'))
+    if len(files) > CHANGED_FILES_LIMIT:
+        return '[]', str(len(changed)), 'truncated'
+    return files, str(len(changed)), 'ok'
 
 
 REST = '(rest)'
@@ -2378,6 +2396,8 @@ def main(argv=None):
     reason = result['reason'].replace('\n', ' ').replace('\r', ' ')
     tests_reason = result['tests_reason'].replace('\n', ' ').replace('\r', ' ')
     test_filter, skip = test_outputs(result)
+    changed_files, changed_count, changed_status = changed_files_outputs(result['changed'])
+    print(f'changed files: {changed_count or "unknown"} ({changed_status})')
     print(f'legs: {", ".join(legs)} ({reason})')
     print(f'tests: {result["tests"]} ({tests_reason})')
     if skip:
@@ -2392,7 +2412,9 @@ def main(argv=None):
             out.write(f'os={json.dumps(legs, separators=(",", ":"))}\nplatform={str(result["platform"]).lower()}\n'
                       f'reason={reason}\ntests={result["tests"]}\nfilter={test_filter}\nskip={skip}\n'
                       f'tests-reason={tests_reason}\n'
-                      f'shards={json.dumps(shards, separators=(",", ":")) if shard_lines else ""}\n')
+                      f'shards={json.dumps(shards, separators=(",", ":")) if shard_lines else ""}\n'
+                      f'changed-files={changed_files}\nchanged-files-count={changed_count}\n'
+                      f'changed-files-status={changed_status}\n')
     if 'GITHUB_STEP_SUMMARY' in os.environ:
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
             out.write(f'Gate legs: {", ".join(legs)}. {reason}.\n')

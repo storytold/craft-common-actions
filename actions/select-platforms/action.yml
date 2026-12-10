@@ -99,6 +99,21 @@ outputs:
   shards:
     description: "With shard-members: a JSON array of the shard numbers that run, for example [1,2,6]; empty without it"
     value: ${{ steps.select.outputs.shards }}
+  changed-files:
+    description: >-
+      The pull request's changed files, the diff of the merge commit against its first parent with
+      renames as a removal and an addition: a JSON array of repository paths when
+      changed-files-status is ok, and [] otherwise
+    value: ${{ steps.select.outputs.changed-files }}
+  changed-files-count:
+    description: "How many files changed; empty when changed-files-status is unknown"
+    value: ${{ steps.select.outputs.changed-files-count }}
+  changed-files-status:
+    description: >-
+      'ok'; 'truncated' when the array would be longer than 20,000 characters; 'unknown' for other
+      events, a pull request with the label, and a failed diff. Anything but ok means the list is
+      not there: a job that narrows its work by it runs everything instead
+    value: ${{ steps.select.outputs.changed-files-status }}
 
 runs:
   using: composite

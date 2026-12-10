@@ -591,6 +591,39 @@ class SelectPlatformsTests(unittest.TestCase):
         self.write_metadata()
         self.assertEqual(self.inert_selection(), (LINUX, 'some', 'package(=geom) | package(=shape)'))
 
+    def test_the_changed_files_are_an_output(self):
+        self.commit({'crates/leaf/src/lib.rs': 'pub fn f() {}\n', 'docs/new guide.md': 'x\n', 'odd\nname.md': 'x\n'},
+                    remove=['crates/old/src/lib.rs'])
+        fields = self.run_select()
+        self.assertEqual(sorted(json.loads(fields['changed-files'])),
+                         ['crates/leaf/src/lib.rs', 'crates/old/src/lib.rs', 'docs/new guide.md', 'odd\nname.md'])
+        self.assertEqual((fields['changed-files-count'], fields['changed-files-status']), ('4', 'ok'))
+        self.assertIn('changed files: 4 (ok)', self.invoke()[0].stdout)
+
+    def test_the_changed_files_are_unknown_off_pull_requests_and_with_the_label(self):
+        self.change('crates/leaf/src/lib.rs')
+        for kwargs in ({'event': 'push'}, {'labels': ['full-ci']}):
+            with self.subTest(**kwargs):
+                fields = self.run_select(**kwargs)
+                self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                                 ('[]', '', 'unknown'))
+
+    def test_a_failed_diff_is_unknown_and_an_empty_one_is_ok(self):
+        # The base commit has no parent, so there is no diff to read.
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '', 'unknown'))
+        self.git('commit', '-q', '--allow-empty', '-m', 'empty')
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '0', 'ok'))
+
+    def test_a_long_changed_file_list_is_truncated_not_cut(self):
+        self.commit({f'docs/{"n" * 200}-{i}.md': 'x\n' for i in range(120)})
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '120', 'truncated'))
+
     def test_pushes_run_everything_with_inert_workflows(self):
         self.commit({'.github/workflows/release.yml': self.RELEASE})
         self.assertEqual(self.inert_selection(event='push'), (ALL, 'all', 'all()'))
