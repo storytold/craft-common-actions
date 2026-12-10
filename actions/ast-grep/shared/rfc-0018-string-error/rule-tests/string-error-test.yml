@@ -9,6 +9,8 @@ invalid:
   - "fn parse(s: &str) -> Result<Port, String> { todo!() }"
   - "type R = Result<(), String>;"
   - "fn parse(s: &str) -> std::result::Result<Port, String> { todo!() }"
+  - "fn fail() -> Result<(), std::string::String> { todo!() }"
+  - "fn fail() -> std::result::Result<(), std::string::String> { todo!() }"
   - Err(format!("bad port {s}"))
   - Err(e.to_string())
   - Err(String::from("bad port"))

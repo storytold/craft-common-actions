@@ -15,6 +15,7 @@ constraints:
   MSG:
     any:
       - kind: string_literal
+      - kind: raw_string_literal
       - all:
           - kind: macro_invocation
           - regex: ^format!

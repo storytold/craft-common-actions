@@ -7,29 +7,54 @@ note: |
   few lines up. Give it a variant on a
   #[derive(thiserror::Error)] enum instead, with the parts as fields, and pass the variant.
 rule:
-  # In this order: the call binds $MSG, then a block around the call must hold a `let` of that
-  # same name as a direct statement. A `let` in a sibling block is out of scope at the call.
+  # In this order: the call binds $MSG, then the nearest `let` of that name before the call, or
+  # before a statement holding it, in the same block must build a string. The search stops at the
+  # first `let` of the name, so a later binding shadows an earlier one; a `let` inside a sibling
+  # block is not a sibling of the call and is out of scope.
   all:
     - any:
         - pattern: $CMD.error($KIND, $MSG)
         - pattern: Error::raw($KIND, $MSG)
         - pattern: clap::Error::raw($KIND, $MSG)
-    - inside:
-        kind: block
-        stopBy: end
-        has:
-          any:
-            - pattern: let $MSG = format!($$$);
-            - pattern: "let $MSG: String = $VAL;"
-            - pattern: let $MSG = $SRC.to_string();
-            - pattern: let $MSG = String::from($$$);
-            # .to_owned() only on a string literal: on anything else it may clone a typed error.
-            - all:
-                - kind: let_declaration
-                - regex: '=\s*"(?s:.*)"\s*\.to_owned\(\)\s*;?$'
-                - has:
-                    field: pattern
-                    pattern: $MSG
+    - any:
+        - follows:
+            stopBy:
+              kind: let_declaration
+              has:
+                field: pattern
+                pattern: $MSG
+            any:
+              - pattern: let $MSG = format!($$$);
+              - pattern: "let $MSG: String = $VAL;"
+              - pattern: let $MSG = $SRC.to_string();
+              - pattern: let $MSG = String::from($$$);
+              # .to_owned() only on a string literal: on anything else it may clone a typed error.
+              - all:
+                  - kind: let_declaration
+                  - regex: '=\s*"(?s:.*)"\s*\.to_owned\(\)\s*;?$'
+                  - has:
+                      field: pattern
+                      pattern: $MSG
+        - inside:
+            stopBy: end
+            follows:
+              stopBy:
+                kind: let_declaration
+                has:
+                  field: pattern
+                  pattern: $MSG
+              any:
+                - pattern: let $MSG = format!($$$);
+                - pattern: "let $MSG: String = $VAL;"
+                - pattern: let $MSG = $SRC.to_string();
+                - pattern: let $MSG = String::from($$$);
+                # .to_owned() only on a string literal: on anything else it may clone a typed error.
+                - all:
+                    - kind: let_declaration
+                    - regex: '=\s*"(?s:.*)"\s*\.to_owned\(\)\s*;?$'
+                    - has:
+                        field: pattern
+                        pattern: $MSG
 constraints:
   MSG:
     kind: identifier

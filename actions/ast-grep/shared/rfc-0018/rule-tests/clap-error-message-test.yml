@@ -13,3 +13,4 @@ invalid:
   - cmd.error(ErrorKind::InvalidValue, String::from("bad value"))
   - cmd.error(ErrorKind::InvalidValue, "bad value".to_owned())
   - clap::Error::raw(ErrorKind::InvalidValue, "bad value")
+  - cmd.error(ErrorKind::InvalidValue, r#"bad value"#)

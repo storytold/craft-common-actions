@@ -12,6 +12,16 @@ valid:
     use std::env::args as os_args;
     fn args() -> Vec<String> { Vec::new() }
     fn main() { let a = args(); }
+  - |
+    fn read_cli() {
+        use std::env::args;
+    }
+    fn args() -> Vec<String> { Vec::new() }
+    fn main() { let _ = args(); }
+  - |
+    use std::env::{args as cli_args, var};
+    fn args() -> Vec<String> { Vec::new() }
+    fn main() { let _ = args(); }
 invalid:
   - "let args: Vec<String> = std::env::args().collect();"
   - for a in env::args().skip(1) {}
@@ -24,3 +34,11 @@ invalid:
   - |
     use std::env::args as os_args;
     fn main() { let a: Vec<String> = os_args().collect(); }
+  - |
+    use std::env::{args as cli_args};
+    fn main() { let _ = cli_args(); }
+  - |
+    fn main() {
+        use std::env::args;
+        let _ = args();
+    }

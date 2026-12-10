@@ -13,6 +13,12 @@ rule:
     - pattern:
         context: type T = std::result::Result<$OK, String>;
         selector: generic_type
+    - pattern:
+        context: type T = Result<$OK, std::string::String>;
+        selector: generic_type
+    - pattern:
+        context: type T = std::result::Result<$OK, std::string::String>;
+        selector: generic_type
     - pattern: Err(format!($$$))
     - pattern: Err($S.to_string())
     - pattern: Err(String::from($$$))
