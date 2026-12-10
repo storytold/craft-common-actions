@@ -22,6 +22,12 @@ valid:
     use std::env::{args as cli_args, var};
     fn args() -> Vec<String> { Vec::new() }
     fn main() { let _ = args(); }
+  - |
+    use std::env::{args_os as args};
+    fn main() { let _ = args(); }
+  - |
+    use std::env::{var, args_os as args};
+    fn main() { let _ = args(); }
 invalid:
   - "let args: Vec<String> = std::env::args().collect();"
   - for a in env::args().skip(1) {}

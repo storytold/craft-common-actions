@@ -5,7 +5,16 @@ valid:
   - "fn ok() -> Result<String, PortError> { Ok(String::new()) }"
   - Err(PortError::Range)
   - Err(e)
+  - |
+    use std::result::Result as Outcome;
+    fn ok() -> Outcome<String, PortError> { todo!() }
 invalid:
+  - |
+    use std::result::Result as Outcome;
+    fn fail() -> Outcome<(), std::string::String> { todo!() }
+  - |
+    use std::result::Result as Outcome;
+    fn fail() -> Outcome<(), String> { todo!() }
   - "fn parse(s: &str) -> Result<Port, String> { todo!() }"
   - "type R = Result<(), String>;"
   - "fn parse(s: &str) -> std::result::Result<Port, String> { todo!() }"

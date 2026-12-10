@@ -20,19 +20,19 @@ rule:
                 stopBy: end
                 has:
                   kind: use_declaration
-                  regex: std::env::(args\s*;|\{[^}]*\bargs\s*[,}])
+                  regex: std::env::(args\s*;|\{(?:[^}]*,)?\s*args\s*[,}])
             - inside:
                 kind: block
                 stopBy: end
                 has:
                   kind: use_declaration
-                  regex: std::env::(args\s*;|\{[^}]*\bargs\s*[,}])
+                  regex: std::env::(args\s*;|\{(?:[^}]*,)?\s*args\s*[,}])
             - inside:
                 kind: declaration_list
                 stopBy: end
                 has:
                   kind: use_declaration
-                  regex: std::env::(args\s*;|\{[^}]*\bargs\s*[,}])
+                  regex: std::env::(args\s*;|\{(?:[^}]*,)?\s*args\s*[,}])
     # The renamed import: the call binds $F, then a visible import must bring std::env::args in as
     # $F, alone or in a group.
     - all:
