@@ -29,6 +29,11 @@ on:
         type: boolean
         required: false
         default: false
+      macos-cargo-features:
+        description: "Cargo features for the macos-split-build compile jobs, comma-separated (e.g. heif). Pass the features the app's package.sh builds with, or the split binaries lack them"
+        type: string
+        required: false
+        default: ""
       craft-fonts-ref:
         # The suite's craft-fonts pin. Bump it here, in freebsd.yml and in gate.yml together.
         description: "Git ref for storytold/craft-fonts embedded font assets. Defaults to the suite's pin; override it only for an app that needs another commit. Desktop builds run with CRAFT_FONTS_DIR and CRAFT_FONTS_REQUIRED=1 either way"
@@ -387,7 +392,8 @@ jobs:
           BUILD_TARGET: ${{ matrix.target }}
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME" -p "$APP_NAME-cli"
+          FEATURES: ${{ inputs.macos-cargo-features }}
+        run: cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME" -p "$APP_NAME-cli" ${FEATURES:+--features "$FEATURES"}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-binaries-${{ matrix.target }}

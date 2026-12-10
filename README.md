@@ -15,7 +15,8 @@ Full multi-platform release pipeline for Craft apps:
 For large applications, `macos-split-build: true` compiles each architecture on a separate
 runner, then downloads both binaries into the universal signing job. This requires Cargo
 packages named after `app-name` and `app-name-cli`, and a macOS packaging script accepting
-`--skip-build`. The release profile, embedded fonts, contributor snapshot and build identity
+`--skip-build`. Pass the Cargo features that script builds with as `macos-cargo-features`
+(for example `heif`); the compile jobs do not read the script. The release profile, embedded fonts, contributor snapshot and build identity
 are preserved. Compilation jobs receive no signing secrets; packaging still verifies
 architectures, signs, notarizes and verifies the resulting universal artifacts. A failed
 architecture build prevents draft creation and publication. Other callers keep the existing
