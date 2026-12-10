@@ -51,7 +51,7 @@ jobs:
           tar -czf "$RUNNER_TEMP/demo-no-run-page.tar.gz" -C "$root" usr
           rm "$root/usr/share/zsh/site-functions/_demo-cli"
           tar -czf "$RUNNER_TEMP/demo-no-zsh.tar.gz" -C "$root" usr
-          printf '#!/bin/sh\nprintf "Usage: demo-cli <COMMAND>\\n\\nCommands:\\n  run   Run it\\n  help  Print help\\n\\nOptions:\\n  -h, --help\\n"\n' > "$RUNNER_TEMP/demo-cli"
+          printf '#!/bin/sh\nprintf "Usage: demo-cli <COMMAND>\\n\\nCommands:\\n  run   Run it,\\n        wrapped\\n  help  Print help\\n\\nOptions:\\n  -h, --help\\n"\n' > "$RUNNER_TEMP/demo-cli"
           chmod +x "$RUNNER_TEMP/demo-cli"
       - name: A complete package passes
         uses: ./actions/cli-package-check

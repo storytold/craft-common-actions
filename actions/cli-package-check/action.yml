@@ -34,10 +34,11 @@ runs:
         set -euo pipefail
         read -r -d '' -a subs <<< "$SUBCOMMANDS" || true
         if [ -n "$BINARY" ]; then
-          # clap prints "Commands:", then one command per line, indented, until a blank line;
-          # its own `help` command has no man page of its own.
+          # clap prints "Commands:", then one command per line, indented, until a blank line; a
+          # description it wraps or puts on the next line is indented deeper, so only rows at the
+          # first row's indent are commands. Its own `help` command has no man page of its own.
           help=$("$BINARY" --help)
-          found=$(awk '/^Commands:[[:space:]]*$/ {on=1; next} on && NF==0 {exit} on && $1 != "help" {print $1}' <<< "$help")
+          found=$(awk '/^Commands:[[:space:]]*$/ {on=1; next} on && NF==0 {exit} on {match($0, /^[[:space:]]*/); if (base == "") base = RLENGTH; if (RLENGTH == base && $1 != "help") print $1}' <<< "$help")
           if [ -z "$found" ]; then
             echo "::error::no 'Commands:' block in '$BINARY --help'"
             exit 1
@@ -50,8 +51,9 @@ runs:
           args+=(--subcommand "$s")
         done
         case "$PACKAGE" in
-          *.deb) list=$(dpkg-deb --fsys-tarfile "$PACKAGE" | tar -t) ;;
-          *.rpm) list=$(rpm -qlp "$PACKAGE") ;;
+          *.deb) list=$(dpkg-deb --fsys-tarfile "$PACKAGE" | tar -tf -) ;;
+          # Directories are left out, so a directory named like a man page does not count as one.
+          *.rpm) list=$(rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$PACKAGE" | awk '$1 !~ /^d/ {sub(/^[^ ]+ /, ""); print}') ;;
           *)     list=$(tar -tf "$PACKAGE") ;;
         esac
         "${args[@]}" <<< "$list"

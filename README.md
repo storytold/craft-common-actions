@@ -1013,7 +1013,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/windows-install-policy`: Builds and checks metadata-only Windows installer fixtures, or checks an existing MSI against the caller's installation policy (see "Windows installation policy").
 - `actions/setup-windows-signing`: Exports the shared Authenticode signing script (`CRAFT_SIGN_SCRIPT`) for the app's packaging step (see "Windows code signing").
 - `actions/ast-grep`: Installs a pinned ast-grep, runs the caller's rule tests and scans with its `sgconfig.yml` (see `ast-grep.yml`).
-- `actions/cli-package-check`: Reads the file list of a Linux or FreeBSD package (a tar archive, a `.pkg`, a `.deb` or an `.rpm`) and fails unless it installs the bash, zsh and fish completions and a man page for the CLI and for each subcommand, as RFC-0018 rules 1.9 and 2.7 ask. `subcommands` lists the subcommands; `binary` is a built CLI whose `--help` "Commands:" block is added to them. It reads the list only, so it runs after the app's package step on any runner:
+- `actions/cli-package-check`: Reads the file list of a Linux or FreeBSD package (a tar archive, a `.pkg`, a `.deb` or an `.rpm`) and fails unless it installs the bash, zsh and fish completions and a man page for the CLI and for each subcommand, as RFC-0018 rules 1.9 and 2.7 ask. `subcommands` lists the subcommands; `binary` is a built CLI whose `--help` "Commands:" block is added to them. It reads the list only, so it runs after the app's package step on any runner with `tar` and `python3`; a `.deb` also needs `dpkg-deb` and an `.rpm` needs `rpm` on the runner:
 
   ```yaml
   - uses: storytold/craft-common-actions/actions/cli-package-check@main
