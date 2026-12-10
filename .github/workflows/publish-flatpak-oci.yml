@@ -31,10 +31,8 @@ on:
         description: "Personal access token for publishing Flatpak OCI layouts to Docker Hub"
         required: false
 
-permissions:
-  contents: read
-  packages: write
-  actions: read
+# Each job asks for what it needs.
+permissions: {}
 
 jobs:
   locate:
