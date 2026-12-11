@@ -136,6 +136,26 @@ class HayroSyntaxTests(unittest.TestCase):
         self.metadata_file.unlink()
         self.assert_fails(self.run_check(), "cannot read")
 
+    def test_non_utf8_metadata_fails_cleanly(self):
+        self.metadata_file.write_bytes(b"\xff\xfe\x00")
+        self.assert_fails(self.run_check(), "cannot read")
+
+    def test_json_that_is_not_an_object_fails_closed(self):
+        self.metadata_file.write_text("[]", encoding="utf-8")
+        self.assert_fails(self.run_check(), "craft-pdf is not in the resolved graph")
+
+    def test_missing_workspace_directory_fails_cleanly(self):
+        environment = {key: value for key, value in os.environ.items() if key not in ("GITHUB_ACTIONS", "CARGO")}
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--directory", str(self.root / "missing")],
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("cannot run cargo metadata", result.stdout)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+
     def test_a_stand_in_cargo_is_called_with_the_locked_metadata_command(self):
         calls = self.root / "cargo-calls.log"
         calls.touch()

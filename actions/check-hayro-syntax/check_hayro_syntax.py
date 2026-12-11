@@ -31,8 +31,8 @@ def cargo_metadata(directory):
             stderr=subprocess.PIPE,
             text=True,
         )
-    except FileNotFoundError:
-        return None, f"cargo not found ({cargo})"
+    except OSError as error:
+        return None, f"cannot run cargo metadata: {error}"
     if result.returncode != 0:
         detail = result.stderr.strip().splitlines()
         return None, "cargo metadata failed" + (f": {detail[-1]}" if detail else "")
@@ -45,11 +45,13 @@ def cargo_metadata(directory):
 def read_metadata(path):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8")), None
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         return None, f"cannot read {path}: {error}"
 
 
 def package_ids(metadata, name):
+    if not isinstance(metadata, dict):
+        return []
     packages = metadata.get("packages")
     if not isinstance(packages, list):
         return []
@@ -58,6 +60,8 @@ def package_ids(metadata, name):
 
 
 def resolve_node(metadata, package_id):
+    if not isinstance(metadata, dict):
+        return None
     resolve = metadata.get("resolve")
     if not isinstance(resolve, dict):
         return None
