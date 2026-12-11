@@ -101,6 +101,12 @@ jobs:
             gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$sha&per_page=100&$1" \
               --jq '.workflow_runs[].id'
           }
+          # Every run not yet completed, whatever its status (requested, queued, waiting, in_progress),
+          # in one listing, so a run moving between those states between two queries is not missed.
+          active_runs() {
+            gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$sha&per_page=100" \
+              --jq '.workflow_runs[] | select(.status != "completed") | .id'
+          }
           artifact=""
           if [ -z "$RUN_ID" ]; then
             # Publishing right after the draft appears can beat the end of the run that built it:
@@ -109,7 +115,7 @@ jobs:
             while :; do
               # Read the active runs first: one that finishes in between then shows up as successful
               # below, so an empty list here means nothing was still building.
-              active="$(runs status=in_progress; runs status=queued)"
+              active="$(active_runs)"
               # Newest first; a publish-only run (this workflow's own retry) staged nothing, so skip it.
               for id in $(runs status=success); do
                 if ! artifact="$(staged "$id")"; then

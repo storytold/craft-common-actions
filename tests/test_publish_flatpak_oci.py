@@ -30,7 +30,9 @@ case "$1 $2" in
     case "$url" in
       */commits/*) echo "$FAKE_TAG_SHA" ;;
       */workflows/*)
-        if [[ "$url" == *status=success* ]]; then
+        if [[ "$url" != *status=* ]]; then
+          printf '%s\\n' ${FAKE_ACTIVE_RUN_IDS:-}
+        elif [[ "$url" == *status=success* ]]; then
           # FAKE_SUCCESS_AFTER: how many lookups find no successful run yet (one still building).
           n="$(cat "$FAKE_LOG.successes" 2>/dev/null || echo 0)"
           echo $((n + 1)) >"$FAKE_LOG.successes"
