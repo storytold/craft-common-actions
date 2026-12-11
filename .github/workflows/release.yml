@@ -20,12 +20,17 @@ on:
         type: string
         required: true
       macos-runner:
-        description: "Runner for the macOS universal build. The default needs a paid plan's larger runners; a public repository in a free organisation can pass macos-15."
+        description: "Runner for the macOS release builds. The default needs a paid plan's larger runners; a public repository in a free organisation can pass macos-15."
         type: string
         required: false
         default: "macos-15-xlarge"
+      macos-architectures:
+        description: 'JSON array of macOS release architectures (aarch64, x86_64, universal); packaging/macos/package.sh and verify.sh must accept --arch for each listed architecture'
+        type: string
+        required: false
+        default: '["universal"]'
       macos-split-build:
-        description: "Compile each macOS architecture on a separate runner before universal packaging; requires package.sh --skip-build and app/app-cli Cargo packages"
+        description: "Compile each macOS architecture on a separate runner before packaging/signing; requires package.sh --skip-build and app/app-cli Cargo packages"
         type: boolean
         required: false
         default: false
@@ -113,6 +118,13 @@ on:
           the release branch, only when no build job failed or was cancelled, and only when the
           draft has at least as many assets as the last published release (a skipped job leaves the
           run green).
+        type: boolean
+        required: false
+        default: false
+      allow-fewer-assets:
+        description: >-
+          Allow auto-publishing a non-empty draft that has fewer assets than the last published
+          release (for intentional asset drops, such as removing macOS universal builds).
         type: boolean
         required: false
         default: false
@@ -318,6 +330,30 @@ jobs:
           [[ "$REQUEST_EVENT" == 'workflow_dispatch' ]]
           [[ "$REQUEST_WORKFLOW" == 'storytold/photocraft/.github/workflows/release.yml@refs/heads/release' ]]
           [[ "$REQUEST_ACTOR" == 'FredApps' && "$REQUEST_TRIGGER" == 'FredApps' ]]
+      - name: Validate macos-architectures
+        env:
+          MACOS_ARCHITECTURES: ${{ inputs.macos-architectures }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          raw = os.environ["MACOS_ARCHITECTURES"]
+          try:
+              arches = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              print(f"::error::macos-architectures must be a JSON array ({exc})")
+              sys.exit(1)
+          allowed = {"universal", "aarch64", "x86_64"}
+          if not isinstance(arches, list) or not arches or not all(isinstance(a, str) for a in arches):
+              print("::error::macos-architectures must be a non-empty JSON array of architecture strings")
+              sys.exit(1)
+          bad = [a for a in arches if a not in allowed]
+          if bad:
+              print(f"::error::unsupported macOS architecture(s) in macos-architectures: {', '.join(bad)}; use aarch64, x86_64, or universal")
+              sys.exit(1)
+          if len(set(arches)) != len(arches):
+              print(f"::error::duplicate entries in macos-architectures: {arches}")
+              sys.exit(1)
+          PY
       - id: v
         name: Resolve version
         uses: storytold/craft-common-actions/actions/resolve-version@main
@@ -404,13 +440,17 @@ jobs:
           if-no-files-found: error
 
   macos:
-    # Universal builds compile both architectures on standard runners before notarization.
+    # Builds each architecture listed in macos-architectures (default: ["universal"]) before notarization.
     timeout-minutes: 300
-    name: macOS universal
+    name: macOS ${{ matrix.arch }}
     if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && inputs.photocraft-024-draft-id == '' }}
     needs: [version, macos-build]
     runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.macos-architectures) }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -424,6 +464,17 @@ jobs:
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
+      - name: Check the macOS architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            universal | aarch64 | x86_64) ;;
+            *)
+              echo "::error::unsupported macOS architecture '$ARCH' in macos-architectures; use aarch64, x86_64, or universal"
+              exit 1
+              ;;
+          esac
       # A signed job reads only the secrets the caller lists in its `secrets:` block; values come
       # from the repo's `release` environment. An unlisted name is empty, and the app's packaging
       # would then warn and ship unsigned, so on the release branch fail here instead.
@@ -474,7 +525,7 @@ jobs:
       - id: rust
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          targets: ${{ matrix.arch == 'aarch64' && 'aarch64-apple-darwin' || (matrix.arch == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin, x86_64-apple-darwin') }}
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
@@ -485,7 +536,7 @@ jobs:
           codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-macos-universal
+          key: release-macos-${{ matrix.arch }}
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
           save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
@@ -504,13 +555,13 @@ jobs:
           certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           keychain-password: ${{ secrets.KEYCHAIN_PASSWORD }}
       - name: Download Apple Silicon binaries
-        if: inputs.macos-split-build
+        if: inputs.macos-split-build && (matrix.arch == 'universal' || matrix.arch == 'aarch64')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-binaries-aarch64-apple-darwin
           path: target/aarch64-apple-darwin/release
       - name: Download Intel binaries
-        if: inputs.macos-split-build
+        if: inputs.macos-split-build && (matrix.arch == 'universal' || matrix.arch == 'x86_64')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-binaries-x86_64-apple-darwin
@@ -519,11 +570,17 @@ jobs:
         if: inputs.macos-split-build
         env:
           APP_NAME: ${{ inputs.app-name }}
+          MACOS_ARCH: ${{ matrix.arch }}
         run: |
           for binary in "$APP_NAME" "$APP_NAME-cli"; do
-            lipo "target/aarch64-apple-darwin/release/$binary" -verify_arch arm64
-            lipo "target/x86_64-apple-darwin/release/$binary" -verify_arch x86_64
-            chmod +x "target/aarch64-apple-darwin/release/$binary" "target/x86_64-apple-darwin/release/$binary"
+            if [ "$MACOS_ARCH" = universal ] || [ "$MACOS_ARCH" = aarch64 ]; then
+              lipo "target/aarch64-apple-darwin/release/$binary" -verify_arch arm64
+              chmod +x "target/aarch64-apple-darwin/release/$binary"
+            fi
+            if [ "$MACOS_ARCH" = universal ] || [ "$MACOS_ARCH" = x86_64 ]; then
+              lipo "target/x86_64-apple-darwin/release/$binary" -verify_arch x86_64
+              chmod +x "target/x86_64-apple-darwin/release/$binary"
+            fi
           done
       - name: Build, sign, notarize
         env:
@@ -532,9 +589,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
+          MACOS_ARCH: ${{ matrix.arch }}
           SPLIT_BUILD: ${{ inputs.macos-split-build }}
         run: |
-          args=(--arch universal)
+          args=(--arch "$MACOS_ARCH")
           if [ "$SPLIT_BUILD" = true ]; then args+=(--skip-build); fi
           packaging/macos/package.sh "${args[@]}"
       - name: Verify signatures and notarization
@@ -543,9 +601,10 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_ARCH: ${{ matrix.arch }}
         run: |
           for attempt in 1 2 3 4; do
-            if packaging/macos/verify.sh --arch universal; then
+            if packaging/macos/verify.sh --arch "$MACOS_ARCH"; then
               exit 0
             fi
             if [ "$attempt" -eq 4 ]; then
@@ -557,9 +616,29 @@ jobs:
       - name: Note missing macOS verification
         if: github.ref == 'refs/heads/release' && hashFiles('packaging/macos/verify.sh') == ''
         run: echo "::warning::packaging/macos/verify.sh is missing, so this release was not checked for a signature or notarization ticket."
+      - name: Check packaged macOS filenames
+        env:
+          MACOS_ARCH: ${{ matrix.arch }}
+        run: |
+          shopt -s nullglob
+          files=(dist/release/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::dist/release is empty after macOS $MACOS_ARCH packaging"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            base="$(basename "$f")"
+            case "$base" in
+              *-macos-"$MACOS_ARCH".*) ;;
+              *)
+                echo "::error::macOS $MACOS_ARCH leg produced '$base', which does not contain '-macos-$MACOS_ARCH.'"
+                exit 1
+                ;;
+            esac
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-macos
+          name: release-macos-${{ matrix.arch }}
           path: dist/release/*
           if-no-files-found: error
       - name: Remove temporary keychain
@@ -1811,6 +1890,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: v${{ needs.version.outputs.version }}
           CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+          ALLOW_FEWER_ASSETS: ${{ inputs.allow-fewer-assets }}
         run: |
           set -euo pipefail
           refuse() {
@@ -1822,11 +1902,14 @@ jobs:
             refuse "a build job was cancelled: $TAG stays a draft"
           fi
           now="$(gh release view "$TAG" --json assets --jq '.assets | length')"
+          if [ "$now" -eq 0 ]; then
+            refuse "$TAG has no assets: it stays a draft"
+          fi
           # The most recently published release; gh lists by creation, not publication.
           last="$(gh release list --exclude-drafts --exclude-pre-releases --limit 50 --json tagName,publishedAt --jq 'sort_by(.publishedAt) | last | .tagName // ""')"
           if [ -n "$last" ] && [ "$last" != "$TAG" ]; then
             before="$(gh release view "$last" --json assets --jq '.assets | length')"
-            if [ "$now" -lt "$before" ]; then
+            if [ "$now" -lt "$before" ] && [ "${ALLOW_FEWER_ASSETS:-false}" != true ]; then
               refuse "$TAG has $now assets where $last had $before: it stays a draft"
             fi
           fi
