@@ -47,8 +47,22 @@ installs the extension at a pinned version and runs `gh actions-lock --verify`, 
 drift between workflows and lockfile, and on a locked pin whose tag no longer resolves to the
 recorded commit.
 
+Apps can call this job from their pull request, push and manual triggers:
+```yaml
+jobs:
+  lockfile:
+    permissions:
+      contents: read
+    uses: storytold/craft-common-actions/.github/workflows/lockfile.yml@main
+```
+The shared job checks out and verifies the caller's lockfile. It needs no
+inherited secrets. The verifier's own step actions use immutable commit pins.
+
 ## Sonar
 
-SonarCloud's `githubactions:S7637` flags the commit pins the lockfile contains. Repositories with a
-lockfile ignore that rule for `.github/workflows/**` in `sonar-project.properties`; the comment
-there explains why. The finding is a false positive, not something to fix by unpinning actions.
+SonarCloud's `githubactions:S7637` can flag a step action tag even when
+`actions.lock` pins it. The lockfile does not pin reusable workflow calls
+(`jobs.<id>.uses`), including the shared verifier call above. Do not exclude
+all workflow files from this rule or treat a reusable workflow reference as
+pinned by the lockfile. Keep any intentional shared-workflow branch policy
+separate from lockfile coverage.

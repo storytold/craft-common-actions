@@ -61,7 +61,9 @@ workflows:
         - 'step-security/freebsd-vm@v1.5.9'
         - 'step-security/harden-runner@v2.23.0'
     '.github/workflows/lockfile.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/checkout@v7.0.1'
+        - 'step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c'
         - 'step-security/harden-runner@v2.23.0'
     '.github/workflows/main-ci-turn.yml':
         - 'step-security/harden-runner@v2.23.0'
@@ -328,6 +330,11 @@ dependencies:
         commit: 'sha1-a2f5754275f7b0d5cea7f2762c9960727950f128'
         owner_id: 88700172
         repo_id: 1317958686
+    'step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c':
+        ref: 'v2.23.0'
+        commit: 'sha1-aebdcf6156ab6691adf63218240e476564a1ed4c'
+        owner_id: 88700172
+        repo_id: 422287306
     'step-security/harden-runner@v2.23.0':
         ref: 'v2.23.0'
         commit: 'sha1-aebdcf6156ab6691adf63218240e476564a1ed4c'
