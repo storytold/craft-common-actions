@@ -54,6 +54,18 @@ class BrowserArchiveTests(unittest.TestCase):
             nightly_web_package.prepare(self.zip, self.root, self.fonts)
         self.assertEqual(self.zip.read_bytes(), before)
 
+    def test_notice_cannot_overwrite_a_name_with_different_case(self):
+        self.write([f"{self.root}/index.html", f"{self.root}/ofl-example.txt"])
+        before = self.zip.read_bytes()
+        with self.assertRaisesRegex(ValueError, "licence path collides"):
+            nightly_web_package.prepare(self.zip, self.root, self.fonts)
+        self.assertEqual(self.zip.read_bytes(), before)
+
+    def test_archive_names_must_be_portable(self):
+        self.write([f"{self.root}/index.html", f"{self.root}/Style.css", f"{self.root}/style.css"])
+        with self.assertRaisesRegex(ValueError, "paths that collide"):
+            nightly_web_package.prepare(self.zip, self.root, self.fonts)
+
     def test_site_requires_expected_root_and_entry_point(self):
         self.write(["other-site/index.html"])
         with self.assertRaisesRegex(ValueError, "unsafe member"):
