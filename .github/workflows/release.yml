@@ -933,7 +933,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # Keep the layout out of the release-* collection; the manifest is signed below.
-          name: staged-flatpak-oci-${{ matrix.arch }}
+          # Named by version, so publish-flatpak-oci.yml takes the build of the version it publishes.
+          name: staged-flatpak-oci-${{ needs.version.outputs.version }}-${{ matrix.arch }}
           compression-level: 0
           path: dist/release/*.oci-layout.tar
           if-no-files-found: error

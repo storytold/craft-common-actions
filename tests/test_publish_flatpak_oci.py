@@ -25,11 +25,25 @@ echo "gh $*" >>"$FAKE_LOG"
 case "$1 $2" in
   "release view") printf '%s' "$FAKE_RELEASE" ;;
   "api "*)
-    case "$2" in
+    url="$2"
+    [[ "$url" == --paginate ]] && url="$3"
+    case "$url" in
       */commits/*) echo "$FAKE_TAG_SHA" ;;
-      */workflows/*) printf '%s\n' $FAKE_RUN_IDS ;;
-      */artifacts*) [[ -n "${FAKE_ARTIFACTS_FAIL:-}" ]] && exit 1; id="${2%/artifacts*}"; id="${id##*/}"
-        if [[ " $FAKE_STAGED_RUNS " == *" $id "* ]]; then echo 1; else echo 0; fi ;;
+      */workflows/*)
+        if [[ "$url" == *status=success* ]]; then
+          # FAKE_SUCCESS_AFTER: how many lookups find no successful run yet (one still building).
+          n="$(cat "$FAKE_LOG.successes" 2>/dev/null || echo 0)"
+          echo $((n + 1)) >"$FAKE_LOG.successes"
+          if [ "$n" -ge "${FAKE_SUCCESS_AFTER:-0}" ]; then printf '%s\n' $FAKE_RUN_IDS; fi
+        else
+          printf '%s\n' ${FAKE_ACTIVE_RUN_IDS:-}
+        fi ;;
+      */artifacts*) [[ -n "${FAKE_ARTIFACTS_FAIL:-}" ]] && exit 1; id="${url%/artifacts*}"; id="${id##*/}"; name="${url##*name=}"
+        # FAKE_RUN_ARTIFACTS: "id=artifact-name" pairs; a staged run without one staged under every name.
+        want=""
+        for pair in ${FAKE_RUN_ARTIFACTS:-}; do [[ "${pair%%=*}" == "$id" ]] && want="${pair#*=}"; done
+        if [[ " $FAKE_STAGED_RUNS " == *" $id "* ]] && [[ -z "$want" || "$want" == "$name" ]]; then echo 1; else echo 0; fi ;;
+      */releases/latest) echo "${FAKE_LATEST-$TAG}" ;;
       */actions/runs/*) printf '%s' "$FAKE_RUN" ;;
     esac ;;
 esac
@@ -76,11 +90,12 @@ class PublishFlatpakOciTests(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
         return result, outputs
 
-    def locate(self, tag="v1.2.0", draft=False, prerelease=False, run=None, run_id="", runs="42", staged_runs="42"):
+    def locate(self, tag="v1.2.0", draft=False, prerelease=False, run=None, run_id="", runs="42", staged_runs="42", **fake):
         run = run or {"sha": SHA, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"}
         return self.run_step(LOCATE, TAG=tag, RUN_ID=run_id, RELEASE_WORKFLOW="release.yml", FAKE_TAG_SHA=SHA,
                              FAKE_RUN_IDS=runs, FAKE_STAGED_RUNS=staged_runs, FAKE_RUN=json.dumps(run),
-                             FAKE_RELEASE=json.dumps({"isDraft": draft, "isPrerelease": prerelease}))
+                             FAKE_RELEASE=json.dumps({"isDraft": draft, "isPrerelease": prerelease}),
+                             PRODUCER_POLL_SECONDS="0", **fake)
 
     def test_a_draft_is_refused(self):
         result, outputs = self.locate(draft=True)
@@ -91,8 +106,32 @@ class PublishFlatpakOciTests(unittest.TestCase):
     def test_a_published_stable_release_finds_its_release_branch_run(self):
         result, outputs = self.locate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(outputs, {"run-id": "42", "version": "1.2.0", "stable": "true", "skip": "false"})
+        self.assertEqual(outputs, {"run-id": "42", "artifact": "staged-flatpak-oci-1.2.0", "version": "1.2.0",
+                                   "stable": "true", "skip": "false"})
         self.assertIn(f"head_sha={SHA}", self.log.read_text())
+        self.assertIn("api --paginate", self.log.read_text())
+
+    def test_a_build_of_another_version_at_the_same_commit_is_passed_over(self):
+        result, outputs = self.locate(runs="50 42", staged_runs="50 42",
+                                      FAKE_RUN_ARTIFACTS="50=staged-flatpak-oci-1.2.1-rc.1-x86_64 42=staged-flatpak-oci-1.2.0-x86_64")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["run-id"], "42")
+
+    def test_a_layout_staged_before_artifacts_were_named_by_version_is_still_found(self):
+        result, outputs = self.locate(FAKE_RUN_ARTIFACTS="42=staged-flatpak-oci-x86_64")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["artifact"], "staged-flatpak-oci")
+
+    def test_a_release_run_still_building_the_commit_is_waited_for(self):
+        result, outputs = self.locate(FAKE_SUCCESS_AFTER="1", FAKE_ACTIVE_RUN_IDS="42")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["run-id"], "42")
+        self.assertIn("Waiting for the active release.yml run", result.stdout)
+
+    def test_a_retry_of_an_older_release_leaves_stable_alone(self):
+        result, outputs = self.locate(FAKE_LATEST="v1.3.0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["stable"], "false")
 
     def test_a_newer_run_that_staged_nothing_is_passed_over(self):
         result, outputs = self.locate(runs="50 42", staged_runs="42")

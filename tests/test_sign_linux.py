@@ -193,7 +193,7 @@ class SigningWiringTests(unittest.TestCase):
         self.assertEqual(job["env"]["OCI_SIGNATURES_READY"], "${{ vars.LINUX_OCI_SIGNATURES_READY }}")
         self.assertLess(imported, names.index("Build the Flatpak bundle"))
         upload = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
-        self.assertEqual(upload["with"]["name"], "staged-flatpak-oci-${{ matrix.arch }}")
+        self.assertEqual(upload["with"]["name"], "staged-flatpak-oci-${{ needs.version.outputs.version }}-${{ matrix.arch }}")
         self.assertEqual(upload["with"]["path"], "dist/release/*.oci-layout.tar")
         stage = next(s for s in job["steps"] if s.get("name") == "Stage Flatpak OCI layout without registry access")
         self.assertIn("dist/release/$base.oci-manifest.json", stage["run"])

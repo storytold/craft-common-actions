@@ -148,9 +148,11 @@ with the same version and stable architecture tags.
 
 With `stage-flatpak-oci: true` the release run pushes nothing: each Flatpak job builds the OCI layout,
 attaches its manifest to the draft (signed like the push path) and keeps the layout as the
-`staged-flatpak-oci-<arch>` artifact. `publish-flatpak-oci.yml` pushes those layouts once the
+`staged-flatpak-oci-<version>-<arch>` artifact. `publish-flatpak-oci.yml` pushes those layouts once the
 release is published, so no `<version>-<arch>` tag appears and `stable-<arch>` does not move while
-the release is a draft. Call it from the app's release workflow on `release: published` and on
+the release is a draft. Call it from the app's release workflow on `release` `prereleased` and
+`released` (together they fire once for every publication, and `released` also fires when a
+prerelease is promoted to a release, which `published` does not) and on
 `workflow_dispatch` with the tag, and skip the build jobs for those events:
 
 ```yaml
@@ -158,7 +160,7 @@ on:
   push:
     branches: [release]
   release:
-    types: [published]
+    types: [prereleased, released]
   workflow_dispatch:
     inputs:
       flatpak-oci-tag:
@@ -189,12 +191,14 @@ jobs:
 ```
 
 It refuses a draft, takes the layouts from the newest successful release-workflow run on the
-`release` branch at the tag's commit that staged them (or the `run-id` input), refuses a layout whose manifest is not
-the one the release signed, and pushes with `--preserve-digests`; only a published stable version
-moves `stable-<arch>`. A release published with the workflow's `GITHUB_TOKEN` (the `publish` input)
+`release` branch at the tag's commit that staged them for that version (or the `run-id` input),
+waiting up to 40 minutes for a release run still building that commit, refuses a layout whose
+manifest is not the one the release signed, and pushes with `--preserve-digests`; only a published
+stable version that is the repository's latest release moves `stable-<arch>`, so retrying an older
+release never moves it back. A release published with the workflow's `GITHUB_TOKEN` (the `publish` input)
 fires no `release` event, which is why staging still refuses `publish`. The staged artifact
 expires with the repository's artifact retention (90 days by default): publish before then, or
-rebuild. An app that sets neither keeps pushing during the release run, as above.
+push to `release` again to rebuild the draft. An app that sets neither keeps pushing during the release run, as above.
 
 The key must sign without a passphrase. Keep the primary key offline and store only a signing
 subkey:
