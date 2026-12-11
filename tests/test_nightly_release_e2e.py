@@ -140,7 +140,7 @@ class ThreePlatformRunTests(unittest.TestCase):
         import copy
         bt = self.bt
         formats = ['appimage', 'flatpak', 'arch', 'freebsd', 'web']
-        bt.fx.policy['platforms'][LINUX]['package_formats'] = [fmt for fmt in formats if fmt not in ('freebsd', 'web')]
+        bt.fx.policy['platforms'][LINUX]['package_formats'] = [fmt for fmt in formats if fmt != 'freebsd']
         committed_policy = copy.deepcopy(bt.fx.policy)
         bt.fx.policy = b.r.shared_nightly_policy(committed_policy)
         key = '/actions/runs/100/artifacts?per_page=20&page=1'
@@ -219,7 +219,9 @@ class ThreePlatformRunTests(unittest.TestCase):
         self.assertTrue(expected_support <= uploads)
         web_zip = f'photocraft-{version}-web-wasm32.zip'
         self.assertTrue({web_zip, web_zip + '.asc'} <= uploads)
-        self.assertIn(web_zip, (self.root/'packet-pkgs'/'SHA256SUMS.txt').read_text())
+        checksum_names = {line.split(maxsplit=1)[1] for line in (self.root/'packet-pkgs'/'SHA256SUMS.txt').read_text().splitlines()}
+        self.assertIn(web_zip, checksum_names)
+        self.assertIn(web_zip + '.asc', checksum_names)
 
         raw = b.json.dumps(committed_policy).encode()
         api.rows['/contents/.github/nightly-signing-policy.json?ref=' + bt.request['signer']['source_commit']] = {

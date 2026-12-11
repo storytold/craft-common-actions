@@ -733,13 +733,18 @@ class RequestTests(unittest.TestCase):
         legacy = copy.deepcopy(request); legacy['schema'] = 'craft-nightly-release-request/v1'
         with self.assertRaises(ValueError): r.request_contract(self.policy, legacy)
 
-    def test_recorded_policy_recovers_the_freebsd_only_default_after_web_rollout(self):
+    def test_shared_policy_requires_web_artifact_only_when_explicitly_enabled(self):
         committed = copy.deepcopy(self.policy)
         committed['platforms']['linux-x86_64']['package_formats'] = ['rpm', 'deb']
         previous = copy.deepcopy(committed)
         previous['platforms']['linux-x86_64']['package_formats'] = ['deb', 'rpm', 'freebsd']
         self.assertEqual(r.recorded_nightly_policy(committed, r.digest(previous)), previous)
-        self.assertNotEqual(r.digest(r.shared_nightly_policy(committed)), r.digest(previous))
+        self.assertEqual(r.shared_nightly_policy(committed), previous)
+        self.assertNotIn('nightly-web-wasm32', r.required_linux_package_artifact_kinds(previous))
+        committed['platforms']['linux-x86_64']['package_formats'].append('web')
+        enabled = r.shared_nightly_policy(committed)
+        self.assertIn('nightly-web-wasm32', r.required_linux_package_artifact_kinds(enabled))
+        self.assertEqual(r.recorded_nightly_policy(committed, r.digest(enabled)), enabled)
 
     def test_linux_package_formats_policy_gates_package_artifacts_and_defaults_to_none(self):
         # Default v3 policy has no package_formats: Linux tarball publishes independently without package artifacts.

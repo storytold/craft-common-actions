@@ -163,17 +163,16 @@ def policy_linux_package_formats(policy):
     return tuple(sorted(entry.get('package_formats') or ()))
 
 
-def shared_nightly_policy(policy, *, defaults=('freebsd', 'web')):
-    """Resolve the protected OpenPGP target's shared package formats before binding a new request."""
+def shared_nightly_policy(policy):
+    """Resolve the protected OpenPGP target's shared FreeBSD formats before binding a new request."""
     validate_policy(policy)
     if policy['schema'] != LIVE_POLICY or 'linux-x86_64' not in policy['platforms']:
         return policy
     formats = policy_linux_package_formats(policy)
-    missing = [fmt for fmt in defaults if fmt not in formats]
-    if not missing:
+    if 'freebsd' in formats:
         return policy
     resolved = copy.deepcopy(policy)
-    resolved['platforms']['linux-x86_64']['package_formats'] = [*formats, *missing]
+    resolved['platforms']['linux-x86_64']['package_formats'] = [*formats, 'freebsd']
     return resolved
 
 
@@ -181,9 +180,6 @@ def recorded_nightly_policy(policy, recorded_digest):
     """Reconstruct the policy bound by a historical publisher, including pre-default releases."""
     if digest(policy) == recorded_digest:
         return policy
-    previous = shared_nightly_policy(policy, defaults=('freebsd',))
-    if digest(previous) == recorded_digest:
-        return previous
     resolved = shared_nightly_policy(policy)
     n.require(digest(resolved) == recorded_digest, 'request policy binding differs')
     return resolved

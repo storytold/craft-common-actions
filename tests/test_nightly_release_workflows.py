@@ -47,6 +47,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-macos-intel", "attest-macos-intel", "build-linux", "attest-linux", "build-linux-packages", "build-linux-flatpak", "build-linux-arch-arm", "build-freebsd-packages", "build-web", "attest-linux-packages"})
         self.assertEqual(graph["select-platforms"].count("secrets."), 0); self.assertIn("permissions: {}", graph["select-platforms"])
         self.assertIn("cargo metadata --locked", graph["git-sources"])
+        web = graph["build-web"]
+        self.assertIn("if: inputs.web-packages", web)
+        self.assertIn("trunk-version: ${{ inputs.trunk-version }}", web)
+        self.assertIn("contents: read", web)
+        for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", ": write"):
+            self.assertNotIn(forbidden, web)
+        self.assertIn("!inputs.web-packages || needs.build-web.result == 'success'", graph["attest-linux-packages"])
         self.assertIn("-Nightly -BuildOnly", graph["build"])
         self.assertIn("bash packaging/macos/nightly.sh --arch aarch64", graph["build-macos"])
         self.assertIn("default: '[\"windows-x86_64\"]'", self.unsigned)

@@ -1434,8 +1434,15 @@ bounds each platform build; the manifest merge has its own 15-minute limit.
 
 ## Download a nightly web build
 
-Shared nightlies with the Linux OpenPGP target also publish
-`<app>-<nightly-version>-web-wasm32.zip` on the app’s GitHub prerelease.
+Apps with a working web packager can opt in by setting `web-packages: true` on
+the unsigned caller and adding `web` to `package_formats` in the protected
+Linux OpenPGP signer policy. Existing callers do not build or require web ZIPs.
+Set the caller’s `trunk-version` to the same version as its stable web workflow.
+Verify that the extracted site launches and includes the licences for bundled
+fonts before enabling the format. Once enabled, the web ZIP is required for
+publication alongside the native assets.
+
+The app’s GitHub prerelease then includes `<app>-<nightly-version>-web-wasm32.zip`.
 Extract the ZIP and serve the directory containing `index.html` over HTTP.
 The release includes the ZIP’s detached `.asc` signature and its digest in
 `SHA256SUMS.txt`. Each app supplies `packaging/web/package.sh`, the same
