@@ -43,7 +43,7 @@ case "$1 $2" in
         want=""
         for pair in ${FAKE_RUN_ARTIFACTS:-}; do [[ "${pair%%=*}" == "$id" ]] && want="${pair#*=}"; done
         if [[ " $FAKE_STAGED_RUNS " == *" $id "* ]] && [[ -z "$want" || "$want" == "$name" ]]; then echo 1; else echo 0; fi ;;
-      */releases/latest) echo "${FAKE_LATEST-$TAG}" ;;
+      */releases/latest) [[ -n "${FAKE_LATEST_FAIL:-}" ]] && exit 1; echo "${FAKE_LATEST-$TAG}" ;;
       */actions/runs/*) printf '%s' "$FAKE_RUN" ;;
     esac ;;
 esac
@@ -127,6 +127,12 @@ class PublishFlatpakOciTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["run-id"], "42")
         self.assertIn("Waiting for the active release.yml run", result.stdout)
+
+    def test_a_failed_latest_release_lookup_fails_instead_of_skipping_stable(self):
+        result, outputs = self.locate(FAKE_LATEST_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not look up the latest release", result.stdout)
+        self.assertNotIn("stable", outputs)
 
     def test_a_retry_of_an_older_release_leaves_stable_alone(self):
         result, outputs = self.locate(FAKE_LATEST="v1.3.0")

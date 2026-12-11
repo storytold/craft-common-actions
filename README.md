@@ -150,9 +150,10 @@ With `stage-flatpak-oci: true` the release run pushes nothing: each Flatpak job 
 attaches its manifest to the draft (signed like the push path) and keeps the layout as the
 `staged-flatpak-oci-<version>-<arch>` artifact. `publish-flatpak-oci.yml` pushes those layouts once the
 release is published, so no `<version>-<arch>` tag appears and `stable-<arch>` does not move while
-the release is a draft. Call it from the app's release workflow on `release` `prereleased` and
-`released` (together they fire once for every publication, and `released` also fires when a
-prerelease is promoted to a release, which `published` does not) and on
+the release is a draft. Call it from the app's release workflow on `release` `published` (every
+publication of a draft, prereleases included) and `released` (which also fires when a prerelease is
+promoted to a release; for a stable draft both fire, and the caller's concurrency group runs the
+second after the first, re-pushing the same digests) and on
 `workflow_dispatch` with the tag, and skip the build jobs for those events:
 
 ```yaml
@@ -160,7 +161,7 @@ on:
   push:
     branches: [release]
   release:
-    types: [prereleased, released]
+    types: [published, released]
   workflow_dispatch:
     inputs:
       flatpak-oci-tag:

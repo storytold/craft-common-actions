@@ -107,6 +107,9 @@ jobs:
             # wait for a release run still active at this commit before giving up.
             deadline=$((SECONDS + ${PRODUCER_WAIT_SECONDS:-2400}))
             while :; do
+              # Read the active runs first: one that finishes in between then shows up as successful
+              # below, so an empty list here means nothing was still building.
+              active="$(runs status=in_progress; runs status=queued)"
               # Newest first; a publish-only run (this workflow's own retry) staged nothing, so skip it.
               for id in $(runs status=success); do
                 if ! artifact="$(staged "$id")"; then
@@ -119,7 +122,6 @@ jobs:
                 fi
               done
               [ -n "$RUN_ID" ] && break
-              active="$(runs status=in_progress; runs status=queued)"
               if [ -z "$active" ] || [ "$SECONDS" -ge "$deadline" ]; then
                 echo "::error::no successful $RELEASE_WORKFLOW run on the release branch at $sha ($TAG) staged Flatpak OCI layouts for $version"
                 exit 1
@@ -153,7 +155,10 @@ jobs:
           stable=false
           if [ "$(jq -r .isPrerelease <<<"$release")" = false ] && [[ "$version" != *-* ]]; then
             # A retry of an older release must not move stable-<arch> back from a newer one.
-            latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            if ! latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"; then
+              echo "::error::could not look up the latest release, so whether $TAG may move stable-<arch> is unknown"
+              exit 1
+            fi
             if [ "$latest" = "$TAG" ]; then
               stable=true
             else
