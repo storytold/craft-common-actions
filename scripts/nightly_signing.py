@@ -23,7 +23,7 @@ import nightly_feed as n
 import nightly_unix as u
 
 RECEIPT = 'nightly-signing.json'
-PLATFORMS = {'windows-x86_64': 'authenticode', 'macos-aarch64': 'developer-id-notarized',
+PLATFORMS = {'windows-x86_64': 'authenticode', 'macos-aarch64': 'developer-id-notarized', 'macos-x86_64': 'developer-id-notarized',
              'linux-x86_64': 'openpgp-detached'}
 WINDOWS_SECRETS = ('WINDOWS_CERTIFICATE', 'WINDOWS_CERTIFICATE_PASSWORD')
 AZURE_SECRETS = ('AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET',
@@ -106,7 +106,7 @@ def require_config(platform, environment):
         publisher = environment.get('NIGHTLY_WINDOWS_PUBLISHER_SUBJECT', '')
         n.require(isinstance(publisher, str) and 0 < len(publisher) <= WINDOWS_PUBLISHER_SUBJECT_MAX and
                   not any(c in publisher for c in '\r\n\0'), 'configured exact Windows publisher subject required')
-    elif platform == 'macos-aarch64':
+    elif platform in ('macos-aarch64', 'macos-x86_64'):
         n.require(all(environment.get(key) for key in APPLE_SECRETS), 'all six Apple signing/notarization secrets required')
         team = environment.get('NIGHTLY_APPLE_TEAM_ID', '')
         n.require(re.fullmatch('[A-Z0-9]{10}', team) and team == environment.get('APPLE_TEAM_ID'),
@@ -123,7 +123,7 @@ def adapter(platform, source):
     required = {'windows-x86_64': ('packaging/windows/sign.ps1',),
                 'macos-aarch64': ('packaging/macos/nightly.sh', 'packaging/macos/nightly-sign.sh',
                                   'packaging/macos/import-cert.sh'),
-                'linux-x86_64': ('.github/nightly-linux-signing-key.asc',)}[platform]
+                'linux-x86_64': ('.github/nightly-linux-signing-key.asc',)}['macos-aarch64' if platform == 'macos-x86_64' else platform]
     for name in required:
         path = n.owned_path(source/name)
         n.require(path.is_file() and not path.is_symlink() and source in path.resolve().parents,
@@ -211,9 +211,9 @@ def hardened_runtime(details):
     return False
 
 
-def mac_verify(archive, version, pending, environment, output):
+def mac_verify(archive, version, pending, environment, output, platform='macos-aarch64'):
     # Inventory is not signature proof; system tools below verify separately.
-    u.verify_archive(pending, 'macos-aarch64', archive, version, app=apps.current_name(environment))
+    u.verify_archive(pending, platform, archive, version, app=apps.current_name(environment))
     team = environment.get('NIGHTLY_APPLE_TEAM_ID', '')
     n.require(re.fullmatch('[A-Z0-9]{10}', team), 'configured reviewed Apple team required')
     # inventory has already forbidden links, traversal, extra roots and special files.
@@ -222,10 +222,12 @@ def mac_verify(archive, version, pending, environment, output):
     clean = verification_env(environment)  # Keeps PATH/HOME/TMPDIR/LANG/DEVELOPER_DIR, never signing secrets.
     # Unpack like the Launcher: no resource forks or extended attributes restored.
     command(['/usr/bin/ditto', '-x', '-k', '--norsrc', '--noextattr', archive, output], env=clean)
-    names = apps.current(environment)
+    name = apps.current_name(environment)
+    names = apps.App(name, apps.macos_registry(apps.load_registry(), name, [platform]))
     app = Path(output)/names.bundle
-    executable = Path(output)/names.binary('macos-aarch64')
-    n.require(command(['/usr/bin/lipo', '-archs', executable], env=clean) == 'arm64', 'Mac GUI must be thin aarch64')
+    executable = Path(output)/names.binary(platform)
+    cpu = {'macos-aarch64': 'arm64', 'macos-x86_64': 'x86_64'}[platform]
+    n.require(command(['/usr/bin/lipo', '-archs', executable], env=clean) == cpu, f'Mac GUI must be thin {cpu}')
     command(['/usr/bin/codesign', '--verify', '--strict', '--deep', app], env=clean)
     # codesign -d writes details to stderr, merged explicitly in this one tool.
     details = subprocess.run(['/usr/bin/codesign', '-d', '--verbose=4', str(app)],
@@ -285,7 +287,7 @@ def verify_receipt(directory, expected_sha256, platform, asset, identity_sha256,
     if platform == 'windows-x86_64':
         n.require(data['signer'] == environment.get('NIGHTLY_WINDOWS_PUBLISHER_SUBJECT') and data['signer'],
                   'signer differs from configured exact Windows publisher')
-    if platform == 'macos-aarch64':
+    if platform in ('macos-aarch64', 'macos-x86_64'):
         n.require(data['signer'] == environment.get('NIGHTLY_APPLE_TEAM_ID') and data['signer'], 'signer differs from Apple team')
     if platform == 'linux-x86_64':
         n.require(data['signer'] == environment.get('NIGHTLY_LINUX_SIGNING_FINGERPRINT') and data['signer'],
@@ -495,6 +497,7 @@ def main():
         import nightly_windows as w
         w.validate_prepared(registry, apps.current_name(), prepared, Path(args.source)/'Cargo.toml', args.version, os.environ, policy)
         suffix = {'windows-x86_64': 'windows-x86_64-nightly.zip', 'macos-aarch64': 'macos-aarch64-nightly.zip',
+                  'macos-x86_64': 'macos-x86_64-nightly.zip',
                   'linux-x86_64': 'linux-x86_64-nightly.tar.gz'}[args.platform]
         asset = apps.current_name()+'-'+prepared['version']+'-'+suffix
         unsigned_name = asset[:-4]+'.unsigned.zip' if args.platform == 'windows-x86_64' else asset
@@ -503,7 +506,7 @@ def main():
                   'unsigned bytes differ from independent build output')
         # Optional: without --pending the app's registry row is the producer contract.
         pending = pending_metadata(args.pending)
-        if args.platform in ('linux-x86_64', 'macos-aarch64'):
+        if args.platform in ('linux-x86_64', 'macos-aarch64', 'macos-x86_64'):
             u.verify_archive(pending, args.platform, args.archive, args.version, app=apps.current_name())
         output = n.owned_path(args.output)
         receipt_directory = n.owned_path(args.receipt_directory)
@@ -515,10 +518,10 @@ def main():
             # App owns reuse of import-cert.sh + release codesign/notarytool/stapler;
             # this never invokes stable package.sh (it executes bundled CLI code).
             command(['/bin/bash', str(Path(args.source).resolve()/'packaging/macos/nightly-sign.sh'),
-                     '--arch', 'aarch64', '--input', Path(args.archive).resolve(), '--output', output.resolve()], env=dict(os.environ),
+                     '--arch', apps.PLATFORMS[args.platform][1], '--input', Path(args.archive).resolve(), '--output', output.resolve()], env=dict(os.environ),
                     timeout=5400)
             with tempfile.TemporaryDirectory(prefix='nightly-mac-verify-', dir=n.owned_path(os.environ['RUNNER_TEMP'])) as temporary:
-                signer = mac_verify(output, args.version, pending, os.environ, Path(temporary)/'payload')
+                signer = mac_verify(output, args.version, pending, os.environ, Path(temporary)/'payload', args.platform)
         n.require(sha(args.archive) == args.unsigned_sha256, 'original unsigned build bytes changed during signing')
         final = sha(output)
         if args.platform != 'linux-x86_64': n.require(final != args.unsigned_sha256, 'signing did not change package; unsigned fallback refused')

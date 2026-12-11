@@ -28,6 +28,16 @@ def check(app, kind, value):
 
 
 class NamesScriptTests(unittest.TestCase):
+    def test_intel_opt_in_is_scoped_and_repeatable(self):
+        from nightly_release_platforms import registry_platforms
+        base = registry_platforms(REGISTRY, 'photocraft')
+        self.assertNotIn('macos-x86_64', base)
+        view = names_tool.macos_registry(REGISTRY, 'photocraft', [*base, 'macos-x86_64'])
+        self.assertEqual(registry_platforms(view, 'photocraft'), sorted([*base, 'macos-x86_64']))
+        self.assertEqual(view, names_tool.macos_registry(view, 'photocraft', ['macos-x86_64']))
+        self.assertEqual(registry_platforms(REGISTRY, 'photocraft'), base)
+        self.assertEqual(view['apps']['designcraft'], REGISTRY['apps']['designcraft'])
+
     def test_second_app_accepts_its_own_names_and_refuses_photocraft_ones(self):
         good = {'deb': 'designcraft-nightly', 'rpm': 'designcraft-nightly', 'arch': 'ai.storyteller.designcraft.nightly',
                 'flatpak': 'app/ai.storyteller.designcraft.nightly/x86_64/master'}
@@ -683,7 +693,7 @@ class GeneralizedWorkflowTests(unittest.TestCase):
                 self.assertIn("needs.admit-app.outputs.ok == 'true'", job['if'])
                 self.assertIn('admit-app', job['needs'])
         gated = {name for name, job in jobs.items() if "needs.admit-app.outputs.ok == 'true'" in job.get('if', '')}
-        self.assertEqual(gated, {'git-sources', 'select-platforms', 'build', 'build-macos', 'build-linux',
+        self.assertEqual(gated, {'git-sources', 'select-platforms', 'build', 'build-macos', 'build-macos-intel', 'build-linux',
                                  'build-linux-packages', 'build-linux-flatpak', 'build-linux-arch-arm', 'attest-linux-packages'})
 
     def test_release_signer_takes_the_app_name(self):

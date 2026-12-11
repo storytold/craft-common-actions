@@ -860,7 +860,8 @@ class BridgeTests(unittest.TestCase):
             output.write_bytes(source_zip.read_bytes() if unchanged else b"synthetic notarized bytes, not native qualification")
             if extra: (output.parent/"keychain-leftover").write_text("x")
             return ""
-        def verify(archive, version, pending, env, payload):
+        def verify(archive, version, pending, env, payload, platform):
+            self.assertEqual(platform, "macos-aarch64")
             calls["verify_env"] = dict(env); calls["verified_archive"] = Path(archive)
             return verified
         env = {**self.env, **{name: "synthetic-"+name for name in b.plat.signing.APPLE_SECRETS},

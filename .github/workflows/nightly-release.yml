@@ -154,6 +154,17 @@ jobs:
           path: .unsigned/macos-aarch64
           merge-multiple: true
           digest-mismatch: error
+      - name: Download exact authenticated Intel macOS producer artifact; verify transport ZIP digest
+        if: steps.admit.outputs.admitted == 'true' && contains(fromJSON(steps.admit.outputs.platforms), 'macos-x86_64')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.producer_run_id }}
+          artifact-ids: ${{ steps.admit.outputs.artifact-id-macos-x86_64 }}
+          path: .unsigned/macos-x86_64
+          merge-multiple: true
+          digest-mismatch: error
       - name: Download exact authenticated Linux producer artifact; verify transport ZIP digest
         if: steps.admit.outputs.admitted == 'true' && contains(fromJSON(steps.admit.outputs.platforms), 'linux-x86_64')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -336,21 +347,25 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       bundle-sha256: ${{ steps.sign.outputs.bundle-sha256 }}
     steps:
-      - name: Select Python for nightly helpers
+      - &sign-macos-select-python-for-nightly-helpers
+        name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - name: Harden runner
+      - &sign-macos-harden-runner
+        name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
-      - name: Check out only the actual release execution source
+      - &sign-macos-check-out-only-the-actual-release-execution-source
+        name: Check out only the actual release execution source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: .release-source
           persist-credentials: false
-      - name: Bind protected policy and actual immutable defining workflow
+      - &sign-macos-bind-protected-policy-and-actual-immutable-defining-workflow
+        name: Bind protected policy and actual immutable defining workflow
         shell: bash
         env:
           DEFINING_REPOSITORY: ${{ job.workflow_repository }}
@@ -360,14 +375,16 @@ jobs:
           set -euo pipefail
           test "$(git -C .release-source rev-parse HEAD)" = "$GITHUB_SHA" || { echo 'release source differs from real execution SHA'; exit 1; }
           python3 -I -B -c "import os,json,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-release.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p); config=json.load(open('.release-source/.github/nightly-signing-policy.json')); assert config['schema']=='craft-nightly-release-policy/v3'; assert config['signer_tooling_revision']==p"
-      - name: Check out only the defining shared workflow revision
+      - &sign-macos-check-out-only-the-defining-shared-workflow-revision
+        name: Check out only the defining shared workflow revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: .nightly-tools
           persist-credentials: false
-      - name: Download only the trusted same-run validator artifact
+      - &sign-macos-download-only-the-trusted-same-run-validator-artifact
+        name: Download only the trusted same-run validator artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.validate.outputs.artifact-id }}
@@ -417,21 +434,25 @@ jobs:
       final-sha256: ${{ steps.verify.outputs.final-sha256 }}
       asset: ${{ steps.verify.outputs.asset }}
     steps:
-      - name: Select Python for nightly helpers
+      - &verify-macos-select-python-for-nightly-helpers
+        name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - name: Harden runner
+      - &verify-macos-harden-runner
+        name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
-      - name: Check out only the actual release execution source
+      - &verify-macos-check-out-only-the-actual-release-execution-source
+        name: Check out only the actual release execution source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: .release-source
           persist-credentials: false
-      - name: Bind protected policy and actual immutable defining workflow
+      - &verify-macos-bind-protected-policy-and-actual-immutable-defining-workflow
+        name: Bind protected policy and actual immutable defining workflow
         shell: bash
         env:
           DEFINING_REPOSITORY: ${{ job.workflow_repository }}
@@ -441,7 +462,8 @@ jobs:
           set -euo pipefail
           test "$(git -C .release-source rev-parse HEAD)" = "$GITHUB_SHA" || { echo 'release source differs from real execution SHA'; exit 1; }
           python3 -I -B -c "import os,json,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-release.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p); config=json.load(open('.release-source/.github/nightly-signing-policy.json')); assert config['schema']=='craft-nightly-release-policy/v3'; assert config['signer_tooling_revision']==p"
-      - name: Check out only the defining shared workflow revision
+      - &verify-macos-check-out-only-the-defining-shared-workflow-revision
+        name: Check out only the defining shared workflow revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -472,21 +494,25 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Select Python for nightly helpers
+      - &smoke-macos-select-python-for-nightly-helpers
+        name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - name: Harden runner
+      - &smoke-macos-harden-runner
+        name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
-      - name: Check out only the actual release execution source
+      - &smoke-macos-check-out-only-the-actual-release-execution-source
+        name: Check out only the actual release execution source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: .release-source
           persist-credentials: false
-      - name: Bind protected policy and actual immutable defining workflow
+      - &smoke-macos-bind-protected-policy-and-actual-immutable-defining-workflow
+        name: Bind protected policy and actual immutable defining workflow
         shell: bash
         env:
           DEFINING_REPOSITORY: ${{ job.workflow_repository }}
@@ -515,6 +541,124 @@ jobs:
           test -f "$final" && test ! -L "$final"
           test "$(shasum -a 256 "$final" | cut -d' ' -f1)" = "$FINAL_SHA256"
           team="$(git -C .release-source show HEAD:.github/nightly-signing-policy.json | python3 -I -c "import json,re,sys; t=json.load(sys.stdin)['platforms']['macos-aarch64']['trust']['apple_team_id']; assert re.fullmatch('[A-Z0-9]{10}',t); print(t)")"
+          bash .release-source/packaging/macos/nightly-verify.sh --input "$final" --expect signed --team "$team"
+  sign-macos-intel:
+    needs: validate
+    if: needs.validate.outputs.admitted == 'true' && contains(fromJSON(needs.validate.outputs.platforms), 'macos-x86_64') && github.repository == format('storytold/{0}', inputs.app-name) && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/release' || github.ref == 'refs/heads/nightly-signer') && github.ref_type == 'branch'
+    # Same Apple route and `release` environment as the stable macOS job.
+    runs-on: macos-15-intel
+    environment: release
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      attestations: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      bundle-sha256: ${{ steps.sign.outputs.bundle-sha256 }}
+    steps:
+      - *sign-macos-select-python-for-nightly-helpers
+      - *sign-macos-harden-runner
+      - *sign-macos-check-out-only-the-actual-release-execution-source
+      - *sign-macos-bind-protected-policy-and-actual-immutable-defining-workflow
+      - *sign-macos-check-out-only-the-defining-shared-workflow-revision
+      - *sign-macos-download-only-the-trusted-same-run-validator-artifact
+      - name: Recheck real ref, quality, pause and freshness before raw signing-secret exports
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_BUNDLE_SHA256: ${{ needs.validate.outputs.bundle-sha256 }}
+        run: python3 -I -B .nightly-tools/scripts/nightly_release_entry.py guard --source .release-source --platform macos-x86_64 --directory .validated --expected-sha256 "$EXPECTED_BUNDLE_SHA256"
+      - name: Sign, notarize and staple data only through the protected app macOS adapter
+        id: sign
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_BUNDLE_SHA256: ${{ needs.validate.outputs.bundle-sha256 }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: python3 -I -B .nightly-tools/scripts/nightly_release_entry.py sign --source .release-source --platform macos-x86_64 --directory .validated --expected-sha256 "$EXPECTED_BUNDLE_SHA256" --output .signed
+      - name: Upload only finite signed bytes and two-role receipts
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-release-signed-macos-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .signed/*
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+  verify-macos-intel:
+    needs: [validate, sign-macos-intel]
+    if: needs.validate.outputs.admitted == 'true' && contains(fromJSON(needs.validate.outputs.platforms), 'macos-x86_64') && github.repository == format('storytold/{0}', inputs.app-name) && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/release' || github.ref == 'refs/heads/nightly-signer') && github.ref_type == 'branch'
+    # Fresh runner, NO release environment or platform secrets.
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      attestations: read
+    outputs:
+      final-sha256: ${{ steps.verify.outputs.final-sha256 }}
+      asset: ${{ steps.verify.outputs.asset }}
+    steps:
+      - *verify-macos-select-python-for-nightly-helpers
+      - *verify-macos-harden-runner
+      - *verify-macos-check-out-only-the-actual-release-execution-source
+      - *verify-macos-bind-protected-policy-and-actual-immutable-defining-workflow
+      - *verify-macos-check-out-only-the-defining-shared-workflow-revision
+      - name: Download only exact signer-produced macOS artifact ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-macos-intel.outputs.artifact-id }}
+          path: .signed/macos-x86_64
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Independently verify Developer ID, team, runtime, timestamp, staple and Gatekeeper
+        id: verify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_BUNDLE_SHA256: ${{ needs.sign-macos-intel.outputs.bundle-sha256 }}
+        run: python3 -I -B .nightly-tools/scripts/nightly_release_entry.py verify-platform --source .release-source --platform macos-x86_64 --directory .signed/macos-x86_64 --expected-sha256 "$EXPECTED_BUNDLE_SHA256"
+  smoke-macos-intel:
+    needs: [validate, sign-macos-intel, verify-macos-intel]
+    if: needs.validate.outputs.admitted == 'true' && contains(fromJSON(needs.validate.outputs.platforms), 'macos-x86_64') && github.repository == format('storytold/{0}', inputs.app-name) && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/release' || github.ref == 'refs/heads/nightly-signer') && github.ref_type == 'branch'
+    # The only job that runs signed payload code: no environment, secrets, tokens or
+    # outputs the publisher consumes. Hardened runtime only applies once signed.
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - *smoke-macos-select-python-for-nightly-helpers
+      - *smoke-macos-harden-runner
+      - *smoke-macos-check-out-only-the-actual-release-execution-source
+      - *smoke-macos-bind-protected-policy-and-actual-immutable-defining-workflow
+      - name: Download only exact signer-produced macOS artifact ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-macos-intel.outputs.artifact-id }}
+          path: .signed/macos-x86_64
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Launch the exact verified signed app once, secret-free, through the app verifier
+        shell: bash
+        env:
+          ASSET: ${{ needs.verify-macos-intel.outputs.asset }}
+          FINAL_SHA256: ${{ needs.verify-macos-intel.outputs.final-sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$NIGHTLY_APP" =~ ^[a-z0-9][a-z0-9-]*$ && "$ASSET" =~ ^${NIGHTLY_APP}-[0-9A-Za-z.-]+-macos-x86_64-nightly[.]zip$ ]]
+          final="$PWD/.signed/macos-x86_64/$ASSET"
+          test -f "$final" && test ! -L "$final"
+          test "$(shasum -a 256 "$final" | cut -d' ' -f1)" = "$FINAL_SHA256"
+          team="$(git -C .release-source show HEAD:.github/nightly-signing-policy.json | python3 -I -c "import json,re,sys; t=json.load(sys.stdin)['platforms']['macos-x86_64']['trust']['apple_team_id']; assert re.fullmatch('[A-Z0-9]{10}',t); print(t)")"
           bash .release-source/packaging/macos/nightly-verify.sh --input "$final" --expect signed --team "$team"
   sign-linux:
     # Linux signs on Ubuntu with the existing stable LINUX_SIGNING_KEY in the release environment,
@@ -654,7 +798,7 @@ jobs:
 
   publish:
     name: Publish signed nightly
-    needs: [validate, sign-windows, sign-macos, verify-macos, smoke-macos, sign-linux, verify-linux]
+    needs: [validate, sign-windows, sign-macos, verify-macos, smoke-macos, sign-macos-intel, verify-macos-intel, smoke-macos-intel, sign-linux, verify-linux]
     # !cancelled() (not always()) so a skipped NON-admitted platform cannot block while a cancel
     # still stops release writes; every admitted
     # platform's jobs must have succeeded, and the bridge refuses a missing digest too.
@@ -662,12 +806,13 @@ jobs:
       !cancelled() && needs.validate.result == 'success' && needs.validate.outputs.admitted == 'true' &&
       (!contains(fromJSON(needs.validate.outputs.platforms), 'windows-x86_64') || needs.sign-windows.result == 'success') &&
       (!contains(fromJSON(needs.validate.outputs.platforms), 'macos-aarch64') || (needs.sign-macos.result == 'success' && needs.verify-macos.result == 'success' && needs.smoke-macos.result == 'success')) &&
+      (!contains(fromJSON(needs.validate.outputs.platforms), 'macos-x86_64') || (needs.sign-macos-intel.result == 'success' && needs.verify-macos-intel.result == 'success' && needs.smoke-macos-intel.result == 'success')) &&
       (!contains(fromJSON(needs.validate.outputs.platforms), 'linux-x86_64') || (needs.sign-linux.result == 'success' && needs.verify-linux.result == 'success')) &&
       github.repository == format('storytold/{0}', inputs.app-name) && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/release' || github.ref == 'refs/heads/nightly-signer') && github.ref_type == 'branch'
     runs-on: windows-latest
     # Every step has its own bound and the job budget exceeds their sum, so a slow
     # step fails as a step: the tolerant ownership upload can never time the job out.
-    timeout-minutes: 100
+    timeout-minutes: 110
     # Fresh Windows verifier, but NO release environment or platform secrets.
     permissions:
       contents: write
@@ -720,6 +865,15 @@ jobs:
           path: .signed/macos-aarch64
           merge-multiple: true
           digest-mismatch: error
+      - name: Download only exact signer-produced macOS artifact ID
+        timeout-minutes: 10
+        if: contains(fromJSON(needs.validate.outputs.platforms), 'macos-x86_64')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-macos-intel.outputs.artifact-id }}
+          path: .signed/macos-x86_64
+          merge-multiple: true
+          digest-mismatch: error
       - name: Download only exact signer-produced Linux artifact ID
         timeout-minutes: 10
         if: contains(fromJSON(needs.validate.outputs.platforms), 'linux-x86_64')
@@ -737,7 +891,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SIGNED_BUNDLE_SHA256_WINDOWS_X86_64: ${{ needs.sign-windows.outputs.bundle-sha256 }}
           SIGNED_BUNDLE_SHA256_MACOS_AARCH64: ${{ needs.sign-macos.outputs.bundle-sha256 }}
+          SIGNED_BUNDLE_SHA256_MACOS_X86_64: ${{ needs.sign-macos-intel.outputs.bundle-sha256 }}
           VERIFIED_FINAL_SHA256_MACOS_AARCH64: ${{ needs.verify-macos.outputs.final-sha256 }}
+          VERIFIED_FINAL_SHA256_MACOS_X86_64: ${{ needs.verify-macos-intel.outputs.final-sha256 }}
           SIGNED_BUNDLE_SHA256_LINUX_X86_64: ${{ needs.sign-linux.outputs.bundle-sha256 }}
           VERIFIED_FINAL_SHA256_LINUX_X86_64: ${{ needs.verify-linux.outputs.final-sha256 }}
         run: |
@@ -756,7 +912,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SIGNED_BUNDLE_SHA256_WINDOWS_X86_64: ${{ needs.sign-windows.outputs.bundle-sha256 }}
           SIGNED_BUNDLE_SHA256_MACOS_AARCH64: ${{ needs.sign-macos.outputs.bundle-sha256 }}
+          SIGNED_BUNDLE_SHA256_MACOS_X86_64: ${{ needs.sign-macos-intel.outputs.bundle-sha256 }}
           VERIFIED_FINAL_SHA256_MACOS_AARCH64: ${{ needs.verify-macos.outputs.final-sha256 }}
+          VERIFIED_FINAL_SHA256_MACOS_X86_64: ${{ needs.verify-macos-intel.outputs.final-sha256 }}
           SIGNED_BUNDLE_SHA256_LINUX_X86_64: ${{ needs.sign-linux.outputs.bundle-sha256 }}
           VERIFIED_FINAL_SHA256_LINUX_X86_64: ${{ needs.verify-linux.outputs.final-sha256 }}
         run: |
