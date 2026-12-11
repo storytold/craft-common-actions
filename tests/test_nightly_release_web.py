@@ -47,6 +47,13 @@ class BrowserArchiveTests(unittest.TestCase):
             nightly_web_package.prepare(self.zip, self.root, self.fonts / "missing")
         self.assertEqual(self.zip.read_bytes(), before)
 
+    def test_reserved_notice_path_cannot_be_an_implicit_directory(self):
+        self.write([f"{self.root}/index.html", f"{self.root}/OFL-example.txt/readme.txt"])
+        before = self.zip.read_bytes()
+        with self.assertRaisesRegex(ValueError, "licence path is not a file"):
+            nightly_web_package.prepare(self.zip, self.root, self.fonts)
+        self.assertEqual(self.zip.read_bytes(), before)
+
     def test_site_requires_expected_root_and_entry_point(self):
         self.write(["other-site/index.html"])
         with self.assertRaisesRegex(ValueError, "unsafe member"):

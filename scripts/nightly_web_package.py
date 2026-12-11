@@ -3,7 +3,7 @@
 import stat
 import sys
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 def _check_site(archive: Path, root: str) -> tuple[set[str], set[str]]:
@@ -30,12 +30,17 @@ def _check_site(archive: Path, root: str) -> tuple[set[str], set[str]]:
                 files.add(name)
     if f"{root}/index.html" not in files:
         raise ValueError("browser ZIP is missing its application entry point")
-    return files, seen
+    directories = seen - files
+    for name in seen:
+        directories.update(str(parent) for parent in PurePosixPath(name).parents)
+    if files & directories:
+        raise ValueError("browser ZIP uses a member as both a file and directory")
+    return files, directories
 
 
 def prepare(archive: Path, root: str, fonts: Path) -> None:
     """Keep the existing web package and add pinned craft-font notices it does not carry."""
-    files, entries = _check_site(archive, root)
+    files, directories = _check_site(archive, root)
     licenses = sorted((fonts / "fonts").glob("*/OFL.txt"))
     if not licenses:
         raise ValueError("pinned craft-fonts checkout is missing licence files")
@@ -45,7 +50,7 @@ def prepare(archive: Path, root: str, fonts: Path) -> None:
         if not family or any(ch in family for ch in "\\:"):
             raise ValueError("unexpected craft-fonts licence name")
         name = f"{root}/OFL-{family}.txt"
-        if name in entries and name not in files:
+        if name in directories:
             raise ValueError("browser ZIP licence path is not a file")
         if name not in files:
             missing.append((license_path, name))
