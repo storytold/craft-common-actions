@@ -1,4 +1,5 @@
 """The SonarCloud issue helper: pagination, the reduced fields and the output file."""
+import http.client
 import importlib.util
 import io
 import json
@@ -108,6 +109,23 @@ class SonarIssuesTests(unittest.TestCase):
         for url in ("http://sonar.example/api/issues/search", "https://evil.example/api/issues/search"):
             with self.subTest(url=url), self.assertRaises(urllib.error.HTTPError):
                 handler.redirect_request(request, None, 302, "Found", {}, url)
+
+    def test_redirects_with_an_invalid_port_are_refused(self):
+        handler = sonar_issues._SameOriginHTTPSRedirectHandler()
+        request = urllib.request.Request("https://sonar.example/api/issues/search")
+        for url in (
+            "https://sonar.example:99999/api/issues/search",
+            "https://sonar.example:notaport/api/issues/search",
+        ):
+            with self.subTest(url=url), self.assertRaises(urllib.error.HTTPError):
+                handler.redirect_request(request, None, 302, "Found", {}, url)
+
+    def test_main_reports_http_client_errors(self):
+        with mock.patch.object(
+            sonar_issues, "fetch_issues", side_effect=http.client.BadStatusLine("bad status")
+        ), mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(sonar_issues.main(["p"]), 1)
+        self.assertIn("bad status", stderr.getvalue())
 
     def test_fetch_issues_refuses_the_paging_cap(self):
         def opener(request, timeout=60):

@@ -12,6 +12,7 @@ server's total in ``total``.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -48,14 +49,11 @@ class _SameOriginHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         old = urllib.parse.urlparse(req.full_url)
         new = urllib.parse.urlparse(newurl)
-        if (
-            new.scheme.lower() != "https"
-            or not new.hostname
-            or new.hostname != old.hostname
-            or _port(new) != _port(old)
-            or new.username
-            or new.password
-        ):
+        try:
+            same_origin = new.scheme.lower() == "https" and new.hostname == old.hostname and _port(new) == _port(old)
+        except ValueError:
+            same_origin = False
+        if not same_origin or new.username or new.password:
             raise urllib.error.HTTPError(newurl, code, "refusing cross-origin redirect", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -129,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         total, issues = fetch_issues(args.project_key, args.base_url, args.token)
-    except (urllib.error.URLError, OSError, ValueError) as error:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
         print(f"sonar_issues: {error}", file=sys.stderr)
         return 1
     output = {"total": total, "issues": [reduce_issue(issue) for issue in issues]}
