@@ -1432,6 +1432,15 @@ owner's permissions. Tags default to the branch name, the semver tag and `latest
 branch, and the `tags` input replaces those metadata-action rules. `timeout-minutes` (default 60)
 bounds each platform build; the manifest merge has its own 15-minute limit.
 
+## Download a nightly web build
+
+Shared nightlies with the Linux OpenPGP target also publish
+`<app>-<nightly-version>-web-wasm32.zip` on the app’s GitHub prerelease.
+Extract the ZIP and serve the directory containing `index.html` over HTTP.
+The release includes the ZIP’s detached `.asc` signature and its digest in
+`SHA256SUMS.txt`. Each app supplies `packaging/web/package.sh`, the same
+packager used for stable web releases.
+
 ## Composite Actions
 
 Individual actions are also available for composing custom pipelines:

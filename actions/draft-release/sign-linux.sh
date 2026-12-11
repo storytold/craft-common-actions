@@ -7,13 +7,14 @@
 #   *.pkg.tar.zst         <file>.sig, the detached signature pacman looks for
 #   other *-linux-* files <file>.asc (AppImage, tar.gz, flatpak, deb, zsync); with
 #                         --include-freebsd, also *-freebsd-*.pkg and *-freebsd-*.tar.gz
+#   *-web-wasm32.zip      <file>.asc with --nightly-packages, which also includes FreeBSD
 #   *.oci-manifest.json   <base>.oci.sig, the containers/image signature Flatpak checks for
 #                         $OCI_REGISTRY@<manifest digest> (served from the remote's
 #                         signature lookaside, <lookaside>/<repository>@sha256=<hex>/signature-1)
 #
 # It also writes release-signing-key.asc and verifies every signature before it returns.
 #
-# Usage: sign-linux.sh DIR [--include-freebsd] (the nightly signer passes its validated inventory)
+# Usage: sign-linux.sh DIR [--include-freebsd|--nightly-packages] (the nightly signer passes its validated inventory)
 set -euo pipefail
 
 dir="${1:?usage: sign-linux.sh DIR}"
@@ -53,7 +54,10 @@ for f in *.deb; do
 done
 
 packages=(*-linux-*)
-if [[ ${2:-} == --include-freebsd ]]; then
+if [[ ${2:-} == --nightly-packages ]]; then
+  packages+=(*-web-wasm32.zip)
+fi
+if [[ ${2:-} == --include-freebsd || ${2:-} == --nightly-packages ]]; then
   packages+=(*-freebsd-*.pkg *-freebsd-*.tar.gz)
 fi
 for f in "${packages[@]}"; do

@@ -432,7 +432,7 @@ def linux_package_paths(pkg_dir, version, *, app=None, formats=None):
     for entry in sorted(root.iterdir()):
         if entry.is_dir() and not entry.is_symlink():
             continue
-        n.require(n.NAME.fullmatch(entry.name) and any(f"-{version}-{os_name}-" in entry.name for os_name in ("linux", "freebsd")) and
+        n.require(n.NAME.fullmatch(entry.name) and any(f"-{version}-{os_name}-" in entry.name for os_name in ("linux", "freebsd", "web")) and
             entry.name.endswith(r.PACKAGE_SUPPORT_SUFFIXES), f"invalid Linux package {entry.name}")
         present[entry.name] = entry
     if formats is not None:

@@ -1330,6 +1330,50 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-web:
+    name: WebAssembly nightly ZIP
+    needs: build-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - *build-macos-harden-runner
+      - *build-macos-checkout
+      - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
+      - *build-macos-checkout-5
+      - *build-macos-keep-the-shared-helper-checkouts-out-of-the-app-s-clean-source-check
+      - *build-macos-storytold-craft-common-actions-actions-checkout-craft-fonts
+      - *build-macos-storytold-craft-common-actions-actions-checkout-craft-i18n
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: wasm32-unknown-unknown
+      - *build-macos-step-security-dtolnay-rust-toolchain
+      - uses: storytold/craft-common-actions/actions/install-trunk@main
+      - name: Package the browser app with the producer's nightly identity
+        env:
+          VERSION: ${{ needs.build-linux.outputs.version }}
+          BUILD_DATE: ${{ needs.build-linux.outputs.build-date }}
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: '1'
+        run: |
+          set -euo pipefail
+          identity="$(python3 -I -B .nightly-tools/scripts/nightly_app.py env --app-name "$NIGHTLY_APP" --export --with-override \
+            --version "$VERSION" --sha "$GITHUB_SHA" --date "$BUILD_DATE")"
+          eval "$identity"
+          packaging/web/package.sh
+          zip="dist/release/$NIGHTLY_APP-web-$VERSION.zip"
+          unzip -tq "$zip"
+          mkdir "$RUNNER_TEMP/web-nightly"
+          mv "$zip" "$RUNNER_TEMP/web-nightly/$NIGHTLY_APP-$VERSION-web-wasm32.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-web-wasm32-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/web-nightly/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
   build-freebsd-packages:
     needs: [build-linux]
     uses: $/.github/workflows/freebsd.yml
@@ -1344,10 +1388,10 @@ jobs:
       skip-tests: true
 
   attest-linux-packages:
-    needs: [admit-app, select-platforms, build-linux-packages, build-linux-flatpak, build-linux-arch-arm, build-freebsd-packages]
+    needs: [admit-app, select-platforms, build-linux-packages, build-linux-flatpak, build-linux-arch-arm, build-freebsd-packages, build-web]
     if: >-
       !cancelled() && contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') &&
-      needs.build-freebsd-packages.result == 'success' &&
+      needs.build-freebsd-packages.result == 'success' && needs.build-web.result == 'success' &&
       (needs.select-platforms.outputs.linux-package-formats == '[]' || needs.build-linux-packages.result == 'success') &&
       (!(contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') || contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci')) || needs.build-linux-flatpak.result == 'success') &&
       (!contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch') || needs.build-linux-arch-arm.result == 'success') &&
@@ -1374,6 +1418,12 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .nightly-tools
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-web-wasm32-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .linux-packages
+          merge-multiple: true
+          digest-mismatch: error
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-freebsd-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1420,7 +1470,7 @@ jobs:
           LINUX_PACKAGE_FORMATS: ${{ needs.select-platforms.outputs.linux-package-formats }}
         run: |
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
-          LINUX_PACKAGE_FORMATS=$(jq -c '. + ["freebsd"]' <<< "$LINUX_PACKAGE_FORMATS")
+          LINUX_PACKAGE_FORMATS=$(jq -c '. + ["freebsd","web"]' <<< "$LINUX_PACKAGE_FORMATS")
           python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-packages-subject --platform linux-x86_64 --directory .linux-packages --formats "$LINUX_PACKAGE_FORMATS"
       - name: Attest Linux package payloads
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8

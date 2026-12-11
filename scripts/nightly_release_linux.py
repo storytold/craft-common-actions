@@ -121,7 +121,7 @@ def verify(trust, directory, asset, support, source, environment, version):
             n.require(name[:-len(".oci-manifest.json")] + ".oci.sig" in extra_support, f"missing .oci.sig for {name}")
         elif name.endswith(".pkg.tar.zst"):
             n.require(name + ".sig" in extra_support, f"missing .sig for {name}")
-        elif name.endswith((".deb", ".rpm", ".AppImage", ".AppImage.zsync", ".flatpak", ".pkg", ".tar.gz")):
+        elif name.endswith((".deb", ".rpm", ".AppImage", ".AppImage.zsync", ".flatpak", ".pkg", ".tar.gz", "-web-wasm32.zip")):
             n.require(name + ".asc" in extra_support, f"missing .asc for {name}")
     for sig_name in sorted(extra_support):
         if sig_name.endswith(".oci.sig"):
@@ -188,7 +188,7 @@ def sign(trust, unsigned, output, source, environment, version):
             for entry in sorted(pkg_dir.iterdir()):
                 if entry.is_dir() or entry.is_symlink():
                     continue
-                n.require(n.NAME.fullmatch(entry.name) and any(f"-{version}-{system}-" in entry.name for system in ("linux", "freebsd")),
+                n.require(n.NAME.fullmatch(entry.name) and any(f"-{version}-{system}-" in entry.name for system in ("linux", "freebsd", "web")),
                           f"Linux package {entry.name} does not match admitted version {version}")
                 stream, _ = n.regular_file(pkg_dir, entry.name)
                 with stream, (pkg_stage/entry.name).open("xb") as dst:
@@ -201,7 +201,7 @@ def sign(trust, unsigned, output, source, environment, version):
                 raw_key = pkg_env.pop("LINUX_SIGNING_KEY")
                 subprocess.run(["gpg", "--batch", "--import"], input=raw_key.encode("utf-8"),
                                env=pkg_env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                subprocess.run(["bash", str(sign_script), str(pkg_stage), "--include-freebsd"], env=pkg_env, check=True)
+                subprocess.run(["bash", str(sign_script), str(pkg_stage), "--nightly-packages"], env=pkg_env, check=True)
             finally:
                 signing.stop_gpg_agent(sign_home)
             for item in sorted(pkg_stage.iterdir()):
