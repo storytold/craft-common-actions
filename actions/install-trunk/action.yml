@@ -26,7 +26,8 @@ runs:
           exit 1
         fi
         tar_url="https://github.com/trunk-rs/trunk/releases/download/v${version}/trunk-x86_64-unknown-linux-gnu.tar.gz"
-        curl --proto '=https' --proto-redir =https -fsSL -o "$RUNNER_TEMP/trunk.tar.gz" "$tar_url"
+        source "$GITHUB_ACTION_PATH/../download-release-asset.sh"
+        fetch_release_asset "$tar_url" "$RUNNER_TEMP/trunk.tar.gz"
         case "$version" in
           "0.21.14")
             expected="f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b"
