@@ -2,9 +2,13 @@
 shell only through the environment."""
 from pathlib import Path
 import re
+import sys
 import unittest
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_commit
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION = yaml.load((ROOT / 'actions/ast-grep/action.yml').read_text(), Loader=yaml.BaseLoader)
@@ -22,7 +26,10 @@ class AstGrepTests(unittest.TestCase):
     def test_third_party_actions_are_pinned_to_a_commit(self):
         for s in WORKFLOW['jobs']['scan']['steps']:
             if 'uses' in s and not SAME_REPO.match(s['uses']):
-                self.assertRegex(s['uses'], r'@[0-9a-f]{40}$')
+                self.assertIsNotNone(
+                    resolve_pinned_commit(s['uses'], workflow='.github/workflows/ast-grep.yml'),
+                    s['uses'],
+                )
 
     def test_the_default_version_has_a_checksum(self):
         version = ACTION['inputs']['version']['default']

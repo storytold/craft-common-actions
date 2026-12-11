@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_commit
 import nightly_feed as n
 import nightly_ownership_receipt as ownership
 import publish_nightly as publisher
@@ -63,7 +65,9 @@ class WorkflowReviewTests(unittest.TestCase):
             self.assertIn("github.ref == 'refs/heads/main'",linux)
             self.assertIn("inputs.production-signing == true",job((ROOT/'.github/workflows/nightly.yml').read_text(),'build-linux'))
             self.assertIn("python-version: '3.13'",linux)
-            self.assertRegex(linux,r'actions/setup-python@[0-9a-f]{40}')
+            setup_python=re.search(r'uses:\s*(actions/setup-python@\S+)',linux)
+            self.assertIsNotNone(setup_python)
+            self.assertIsNotNone(resolve_pinned_commit(setup_python.group(1),workflow=f'.github/workflows/{name}'),setup_python.group(1))
             self.assertLess(linux.index('actions/setup-python@'),linux.index('python3'))
 
     def test_diagnostics_have_no_nested_build_or_write_token(self):
