@@ -1375,6 +1375,7 @@ jobs:
           eval "$identity"
           packaging/web/package.sh
           zip="dist/release/$NIGHTLY_APP-web-$VERSION.zip"
+          python3 -I -B .nightly-tools/scripts/nightly_web_package.py "$zip" "$NIGHTLY_APP-web-$VERSION" "$CRAFT_FONTS_DIR"
           unzip -tq "$zip"
           mkdir "$RUNNER_TEMP/web-nightly"
           mv "$zip" "$RUNNER_TEMP/web-nightly/$NIGHTLY_APP-$VERSION-web-wasm32.zip"
