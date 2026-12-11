@@ -23,11 +23,10 @@ commit, run `gh actions-lock --relock` and review the lockfile diff before commi
 `gh actions-lock` does not advance a locked branch ref.
 
 Two rules for pins:
-
-- Write action pins as tags (`actions/checkout@v7.0.1`), not commits. The lockfile holds the commit;
-  a `@<sha>` pin has to be rewritten by hand every time the action moves.
-- Keep the trailing `# vX.Y.Z` comment accurate. It is the tag the lockfile records, and the one
-  Dependabot rewrites.
+- In workflows covered by the lockfile, use full version tags (`actions/checkout@v7.0.1`).
+  GitHub runs the commit recorded in the lockfile.
+- Keep inline commit SHAs in reusable composite actions, accompanied by accurate version comments.
+  Other repositories can call them without a lockfile.
 
 ## Why Dependabot updates it
 

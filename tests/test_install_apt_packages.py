@@ -4,14 +4,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 
 import yaml
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from actions_lock import resolve_pinned_commit
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION = ROOT / 'actions/install-apt-packages/action.yml'
@@ -27,7 +23,7 @@ class InstallAptPackagesTests(unittest.TestCase):
         for step in steps():
             if 'uses' in step:
                 with self.subTest(step=step.get('name')):
-                    self.assertIsNotNone(resolve_pinned_commit(step['uses']), step['uses'])
+                    self.assertRegex(step['uses'], r'@[0-9a-f]{40}$')
 
     def test_restore_and_save_use_the_same_key_and_path(self):
         restore = next(s for s in steps() if s.get('id') == 'restore')

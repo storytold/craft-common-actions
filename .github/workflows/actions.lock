@@ -199,6 +199,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'step-security/harden-runner@v2.23.0'
     '.github/workflows/test-install-apt-packages.yml':
+        - 'actions/cache@caa296126883cff596d87d8935842f9db880ef25'
         - 'actions/cache@v5.1.0'
         - 'actions/checkout@v7.0.1'
         - 'step-security/harden-runner@v2.23.0'
