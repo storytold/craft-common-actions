@@ -822,6 +822,9 @@ def main():
             n.require(args.platform in plat.SUPPORTED, "unsupported release-ref platform")
         if args.mode.startswith("main-"):
             n.require(args.platform, "exact producer platform required")
+            platforms = json.loads(env.get("NIGHTLY_PLATFORMS", "[]"))
+            n.require(isinstance(platforms, list), "expected a producer platform list")
+            registry = apps.macos_registry(registry, app_name(), platforms)
             repository = n.trusted_context(registry, app_name(), env)["repository"]
             api = pub.HTTPTransport(repository, env.get("GH_TOKEN", ""))
             plan, producer = unsigned_plan(api, registry, env)
@@ -863,6 +866,7 @@ def main():
             outputs(plan_outputs(plan, args.platform)); return
         n.require(args.source, "actual protected release checkout required")
         policy = source_policy(args.source, env)
+        registry = apps.macos_registry(registry, app_name(), r.policy_platforms(policy))
         n.require(policy["schema"] == r.LIVE_POLICY, "live release-ref signing requires policy v3")
         api = pub.HTTPTransport(policy["repository"], env.get("GH_TOKEN", "")); sonar = SonarTransport()
         if args.mode == "admit":

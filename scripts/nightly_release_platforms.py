@@ -12,6 +12,7 @@ payload code. Windows and macOS live here; Linux is the separately owned
     sign(trust, unsigned, output, source, environment, version) -> {"verified_signer", "support"}
     verify(trust, directory, asset, support, source, environment, version) -> verified_signer
 """
+from functools import partial
 import importlib
 from pathlib import Path
 import re
@@ -22,7 +23,7 @@ import nightly_app as apps
 import nightly_feed as n
 import nightly_signing as signing
 
-SUPPORTED = ("linux-x86_64", "macos-aarch64", "windows-x86_64")
+SUPPORTED = ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64")
 def isolation(app=None):
     """The app's reviewed isolation row (the run's app from NIGHTLY_APP by default)."""
     return {"associations": "none", "package_identity": (apps.App(app) if app else apps.current()).identity,
@@ -122,22 +123,22 @@ def _mac_trust(trust):
     return trust
 
 
-def _mac_assets(version):
-    names = standard_assets("macos-aarch64", version, ".zip")
+def _mac_assets(platform, version):
+    names = standard_assets(platform, version, ".zip")
     # packaging/macos/nightly.sh writes the final name; the handoff renames it.
     return {**names, "built_asset": names["asset"]}
 
 
-def _mac_inventory(archive, version, temporary):
+def _mac_inventory(platform, archive, version, temporary):
     """Inventory-only check of the unsigned payload under its exact asset name."""
     import nightly_unix as u
-    copy = Path(temporary)/_mac_assets(version)["asset"]
+    copy = Path(temporary)/_mac_assets(platform, version)["asset"]
     shutil.copyfile(archive, copy)
-    u.verify_archive(None, "macos-aarch64", copy, version, app=apps.current_name())
+    u.verify_archive(None, platform, copy, version, app=apps.current_name())
     return copy
 
 
-def _mac_sign(trust, unsigned, output, source, environment, version):
+def _mac_sign(platform, trust, unsigned, output, source, environment, version):
     """Stable route: import-cert.sh, codesign runtime+timestamp, notarytool, stapler.
 
     The app-owned nightly-sign.sh does the Apple work with only the six stable
@@ -145,35 +146,41 @@ def _mac_sign(trust, unsigned, output, source, environment, version):
     """
     team = trust["apple_team_id"]
     env = {**credentialed(environment, signing.APPLE_SECRETS), "NIGHTLY_APPLE_TEAM_ID": team}
-    signing.adapter("macos-aarch64", source)
-    signing.require_config("macos-aarch64", env)
-    asset = _mac_assets(version)["asset"]
+    signing.adapter(platform, source)
+    signing.require_config(platform, env)
+    asset = _mac_assets(platform, version)["asset"]
     final = n.owned_path(Path(output)/asset)
     n.require(not final.exists() and not final.is_symlink(), "final Mac output must be new")
     with tempfile.TemporaryDirectory(prefix="nightly-mac-sign-", dir=n.owned_path(env["RUNNER_TEMP"])) as temporary:
-        staged = _mac_inventory(unsigned, version, temporary)
+        staged = _mac_inventory(platform, unsigned, version, temporary)
         signing.command(["/bin/bash", Path(source).resolve()/"packaging/macos/nightly-sign.sh",
-                         "--arch", "aarch64", "--input", staged.resolve(), "--output", final.resolve()], env=env,
+                         "--arch", apps.PLATFORMS[platform][1], "--input", staged.resolve(), "--output", final.resolve()], env=env,
                         timeout=MAC_SIGN_TIMEOUT)
     n.require(sorted(path.name for path in Path(output).iterdir()) == [asset], "Mac signer wrote unexpected files")
-    signer = MACOS.verify(trust, output, asset, {}, source, keyless(environment), version)
+    signer = _mac_verify(platform, trust, output, asset, {}, source, keyless(environment), version)
     return {"verified_signer": signer, "support": {}}
 
 
-def _mac_verify(trust, directory, asset, support, source, environment, version):
-    n.require(support == {} and asset == _mac_assets(version)["asset"], "unexpected Mac signing support")
+def _mac_verify(platform, trust, directory, asset, support, source, environment, version):
+    n.require(support == {} and asset == _mac_assets(platform, version)["asset"], "unexpected Mac signing support")
     env = {**keyless(environment), "NIGHTLY_APPLE_TEAM_ID": trust["apple_team_id"]}
     with tempfile.TemporaryDirectory(prefix="nightly-mac-verify-", dir=n.owned_path(env["RUNNER_TEMP"])) as temporary:
-        team = signing.mac_verify(Path(directory)/asset, version, None, env, Path(temporary)/"payload")
+        team = signing.mac_verify(Path(directory)/asset, version, None, env, Path(temporary)/"payload", platform)
     n.require(team == trust["apple_team_id"], "final Mac signer team differs")
     return team
 
 
-MACOS = types.SimpleNamespace(
-    PLATFORM="macos-aarch64", METHOD="developer-id-notarized",
-    TARGET={"os": "macos", "arch": "aarch64", "format": "portable_zip"},
-    TRUST_FIELDS=frozenset({"apple_team_id"}), BYTES_MAY_BE_UNCHANGED=False,
-    validate_trust=_mac_trust, assets=_mac_assets, sign=_mac_sign, verify=_mac_verify)
+def mac_plugin(platform):
+    return types.SimpleNamespace(
+        PLATFORM=platform, METHOD="developer-id-notarized",
+        TARGET={"os": "macos", "arch": apps.PLATFORMS[platform][1], "format": "portable_zip"},
+        TRUST_FIELDS=frozenset({"apple_team_id"}), BYTES_MAY_BE_UNCHANGED=False,
+        validate_trust=_mac_trust, assets=partial(_mac_assets, platform), sign=partial(_mac_sign, platform),
+        verify=partial(_mac_verify, platform))
+
+
+MACOS = mac_plugin("macos-aarch64")
+MACOS_INTEL = mac_plugin("macos-x86_64")
 
 
 def plugin(platform):
@@ -182,6 +189,8 @@ def plugin(platform):
         return WINDOWS
     if platform == "macos-aarch64":
         return MACOS
+    if platform == "macos-x86_64":
+        return MACOS_INTEL
     try:
         module = importlib.import_module("nightly_release_linux")
     except ImportError as error:
