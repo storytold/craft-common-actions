@@ -1,8 +1,8 @@
 name: "Cache prune"
 description: >-
   Deletes the Actions cache entries of one branch that no run will restore again. For a job that
-  holds `permissions: actions: write` (the gate's jobs hold no write permission, so this runs in the
-  caller's own job). Rolling `cache-workspace-crates` entries: all but the newest of each job, OS and
+  holds `permissions: actions: write` (of the gate's jobs, only `cache replace` can hold it, when
+  the caller grants it to the gate call; otherwise this runs in the caller's own job). Rolling `cache-workspace-crates` entries: all but the newest of each job, OS and
   architecture. Other rust-cache entries (`...-<os>-<arch>-<environment hash>-<lockfile hash>`), and
   `<name>-<sha256>` entries for the names in `content-keys`: an older entry of the same family once
   nothing has used it since the newest was created. Everything else (apt packages, tool caches) stays.
@@ -19,9 +19,20 @@ description: >-
   `cache-save` is not true or when `rolling-family` is empty. Otherwise it waits for that job's
   `save-step` to start, deletes the `rolling-family` entries
   created before the run started, waits for the step's result and exits 1 unless the step succeeded
-  and the cache list shows the new entry.
+  and the cache list shows the new entry. With `replace-rolling`, it deletes only that job's rolling
+  entries created before the run started, in each OS and architecture whose rolling family holds an
+  entry created since; it prunes nothing else.
 
 inputs:
+  replace-rolling:
+    description: >-
+      `<cache-version>-rust-<cache job>` (for example `v2-rust-gate`): delete only this job's rolling
+      entries that an entry saved since the run started replaced, for a job that runs after the
+      saving job. Entries created since the run started stay, and a family with none keeps all of
+      its entries. It deletes nothing and fails when the run's `github.ref` is not `ref`; an HTTP
+      403 from the cache API warns and fails. Empty (default): off
+    required: false
+    default: ""
   ref:
     description: "The branch whose entries are pruned; the default branch when empty"
     required: false
@@ -113,6 +124,7 @@ runs:
         PRUNE_WATCH: ${{ inputs.watch }}
         PRUNE_WATCH_MINUTES: ${{ inputs.watch-minutes }}
         PRUNE_DRY_RUN: ${{ inputs.dry-run }}
+        PRUNE_REPLACE_ROLLING: ${{ inputs.replace-rolling }}
         PRUNE_CLEAR_ROLLING_ON_SAVE: ${{ inputs.clear-rolling-on-save }}
         PRUNE_ROLLING_FAMILY: ${{ inputs.rolling-family }}
         PRUNE_SAVE_STEP: ${{ inputs.save-step }}

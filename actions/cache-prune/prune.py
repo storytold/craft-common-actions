@@ -419,6 +419,55 @@ def clear_rolling(api, ref, rolling, run, attempt, pattern, step, dry_run, me, m
     return 1
 
 
+def replaced_rolling(entries, job, since):
+    """The rolling entries of `job` (`<cache-version>-rust-<cache job>`) that an entry created at or
+    after `since` replaced: of each of the job's rolling families (one per OS and architecture) that
+    holds an entry created at or after `since`, the entries created before it."""
+    pattern = re.compile(re.escape(job) + r'-crates-[A-Za-z_]+-[a-z0-9]+')
+    families = {}
+    for entry in entries:
+        found = family(entry['key'], [])
+        if found and found[0] == 'rolling' and pattern.fullmatch(found[1]):
+            families.setdefault(found[1], []).append(entry)
+    old = []
+    for members in families.values():
+        if any(when(e['created_at']) >= since for e in members):
+            old.extend(e for e in members if when(e['created_at']) < since)
+    return old
+
+
+def replace_rolling(api, ref, job, run, dry_run, run_ref):
+    """Deletes the rolling entries of `job` that a save during this run replaced, and nothing else.
+
+    An entry created after the run started is the run's own save, or an overlapping run's, and
+    stays; the older entries of its family are deleted. A family with no entry from after the run
+    started keeps all its entries, so a run whose save failed or was refused deletes nothing.
+    Returns 1 when the run is on another ref or the cache API refuses the token."""
+    if not job:
+        print('::error::replace-rolling needs `<cache-version>-rust-<cache job>`; nothing deleted')
+        return 1
+    if run_ref != ref:
+        print(f'::error::this run is on {run_ref or "an unknown ref"}, not {ref}; nothing deleted')
+        return 1
+    try:
+        since = when(api.run(run)['run_started_at'])
+        old = replaced_rolling(api.caches(ref), job, since)
+        for entry in old:
+            print(f"{'would delete' if dry_run else 'delete'} {entry['key']} ({gb(entry['size_in_bytes'])}): "
+                  'an entry saved since this run started replaces it')
+            if not dry_run:
+                api.delete(entry['id'])
+    except urllib.error.HTTPError as error:
+        if error.code == 403:
+            print('::warning::the cache API refused the token (HTTP 403): the caller job must grant '
+                  '`permissions: actions: write`. Nothing deleted')
+            return 1
+        raise
+    if not old:
+        print(f'{ref}: no {job} rolling entry was replaced since this run started')
+    return 0
+
+
 def main():
     env = os.environ
     api = Api(env['PRUNE_REPO'], env['GH_TOKEN'])
@@ -426,6 +475,9 @@ def main():
     content_names = env.get('PRUNE_CONTENT_KEYS', '').split()
     dry_run = env.get('PRUNE_DRY_RUN', 'false') == 'true'
     try:
+        replace = env.get('PRUNE_REPLACE_ROLLING', '').strip()
+        if replace:
+            return replace_rolling(api, ref, replace, env['PRUNE_RUN'], dry_run, env.get('PRUNE_RUN_REF', ''))
         clear = env.get('PRUNE_CLEAR_ROLLING_ON_SAVE', '').strip()
         if clear:
             tolerated = [line.strip() for line in env.get('PRUNE_TOLERATED_STEPS', '').splitlines() if line.strip()]

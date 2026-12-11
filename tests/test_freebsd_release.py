@@ -160,10 +160,11 @@ class FreeBSDReleaseMemoryTests(unittest.TestCase):
         self.assertLess(prepare.index('vm.pageout_oom_seq'), prepare.index('pkg install'))
 
     def test_only_freebsd_codegen_units_override_reaches_the_guest(self):
-        # The one release-profile change: 16 codegen units for the FreeBSD guest's lower link memory.
+        # The one release-profile change: codegen units for the FreeBSD guest's lower link memory,
+        # 16 unless the codegen-units input is set (test_release_inputs runs the guest step).
         env = DATA['jobs']['freebsd']['env']
-        overrides = {key: value for key, value in env.items() if key.startswith('CARGO_PROFILE_')}
-        self.assertEqual(overrides, {'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '16'})
+        overrides = [key for key in env if key.startswith('CARGO_PROFILE_')]
+        self.assertEqual(overrides, ['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'])
         self.assertIn('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', VM['with']['envs'].split())
         self.assertEqual([name for name in VM['with']['envs'].split() if name.startswith('CARGO_PROFILE_')],
                          ['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'])

@@ -21,16 +21,29 @@ do not run. With `--shard-members` (one line per test shard: the members it test
 `(always)`), it also picks the shards that run: those that test a selected member, and the
 `(always)` ones; the log lists the others with the reason.
 
+With --inert-workflows, a changed workflow file (.github/workflows/<name>.yml or .yaml) whose
+triggers, before and after the change, include none of pull_request, pull_request_target,
+merge_group and workflow_call, and that does not call gate.yml, is not build setup: it cannot run
+in the pull request. Release, schedule, workflow_dispatch and workflow_run workflows are such
+files. A workflow that cannot be read that way (not a regular file, too large, not valid YAML, no
+readable triggers, PyYAML missing) stays build setup. --inert-paths names more files under .github/
+that no build or test reads, such as a signing policy. An inert file selects only the members that
+declare a read of it (or the root package that owns it), as documentation does; a path that matches
+--paths is never inert.
+
 A pull request labelled `--label`, and every other event, runs every leg and every test.
 
 Writes `os` (a JSON array for the matrix), `platform` (true/false), `reason`, `tests`
 (all/some/none), `filter` (a nextest filterset), `skip` (the members whose tests do not run),
-`tests-reason` and `shards` (a JSON array of shard numbers, empty without `--shard-members`) to
-GITHUB_OUTPUT.
+`tests-reason`, `shards` (a JSON array of shard numbers, empty without `--shard-members`) and the
+pull request's changed files (`changed-files`, a JSON array; `changed-files-count`; `changed-files-status`: ok,
+truncated when the array would be longer than CHANGED_FILES_LIMIT characters, or unknown for other
+events, the label and a failed diff, both with an empty array) to GITHUB_OUTPUT.
 """
 import argparse
 import fnmatch
 import functools
+import glob
 import json
 import os
 import posixpath
@@ -42,6 +55,19 @@ from pathlib import Path, PurePosixPath
 # Changes that reach every crate's build. `*` also matches `/`, as in changed-paths.yml.
 BUILD_SETUP = ('.github/*', 'Cargo.lock', 'Cargo.toml', 'rust-toolchain', 'rust-toolchain.toml',
                '.cargo/*', '.config/*')
+# A workflow file GitHub reads, and the triggers that run a workflow in, or as part of, a pull
+# request's checks: a workflow with none of them cannot change what the pull request runs.
+WORKFLOW_FILE = re.compile(r'\.github/workflows/[^/]+\.ya?ml')
+PULL_REQUEST_TRIGGERS = frozenset(('pull_request', 'pull_request_target', 'merge_group', 'workflow_call'))
+# A workflow that calls the gate is a gate caller whatever its triggers say (it may be dispatched
+# by one that runs on pull requests).
+GATE_CALL = 'craft-common-actions/.github/workflows/gate.yml'
+WORKFLOW_SIZE_LIMIT = 256 * 1024
+REGULAR_FILE_MODES = ('100644', '100755')
+ABSENT_MODE = '000000'
+# The longest changed-files output, in characters of JSON: well under GitHub's limits for an output
+# and for an environment variable on Windows.
+CHANGED_FILES_LIMIT = 20000
 # Files outside every workspace member that no build reads.
 DOCUMENTATION = ('*.md', 'docs/*', 'LICENSE*')
 
@@ -251,6 +277,118 @@ def split_lines(text):
 
 def matches(path, patterns):
     return next((p for p in patterns if fnmatch.fnmatchcase(path, p)), None)
+
+
+def workflow_triggers(text):
+    """The names of the events that start a workflow, from its text, or None when they cannot be
+    read: invalid YAML, no `on`, a trigger that is not a name, or no PyYAML."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        document = yaml.safe_load(text)
+    except Exception:  # A YAMLError, or a document too deeply nested to load.
+        return None
+    if not isinstance(document, dict):
+        return None
+    # YAML 1.1, which PyYAML reads, loads an unquoted `on` key as True.
+    triggers = document['on'] if 'on' in document else document.get(True)
+    if isinstance(triggers, str):
+        triggers = [triggers]
+    if not isinstance(triggers, (list, dict)) or not triggers or not all(isinstance(t, str) for t in triggers):
+        return None
+    return set(triggers)
+
+
+def names_the_gate(value):
+    """Whether a loaded YAML value holds a string that names the gate workflow, at any depth: a
+    quoted string can spell it with escapes that only the loaded value shows. Aliases share their
+    target, so each mapping and list is read once, which also ends a cycle such as
+    "env: &a {SELF: *a}"."""
+    seen, stack = set(), [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if GATE_CALL in item:
+                return True
+        elif isinstance(item, (dict, list)) and id(item) not in seen:
+            seen.add(id(item))
+            stack.extend([*item.keys(), *item.values()] if isinstance(item, dict) else item)
+    return False
+
+
+def workflow_is_inert(text):
+    """Whether a workflow's text can run in no pull request: it calls no gate, in its text or in
+    its loaded values, and none of its triggers runs it in, or as part of, a pull request's checks."""
+    if GATE_CALL in text:
+        return False
+    triggers = workflow_triggers(text)
+    if triggers is None or triggers & PULL_REQUEST_TRIGGERS:
+        return False
+    import yaml  # workflow_triggers read the triggers, so PyYAML is there and the text loads.
+    return not names_the_gate(yaml.safe_load(text))
+
+
+def changed_modes(base):
+    """{path: (old mode, new mode)} for the changes from `base` to HEAD."""
+    entries = git('diff', '--raw', '-z', '--no-renames', '--no-abbrev', base, 'HEAD', '--').split(b'\0')[:-1]
+    modes = {}
+    for header, path in zip(entries[::2], entries[1::2]):
+        old, new, *_ = header.decode().lstrip(':').split()
+        modes[os.fsdecode(path)] = (old, new)
+    return modes
+
+
+def blob_text(revision, path):
+    """The text of `path` at `revision`, or None when it is larger than WORKFLOW_SIZE_LIMIT, missing or
+    not UTF-8."""
+    try:
+        if int(git('cat-file', '-s', f'{revision}:{path}')) > WORKFLOW_SIZE_LIMIT:
+            return None
+        return git('cat-file', 'blob', f'{revision}:{path}').decode('utf-8')
+    except (subprocess.CalledProcessError, ValueError):
+        return None
+
+
+def workflow_change_is_inert(base, path, modes):
+    """Whether the workflow file `path` is inert on both sides of the change that `modes` (old,
+    new) gives: each side that exists is a regular file whose text workflow_is_inert accepts."""
+    if modes is None:
+        return False
+    sides = 0
+    for revision, mode in zip((base, 'HEAD'), modes):
+        if mode == ABSENT_MODE:
+            continue
+        if mode not in REGULAR_FILE_MODES:
+            return False
+        text = blob_text(revision, path)
+        if text is None or not workflow_is_inert(text):
+            return False
+        sides += 1
+    return sides > 0
+
+
+def inert_changes(changed, paths, inert_workflows, inert_paths, base):
+    """{changed file: why it is inert} for the changed files under .github/ that are not build setup:
+    those matching `inert_paths`, and with `inert_workflows` the workflows workflow_change_is_inert
+    accepts. A file that matches `paths` is never inert."""
+    inert = {}
+    workflows = []
+    for path in changed:
+        if not path.startswith('.github/') or matches(path, tuple(paths)):
+            continue
+        pattern = matches(path, tuple(inert_paths))
+        if pattern:
+            inert[path] = f'matches inert path {pattern}'
+        elif inert_workflows and WORKFLOW_FILE.fullmatch(path):
+            workflows.append(path)
+    if workflows:
+        modes = changed_modes(base)
+        for path in workflows:
+            if workflow_change_is_inert(base, path, modes.get(path)):
+                inert[path] = 'a workflow that runs in no pull request'
+    return inert
 
 
 def covers(declared, path):
@@ -2010,10 +2148,11 @@ class Repository:
         return self._compiled
 
 
-def platform_change(changed, paths, crates, docs, repo):
-    """(platform, reason) for the changed files of a pull request."""
+def platform_change(changed, paths, crates, docs, repo, inert=frozenset()):
+    """(platform, reason) for the changed files of a pull request. `inert` holds the changed files that
+    are not build setup (inert_changes): they count as documentation."""
     for path in changed:
-        pattern = matches(path, BUILD_SETUP + tuple(paths))
+        pattern = None if path in inert else matches(path, BUILD_SETUP + tuple(paths))
         if pattern:
             return True, f'{path} matches {pattern}'
     workspace = repo.workspace
@@ -2024,7 +2163,7 @@ def platform_change(changed, paths, crates, docs, repo):
     for path in changed:
         owner = workspace.owner(path)
         if owner is None:
-            if not matches(path, DOCUMENTATION + tuple(docs)):
+            if path not in inert and not matches(path, DOCUMENTATION + tuple(docs)):
                 return True, f'{path} is outside every workspace member'
         elif owner in affected:
             return True, f'{path} is in {owner}, which has platform code or depends on a crate that does'
@@ -2034,15 +2173,16 @@ def platform_change(changed, paths, crates, docs, repo):
     return False, f'none of the {len(changed)} changed files can change platform behaviour'
 
 
-def test_selection(changed, paths, docs, workspace, compilers=None):
+def test_selection(changed, paths, docs, workspace, compilers=None, inert=frozenset()):
     """(tests, reason, selected members) for the changed files of a pull request. `compilers` ({file:
     the members that compile it}, from compiled_sources) defaults to the members whose targets name
-    each crate root."""
+    each crate root. `inert` holds the changed files that are not build setup (inert_changes): they
+    count as documentation."""
     if compilers is None:
         compilers = workspace.root_members
     seeds, tree_readers = set(), set()
     for path in changed:
-        pattern = matches(path, BUILD_SETUP + tuple(paths))
+        pattern = None if path in inert else matches(path, BUILD_SETUP + tuple(paths))
         if pattern:
             return 'all', f'{path} matches {pattern}', None
         owner = workspace.owner(path)
@@ -2051,7 +2191,7 @@ def test_selection(changed, paths, docs, workspace, compilers=None):
         if owner is None or workspace.is_root_package(owner):
             # The read check covers documentation outside every other member, so only
             # documentation narrows the selection here.
-            if matches(path, DOCUMENTATION + tuple(docs)):
+            if path in inert or matches(path, DOCUMENTATION + tuple(docs)):
                 # The root package's own tests can read its documentation by a path the read
                 # check does not see, so they run too.
                 seeds |= workspace.readers(path) | compiling
@@ -2085,15 +2225,26 @@ def test_selection(changed, paths, docs, workspace, compilers=None):
     return 'some', reason, selected
 
 
-def decide(event, labels, label, paths, crates, docs=(), select_tests=False, base='HEAD^1'):
+def decide(event, labels, label, paths, crates, docs=(), select_tests=False, base='HEAD^1',
+           inert_workflows=False, inert_paths=()):
     """A dict with platform, reason, tests, tests_reason, selected and members for the run in the
     current directory. `selected` is None when every test runs."""
-    result = {'tests': 'all', 'tests_reason': 'test selection is off', 'selected': None, 'members': []}
+    result = {'tests': 'all', 'tests_reason': 'test selection is off', 'selected': None, 'members': [],
+              'changed': None}
     if event != 'pull_request':
         return {**result, 'platform': True, 'reason': f'event {event}', 'tests_reason': f'event {event}'}
     repo = Repository()
+    try:
+        changed = [p for p in git('diff', '-z', '--name-only', '--no-renames', base, 'HEAD').decode().split('\0') if p]
+    except subprocess.CalledProcessError:
+        changed = None
+    inert = {}
+    if changed is not None and (inert_workflows or inert_paths):
+        inert = inert_changes(changed, paths, inert_workflows, inert_paths, base)
     if select_tests:
-        problems = repo.workspace.undeclared_reads(repo.tracked, repo.compiled, docs)
+        # An inert file counts as documentation, so a member that reads it must declare the read.
+        problems = repo.workspace.undeclared_reads(repo.tracked, repo.compiled,
+                                                   tuple(docs) + tuple(glob.escape(p) for p in sorted(inert)))
         if problems:
             for where, read, member in problems:
                 print(f'::error file={where}::{where}: {read} is not declared in {repo.workspace.manifest(member)} '
@@ -2104,15 +2255,18 @@ def decide(event, labels, label, paths, crates, docs=(), select_tests=False, bas
     if label and label in labels:
         return {**result, 'platform': True, 'reason': f'label {label}',
                 'tests_reason': f'label {label}' if select_tests else result['tests_reason']}
-    try:
-        changed = [p for p in git('diff', '-z', '--name-only', '--no-renames', base, 'HEAD').decode().split('\0') if p]
-    except subprocess.CalledProcessError:
+    if changed is None:
         return {**result, 'platform': True, 'reason': f'no diff against {base}',
                 'tests_reason': f'no diff against {base}' if select_tests else result['tests_reason']}
-    platform, reason = platform_change(changed, paths, crates, docs, repo)
+    result['changed'] = changed
+    for path in sorted(inert):
+        display = path.replace('\n', ' ').replace('\r', ' ')
+        print(f'not build setup: {display} ({inert[path]})')
+    platform, reason = platform_change(changed, paths, crates, docs, repo, inert)
     result.update(platform=platform, reason=reason)
     if select_tests:
-        tests, tests_reason, selected = test_selection(changed, paths, docs, repo.workspace, repo.compiled['compilers'])
+        tests, tests_reason, selected = test_selection(changed, paths, docs, repo.workspace, repo.compiled['compilers'],
+                                                       inert)
         result.update(tests=tests, tests_reason=tests_reason, selected=selected)
     return result
 
@@ -2126,6 +2280,17 @@ def test_outputs(result):
     if not selected:
         return 'none()', skip
     return ' | '.join(f'package(={m})' for m in sorted(selected)), skip
+
+
+def changed_files_outputs(changed):
+    """(changed-files, changed-files-count, changed-files-status) for decide's `changed` (None when
+    unknown)."""
+    if changed is None:
+        return '[]', '', 'unknown'
+    files = json.dumps(changed, ensure_ascii=False, separators=(',', ':'))
+    if len(files) > CHANGED_FILES_LIMIT:
+        return '[]', str(len(changed)), 'truncated'
+    return files, str(len(changed)), 'ok'
 
 
 REST = '(rest)'
@@ -2198,10 +2363,18 @@ def main(argv=None):
     parser.add_argument('--docs', default='', help='extra globs, one per line, of files outside every member that no build or test reads')
     parser.add_argument('--select-tests', default='false', choices=('true', 'false'), help='select the tests too')
     parser.add_argument('--label', default='', help='a pull request label that runs every leg and every test')
+    parser.add_argument('--inert-workflows', default='false', choices=('true', 'false'),
+                        help='a changed workflow that runs in no pull request is not build setup')
+    parser.add_argument('--inert-paths', default='',
+                        help='globs, one per line, of files under .github/ that no build or test reads')
     parser.add_argument('--shard-members', default='',
                         help=f'one line per test shard: the members it tests, {REST} or {ALWAYS} (needs --select-tests)')
     args = parser.parse_args(argv)
     shard_lines = split_lines(args.shard_members)
+    inert_paths = split_lines(args.inert_paths)
+    outside = [p for p in inert_paths if not p.startswith('.github/')]
+    if outside:
+        raise SystemExit(f'inert-paths globs must start with .github/: {", ".join(outside)}')
     if shard_lines and args.select_tests != 'true':
         raise SystemExit('shard-members needs select-tests: true')
 
@@ -2217,11 +2390,14 @@ def main(argv=None):
 
     result = decide(os.environ.get('EVENT', ''), json.loads(os.environ.get('LABELS') or '[]') or [],
                     args.label.strip(), split_lines(args.paths), split_lines(args.crates), split_lines(args.docs),
-                    args.select_tests == 'true')
+                    args.select_tests == 'true', inert_workflows=args.inert_workflows == 'true',
+                    inert_paths=inert_paths)
     legs = every if result['platform'] else others
     reason = result['reason'].replace('\n', ' ').replace('\r', ' ')
     tests_reason = result['tests_reason'].replace('\n', ' ').replace('\r', ' ')
     test_filter, skip = test_outputs(result)
+    changed_files, changed_count, changed_status = changed_files_outputs(result['changed'])
+    print(f'changed files: {changed_count or "unknown"} ({changed_status})')
     print(f'legs: {", ".join(legs)} ({reason})')
     print(f'tests: {result["tests"]} ({tests_reason})')
     if skip:
@@ -2236,7 +2412,9 @@ def main(argv=None):
             out.write(f'os={json.dumps(legs, separators=(",", ":"))}\nplatform={str(result["platform"]).lower()}\n'
                       f'reason={reason}\ntests={result["tests"]}\nfilter={test_filter}\nskip={skip}\n'
                       f'tests-reason={tests_reason}\n'
-                      f'shards={json.dumps(shards, separators=(",", ":")) if shard_lines else ""}\n')
+                      f'shards={json.dumps(shards, separators=(",", ":")) if shard_lines else ""}\n'
+                      f'changed-files={changed_files}\nchanged-files-count={changed_count}\n'
+                      f'changed-files-status={changed_status}\n')
     if 'GITHUB_STEP_SUMMARY' in os.environ:
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
             out.write(f'Gate legs: {", ".join(legs)}. {reason}.\n')

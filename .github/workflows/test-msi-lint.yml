@@ -1,0 +1,81 @@
+name: MSI lint test
+
+on:
+  pull_request:
+    paths:
+      - actions/msi-lint/**
+      - tests/fixtures/msi-lint/**
+      - .github/workflows/test-msi-lint.yml
+  push:
+    branches: [main]
+    paths:
+      - actions/msi-lint/**
+      - tests/fixtures/msi-lint/**
+      - .github/workflows/test-msi-lint.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
+jobs:
+  fixtures:
+    # One made-up package (tests/fixtures/msi-lint/fixture.wxs) built once per case; nothing is
+    # installed. The clean case uses WixShellExec, as every Craft app does, so it needs the Util extension.
+    name: MSI lint fixtures
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install WiX
+        uses: ./actions/install-wix
+      - name: Build one MSI per case
+        shell: pwsh
+        working-directory: tests/fixtures/msi-lint
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($case in 'clean', 'script', 'exe-in-directory', 'exe-from-property', 'set-property', 'cmd-after-folder', 'batch-file', 'registry-search', 'file-reference', 'exe-from-binary', 'search-in-command') {
+            wix build fixture.wxs -arch x64 -ext WixToolset.Util.wixext -d "Case=$case" -d "HostExe=$env:SystemRoot\System32\cmd.exe" -o (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi")
+            if ($LASTEXITCODE -ne 0) { throw "WiX could not build the $case fixture." }
+          }
+      - name: A clean MSI passes
+        uses: ./actions/msi-lint
+        with:
+          msi-glob: ${{ runner.temp }}/msi-lint/clean.msi
+      - name: Every bad MSI fails, for its own reason
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cases = [ordered]@{
+            'script' = 'is a script'
+            'exe-in-directory' = 'custom action LintExe starts a script host'
+            'exe-from-property' = 'custom action LintExe starts a script host'
+            'set-property' = 'starts a script host'
+            'cmd-after-folder' = 'custom action LintExe starts a script host'
+            'batch-file' = 'custom action LintExe starts a script host'
+            'registry-search' = 'a search finds'
+            'file-reference' = 'property WixShellExecTarget names a script host'
+            'exe-from-binary' = 'custom action LintExe starts a script host'
+            'search-in-command' = 'a search finds'
+          }
+          foreach ($case in $cases.Keys) {
+            $arguments = @('-NoProfile', '-File', './actions/msi-lint/check-msi.ps1', '-MsiPath', (Join-Path $env:RUNNER_TEMP "msi-lint/$case.msi"))
+            $output = & pwsh @arguments 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) { throw "The $case fixture passed the lint:`n$output" }
+            if ($output -notlike "*$($cases[$case])*") { throw "The $case fixture failed for another reason:`n$output" }
+            Write-Output "FAIL as expected, ${case}: $($cases[$case])"
+          }
+          # The last check's failing exit code would otherwise become the step's.
+          exit 0

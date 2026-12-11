@@ -1,0 +1,279 @@
+name: "Publish Flatpak OCI"
+
+# Pushes the Flatpak OCI layouts that a release run staged (release.yml with
+# stage-flatpak-oci: true) once the GitHub Release is published, so no registry tag, and no
+# stable-<arch> move, happens while the release is still a draft. Call it from the app's
+# release workflow on "release: published" (a release published in the UI fires it; one published
+# with the workflow's GITHUB_TOKEN does not, so this pairs only with manual publication), and on
+# workflow_dispatch to retry or to push a release published before the caller was wired.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag of the published release, e.g. v0.24.6"
+        type: string
+        required: true
+      release-workflow:
+        description: "File name of the app's release workflow, whose run staged the layouts"
+        type: string
+        required: false
+        default: release.yml
+      run-id:
+        description: "Run that staged the layouts (empty: the newest successful run of release-workflow on the release branch at the tag's commit)"
+        type: string
+        required: false
+        default: ""
+    secrets:
+      DOCKERHUB_USERNAME:
+        description: "Username for publishing Flatpak OCI layouts to Docker Hub"
+        required: false
+      DOCKERHUB_TOKEN:
+        description: "Personal access token for publishing Flatpak OCI layouts to Docker Hub"
+        required: false
+
+# Each job asks for what it needs.
+permissions: {}
+
+jobs:
+  locate:
+    name: Find the staged layouts
+    runs-on: ubuntu-24.04
+    # Up to 40 minutes of it waits for a release run still building the tagged commit.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run-id: ${{ steps.find.outputs.run-id }}
+      artifact: ${{ steps.find.outputs.artifact }}
+      version: ${{ steps.find.outputs.version }}
+      stable: ${{ steps.find.outputs.stable }}
+      skip: ${{ steps.find.outputs.skip }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: Refuse a draft, then find the run that staged this release
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run-id }}
+          RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a release tag such as v1.2.3"
+            exit 1
+          fi
+          version="${TAG#v}"
+          if [[ "$version" == *-nightly* ]]; then
+            # Nightly prereleases are built and pushed by the nightly pipeline, never staged here.
+            echo "Nothing to do: $TAG is a nightly prerelease" >>"$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          release="$(gh release view "$TAG" --json isDraft,isPrerelease)"
+          if [ "$(jq -r .isDraft <<<"$release")" != false ]; then
+            echo "::error::$TAG is still a draft: its Flatpak OCI images are pushed only once it is published"
+            exit 1
+          fi
+          sha="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
+          # Prints the artifact prefix run $1 staged this version under: staged-flatpak-oci-<version>
+          # (release.yml names it by version, so a version-override build at the same commit is
+          # never mistaken for this one), or the older unversioned staged-flatpak-oci, whose layout
+          # file name the push job still checks. Prints nothing when the run staged neither.
+          staged() {
+            local name count
+            for name in "staged-flatpak-oci-$version" staged-flatpak-oci; do
+              if ! count="$(gh api "repos/$GH_REPO/actions/runs/$1/artifacts?name=$name-x86_64" --jq .total_count)"; then
+                return 2
+              fi
+              if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+                echo "$name"
+                return 0
+              fi
+            done
+          }
+          runs() {
+            gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$sha&per_page=100&$1" \
+              --jq '.workflow_runs[].id'
+          }
+          # Every run not yet completed, whatever its status (requested, queued, waiting, in_progress),
+          # in one listing, so a run moving between those states between two queries is not missed.
+          active_runs() {
+            gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$sha&per_page=100" \
+              --jq '.workflow_runs[] | select(.status != "completed") | .id'
+          }
+          artifact=""
+          if [ -z "$RUN_ID" ]; then
+            # Publishing right after the draft appears can beat the end of the run that built it:
+            # wait for a release run still active at this commit before giving up.
+            deadline=$((SECONDS + ${PRODUCER_WAIT_SECONDS:-2400}))
+            while :; do
+              # Read the active runs first: one that finishes in between then shows up as successful
+              # below, so an empty list here means nothing was still building.
+              active="$(active_runs)"
+              # Newest first; a publish-only run (this workflow's own retry) staged nothing, so skip it.
+              for id in $(runs status=success); do
+                if ! artifact="$(staged "$id")"; then
+                  echo "::error::could not list the artifacts of run $id"
+                  exit 1
+                fi
+                if [ -n "$artifact" ]; then
+                  RUN_ID="$id"
+                  break
+                fi
+              done
+              [ -n "$RUN_ID" ] && break
+              if [ -z "$active" ] || [ "$SECONDS" -ge "$deadline" ]; then
+                echo "::error::no successful $RELEASE_WORKFLOW run on the release branch at $sha ($TAG) staged Flatpak OCI layouts for $version"
+                exit 1
+              fi
+              echo "Waiting for the active $RELEASE_WORKFLOW run at $sha to finish: $(tr '\n' ' ' <<<"$active")"
+              sleep "${PRODUCER_POLL_SECONDS:-60}"
+            done
+          fi
+          if [[ ! "$RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::run-id '$RUN_ID' is not a run id"
+            exit 1
+          fi
+          run="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '{sha: .head_sha, branch: .head_branch, conclusion, path}')"
+          # The staged layouts must come from the release build of exactly the tagged commit.
+          if [ "$(jq -r .sha <<<"$run")" != "$sha" ] || [ "$(jq -r .branch <<<"$run")" != release ] \
+            || [ "$(jq -r .conclusion <<<"$run")" != success ] \
+            || [ "$(jq -r .path <<<"$run")" != ".github/workflows/$RELEASE_WORKFLOW" ]; then
+            echo "::error::run $RUN_ID is not a successful $RELEASE_WORKFLOW run on the release branch at $sha: $run"
+            exit 1
+          fi
+          if [ -z "$artifact" ]; then
+            if ! artifact="$(staged "$RUN_ID")"; then
+              echo "::error::could not list the artifacts of run $RUN_ID"
+              exit 1
+            fi
+          fi
+          if [ -z "$artifact" ]; then
+            echo "::error::run $RUN_ID staged no Flatpak OCI layouts for $version (staged-flatpak-oci-$version-x86_64)"
+            exit 1
+          fi
+          stable=false
+          if [ "$(jq -r .isPrerelease <<<"$release")" = false ] && [[ "$version" != *-* ]]; then
+            # A retry of an older release must not move stable-<arch> back from a newer one.
+            if ! latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"; then
+              echo "::error::could not look up the latest release, so whether $TAG may move stable-<arch> is unknown"
+              exit 1
+            fi
+            if [ "$latest" = "$TAG" ]; then
+              stable=true
+            else
+              echo "Leaving stable-<arch> alone: the latest release is '$latest', not $TAG" >>"$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          {
+            echo "run-id=$RUN_ID"
+            echo "artifact=$artifact"
+            echo "version=$version"
+            echo "stable=$stable"
+            echo "skip=false"
+          } >>"$GITHUB_OUTPUT"
+          echo "Pushing the layouts staged by run $RUN_ID for $TAG (stable: $stable)" >>"$GITHUB_STEP_SUMMARY"
+
+  push:
+    name: Push Flatpak OCI ${{ matrix.arch }}
+    needs: locate
+    if: needs.locate.outputs.skip == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.locate.outputs.artifact }}-${{ matrix.arch }}
+          path: staged
+          run-id: ${{ needs.locate.outputs.run-id }}
+          github-token: ${{ github.token }}
+      - name: Download the release's signed manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: gh release download "$TAG" --pattern "*-linux-$ARCH.oci-manifest.json" --dir signed
+      - name: Configure apt mirrors
+        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
+      - name: Install skopeo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Push the layout the release signed
+        env:
+          RELEASE_VERSION: ${{ needs.locate.outputs.version }}
+          STABLE: ${{ needs.locate.outputs.stable }}
+          ARCH: ${{ matrix.arch }}
+          REGISTRY: ghcr.io/${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          layouts=(staged/*-"$RELEASE_VERSION"-linux-"$ARCH".oci-layout.tar)
+          if [ "${#layouts[@]}" -ne 1 ]; then
+            echo "::error::expected one staged layout for $RELEASE_VERSION $ARCH, found ${#layouts[@]}: ${layouts[*]}"
+            exit 1
+          fi
+          base="$(basename "${layouts[0]}" .oci-layout.tar)"
+          signed="signed/$base.oci-manifest.json"
+          if [ ! -s "$signed" ]; then
+            echo "::error::the release has no $base.oci-manifest.json to check the staged layout against"
+            exit 1
+          fi
+          tar -C staged -xf "${layouts[0]}"
+          layout="staged/$base-oci"
+          skopeo inspect --raw "oci:$layout" >staged-manifest.json
+          # The release's .oci.sig signs this manifest's digest: push only that exact image.
+          if ! cmp -s staged-manifest.json "$signed"; then
+            echo "::error::the staged $base layout is not the image the release signed"
+            exit 1
+          fi
+          digest="sha256:$(sha256sum "$signed" | cut -d' ' -f1)"
+          push() {
+            local dest="$1" creds="$2" got
+            echo "==> Pushing to $dest"
+            skopeo copy --preserve-digests --format oci --dest-creds "$creds" "oci:$layout" "docker://$dest"
+            got="sha256:$(skopeo inspect --raw --creds "$creds" "docker://$dest" | sha256sum | cut -d' ' -f1)"
+            if [ "$got" != "$digest" ]; then
+              echo "::error::$dest has digest $got, not the signed $digest"
+              exit 1
+            fi
+          }
+          registry_lc="${REGISTRY,,}"
+          registries=("$registry_lc|${GITHUB_ACTOR:-storytold}:$GITHUB_TOKEN")
+          if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+            registries+=("docker.io/storytold/${registry_lc##*/}|$DOCKERHUB_USERNAME:$DOCKERHUB_TOKEN")
+          fi
+          for entry in "${registries[@]}"; do
+            dest_registry="${entry%%|*}"
+            creds="${entry#*|}"
+            push "$dest_registry:$RELEASE_VERSION-$ARCH" "$creds"
+            # Only a published stable release moves the tag stable-<arch> clients install.
+            if [ "$STABLE" = true ]; then
+              push "$dest_registry:stable-$ARCH" "$creds"
+            else
+              echo "Leaving $dest_registry:stable-$ARCH unchanged: $RELEASE_VERSION is a prerelease"
+            fi
+          done
+          echo "Pushed $base ($digest)" >>"$GITHUB_STEP_SUMMARY"

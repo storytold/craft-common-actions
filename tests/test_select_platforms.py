@@ -106,13 +106,13 @@ class SelectPlatformsTests(unittest.TestCase):
         self.git('commit', '-q', '-m', 'change')
 
     def invoke(self, event='pull_request', labels=(), crates='', paths='', docs='', select=SELECT,
-               select_tests='true', shard_members=''):
+               select_tests='true', shard_members='', inert_workflows='false', inert_paths=''):
         output = Path(self.temp.name, 'output')
         output.write_text('')
         result = subprocess.run(
             [sys.executable, str(SCRIPT), '--os', EVERY, '--select-os', select, '--label', 'full-ci',
              '--crates', crates, '--paths', paths, '--docs', docs, '--select-tests', select_tests,
-             '--shard-members', shard_members],
+             '--shard-members', shard_members, '--inert-workflows', inert_workflows, '--inert-paths', inert_paths],
             cwd=self.repo, capture_output=True, text=True,
             env={**os.environ, 'PATH': self.path, 'EVENT': event, 'LABELS': json.dumps(list(labels)),
                  'GITHUB_OUTPUT': str(output)})
@@ -469,6 +469,164 @@ class SelectPlatformsTests(unittest.TestCase):
         result, _ = self.invoke(shard_members='leaf web\n(rest)', select_tests='false')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('shard-members needs select-tests: true', result.stderr)
+
+    RELEASE = 'name: release\non:\n  push:\n    tags: ["v*"]\n  workflow_dispatch:\njobs: {}\n'
+    ON_PULL_REQUESTS = 'name: checks\non: [push, pull_request]\njobs: {}\n'
+
+    def commit(self, files, remove=()):
+        """One commit that writes `files` ({path: text}) and removes `remove`."""
+        for path, text in files.items():
+            self.write(path, text)
+        for path in remove:
+            (self.repo / path).unlink()
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'change')
+
+    def inert_selection(self, **kwargs):
+        """(legs, tests, test filter) with inert workflows on."""
+        fields = self.run_select(inert_workflows='true', **kwargs)
+        return fields['os'], fields['tests'], fields['filter']
+
+    def test_inert_workflows_are_off_by_default(self):
+        self.commit({'.github/workflows/release.yml': self.RELEASE})
+        fields = self.run_select()
+        self.assertEqual((fields['os'], fields['tests']), (ALL, 'all'))
+
+    def test_a_workflow_that_runs_in_no_pull_request_is_not_build_setup(self):
+        for name, text in (('release.yml', self.RELEASE),
+                           ('nightly.yaml', 'on:\n  schedule:\n    - cron: "0 3 * * *"\njobs: {}\n'),
+                           ('notify.yml', '"on": release\njobs: {}\n'),
+                           ('dispatch.yml', 'on:\n  workflow_run:\n    workflows: [CI]\njobs: {}\n'),
+                           # Aliases: a cycle, and nested repeats, each read once.
+                           ('cycle.yml', 'on: workflow_dispatch\nenv: &loop {SELF: *loop}\njobs: {}\n'),
+                           ('repeats.yml', 'on: workflow_dispatch\na: &a [x, x, x, x, x, x, x, x]\n'
+                            + ''.join(f'{chr(98 + i)}: &{chr(98 + i)} [' + ', '.join([f'*{chr(97 + i)}'] * 8) + ']\n'
+                                      for i in range(8)) + 'jobs: {}\n')):
+            with self.subTest(name=name):
+                self.commit({f'.github/workflows/{name}': text})
+                self.assertEqual(self.inert_selection(), (LINUX, 'none', 'none()'))
+                self.assertIn(f'not build setup: .github/workflows/{name}', self.invoke(inert_workflows='true')[0].stdout)
+
+    def test_a_workflow_that_can_run_in_a_pull_request_stays_build_setup(self):
+        for number, text in enumerate((self.ON_PULL_REQUESTS,
+                     'on:\n  pull_request_target:\njobs: {}\n',
+                     'on: merge_group\njobs: {}\n',
+                     'on:\n  workflow_call:\njobs: {}\n',
+                     # A gate caller, whatever its triggers.
+                     'on: workflow_dispatch\njobs:\n  gate:\n    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main\n',
+                     # A gate caller that spells the path with an escape only the loaded value shows.
+                     'on: workflow_dispatch\njobs:\n  gate:\n    uses: "storytold/craft-common-actions/.github/'
+                     'workflows/gate\\u002eyml@main"\n',
+                     # Triggers that cannot be read.
+                     'on: [push\n', 'jobs: {}\n', 'on: {}\njobs: {}\n', 'on: [{push: {}}]\n', '- on\n')):
+            # A new file each time: only this text decides, with no earlier side to lean on.
+            with self.subTest(text=text):
+                self.commit({f'.github/workflows/w{number}.yml': text})
+                self.assertEqual(self.inert_selection(), (ALL, 'all', 'all()'))
+        self.commit({'.github/workflows/last.yml': self.RELEASE})
+        self.assertEqual(self.inert_selection()[0], LINUX)
+
+    def test_a_workflow_is_inert_only_on_both_sides_of_the_change(self):
+        self.commit({'.github/workflows/w.yml': self.ON_PULL_REQUESTS})
+        self.commit({'.github/workflows/w.yml': self.RELEASE})
+        self.assertEqual(self.inert_selection()[0], ALL)
+        self.commit({'.github/workflows/w.yml': self.ON_PULL_REQUESTS})
+        self.assertEqual(self.inert_selection()[0], ALL)
+        self.commit({'.github/workflows/w.yml': self.RELEASE})
+        self.commit({'.github/workflows/w.yml': self.RELEASE + '# changed\n'})
+        self.assertEqual(self.inert_selection()[0], LINUX)
+        self.commit({}, remove=['.github/workflows/w.yml'])
+        self.assertEqual(self.inert_selection()[0], LINUX)
+
+    def test_only_regular_workflow_files_of_a_reasonable_size_are_inert(self):
+        for path, text in (('.github/workflows/nested/w.yml', self.RELEASE),
+                           ('.github/workflows/w.json', self.RELEASE),
+                           ('.github/actions/a/action.yml', self.RELEASE),
+                           ('.github/workflows/big.yml', self.RELEASE + '#' * (256 * 1024) + '\n')):
+            with self.subTest(path=path):
+                self.commit({path: text})
+                self.assertEqual(self.inert_selection()[0], ALL)
+        self.write('release.yml', self.RELEASE)
+        (self.repo / '.github/workflows/link.yml').symlink_to('../../release.yml')
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'link')
+        self.assertEqual(self.inert_selection()[0], ALL)
+
+    def test_an_inert_workflow_leaves_the_other_changes_to_decide(self):
+        self.commit({'.github/workflows/release.yml': self.RELEASE, 'crates/plat/src/lib.rs': '#[cfg(windows)]\nfn g() {}\n'})
+        self.assertEqual(self.inert_selection()[0], ALL)
+        self.commit({'.github/workflows/release.yml': self.RELEASE + '# again\n', 'crates/geom/src/lib.rs': 'fn h() {}\n'})
+        self.assertEqual(self.inert_selection(), (LINUX, 'some', 'package(=geom) | package(=shape)'))
+        self.commit({'.github/workflows/release.yml': self.RELEASE + '# once more\n', 'docs/guide.md': 'x\n'})
+        self.assertEqual(self.inert_selection(paths='.github/workflows/release.yml')[:2], (ALL, 'all'))
+
+    def test_inert_paths_are_not_build_setup(self):
+        self.commit({'.github/nightly-signing-policy.json': '{}\n'})
+        self.assertEqual(self.run_select()['os'], ALL)
+        fields = self.run_select(inert_paths='.github/nightly-*.json')
+        self.assertEqual((fields['os'], fields['tests']), (LINUX, 'none'))
+        self.assertEqual(self.run_select(inert_paths='.github/nightly-*.json', paths='.github/*')['os'], ALL)
+        result, _ = self.invoke(inert_paths='.github/x.json\nCargo.lock')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('inert-paths globs must start with .github/: Cargo.lock', result.stderr)
+
+    def test_an_inert_file_runs_the_tests_of_the_members_that_declare_a_read_of_it(self):
+        self.commit({'.github/policy.json': '{}\n'})
+        self.crates['geom'] = ([], ['.github/policy.json'])
+        self.write_metadata()
+        self.commit({'.github/policy.json': '{"changed": true}\n'})
+        fields = self.run_select(inert_paths='.github/policy.json')
+        self.assertEqual((fields['os'], fields['tests'], fields['filter']),
+                         (LINUX, 'some', 'package(=geom) | package(=shape)'))
+
+    def test_a_member_that_reads_an_inert_workflow_must_declare_it(self):
+        nightly = '.github/workflows/nightly.yml'
+        self.commit({nightly: self.RELEASE,
+                     'crates/geom/src/lib.rs': 'pub const W: &str = include_str!("../../../.github/workflows/nightly.yml");\n'})
+        self.commit({nightly: self.RELEASE + '# changed\n'})
+        result, _ = self.invoke(inert_workflows='true')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('undeclared or stale cross-member reads', result.stderr)
+        self.crates['geom'] = ([], [nightly])
+        self.write_metadata()
+        self.assertEqual(self.inert_selection(), (LINUX, 'some', 'package(=geom) | package(=shape)'))
+
+    def test_the_changed_files_are_an_output(self):
+        self.commit({'crates/leaf/src/lib.rs': 'pub fn f() {}\n', 'docs/new guide.md': 'x\n', 'odd\nname.md': 'x\n'},
+                    remove=['crates/old/src/lib.rs'])
+        fields = self.run_select()
+        self.assertEqual(sorted(json.loads(fields['changed-files'])),
+                         ['crates/leaf/src/lib.rs', 'crates/old/src/lib.rs', 'docs/new guide.md', 'odd\nname.md'])
+        self.assertEqual((fields['changed-files-count'], fields['changed-files-status']), ('4', 'ok'))
+        self.assertIn('changed files: 4 (ok)', self.invoke()[0].stdout)
+
+    def test_the_changed_files_are_unknown_off_pull_requests_and_with_the_label(self):
+        self.change('crates/leaf/src/lib.rs')
+        for kwargs in ({'event': 'push'}, {'labels': ['full-ci']}):
+            with self.subTest(**kwargs):
+                fields = self.run_select(**kwargs)
+                self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                                 ('[]', '', 'unknown'))
+
+    def test_a_failed_diff_is_unknown_and_an_empty_one_is_ok(self):
+        # The base commit has no parent, so there is no diff to read.
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '', 'unknown'))
+        self.git('commit', '-q', '--allow-empty', '-m', 'empty')
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '0', 'ok'))
+
+    def test_a_long_changed_file_list_is_truncated_not_cut(self):
+        self.commit({f'docs/{"n" * 200}-{i}.md': 'x\n' for i in range(120)})
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '120', 'truncated'))
+
+    def test_pushes_run_everything_with_inert_workflows(self):
+        self.commit({'.github/workflows/release.yml': self.RELEASE})
+        self.assertEqual(self.inert_selection(event='push'), (ALL, 'all', 'all()'))
 
 
 class PlatformCfgTests(unittest.TestCase):
@@ -2055,6 +2213,22 @@ class GateSelectJobTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in select['outputs'].items() if k.startswith('test')}, {
             'tests': '${{ steps.select.outputs.tests }}', 'test-filter': '${{ steps.select.outputs.filter }}',
             'test-skip': '${{ steps.select.outputs.skip }}'})
+
+    def test_inert_workflows_and_paths_are_off_by_default_and_reach_the_script(self):
+        inputs = GATE['on']['workflow_call']['inputs']
+        self.assertEqual((inputs['select-inert-workflows']['type'], inputs['select-inert-workflows']['default']),
+                         ('boolean', 'false'))
+        self.assertEqual(inputs['select-inert-paths']['default'], '')
+        step = next(s for s in GATE['jobs']['select']['steps'] if s.get('id') == 'select')
+        self.assertEqual((step['with']['inert-workflows'], step['with']['inert-paths']),
+                         ('${{ inputs.select-inert-workflows }}', '${{ inputs.select-inert-paths }}'))
+        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual((action['inputs']['inert-workflows']['default'], action['inputs']['inert-paths']['default']),
+                         ('false', ''))
+        run = action['runs']['steps'][0]
+        self.assertEqual((run['env']['INERT_WORKFLOWS'], run['env']['INERT_PATHS']),
+                         ('${{ inputs.inert-workflows }}', '${{ inputs.inert-paths }}'))
+        self.assertIn('--inert-workflows "$INERT_WORKFLOWS" --inert-paths "$INERT_PATHS"', run['run'])
 
     def test_the_action_passes_shard_members_and_returns_the_shards(self):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)

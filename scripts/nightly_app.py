@@ -20,6 +20,7 @@ Commands:
   path    --app-name APP --platform P --kind entrypoint|binary
 """
 import argparse
+import copy
 import json
 from pathlib import Path
 import re
@@ -36,10 +37,10 @@ APP = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 DISPLAY = re.compile(r"[A-Z][A-Za-z0-9]{0,31}")
 PREFIX = re.compile(r"[A-Z][A-Z0-9_]{0,31}")
 IDENTITY = re.compile(r"[A-Za-z0-9_.-]{1,255}")
-PLATFORMS = {"linux-x86_64": ("linux", "x86_64"), "macos-aarch64": ("macos", "aarch64"), "windows-x86_64": ("windows", "x86_64")}
-EXTENSIONS = {"linux-x86_64": ".tar.gz", "macos-aarch64": ".zip", "windows-x86_64": ".zip"}
+PLATFORMS = {"linux-x86_64": ("linux", "x86_64"), "macos-aarch64": ("macos", "aarch64"), "macos-x86_64": ("macos", "x86_64"), "windows-x86_64": ("windows", "x86_64")}
+EXTENSIONS = {"linux-x86_64": ".tar.gz", "macos-aarch64": ".zip", "macos-x86_64": ".zip", "windows-x86_64": ".zip"}
 # The only target format each release-ref plug-in signs (nightly_release_platforms / nightly_release_linux).
-FORMATS = {"linux-x86_64": "tar_gz", "macos-aarch64": "portable_zip", "windows-x86_64": "portable_zip"}
+FORMATS = {"linux-x86_64": "tar_gz", "macos-aarch64": "portable_zip", "macos-x86_64": "portable_zip", "windows-x86_64": "portable_zip"}
 # The whole ZIP member name, ".exe" included, must fit windows_unpack's 128-character limit.
 WINDOWS_EXE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,123}[.]exe")
 CHANNEL = "nightly-v1"
@@ -47,6 +48,30 @@ CHANNEL = "nightly-v1"
 
 def load_registry():
     return json.loads(REGISTRY.read_text(encoding="utf-8"))
+
+
+def macos_registry(registry, app, platforms):
+    """Opt in to the Intel counterpart of this app's reviewed Apple silicon bundle."""
+    if "macos-x86_64" not in platforms:
+        return registry
+    record = row(app, registry)
+    arm = next((t for t in record["targets"] if t["target"] == {
+        "os": "macos", "arch": "aarch64", "format": "portable_zip"}), None)
+    n.require(arm is not None, f"{app} has no reviewed macOS nightly")
+    registry = copy.deepcopy(registry)
+    record = registry["apps"][app]
+    intel = copy.deepcopy(arm)
+    intel["target"]["arch"] = "x86_64"
+    intel["asset_pattern"] = f"{app}-{{version}}-macos-x86_64-nightly.zip"
+    matches = [item for item in record["targets"] if item["target"] == intel["target"]]
+    entrypoint = record["entrypoints"]["macos-aarch64"]
+    if matches:
+        n.require(matches == [intel] and record["entrypoints"].get("macos-x86_64") == entrypoint,
+                  "Intel macOS target differs from its reviewed bundle")
+        return registry
+    record["targets"].append(intel)
+    record["entrypoints"]["macos-x86_64"] = entrypoint
+    return registry
 
 
 def app_name(app):
@@ -100,7 +125,7 @@ def row(app, registry=None):
         if platform == "windows-x86_64":
             # windows_unpack and the PowerShell helper accept only a flat GUI exe (finding 7).
             n.require(WINDOWS_EXE.fullmatch(value["binary"]) is not None, f"{app} Windows binary must be a flat .exe name")
-        if platform == "macos-aarch64":
+        if platform in ("macos-aarch64", "macos-x86_64"):
             # The archive check requires the GUI at <Display> Nightly.app/Contents/MacOS/<name> (finding 1).
             bundle_exe = re.fullmatch(re.escape(f"{display} Nightly.app/Contents/MacOS/") + r"[A-Za-z0-9][A-Za-z0-9._ -]{0,127}",
                                       value["binary"])
@@ -272,7 +297,7 @@ def main(argv=None):
     parser.add_argument("--require", action="store_true", help="exit 1 unless admitted")
     args = parser.parse_args(argv)
     try:
-        registry = load_registry()
+        registry = macos_registry(load_registry(), args.app_name, [args.platform])
         if args.mode == "names":
             lines = names(args.app_name, registry)
         elif args.mode == "check":

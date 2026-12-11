@@ -7,6 +7,7 @@ import base64
 import copy
 import datetime as dt
 import hashlib
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -231,6 +232,33 @@ class CandidateTests(unittest.TestCase):
         self.f.issues.pop(1); self.resolved('issue-2', '2' * 32, '2026-11-22T12:01:00+0000')
         result = self.admit()['sonar']
         self.assertEqual(([i['key'] for i in result['remaining']], [i['key'] for i in result['closed_since']]), (['issue-1'], ['issue-2']))
+
+    def test_resolved_history_fits_transport_and_checks_later_pages(self):
+        self.later(M)
+        # Sonar issue rows can be large even though the fingerprint is small.
+        # Put a reviewed post-C issue on a later page and the cutoff beyond it.
+        for i in range(70):
+            when = '2026-11-22T12:01:00+0000' if i < 26 else ANALYZED
+            issue = self.resolved(f'history-{i:02}', f'{i:032x}', when, message='x' * 5000)
+            if i < 26:
+                self.f.policy['sonar']['debt'].append({key: issue[key] for key in c.FINGERPRINT})
+
+        original = self.f.reply
+
+        def bounded_reply(provider, suffix):
+            reply = original(provider, suffix)
+            if provider == 'sonar' and 'resolved=true' in suffix:
+                c.n.require(len(json.dumps(reply).encode()) <= c.n.MAX_JSON_BYTES,
+                            'bounded JSON required')
+            return reply
+
+        with patch.object(self.f, 'reply', side_effect=bounded_reply):
+            receipt = self.admit()
+            self.assertEqual([i['key'] for i in receipt['sonar']['closed_since']],
+                             [f'history-{i:02}' for i in range(26)])
+            self.f.policy['sonar']['debt'].pop()  # Remove only the finding on the later page.
+            with self.assertRaisesRegex(ValueError, 'issue open at candidate C is not reviewed debt'):
+                self.admit()
 
     def test_unreviewed_issue_marked_false_positive_after_C_refuses(self):
         # Manual resolutions carry no closeDate (live data); updateDate still dates them after C.
@@ -561,6 +589,19 @@ class CandidateTests(unittest.TestCase):
                    'status': 'completed', 'conclusion': 'skipped', 'completed_at': DONE}
         other = {**skipped, 'id': 703, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/704'}
         with self._jobs_reply([skipped, other]):
+            receipt = self.admit()
+            self.assertEqual(receipt['workflows'][0]['jobs'][0]['name'], 'Test')
+            self.assertEqual(self.revalidate(receipt), receipt)
+
+    def test_mutually_exclusive_non_required_jobs_with_one_skipped_sibling_are_admitted(self):
+        # Mutually exclusive non-required helper jobs (e.g. gate / cache replace) can have
+        # one executed sibling and one skipped sibling sharing a display name.
+        ran = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'gate / cache replace',
+               'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
+               'status': 'completed', 'conclusion': 'success', 'completed_at': DONE}
+        skipped = {**ran, 'id': 703, 'conclusion': 'skipped',
+                   'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/704'}
+        with self._jobs_reply([ran, skipped]):
             receipt = self.admit()
             self.assertEqual(receipt['workflows'][0]['jobs'][0]['name'], 'Test')
             self.assertEqual(self.revalidate(receipt), receipt)

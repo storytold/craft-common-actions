@@ -172,6 +172,10 @@ class Expression:
             return json.loads(args[0])
         if name == 'toJSON':
             return json.dumps(args[0])
+        if name == 'contains':
+            if isinstance(args[0], list):
+                return any(self.compare('==', item, args[1]) for item in args[0])
+            return self.string(args[1]).casefold() in self.string(args[0]).casefold()
         if name == 'cancelled':
             return self.context.get('cancelled', False)
         if name == 'always':
@@ -386,8 +390,21 @@ class GateWorkflowTests(unittest.TestCase):
                 later = JOBS[job]['steps'][names.index('Trim the cache entry to this build') + 1:]
                 self.assertFalse([s for s in later if 'gate-run' in s.get('uses', '')])
 
+    def test_every_trim_caps_the_entry_at_the_callers_size(self):
+        trims = [(name, s) for name, job in JOBS.items() for s in job['steps']
+                 if 'actions/cache-trim@' in s.get('uses', '')]
+        # warm-single and warm-superseding run the gate job's steps.
+        self.assertEqual({name for name, _ in trims}, {'build', 'gate', 'warm-single', 'warm-superseding', 'warm-merge'})
+        for name, step in trims:
+            with self.subTest(job=name):
+                self.assertEqual(step.get('with', {}).get('max-size'), '${{ inputs.cache-max-size }}')
+                self.assertEqual(step.get('with', {}).get('drop-executables'), '${{ inputs.cache-drop-executables }}')
+        self.assertEqual(INPUTS['cache-max-size']['default'], '15')
+        self.assertEqual(INPUTS['cache-drop-executables']['default'], '')
+
     def test_first_party_actions_share_reviewed_revision(self):
-        expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge'}
+        expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge',
+                    'cache-prune'}
         actual = set()
         prefix = 'storytold/craft-common-actions/actions/'
         for _, job in JOBS.items():
@@ -3600,6 +3617,76 @@ class GateCacheContractTests(unittest.TestCase):
 
 ARCHIVED = dict(SHARDED, archive_command='cargo xtask ci archive', lint_command='cargo clippy',
                 warm_command='cargo test --no-run')
+
+REPLACE_JOBS = ('cache-replace', 'cache-replace-gate')
+REPLACING = dict(cache_workspace_crates=True, cache_replace=True)
+
+
+def replacing(results=None, cancelled=False, turn=None, **call):
+    """The cache replace jobs that run, given the results of the jobs they need (others skipped)."""
+    context = caller(**call)
+    context['cancelled'] = cancelled
+    context['needs'] = {job: {'result': 'skipped', 'outputs': {}} for job in
+                        ('main-ci-turn', 'build', 'gate', 'warm-single', 'warm-superseding', 'warm-merge')}
+    context['needs']['main-ci-turn']['outputs'] = dict(turn or {})
+    for job, result in (results or {}).items():
+        context['needs'][job]['result'] = result
+    expression = Expression(context)
+    return {job for job in REPLACE_JOBS
+            if Expression.truthy(expression.evaluate(JOBS[job]['if'].strip().removeprefix('${{').removesuffix('}}')))}
+
+
+class CacheReplaceTests(unittest.TestCase):
+    def test_off_by_default(self):
+        self.assertEqual(INPUTS['cache-replace']['default'], 'false')
+        self.assertEqual(replacing({'build': 'success'}, **ARCHIVED, cache_workspace_crates=True), set())
+        self.assertEqual(replacing({'build': 'success'}, **ARCHIVED, cache_replace=True), set())
+
+    def test_runs_once_the_saving_job_has_ended(self):
+        for saver in ('build', 'warm-single', 'warm-superseding', 'warm-merge'):
+            for result in ('success', 'failure'):
+                with self.subTest(saver=saver, result=result):
+                    self.assertEqual(replacing({saver: result}, **ARCHIVED, **REPLACING), {'cache-replace'})
+        for result in ('skipped', 'cancelled'):
+            with self.subTest(result=result):
+                self.assertEqual(replacing({'build': result}, **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, cancelled=True, **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, turn={'run': 'false'}, **ARCHIVED, **REPLACING), set())
+
+    def test_where_the_gate_legs_save_it_waits_for_them(self):
+        plain = dict(SHARDED, warm_command='', archive_command='', **REPLACING)
+        self.assertEqual(replacing({'gate': 'success'}, **plain), {'cache-replace-gate'})
+        self.assertEqual(replacing({'gate': 'failure'}, **plain), {'cache-replace-gate'})
+        self.assertEqual(replacing({'gate': 'skipped'}, **plain), set())
+        # With a build job or a warm leg, the gate legs do not save, so the later job never runs.
+        self.assertEqual(replacing({'gate': 'success', 'build': 'success'}, **ARCHIVED, **REPLACING), {'cache-replace'})
+        warm = dict(SHARDED, warm_command='cargo test --no-run', archive_command='', **REPLACING)
+        self.assertEqual(replacing({'gate': 'success', 'warm-single': 'success'}, **warm), {'cache-replace'})
+
+    def test_only_runs_that_save_the_cache(self):
+        self.assertEqual(replacing({'build': 'success'}, event='pull_request', ref='7/merge', **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, ref='feature', **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, event='workflow_dispatch', ref='feature', **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, event='workflow_dispatch', ref='feature', cache_save_on_dispatch=True,
+                                   **ARCHIVED, **REPLACING), {'cache-replace'})
+
+    def test_deletes_only_this_calls_rolling_entries_with_the_callers_token(self):
+        self.assertEqual(len({JOBS[name]['name'] for name in REPLACE_JOBS}), len(REPLACE_JOBS))
+        for name in REPLACE_JOBS:
+            with self.subTest(job=name):
+                job = JOBS[name]
+                # Inherits the caller's token: `actions: write` here would fail every caller that does not grant it.
+                self.assertNotIn('permissions', job)
+                prune_step = next(s for s in job['steps'] if 'actions/cache-prune@' in s.get('uses', ''))
+                self.assertEqual(prune_step.get('continue-on-error'), 'true')
+                self.assertEqual(prune_step['with']['ref'], '${{ github.ref }}')
+                self.assertEqual(set(prune_step['with']), {'ref', 'replace-rolling'})
+                for call, version, job_name in (({}, 'v2', 'gate'), ({'cache_name': 'web', 'cache_version': 'v3'}, 'v3', 'gate-web')):
+                    expression = Expression(caller(**call))
+                    self.assertEqual(expression(prune_step['with']['replace-rolling']), f'{version}-rust-{job_name}')
+                    # The same cache job the saving legs' setup writes under.
+                    self.assertEqual(expression(setup('build')['cache-job']), job_name)
+                    self.assertEqual(expression(setup('build')['cache-version']), version)
 
 
 class ArchiveTests(unittest.TestCase):

@@ -3,8 +3,9 @@ description: >-
   Makes Cargo's fingerprints match a cache that keeps workspace build artifacts. `restore` reads
   the commit the cache was built from (.ci-cache-meta/commit), gives every tracked file and
   directory an old mtime, and touches the files that differ between that commit and HEAD (and the
-  nearest directory that holds each), so Cargo rebuilds exactly the units that read a changed file. `record` writes the marker for the next run. Without a marker
-  or when the old commit cannot be fetched, `restore` does nothing and Cargo rebuilds everything.
+  nearest directory that holds each), so Cargo rebuilds exactly the units that read a changed file. `record` writes the marker for the next run. Without a marker,
+  when the old commit cannot be fetched, or when the entry was built in another checkout path,
+  `restore` does nothing and Cargo rebuilds the workspace crates.
 
 inputs:
   mode:
@@ -33,11 +34,22 @@ runs:
           mkdir -p "$META"
           git rev-parse HEAD > "$META/commit"
           pins > "$META/pins"
-          echo "recorded cache commit $(cat "$META/commit")"
+          pwd -P > "$META/checkout"
+          echo "recorded cache commit $(cat "$META/commit") in $(cat "$META/checkout")"
           exit 0
         fi
         if [ ! -s "$META/commit" ]; then
           echo "no cache marker: Cargo builds everything"
+          exit 0
+        fi
+        # A workspace crate's outputs hold its checkout's absolute path (env!("CARGO_MANIFEST_DIR"),
+        # file!()), but Cargo fingerprints it relative to the workspace root, so it would reuse an
+        # xtask or test binary built in another checkout (/home/runner/_work/... on the cluster,
+        # /home/runner/work/... hosted) that then reads files there. Sources left new rebuild the
+        # workspace crates; the dependencies, under the shared CARGO_HOME spelling, stay fresh.
+        built_in=$(cat "$META/checkout" 2>/dev/null || true)
+        if [ "$built_in" != "$(pwd -P)" ]; then
+          echo "cache built in ${built_in:-an unrecorded checkout}, not $(pwd -P): Cargo rebuilds the workspace crates"
           exit 0
         fi
         base=$(tr -d '[:space:]' < "$META/commit")
