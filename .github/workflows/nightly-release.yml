@@ -654,6 +654,8 @@ jobs:
           FINAL_SHA256: ${{ needs.verify-macos-intel.outputs.final-sha256 }}
         run: |
           set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(/usr/sbin/sysctl -in sysctl.proc_translated)" != 1
           [[ "$NIGHTLY_APP" =~ ^[a-z0-9][a-z0-9-]*$ && "$ASSET" =~ ^${NIGHTLY_APP}-[0-9A-Za-z.-]+-macos-x86_64-nightly[.]zip$ ]]
           final="$PWD/.signed/macos-x86_64/$ASSET"
           test -f "$final" && test ! -L "$final"

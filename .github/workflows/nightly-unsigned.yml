@@ -571,6 +571,7 @@ jobs:
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -m)" = x86_64
+          test "$(/usr/sbin/sysctl -in sysctl.proc_translated)" != 1
           python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan --platform macos-x86_64 --output .unsigned-plan
       - *build-macos-storytold-craft-common-actions-actions-checkout-craft-fonts
       - *build-macos-storytold-craft-common-actions-actions-checkout-craft-i18n
