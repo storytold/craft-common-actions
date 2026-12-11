@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 
 
-def validate(archive: Path, root: str, fonts: Path) -> None:
+def _check_site(archive: Path, root: str) -> tuple[set[str], set[str]]:
     files = set()
     seen = set()
     with zipfile.ZipFile(archive) as package:
@@ -17,6 +17,7 @@ def validate(archive: Path, root: str, fonts: Path) -> None:
             kind = stat.S_IFMT(entry.external_attr >> 16) if entry.create_system == 3 else 0
             if (
                 parts[0] != root
+                or (len(parts) == 1 and not entry.is_dir())
                 or any(part in ("", ".", "..") for part in parts)
                 or "\\" in name
                 or ":" in name
@@ -29,14 +30,33 @@ def validate(archive: Path, root: str, fonts: Path) -> None:
                 files.add(name)
     if f"{root}/index.html" not in files:
         raise ValueError("browser ZIP is missing its application entry point")
-    for license_path in sorted((fonts / "fonts").glob("*/OFL.txt")):
-        name = f"{root}/OFL-{license_path.parent.name}.txt"
+    return files, seen
+
+
+def prepare(archive: Path, root: str, fonts: Path) -> None:
+    """Keep the existing web package and add pinned craft-font notices it does not carry."""
+    files, entries = _check_site(archive, root)
+    licenses = sorted((fonts / "fonts").glob("*/OFL.txt"))
+    if not licenses:
+        raise ValueError("pinned craft-fonts checkout is missing licence files")
+    missing = []
+    for license_path in licenses:
+        family = license_path.parent.name
+        if not family or any(ch in family for ch in "\\:"):
+            raise ValueError("unexpected craft-fonts licence name")
+        name = f"{root}/OFL-{family}.txt"
+        if name in entries and name not in files:
+            raise ValueError("browser ZIP licence path is not a file")
         if name not in files:
-            raise ValueError(f"browser ZIP is missing {name}")
+            missing.append((license_path, name))
+    if missing:
+        with zipfile.ZipFile(archive, "a", compression=zipfile.ZIP_DEFLATED) as package:
+            for license_path, name in missing:
+                package.write(license_path, name)
 
 
 if __name__ == "__main__":
     try:
-        validate(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
+        prepare(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]))
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
         sys.exit(str(exc))

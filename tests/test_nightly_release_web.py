@@ -27,17 +27,30 @@ class BrowserArchiveTests(unittest.TestCase):
 
     def test_packaged_site_and_font_notice(self):
         self.write([f"{self.root}/{name}" for name in ("index.html", "app.wasm", "OFL-example.txt")])
-        nightly_web_package.validate(self.zip, self.root, self.fonts)
+        nightly_web_package.prepare(self.zip, self.root, self.fonts)
 
-    def test_missing_font_notice_is_not_signable(self):
+    def test_missing_font_notice_is_added_from_the_pinned_checkout(self):
         self.write([f"{self.root}/index.html"])
-        with self.assertRaisesRegex(ValueError, "missing .*OFL-example"):
-            nightly_web_package.validate(self.zip, self.root, self.fonts)
+        nightly_web_package.prepare(self.zip, self.root, self.fonts)
+        # Preparing again must not duplicate or replace existing members.
+        nightly_web_package.prepare(self.zip, self.root, self.fonts)
+        with zipfile.ZipFile(self.zip) as package:
+            name = f"{self.root}/OFL-example.txt"
+            self.assertEqual(package.namelist().count(name), 1)
+            self.assertEqual(package.read(name), b"example licence")
+            self.assertEqual(package.read(f"{self.root}/index.html"), b"test content")
+
+    def test_missing_pinned_font_licences_fail_before_modification(self):
+        self.write([f"{self.root}/index.html"])
+        before = self.zip.read_bytes()
+        with self.assertRaisesRegex(ValueError, "missing licence files"):
+            nightly_web_package.prepare(self.zip, self.root, self.fonts / "missing")
+        self.assertEqual(self.zip.read_bytes(), before)
 
     def test_site_requires_expected_root_and_entry_point(self):
         self.write(["other-site/index.html"])
         with self.assertRaisesRegex(ValueError, "unsafe member"):
-            nightly_web_package.validate(self.zip, self.root, self.fonts)
+            nightly_web_package.prepare(self.zip, self.root, self.fonts)
         self.write([f"{self.root}/app.wasm", f"{self.root}/OFL-example.txt"])
         with self.assertRaisesRegex(ValueError, "missing its application entry point"):
-            nightly_web_package.validate(self.zip, self.root, self.fonts)
+            nightly_web_package.prepare(self.zip, self.root, self.fonts)
