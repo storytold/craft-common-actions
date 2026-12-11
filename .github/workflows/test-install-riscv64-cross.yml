@@ -34,10 +34,10 @@ jobs:
         outage: [false, true]
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Take ubuntu.com offline
@@ -50,7 +50,7 @@ jobs:
             echo "100::1 $host"
           done | sudo tee -a /etc/hosts
       - name: Install the riscv64 cross toolchain
-        uses: ./actions/install-riscv64-cross
+        uses: $/actions/install-riscv64-cross
       - name: Check the cross toolchain and the sources it used
         run: |
           set -euo pipefail

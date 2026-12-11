@@ -104,10 +104,10 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -167,15 +167,15 @@ jobs:
       RUST_BACKTRACE: 1
     steps:
       - name: Select Python for nightly helpers
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
       - name: Check out exact application source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -210,7 +210,7 @@ jobs:
               assert re.fullmatch('[0-9a-f]{64}',expected) and digest==expected, 'independent reviewed baseline policy digest required'
           PY
       - name: Check out the defining job's own immutable tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -233,7 +233,7 @@ jobs:
           set -euo pipefail
           python -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$IDENTITY_ID" --expected-sha256 "$IDENTITY_SHA256"
       - name: Download exact identity artifact ID, never a name replacement
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ inputs.identity-artifact-id }}
           path: .nightly-input
@@ -276,7 +276,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
           targets: x86_64-unknown-linux-gnu
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f
+      - uses: step-security/dtolnay-rust-toolchain@v1.0.0
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -315,7 +315,7 @@ jobs:
         run: python3 -B .nightly-tools/scripts/nightly_signing.py hash --platform linux-x86_64 --archive "$RUNNER_TEMP/nightly-dist/linux-x86_64/$ASSET" --asset "$ASSET"
       - name: Retain the private artifact, not a feed or installable claim
         id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: pending-nightly-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/nightly-dist/linux-x86_64/${{ steps.contract.outputs.asset }}
@@ -344,15 +344,15 @@ jobs:
       RUST_BACKTRACE: 1
     steps:
       - name: Select Python for nightly helpers
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
       - name: Check out exact application source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -387,7 +387,7 @@ jobs:
               assert re.fullmatch('[0-9a-f]{64}',expected) and digest==expected, 'independent reviewed baseline policy digest required'
           PY
       - name: Check out the defining job's own immutable tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -410,7 +410,7 @@ jobs:
           set -euo pipefail
           python -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$IDENTITY_ID" --expected-sha256 "$IDENTITY_SHA256"
       - name: Download exact identity artifact ID, never a name replacement
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ inputs.identity-artifact-id }}
           path: .nightly-input
@@ -450,7 +450,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
           targets: aarch64-apple-darwin
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f
+      - uses: step-security/dtolnay-rust-toolchain@v1.0.0
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -494,7 +494,7 @@ jobs:
         run: python3 -B .nightly-tools/scripts/nightly_signing.py hash --platform macos-aarch64 --archive "$RUNNER_TEMP/nightly-dist/macos-aarch64/$ASSET" --asset "$ASSET"
       - name: Retain the private artifact, not a feed or installable claim
         id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: pending-nightly-macos-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/nightly-dist/macos-aarch64/${{ steps.contract.outputs.asset }}

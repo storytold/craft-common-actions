@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -52,11 +52,11 @@ jobs:
             *.kernel.org:443
             mirrors.dotsrc.org:443
             mirrors.edge.kernel.org:443
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Configure apt mirrors
-        uses: ./actions/configure-apt-mirrors
+        uses: $/actions/configure-apt-mirrors
       - name: Install YAML parser
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml tcsh rpm debsigs dpkg-dev skopeo pacman-package-manager makepkg fakeroot libarchive-tools zstd
       # On 11 Nov 2026 one run found no candidate for tcsh or debsigs right after an update that
