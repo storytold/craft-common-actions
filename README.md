@@ -1480,6 +1480,15 @@ Individual actions are also available for composing custom pipelines:
 - `actions/windows-install-policy`: Builds and checks metadata-only Windows installer fixtures, or checks an existing MSI against the caller's installation policy (see "Windows installation policy").
 - `actions/setup-windows-signing`: Exports the shared Authenticode signing script (`CRAFT_SIGN_SCRIPT`) for the app's packaging step (see "Windows code signing").
 - `actions/ast-grep`: Installs a pinned ast-grep, runs the caller's rule tests and scans with its `sgconfig.yml` (see `ast-grep.yml`).
+- `actions/cli-package-check`: Reads the file list of a Linux or FreeBSD package (a tar archive, a `.pkg`, a `.deb` or an `.rpm`) and fails unless it installs the bash, zsh and fish completions and a man page for the CLI and for each subcommand, as RFC-0018 rules 1.9 and 2.7 ask. `subcommands` lists the subcommands; `binary` is a built CLI whose `--help` "Commands:" block is added to them. It reads the list only, so it runs after the app's package step on any runner with `tar` and `python3`; a `.deb` also needs `dpkg-deb` and an `.rpm` needs `rpm` on the runner:
+
+  ```yaml
+  - uses: storytold/craft-common-actions/actions/cli-package-check@main
+    with:
+      package: dist/photocraft-0.24.0-linux-x86_64.tar.gz
+      cli: photocraft-cli
+      subcommands: convert info run batch droplet commands mcp serve
+  ```
 - `actions/export-app-build-env`: Sets the app's own `<PREFIX>_VERSION`, `<PREFIX>_BUILD_DATE` and `<PREFIX>_BUILD_SHA` for the steps after it, with the prefix its `packaging/env.sh` reads (or `env-prefix`); its `names` output lists them for a VM's `envs`.
 - `actions/release-codegen-units`: Checks `release.yml`'s `codegen-units` input and, when it is set, exports `CARGO_PROFILE_RELEASE_CODEGEN_UNITS` for the rest of the job; an empty value exports nothing. A value that is not a whole number from 1 to 4294967295 fails the step. Run it before the Rust cache step, since rust-cache keys on `CARGO_*` variables.
 - `actions/check-git-sources`: The check `git-sources.yml` runs, for a job that has already checked out the app; `allowed-prefix` changes where git dependencies may come from (default `git+https://github.com/storytold/`).
