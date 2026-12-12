@@ -20,6 +20,9 @@ inputs:
   retry-download:
     description: "Retry transient release download errors with the packaging-lint policy"
     default: 'false'
+  retry-http-618:
+    description: "Retry once from the original URL after an HTTP 618 response"
+    default: 'false'
 
 outputs:
   archive:
@@ -67,13 +70,14 @@ runs:
         DIGEST: ${{ steps.request.outputs.digest }}
         URL: ${{ inputs.url }}
         RETRY_DOWNLOAD: ${{ inputs.retry-download }}
+        RETRY_HTTP_618: ${{ inputs.retry-http-618 }}
       run: |
         source "$GITHUB_ACTION_PATH/download.sh"
         download_options=()
         if [[ "$RETRY_DOWNLOAD" == 'true' ]]; then
           download_options=("${tool_download_retry_options[@]}")
         fi
-        fetch_verified_tool_archive "$ARCHIVE" "$DIGEST" "$URL" "${download_options[@]}"
+        fetch_verified_tool_archive "$ARCHIVE" "$DIGEST" "$URL" "$RETRY_HTTP_618" "${download_options[@]}"
 
     - name: Save the verified archive
       if: >-

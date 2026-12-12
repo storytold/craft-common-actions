@@ -25,9 +25,20 @@ check_tool_archive() {
   printf '%s  %s\n' "$1" "$2" | sha256sum -c -
 }
 
-fetch_verified_tool_archive() {
-  local archive="$1" digest="$2" url="$3" temporary status quarantine
+download_cached_tool_file() {
+  local retry_http_618="$1" destination="$2" url="$3"
   shift 3
+  if [[ "$retry_http_618" == 'true' ]]; then
+    source "${BASH_SOURCE[0]%/*}/../download-release-asset.sh" || return
+    fetch_release_asset "$url" "$destination"
+  else
+    download_tool_file "$@" -o "$destination" "$url"
+  fi
+}
+
+fetch_verified_tool_archive() {
+  local archive="$1" digest="$2" url="$3" retry_http_618="$4" temporary status quarantine
+  shift 4
   if [[ -f "$archive" && ! -L "$archive" ]] && check_tool_archive "$digest" "$archive"; then
     return
   fi
@@ -42,7 +53,7 @@ fetch_verified_tool_archive() {
   fi
   mkdir -p -- "${archive%/*}" || return
   temporary=$(mktemp "${archive}.XXXXXX") || return
-  if download_tool_file "$@" -o "$temporary" "$url" &&
+  if download_cached_tool_file "$retry_http_618" "$temporary" "$url" "$@" &&
     check_tool_archive "$digest" "$temporary" && mv -T -- "$temporary" "$archive"; then
     return
   else

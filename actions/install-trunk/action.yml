@@ -36,6 +36,7 @@ runs:
         asset: trunk-x86_64-unknown-linux-gnu.tar.gz
         url: https://github.com/trunk-rs/trunk/releases/download/v${{ inputs.trunk-version }}/trunk-x86_64-unknown-linux-gnu.tar.gz
         sha256: f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b
+        retry-http-618: 'true'
 
     - name: Install trunk
       shell: bash
@@ -47,7 +48,8 @@ runs:
           source "$GITHUB_ACTION_PATH/../verified-tool-download/download.sh"
           tar_url="https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
           ARCHIVE="$RUNNER_TEMP/trunk.tar.gz"
-          download_tool_file -o "$ARCHIVE" "$tar_url"
+          source "$GITHUB_ACTION_PATH/../download-release-asset.sh"
+          fetch_release_asset "$tar_url" "$ARCHIVE"
           download_tool_file -o "$RUNNER_TEMP/trunk.sha256" "$tar_url.sha256"
           expected=$(awk '{print $1}' "$RUNNER_TEMP/trunk.sha256")
           check_tool_archive "$expected" "$ARCHIVE"

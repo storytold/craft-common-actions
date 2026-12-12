@@ -18,11 +18,16 @@ URL = "https://example.invalid/releases/v1.2.3/archive.tar.gz"
 
 FAKE_CURL = r"""
 curl() {
-  local destination=""
+  local destination="" report_status=false
+  echo attempt >> curl-attempts
   while (( $# )); do
     printf '%s\n' "$1" >> curl-arguments
     case "$1" in
-      -o)
+      --write-out)
+        report_status=true
+        shift
+        ;;
+      -o|--output)
         printf '%s\n' "$2" >> curl-arguments
         destination="$2"
         shift
@@ -32,6 +37,11 @@ curl() {
   done
   [[ -n "$destination" && "$destination" != "$ARCHIVE_PATH" ]] || return 1
   [[ ! -e "$ARCHIVE_PATH" && ! -L "$ARCHIVE_PATH" ]] || return 1
+  if [[ "${FAIL_FIRST_WITH_618:-false}" == 'true' && $(wc -l < curl-attempts) == 1 ]]; then
+    printf partial > "$destination"
+    if [[ "$report_status" == 'true' ]]; then printf 618; fi
+    return 22
+  fi
   cp -- response "$destination"
 }
 """
@@ -60,7 +70,7 @@ class VerifiedToolDownloadTests(unittest.TestCase):
             timeout=15,
         )
 
-    def fetch(self, response):
+    def fetch(self, response, *, trunk=False):
         (self.workspace / "response").write_bytes(response)
         return self.run_helper(
             FAKE_CURL + action_script("Verify or fetch the archive") + "\nprintf 'verified\\n' > ready\n",
@@ -68,7 +78,9 @@ class VerifiedToolDownloadTests(unittest.TestCase):
             ARCHIVE_PATH=self.relative_archive,
             DIGEST=DIGEST,
             URL=URL,
-            RETRY_DOWNLOAD="true",
+            RETRY_DOWNLOAD="false" if trunk else "true",
+            RETRY_HTTP_618="true" if trunk else "false",
+            FAIL_FIRST_WITH_618="true" if trunk else "false",
         )
 
     def assert_fetched_once(self):
@@ -103,6 +115,24 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         self.archive.write_bytes(b"corrupt restored archive")
         self.assert_archive_ready(self.fetch(ARCHIVE))
         self.assert_fetched_once()
+
+    def test_trunk_cache_miss_retries_618_and_checks_replacement(self):
+        action = yaml.load((HELPER.parent.parent / "install-trunk/action.yml").read_text(), Loader=yaml.BaseLoader)
+        pinned = next(step for step in action["runs"]["steps"] if step.get("id") == "archive")
+        self.assertEqual(pinned["uses"], "$/actions/verified-tool-download")
+        self.assertEqual(pinned["with"]["retry-http-618"], "true")
+
+        self.assert_archive_ready(self.fetch(ARCHIVE, trunk=True))
+        arguments = (self.workspace / "curl-arguments").read_text().splitlines()
+        self.assertEqual(arguments.count(URL), 2)
+        self.assertEqual(arguments[arguments.index("--max-time") + 1], "120")
+
+    def test_trunk_cache_miss_refuses_bad_checksum_after_618(self):
+        result = self.fetch(b"corrupt release response", trunk=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.workspace / "curl-arguments").read_text().splitlines().count(URL), 2)
+        self.assertEqual(list(self.archive.parent.iterdir()), [])
+        self.assertFalse((self.workspace / "ready").exists())
 
     def test_directory_at_archive_path_does_not_block_download(self):
         self.archive.mkdir()
