@@ -265,5 +265,191 @@ class UnreachedRsActionTests(unittest.TestCase):
         self.assertIn('actions/setup-python@', install['uses'])
         self.assertEqual(install['with']['python-version'], '3.12')
 
+    def test_pr_merge_commit_uses_head_first_parent_over_stale_pr_base(self):
+        import os, yaml
+        action = yaml.load((ROOT / 'actions/unreached-rs/action.yml').read_text(), Loader=yaml.BaseLoader)
+        step = next(s for s in action['runs']['steps'] if s.get('name') == 'Every Rust file is reached by a module')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/app"]\n',
+                "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n',
+                "crates/app/src/lib.rs": "pub fn ok() {}\n",
+            })
+            git(root, "init", "-q", "-b", "main")
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "old-main")
+            stale_base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                        capture_output=True, text=True, check=True).stdout.strip()
+            git(root, "checkout", "-qb", "pr")
+            write(root, {"crates/app/src/lib.rs": "pub fn ok() -> i32 { 1 }\n"})
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "pr-change")
+            git(root, "checkout", "-q", "main")
+            write(root, {"crates/app/src/main_orphan.rs": "pub fn unused() {}\n"})
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "new-main-with-orphan")
+            git(root, "merge", "--no-ff", "-qm", "github-pr-merge", "pr")
+            merge_sha = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                       capture_output=True, text=True, check=True).stdout.strip()
+            pr_head_sha = subprocess.run(["git", "-C", str(root), "rev-parse", "pr"],
+                                         capture_output=True, text=True, check=True).stdout.strip()
+            env = {
+                **os.environ,
+                "CHECK_PATH": str(ROOT / "actions/unreached-rs/unreached_rs.py"),
+                "WORKSPACE_DIR": ".",
+                "MODE": "diff",
+                "ALLOW": "",
+                "UNREACHED_RS_TOKEN": "",
+                "INPUT_BASE": "",
+                "EVENT_NAME": "pull_request",
+                "EVENT_SHA": merge_sha,
+                "PR_HEAD": pr_head_sha,
+                "PR_BASE": stale_base,
+                "PUSH_BEFORE": "",
+            }
+            res = subprocess.run(
+                ["bash", "--noprofile", '--norc', "-euo", "pipefail", "-c", step["run"]],
+                cwd=root, capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            env["EVENT_SHA"] = ""
+            without_event_sha = subprocess.run(
+                ["bash", "--noprofile", '--norc', "-euo", "pipefail", "-c", step["run"]],
+                cwd=root, capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(without_event_sha.returncode, 0, without_event_sha.stdout + without_event_sha.stderr)
+            self.assertIn("main_orphan.rs", without_event_sha.stdout + without_event_sha.stderr)
+
+    def test_pr_head_merge_commit_does_not_use_head_first_parent(self):
+        import os, yaml
+        action = yaml.load((ROOT / 'actions/unreached-rs/action.yml').read_text(), Loader=yaml.BaseLoader)
+        step = next(s for s in action['runs']['steps'] if s.get('name') == 'Every Rust file is reached by a module')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root, {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/app"]\n',
+                "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n',
+                "crates/app/src/lib.rs": "pub fn ok() {}\n",
+            })
+            git(root, "init", "-q", "-b", "main")
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "pr-base")
+            pr_base = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+            git(root, "checkout", "-qb", "pr")
+            write(root, {"crates/app/src/pr_unreached.rs": "pub fn orphan() {}\n"})
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "pr-adds-unreached")
+            git(root, "checkout", "-q", "main")
+            write(root, {"crates/app/src/lib.rs": "pub fn ok() -> i32 { 1 }\n"})
+            git(root, "add", "-A")
+            git(root, "commit", "-qm", "main-advances")
+            git(root, "checkout", "-q", "pr")
+            git(root, "merge", "--no-ff", "-qm", "merge-main-into-pr", "main")
+            pr_head_sha = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                         capture_output=True, text=True, check=True).stdout.strip()
+            res = subprocess.run(
+                ["bash", "--noprofile", '--norc', "-euo", "pipefail", "-c", step["run"]],
+                cwd=root, capture_output=True, text=True,
+                env={**os.environ,
+                     "CHECK_PATH": str(ROOT / "actions/unreached-rs/unreached_rs.py"),
+                     "WORKSPACE_DIR": ".",
+                     "MODE": "diff",
+                     "ALLOW": "",
+                     "UNREACHED_RS_TOKEN": "",
+                     "INPUT_BASE": "",
+                     "EVENT_NAME": "pull_request",
+                     "EVENT_SHA": "",
+                     "PR_HEAD": pr_head_sha,
+                     "PR_BASE": pr_base,
+                     "PUSH_BEFORE": ""},
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("pr_unreached.rs", res.stdout + res.stderr)
+
+    def test_depth_2_pr_merge_ignores_main_orphan_and_fails_on_pr_orphan(self):
+        import os, yaml
+        action = yaml.load((ROOT / 'actions/unreached-rs/action.yml').read_text(), Loader=yaml.BaseLoader)
+        step = next(s for s in action['runs']['steps'] if s.get('name') == 'Every Rust file is reached by a module')
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            origin.mkdir()
+            write(origin, {
+                "Cargo.toml": '[workspace]\nmembers = ["crates/app"]\n',
+                "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n',
+                "crates/app/src/lib.rs": "pub fn ok() {}\n",
+            })
+            git(origin, "init", "-q", "-b", "main")
+            git(origin, "add", "-A")
+            git(origin, "commit", "-qm", "old-main")
+            stale_base = subprocess.run(["git", "-C", str(origin), "rev-parse", "HEAD"],
+                                        capture_output=True, text=True, check=True).stdout.strip()
+
+            git(origin, "checkout", "-qb", "pr-clean")
+            write(origin, {"crates/app/src/lib.rs": "pub fn ok() -> i32 { 1 }\n"})
+            git(origin, "add", "-A")
+            git(origin, "commit", "-qm", "pr-clean")
+
+            git(origin, "checkout", "-q", "main")
+            write(origin, {"crates/app/src/main_orphan.rs": "pub fn unused() {}\n"})
+            git(origin, "add", "-A")
+            git(origin, "commit", "-qm", "main-orphan")
+
+            git(origin, "checkout", "-qb", "merge-clean", "main")
+            git(origin, "merge", "--no-ff", "-qm", "github-pr-merge-clean", "pr-clean")
+            clean_merge_sha = subprocess.run(["git", "-C", str(origin), "rev-parse", "HEAD"],
+                                             capture_output=True, text=True, check=True).stdout.strip()
+            clean_pr_head = subprocess.run(["git", "-C", str(origin), "rev-parse", "pr-clean"],
+                                           capture_output=True, text=True, check=True).stdout.strip()
+            clone_clean = Path(tmp) / "clone-clean"
+            subprocess.run(
+                ["git", "clone", "-q", "--depth=2", "--branch", "merge-clean", f"file://{origin}", str(clone_clean)],
+                check=True,
+            )
+            env_base = {
+                **os.environ,
+                "CHECK_PATH": str(ROOT / "actions/unreached-rs/unreached_rs.py"),
+                "WORKSPACE_DIR": ".",
+                "MODE": "diff",
+                "ALLOW": "",
+                "UNREACHED_RS_TOKEN": "",
+                "INPUT_BASE": "",
+                "EVENT_NAME": "pull_request",
+                "PR_BASE": stale_base,
+                "PUSH_BEFORE": "",
+            }
+            res_clean = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", step["run"]],
+                cwd=clone_clean, capture_output=True, text=True,
+                env={**env_base, "EVENT_SHA": clean_merge_sha, "PR_HEAD": clean_pr_head},
+            )
+            self.assertEqual(res_clean.returncode, 0, res_clean.stdout + res_clean.stderr)
+
+            git(origin, "checkout", "-qb", "pr-dirty", stale_base)
+            write(origin, {"crates/app/src/pr_orphan.rs": "pub fn pr_unused() {}\n"})
+            git(origin, "add", "-A")
+            git(origin, "commit", "-qm", "pr-dirty")
+            git(origin, "checkout", "-qb", "merge-dirty", "main")
+            git(origin, "merge", "--no-ff", "-qm", "github-pr-merge-dirty", "pr-dirty")
+            dirty_merge_sha = subprocess.run(["git", "-C", str(origin), "rev-parse", "HEAD"],
+                                             capture_output=True, text=True, check=True).stdout.strip()
+            dirty_pr_head = subprocess.run(["git", "-C", str(origin), "rev-parse", "pr-dirty"],
+                                           capture_output=True, text=True, check=True).stdout.strip()
+            clone_dirty = Path(tmp) / "clone-dirty"
+            subprocess.run(
+                ["git", "clone", "-q", "--depth=2", "--branch", "merge-dirty", f"file://{origin}", str(clone_dirty)],
+                check=True,
+            )
+            res_dirty = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", step["run"]],
+                cwd=clone_dirty, capture_output=True, text=True,
+                env={**env_base, "EVENT_SHA": dirty_merge_sha, "PR_HEAD": dirty_pr_head},
+            )
+            out_dirty = res_dirty.stdout + res_dirty.stderr
+            self.assertNotEqual(res_dirty.returncode, 0, out_dirty)
+            self.assertIn("pr_orphan.rs", out_dirty)
+            self.assertNotIn("main_orphan.rs", out_dirty)
+
 if __name__ == "__main__":
     unittest.main()
