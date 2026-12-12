@@ -262,6 +262,14 @@ class MatchVersionsTests(unittest.TestCase):
         self.assertEqual(pins, '')
         self.assertNotIn('::', res.stdout)
 
+    def test_apt_cache_failure_with_no_records_is_reported(self):
+        res, pins = self.match(['libgcc-s1 amd64 same'], [])
+        self.assertEqual(pins, '')
+        self.assertEqual(res.stderr, '')
+        self.assertEqual(len(res.stdout.splitlines()), 1)
+        self.assertIn('::warning::install-riscv64-cross: apt-cache show returned no versions '
+                      '(E: No packages found', res.stdout)
+
     def test_a_package_with_no_shared_version_is_reported(self):
         res, pins = self.match(['libfoo1 amd64 same'], [f'libfoo1 amd64 {NEW}', f'libfoo1 riscv64 {OLD}'])
         self.assertEqual(pins, '')

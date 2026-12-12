@@ -35,13 +35,22 @@ for p in "${packages[@]}"; do
   args+=("$p:$native" "$p:$foreign")
 done
 
+apt_stderr=$(mktemp)
+trap 'rm -f -- "$apt_stderr"' EXIT
+
 # "<package> <architecture> <version>" for every version apt knows, installed ones included.
 # apt-cache exits non-zero when one name has no package for an architecture; the others still print.
-versions=$(apt-cache show "${args[@]}" 2> /dev/null \
+versions=$({ apt-cache show "${args[@]}" 2> "$apt_stderr" || true; } \
   | awk '/^Package: /{p=$2} /^Architecture: /{a=$2} /^Version: /{v=$2}
          /^$/{if (p != "" && a != "" && v != "") print p, a, v; p = a = v = ""}
          END{if (p != "" && a != "" && v != "") print p, a, v}' \
-  | sort -u) || true
+  | sort -u)
+
+if [ -z "$versions" ]; then
+  apt_error=$(head -n 3 "$apt_stderr" | paste -sd ' ' -)
+  printf '::warning::install-riscv64-cross: apt-cache show returned no versions%s\n' "${apt_error:+ ($apt_error)}"
+  exit 0
+fi
 
 # The newest of the versions given as arguments.
 newest() {
