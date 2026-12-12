@@ -44,6 +44,7 @@ jobs:
             archive.ubuntu.com:443
             azure.archive.ubuntu.com:80
             azure.archive.ubuntu.com:443
+            *.blob.core.windows.net:443
             github.com:443
             *.dotsrc.org:443
             *.kernel.org:443
@@ -52,6 +53,7 @@ jobs:
             objects.githubusercontent.com:443
             packages.microsoft.com:443
             release-assets.githubusercontent.com:443
+            results-receiver.actions.githubusercontent.com:443
             security.ubuntu.com:80
             security.ubuntu.com:443
             security.ubuntu.com:443
@@ -59,7 +61,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Run packaging lint
-        uses: storytold/craft-common-actions/actions/packaging-lint@main
+        uses: $/actions/packaging-lint
         with:
           actionlint-version: ${{ inputs.actionlint-version }}
       - name: App-specific packaging checks
