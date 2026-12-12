@@ -16,7 +16,11 @@ For large applications, `macos-split-build: true` compiles each architecture on 
 runner, then downloads the needed binaries into each macOS packaging/signing leg. This requires Cargo
 packages named after `app-name` and `app-name-cli`, and a macOS packaging script accepting
 `--skip-build`. Pass the Cargo features that script builds with as `macos-cargo-features`
-(for example `heif`); the compile jobs do not read the script. The release profile, embedded fonts, contributor snapshot and build identity
+(for example `heif`); the compile jobs do not read the script. When `app-name-cli` has a
+`man-and-completions` example (RFC-0018 rule 1.9), the aarch64 compile job also builds it and
+the signing job receives it in `target/aarch64-apple-darwin/release/examples/`, so the script
+can put the CLI's man pages and completions in its zip; other apps build and receive only the
+two binaries, as before. The release profile, embedded fonts, contributor snapshot and build identity
 are preserved. Compilation jobs receive no signing secrets; packaging still verifies
 architectures, signs, notarizes and verifies the resulting artifacts. A failed
 architecture build prevents draft creation and publication. Other callers keep the existing
