@@ -1,12 +1,33 @@
 """Summaries for local files and GitHub Actions."""
 
+import os
 from html import escape
+from pathlib import Path
+
+from .manifest import Invalid
 
 
-def append_summary(path, lines):
+def append_lines(path, root, lines):
+    destination = path.resolve()
+    if (root.resolve() not in destination.parents or path.is_symlink()
+            or (destination.exists() and not destination.is_file())):
+        raise Invalid(f"{path.name} must be a regular file inside {root}")
+    with destination.open("a", encoding="utf-8") as stream:
+        stream.write("\n".join(lines) + "\n")
+
+
+def append_github_file(variable, lines):
+    if (path := os.environ.get(variable)) and (runner_temp := os.environ.get("RUNNER_TEMP")):
+        append_lines(Path(path), Path(runner_temp), lines)
+    else:
+        raise Invalid(f"{variable} and RUNNER_TEMP are required for GitHub Actions output")
+
+
+def append_summary(lines, path=None, *, root=None):
     if path is not None:
-        with path.open("a", encoding="utf-8") as stream:
-            stream.write("\n".join(lines) + "\n")
+        append_lines(path, root, lines)
+    elif os.environ.get("GITHUB_STEP_SUMMARY"):
+        append_github_file("GITHUB_STEP_SUMMARY", lines)
 
 
 def append_reason(lines, message, indent):
@@ -35,9 +56,7 @@ def suite_summary_lines(report):
     return lines
 
 
-def release_summary(path, decision):
-    if path is None:
-        return
+def release_summary(decision, path=None, *, root=None):
     timing = decision["timing"]
     verdict = "allowed" if decision["allowed"] else "blocked"
     lines = [
@@ -68,4 +87,4 @@ def release_summary(path, decision):
     if decision["reasons"]:
         lines.extend(["", "First blocking reason", ""])
         lines.extend(f"    {line}" for line in decision["reasons"][0].splitlines())
-    append_summary(path, lines)
+    append_summary(lines, path, root=root)

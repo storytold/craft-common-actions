@@ -8,8 +8,11 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 
+from craft_regression import cli
 from craft_regression.manifest import Invalid, file_within, identifier, ids, inventory_path, object_fields, read_json, require
 from craft_regression.runner import revision
 from craft_regression.summary import append_summary, suite_summary_lines
@@ -56,12 +59,12 @@ def selection_args():
         require(not (scenario or base), "a planned scenario list cannot be combined with a scenario or Git base")
         cases = ids(json.loads(planned), "planned scenarios")
         require(cases, "a planned scenario list cannot be empty")
-        return [argument for name in cases for argument in ("--scenario", name)]
+        return [f"--scenario={name}" for name in cases]
     args = []
     if scenario:
-        args.extend(["--scenario", scenario])
+        args.append(f"--scenario={scenario}")
     if base:
-        args.extend(["--base", base])
+        args.append(f"--base={base}")
     return args
 
 
@@ -76,8 +79,6 @@ def write_preflight_error(directory, stage, message, *, target=None):
 def summarize_worker(directory):
     results = directory / "regression-results"
     path = results / "report.json"
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    summary_path = Path(summary) if summary else None
     if path.is_file():
         try:
             report, _ = read_json(path)
@@ -85,7 +86,7 @@ def summarize_worker(directory):
         except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
             stage, message = "report", f"The regression report could not be read. {error}"
         else:
-            append_summary(summary_path, lines)
+            append_summary(lines)
             return 0
     elif os.environ.get("CRAFT_PLAN_OUTCOME") in {"failure", "cancelled"}:
         stage, message = "plan", "Scenario planning stopped before the suite ran. See Plan regression scenarios."
@@ -95,19 +96,14 @@ def summarize_worker(directory):
         stage, message = "run", "The regression runner produced no report. See Run regression profile."
 
     write_preflight_error(results, stage, message, target=os.environ["CRAFT_TARGET"])
-    append_summary(summary_path, ["### Craft regression", "", *(f"    {line}" for line in message.splitlines())])
+    append_summary(["### Craft regression", "", *(f"    {line}" for line in message.splitlines())])
     print(message, file=sys.stderr)
     return 2
 
 
 def verification_error(directory, stage, message):
     write_preflight_error(directory, stage, message)
-    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-        append_summary(Path(summary), [
-            "### Release promotion blocked",
-            "",
-            *(f"    {line}" for line in message.splitlines()),
-        ])
+    append_summary(["### Release promotion blocked", "", *(f"    {line}" for line in message.splitlines())])
     print(message, file=sys.stderr)
     return 2
 
@@ -153,13 +149,12 @@ def verify(directory):
             return verification_error(directory, "report-download", "The regression reports could not be downloaded.")
     try:
         _, manifest = app_catalog()
-        runner = Path(__file__).with_name("craft-regression.py")
         candidate = staged_directory(directory, "staged-candidate")
         inventory = inventory_path(candidate, "candidate.json", "staged candidate inventory")
         args = [
-            sys.executable, "-B", str(runner), "verify-release",
+            "verify-release",
             "--manifest", str(manifest), "--candidate", str(inventory),
-            "--artifacts-dir", str(candidate), "--expected-revision", os.environ["CRAFT_SOURCE_REF"],
+            "--artifacts-dir", str(candidate), f"--expected-revision={os.environ['CRAFT_SOURCE_REF']}",
         ]
         for baseline in staged_baselines(candidate).values():
             args.extend(["--baseline", str(baseline)])
@@ -170,16 +165,18 @@ def verify(directory):
             args.extend(["--report-selection", str(selection_path), "--reports-dir", str(reports)])
         elif reports.is_dir():
             args.extend(["--reports-dir", str(reports)])
-        for flag, key in (("--summary", "GITHUB_STEP_SUMMARY"), ("--matrix-result", "CRAFT_MATRIX_RESULT")):
-            if value := os.environ.get(key):
-                args.extend([flag, value])
-        result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8")
-        if result.returncode in {0, 1} and result.stdout.strip():
-            (directory / "release-decision.json").write_text(result.stdout, encoding="utf-8")
-            sys.stdout.write(result.stdout)
-            sys.stderr.write(result.stderr)
-            return result.returncode
-        return verification_error(directory, "verification", result.stderr.strip() or "The verifier produced no decision.")
+        if matrix_result := os.environ.get("CRAFT_MATRIX_RESULT"):
+            args.append(f"--matrix-result={matrix_result}")
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(args)
+        decision = stdout.getvalue()
+        if code in {0, 1} and decision.strip():
+            (directory / "release-decision.json").write_text(decision, encoding="utf-8")
+            sys.stdout.write(decision)
+            sys.stderr.write(stderr.getvalue())
+            return code
+        return verification_error(directory, "verification", stderr.getvalue().strip() or "The verifier produced no decision.")
     except (Invalid, OSError) as error:
         return verification_error(directory, "verification", str(error))
 
@@ -202,23 +199,24 @@ def main():
         return summarize_worker(Path(os.environ["CRAFT_RUN_DIR"]))
 
     root, manifest = app_catalog()
-    runner = Path(__file__).with_name("craft-regression.py")
     args = [
-        sys.executable, "-B", str(runner), "plan" if action == "plan-matrix" else action,
+        "plan" if action == "plan-matrix" else action,
         "--root", str(root), "--manifest", str(manifest),
-        "--profile", os.environ["CRAFT_PROFILE"],
+        f"--profile={os.environ['CRAFT_PROFILE']}",
     ]
     if action != "plan-matrix":
-        args.extend(["--target", os.environ["CRAFT_TARGET"]])
+        args.append(f"--target={os.environ['CRAFT_TARGET']}")
     if action == "plan":
         args.append("--check-host")
     args.extend(selection_args())
 
     if action in {"plan", "plan-matrix"}:
-        result = subprocess.run(args, stdout=subprocess.PIPE, text=True, encoding="utf-8")
-        if result.returncode:
-            return result.returncode
-        plan = json.loads(result.stdout)
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            code = cli.main(args)
+        if code:
+            return code
+        plan = json.loads(stdout.getvalue())
         if action == "plan-matrix":
             outputs = matrix_outputs(plan, root)
         else:
@@ -232,7 +230,7 @@ def main():
     directory = Path(os.environ.get("CRAFT_RUN_DIR", "."))
     args.extend(["--output", str(directory / "regression-results")])
     if runner_class := os.environ.get("CRAFT_RUNNER_CLASS"):
-        args.extend(["--runner-class", runner_class])
+        args.append(f"--runner-class={runner_class}")
     if os.environ.get("CRAFT_CANDIDATE"):
         candidate = staged_directory(directory, "staged-candidate")
         inventory = inventory_path(candidate, "candidate.json", "staged candidate inventory")
@@ -243,7 +241,7 @@ def main():
         baseline = baselines.get(f"baselines/{target}.json") or baselines.get("baseline.json")
         if baseline is not None:
             args.extend(["--baseline", str(baseline)])
-    return subprocess.call(args)
+    return cli.main(args)
 
 
 if __name__ == "__main__":

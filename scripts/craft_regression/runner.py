@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import metrics
-from .manifest import Invalid, canonical_digest, digest_file, pinned_path, read_json, require
+from .manifest import COMMIT, Invalid, canonical_digest, digest_file, pinned_path, read_json, require
 
 
 HOST_OS = {"Linux": "linux", "Darwin": "macos", "Windows": "windows", "FreeBSD": "freebsd"}
@@ -43,17 +43,19 @@ def worker_host(manifest, target, runner_class=None):
     return host
 
 
-def git(root, *args):
-    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
-
-
 def revision(root):
-    return git(root, "rev-parse", "--verify", "HEAD^{commit}").stdout.decode("ascii").strip()
+    return subprocess.check_output(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=root).decode("ascii").strip()
 
 
 def changed_from(root, base):
-    ancestor = git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").stdout
-    changed = git(root, "diff", "--name-only", "-z", "--no-renames", f"{ancestor.decode().strip()}...HEAD").stdout
+    resolved = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"],
+                              cwd=root, check=True, capture_output=True, text=True)
+    ancestor = resolved.stdout.strip()
+    require(COMMIT.fullmatch(ancestor), "Git base did not resolve to a full commit ID")
+    changed = subprocess.check_output(
+        ["git", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", f"{ancestor}...HEAD", "--"],
+        cwd=root,
+    )
     return [os.fsdecode(path) for path in changed.split(b"\0") if path]
 
 

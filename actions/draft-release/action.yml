@@ -78,10 +78,14 @@ runs:
         SIGNING_ENABLED: ${{ steps.key.outputs.enabled }}
         TESTED_CANDIDATE: ${{ inputs.tested-candidate }}
       run: |
+        if [ -n "$TESTED_CANDIDATE" ] && { [ -e SHA256SUMS.txt ] || [ -L SHA256SUMS.txt ]; }; then
+          echo '::error::Staged release artifacts already contain SHA256SUMS.txt.' >&2
+          exit 1
+        fi
         sha256sum -- * | tee SHA256SUMS.txt
         if [ -n "$TESTED_CANDIDATE" ]; then
           printf '%s\n' "$TESTED_CANDIDATE" | python3 -B "$GITHUB_ACTION_PATH/../../scripts/craft-regression.py" \
-            verify-release-assets --expected-revision "$GITHUB_SHA" --checksums SHA256SUMS.txt
+            verify-release-assets --expected-revision "$GITHUB_SHA"
         fi
         if [ "$SIGNING_ENABLED" = "true" ]; then
           gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o SHA256SUMS.txt.asc SHA256SUMS.txt

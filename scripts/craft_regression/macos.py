@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 import plistlib
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -11,30 +13,41 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from .manifest import file_identity, file_within, relative_path, require
+
 
 @contextmanager
 def mounted_disk_image(image, work):
-    # Cloning prevents hdiutil from reusing a developer's existing mount of this DMG.
-    private_image = work.resolve() / "candidate.dmg"
-    subprocess.run(["/bin/cp", "-c", image, private_image], check=True, timeout=30)
-    mount = Path(tempfile.mkdtemp(prefix="craft-regression-dmg-", dir=work.resolve().parent))
+    image = image.resolve(strict=True)
+    require(image.is_file() and image.suffix.lower() == ".dmg", "macOS candidate must be a regular DMG file")
+    work = work.resolve(strict=True)
+    # A private copy prevents hdiutil from reusing a developer's existing mount.
+    private_image = work / "candidate.dmg"
+    with image.open("rb") as source, private_image.open("xb") as destination:
+        original = file_identity(os.fstat(source.fileno()))
+        shutil.copyfileobj(source, destination, length=1024 * 1024)
+        require(original == file_identity(os.fstat(source.fileno())) == file_identity(image.stat()),
+                "staged DMG changed while copying it for the regression run")
+    mount = Path(tempfile.mkdtemp(prefix="craft-regression-dmg-", dir=work.parent))
     try:
         # The runner has already checked the staged SHA-256. A second disk-image
         # checksum on attach can time out on busy workers.
         subprocess.run(
-            ["hdiutil", "attach", "-noverify", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, private_image],
+            ["/usr/bin/hdiutil", "attach", "-noverify", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, private_image],
             check=True, timeout=30,
         )
         yield mount
     finally:
         # Locate this clone even if attach timed out after creating a device.
-        listing = subprocess.check_output(["hdiutil", "info", "-plist"], timeout=10)
-        for item in plistlib.loads(listing)["images"]:
-            if item["image-path"] == str(private_image):
-                device = item["system-entities"][0]["dev-entry"]
+        listing = subprocess.check_output(["/usr/bin/hdiutil", "info", "-plist"], timeout=10)
+        for item in plistlib.loads(listing).get("images", []):
+            if item.get("image-path") == str(private_image):
+                device = next((entry["dev-entry"] for entry in item.get("system-entities", [])
+                               if re.fullmatch(r"/dev/disk[0-9]+", entry.get("dev-entry", ""))), None)
+                require(device is not None, "could not identify the private regression disk device")
                 # The image is a private read-only clone. Eject it even if a
                 # terminated test left a process holding a file open.
-                subprocess.run(["hdiutil", "detach", "-force", device], check=True, timeout=15)
+                subprocess.run(["/usr/bin/hdiutil", "detach", "-force", device], check=True, timeout=15)
                 break
         mount.rmdir()
 
@@ -59,9 +72,12 @@ def main():
     result = Path(os.environ["CRAFT_REGRESSION_RESULT"])
     signal.signal(signal.SIGTERM, interrupt)
     try:
+        bundle_path = relative_path(args.bundle, "macOS bundle")
         with mounted_disk_image(args.image, args.work) as mount:
-            bundle = mount / args.bundle
-            info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+            root = mount.resolve(strict=True)
+            bundle = (root / bundle_path).resolve(strict=True)
+            require(root in bundle.parents and bundle.is_dir(), "macOS bundle must be inside the staged DMG")
+            info = plistlib.loads(file_within(bundle, bundle / "Contents/Info.plist", "macOS build info").read_bytes())
             if info.get(args.revision_key) != args.revision:
                 raise ValueError("macOS bundle build commit differs from the candidate checkout")
             env = dict(os.environ, CRAFT_REGRESSION_BUNDLE=str(bundle), CRAFT_REGRESSION_FIXTURE=str(args.fixture))

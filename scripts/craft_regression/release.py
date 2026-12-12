@@ -10,7 +10,7 @@ from .runner import scenario_digest, verify_files
 def verify_asset_checksums(candidate, expected_revision, checksums):
     require(candidate["revision"] == expected_revision, "tested candidate differs from the release source revision")
     published = {}
-    for line in checksums.read_bytes().splitlines():
+    for line in checksums.splitlines():
         if line[64:66] in (b"  ", b" *"):
             published.setdefault(line[66:], []).append(line[:64])
     for artifact in candidate["artifacts"].values():

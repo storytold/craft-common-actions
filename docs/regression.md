@@ -84,7 +84,7 @@ python3 -B "$RUNNER" check-release --manifest tests/regression/brush-pressure.js
   --artifact macos-universal-dmg example.dmg --output evidence/release-1
 ```
 
-Use `--artifact-glob ID PATTERN` when the staged filename varies by release. Quote the pattern and match a single file in the staging directory. Failures before the suite starts, such as a missing package or incompatible worker, write `preflight-error.json`. Both `check-release` and `verify-release` accept `--summary PATH` to append a Markdown verdict.
+Use `--artifact-glob ID PATTERN` when the staged filename varies by release. Quote the pattern and match a single file in the staging directory. Failures before the suite starts, such as a missing package or incompatible worker, write `preflight-error.json`. GitHub Actions uses its job summary file under `RUNNER_TEMP`. Locally, use `--summary PATH` inside the output directory's parent for `check-release`, or inside the working directory for `verify-release`.
 
 `check-release` records elapsed time for catalog validation and package inventory, the test suite, and evidence verification in `release-decision.json` and the job summary. Use Actions step timings to include the tooling checkout and evidence upload.
 

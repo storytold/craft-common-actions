@@ -317,14 +317,14 @@ sys.exit(int(not passed))
             old_evidence = root / 'macos-regression-results'
             old_evidence.mkdir()
             (old_evidence / 'report.json').write_text('old evidence', encoding='utf-8')
-            env = dict(os.environ, REGRESSION_MANIFEST='catalog.json', GITHUB_STEP_SUMMARY=str(root / 'summary.md'),
+            env = dict(os.environ, REGRESSION_MANIFEST='catalog.json', GITHUB_STEP_SUMMARY=str(runner_temp / 'summary.md'),
                        RUNNER_TEMP=str(runner_temp))
 
             package = stage / 'demo-macos-universal.dmg'
             observed_paths = set()
             for expected, payload in [(2, None), (0, b'valid demo package'), (1, b'invalid demo package')]:
                 with self.subTest(exit_code=expected):
-                    step_output = root / f'step-output-{expected}'
+                    step_output = runner_temp / f'step-output-{expected}'
                     if payload is not None:
                         package.write_bytes(payload)
                     result = subprocess.run(
@@ -376,15 +376,18 @@ sys.exit(int(not passed))
         }
         env = dict(os.environ, GITHUB_ACTION_PATH=str(action_dir), SIGNING_ENABLED='false',
                    TESTED_CANDIDATE=json.dumps(candidate))
-        for payload, source, error in [
-            (tested_bytes, revision, ''),
-            (b'different downloaded bytes', revision, 'release SHA-256 differs'),
-            (None, revision, 'found 0'),
-            (tested_bytes, 'b' * 40, 'differs from the release source revision'),
+        for payload, source, existing, error in [
+            (tested_bytes, revision, False, ''),
+            (b'different downloaded bytes', revision, False, 'release SHA-256 differs'),
+            (None, revision, False, 'found 0'),
+            (tested_bytes, 'b' * 40, False, 'differs from the release source revision'),
+            (tested_bytes, revision, True, 'already contain SHA256SUMS.txt'),
         ]:
             with self.subTest(payload=payload, source=source), tempfile.TemporaryDirectory() as directory:
                 artifacts = Path(directory)
                 (artifacts / 'untested.zip').touch()
+                if existing:
+                    (artifacts / 'SHA256SUMS.txt').write_text('staged checksum data\n', encoding='utf-8')
                 if payload is not None:
                     (artifacts / filename).write_bytes(payload)
                 result = subprocess.run(

@@ -15,7 +15,7 @@ import xml.etree.ElementTree as xml
 from pathlib import Path
 from unittest import mock
 
-from scripts.craft_regression import libtest, manifest, runner
+from scripts.craft_regression import libtest, manifest, runner, summary
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "craft-regression.py"
@@ -796,7 +796,8 @@ class RegressionCLI(unittest.TestCase):
                 summary = directory / "summary.md"
                 result = subprocess.run(
                     [*runner, command], cwd=self.root, capture_output=True, text=True, timeout=10,
-                    env=dict(env, CRAFT_RUN_DIR=str(directory), GITHUB_STEP_SUMMARY=str(summary), **settings),
+                    env=dict(env, CRAFT_RUN_DIR=str(directory), GITHUB_STEP_SUMMARY=str(summary),
+                             RUNNER_TEMP=str(self.root), **settings),
                 )
                 self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
                 self.assertIn(message, summary.read_text(encoding="utf-8"))
@@ -886,7 +887,7 @@ class RegressionCLI(unittest.TestCase):
                 summary = directory / "summary.md"
                 result = subprocess.run(
                     runner, cwd=self.root, capture_output=True, text=True, timeout=10,
-                    env=dict(os.environ, CRAFT_RUN_DIR=str(directory), CRAFT_TARGET="native",
+                    env=dict(os.environ, CRAFT_RUN_DIR=str(directory), CRAFT_TARGET="native", RUNNER_TEMP=str(self.root),
                              CRAFT_PLAN_OUTCOME=plan, CRAFT_DOWNLOAD_OUTCOME=download, GITHUB_STEP_SUMMARY=str(summary)),
                 )
                 self.assertEqual(result.returncode, 2 if stage else 0, result.stderr)
@@ -1107,6 +1108,25 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
                     process.kill()
         self.assertTrue((output / "open-portable/cleaned").is_file())
         self.assertFalse((output / "report.json").exists())
+
+
+class OutputBoundaries(unittest.TestCase):
+    def test_workflow_files_stay_inside_runner_temp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner_temp = root / "runner"
+            runner_temp.mkdir()
+            outside = root / "existing.txt"
+            outside.write_text("keep me\n", encoding="utf-8")
+            inside = runner_temp / "summary.md"
+            with mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(inside), RUNNER_TEMP=str(runner_temp)):
+                summary.append_summary(["first"])
+                summary.append_summary(["second"])
+            self.assertEqual(inside.read_text(encoding="utf-8"), "first\nsecond\n")
+            with mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(outside), RUNNER_TEMP=str(runner_temp)):
+                with self.assertRaisesRegex(manifest.Invalid, "must be a regular file inside"):
+                    summary.append_summary(["unexpected write"])
+            self.assertEqual(outside.read_text(encoding="utf-8"), "keep me\n")
 
 
 class LibtestAdapter(unittest.TestCase):

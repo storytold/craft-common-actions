@@ -691,8 +691,7 @@ jobs:
           python3 -B release-regression-tooling/scripts/craft-regression.py check-release \
             --manifest "$REGRESSION_MANIFEST" --target macos-arm64 \
             --artifacts-dir dist/release --artifact-glob macos-universal-dmg '*.dmg' \
-            --output "$results" --summary "$GITHUB_STEP_SUMMARY" \
-            --github-output "$GITHUB_OUTPUT"
+            --output "$results" --github-output
       - name: Upload macOS regression evidence
         if: always() && steps.macos-regression.outputs.evidence-path != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
