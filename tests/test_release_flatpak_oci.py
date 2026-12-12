@@ -108,6 +108,12 @@ class FlatpakOciPublishTests(unittest.TestCase):
         self.assertEqual(STEP.get("if"), "${{ " + condition + " && !inputs.stage-flatpak-oci) }}")
         self.assertEqual(STAGE.get("if"), "${{ " + condition + " && inputs.stage-flatpak-oci) }}")
 
+    def test_has_flatpak_defaults_to_true_and_gates_the_flatpak_job(self):
+        inputs = WORKFLOW["on"]["workflow_call"]["inputs"]
+        self.assertEqual(inputs["has-flatpak"]["type"], "boolean")
+        self.assertEqual(inputs["has-flatpak"]["default"], "true")
+        self.assertIn("&& inputs.has-flatpak &&", WORKFLOW["jobs"]["flatpak"]["if"])
+
     def test_staging_rejects_all_frozen_release_inputs_before_protected_jobs(self):
         guard = next(step for step in WORKFLOW["jobs"]["version"]["steps"]
                      if step.get("name") == "Refuse publication or frozen promotion in staging mode")

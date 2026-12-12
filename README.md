@@ -36,7 +36,7 @@ FreeBSD Cargo cache keeps a separate entry for each value. A value that is not a
 1 to 4294967295 fails each build job before it compiles.
 - **Windows** (x64, ARM64 MSI installer with WiX v5, CLI, Azure Trusted Signing). After packaging, `actions/msi-lint` fails the build, and so the draft, when an MSI custom action can start PowerShell or another script host.
 - **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm)
-- **Flatpak** (x86_64, aarch64 bundle generation)
+- **Flatpak** (x86_64, aarch64 bundle generation; set `has-flatpak: false` to skip)
 - **FreeBSD** (FreeBSD 15.1-STABLE VM build & packaging for x86_64 and aarch64; aarch64 is cross-compiled in the same x86_64 VM and set by default through `freebsd-architectures`, see #39)
 - **Arch Linux** (x86_64, aarch64 `.pkg.tar.zst` built via `makepkg` from release tarball, named by bundle id; set `has-arch: false` to skip)
 - **WebAssembly** (wasm32-unknown-unknown with Trunk)

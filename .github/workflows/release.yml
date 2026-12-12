@@ -80,6 +80,11 @@ on:
         type: boolean
         required: false
         default: true
+      has-flatpak:
+        description: "Whether to build the Flatpak bundle"
+        type: boolean
+        required: false
+        default: true
       wix-version:
         description: "Version of WiX tool to install"
         type: string
@@ -889,7 +894,7 @@ jobs:
           if-no-files-found: error
 
   flatpak:
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.linux.result == 'success' || (inputs.photocraft-024-draft-id != '' && needs.linux.result == 'skipped')) }}
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && inputs.has-flatpak && (needs.linux.result == 'success' || (inputs.photocraft-024-draft-id != '' && needs.linux.result == 'skipped')) }}
     timeout-minutes: 90
     name: Flatpak ${{ matrix.arch }}
     needs: [version, linux]
