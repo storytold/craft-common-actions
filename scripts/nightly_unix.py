@@ -260,14 +260,14 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
                 if target is not None: target.close()
             if name==row['entrypoint']:
                 entry_header=bytes(captured); executable=bool(mode & 0o111)
-                if destination is not None: destination.chmod(0o700)
                 if name!=gui: launcher=(bytes(captured),size)
             if name==gui:
                 binary_header=bytes(captured[:64]); binary_executable=bool(mode & 0o111)
-                if destination is not None: destination.chmod(0o700)
             if name == cli_path:
                 verify_native_binary(captured, platform)
-                if destination is not None: destination.chmod(0o700)
+            if destination is not None and mode & 0o111:
+                if platform == 'linux-x86_64' or name in (gui, cli_path, row['entrypoint']):
+                    destination.chmod(0o700)
             if name==plist_name:
                 n.require(size<=MAX_METADATA,"plist exceeds metadata bound")
                 plist=plistlib.loads(captured)

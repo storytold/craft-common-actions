@@ -50,6 +50,10 @@ class NightlyCliTests(unittest.TestCase):
                         info.size = len(elf)
                         info.mode = 0o755
                         output.addfile(info, io.BytesIO(elf))
+                        for name, mode in (('helper', 0o751), ('NOTICE', 0o644)):
+                            member_info = tarfile.TarInfo(name)
+                            member_info.mode = mode
+                            output.addfile(member_info)
                 for contents in (b'first', b'rebuilt'):
                     if suffix == '.zip':
                         binary.write_bytes(contents)
@@ -65,7 +69,9 @@ class NightlyCliTests(unittest.TestCase):
                         self.assertEqual((output.read(gui), output.read(member)), (b'GUI', b'rebuilt'))
                 else:
                     with tarfile.open(archive) as output:
-                        self.assertCountEqual(output.getnames(), [gui, member])
+                        self.assertCountEqual(output.getnames(), [gui, member, 'helper', 'NOTICE'])
+                        self.assertTrue(output.getmember('helper').mode & 0o111)
+                        self.assertFalse(output.getmember('NOTICE').mode & 0o111)
                         self.assertEqual((output.extractfile(gui).read(), output.extractfile(member).read()), (elf, elf + b'rebuilt'))
 
     def test_linux_repack_preserves_original_when_gui_inventory_is_invalid(self):
