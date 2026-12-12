@@ -310,6 +310,8 @@ jobs:
           "asset=$asset" >> $env:GITHUB_OUTPUT
           pwsh -File packaging/windows/package.ps1 -Arch x64 -Nightly -BuildOnly
           if ($LASTEXITCODE -ne 0) { throw 'app-owned nightly build/package failed' }
+          python -I -B .nightly-tools/scripts/nightly_cli.py windows-x86_64
+          if ($LASTEXITCODE -ne 0) { throw 'nightly CLI packaging failed' }
       # Exact packaged GUI bytes, a fresh temp profile and no build-version env.
       # This is quality coverage, not E3 profile/IPC/updater qualification.
       - name: Smoke packaged GUI version and nightly flavor

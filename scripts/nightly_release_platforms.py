@@ -37,7 +37,7 @@ SECRET_NAMES = frozenset(signing.WINDOWS_SECRETS + signing.AZURE_SECRETS + signi
                          ("LINUX_SIGNING_KEY", "GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN",
                           "ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
 # notarytool --wait --timeout 1h plus stapler/spctl retries, as the stable route allows.
-MAC_SIGN_TIMEOUT = 5400
+MAC_SIGN_TIMEOUT = signing.MAC_SIGN_TIMEOUT
 PENDING = Path(__file__).resolve().parent.parent/"nightly-unix-pending.json"
 
 
@@ -139,11 +139,7 @@ def _mac_inventory(platform, archive, version, temporary):
 
 
 def _mac_sign(platform, trust, unsigned, output, source, environment, version):
-    """Stable route: import-cert.sh, codesign runtime+timestamp, notarytool, stapler.
-
-    The app-owned nightly-sign.sh does the Apple work with only the six stable
-    APPLE_*/KEYCHAIN_PASSWORD values; it never builds or runs payload code.
-    """
+    """Sign the nested executables and notarize the bundle with the shared signer."""
     team = trust["apple_team_id"]
     env = {**credentialed(environment, signing.APPLE_SECRETS), "NIGHTLY_APPLE_TEAM_ID": team}
     signing.adapter(platform, source)
@@ -153,9 +149,7 @@ def _mac_sign(platform, trust, unsigned, output, source, environment, version):
     n.require(not final.exists() and not final.is_symlink(), "final Mac output must be new")
     with tempfile.TemporaryDirectory(prefix="nightly-mac-sign-", dir=n.owned_path(env["RUNNER_TEMP"])) as temporary:
         staged = _mac_inventory(platform, unsigned, version, temporary)
-        signing.command(["/bin/bash", Path(source).resolve()/"packaging/macos/nightly-sign.sh",
-                         "--arch", apps.PLATFORMS[platform][1], "--input", staged.resolve(), "--output", final.resolve()], env=env,
-                        timeout=MAC_SIGN_TIMEOUT)
+        signing.sign_mac(platform, source, staged, final, env)
     n.require(sorted(path.name for path in Path(output).iterdir()) == [asset], "Mac signer wrote unexpected files")
     signer = _mac_verify(platform, trust, output, asset, {}, source, keyless(environment), version)
     return {"verified_signer": signer, "support": {}}

@@ -269,7 +269,7 @@ class LinuxReleasePluginTests(unittest.TestCase):
         with patch.object(s, 'command', side_effect=AssertionError('no gpg without the secret')), \
                 self.assertRaisesRegex(n.InvalidNightly, 'LINUX_SIGNING_KEY required'):
             linux.sign(self.trust, unsigned, output, self.source, self.keyless(), VERSION)
-        for rows in ([('photocraft', ELF, 'file'), ('photocraft-cli', ELF, 'file')],
+        for rows in ([('photocraft', ELF, 'file'), ('photocraft-cli', b'not an ELF', 'file')],
                      [('photocraft', ELF, 'file'), ('run', b'', 'link')],
                      [('photocraft', b'MZ'+b'\x00'*62, 'file')],
                      [('photocraft', ELF, 'file'), ('install.sh', b'#!/bin/sh', 'file')]):

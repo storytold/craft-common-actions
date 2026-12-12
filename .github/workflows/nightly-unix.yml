@@ -292,7 +292,10 @@ jobs:
           DIST: ${{ runner.temp }}/nightly-dist/linux-x86_64
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: bash packaging/linux/nightly.sh --arch x86_64
+        run: |
+          set -euo pipefail
+          bash packaging/linux/nightly.sh --arch x86_64
+          python3 -I -B .nightly-tools/scripts/nightly_cli.py linux-x86_64
       - name: Verify private inventory and the built literal version without startup
         shell: bash
         env:
@@ -466,7 +469,10 @@ jobs:
           DIST: ${{ runner.temp }}/nightly-dist/macos-aarch64
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: bash packaging/macos/nightly.sh --arch aarch64
+        run: |
+          set -euo pipefail
+          bash packaging/macos/nightly.sh --arch aarch64
+          python3 -I -B .nightly-tools/scripts/nightly_cli.py macos-aarch64
       # Inventory and the ad-hoc --version smoke are never signature proof; Developer ID,
       # notarization and stapling happen only in the separate protected signing job.
       - name: Inspect the exact full-version Mac bundle inventory and smoke without secrets

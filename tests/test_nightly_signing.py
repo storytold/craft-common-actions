@@ -191,6 +191,21 @@ class SigningTests(unittest.TestCase):
                 z.writestr('photocraft.exe',self.pe); z.writestr(name,'fixture')
             with self.subTest(name=name),self.assertRaises(ValueError): s.windows_unpack(archive,self.root/f'bad-out{index}')
 
+    def test_optional_cli_must_be_a_console_executable(self):
+        cli = self.pe.copy()
+        cli[156:158] = (3).to_bytes(2, 'little')
+        for index, data in enumerate((cli, self.pe)):
+            with zipfile.ZipFile(self.archive, 'w') as archive:
+                archive.writestr('photocraft.exe', self.pe)
+                archive.writestr('photocraft-cli.exe', data)
+            output = self.root / f'unpacked-{index}'
+            if data == cli:
+                s.windows_unpack(self.archive, output)
+                self.assertEqual((output / 'photocraft-cli.exe').read_bytes(), cli)
+            else:
+                with self.assertRaisesRegex(ValueError, 'subsystem'):
+                    s.windows_unpack(self.archive, output)
+
     def test_windows_link_and_invalid_pe_refuse(self):
         archive = self.root/'link.zip'; member=zipfile.ZipInfo('photocraft.exe'); member.create_system=3
         member.external_attr=(stat.S_IFLNK|0o777)<<16
@@ -289,6 +304,7 @@ class SigningTests(unittest.TestCase):
             if argv[0]=='/usr/bin/ditto':
                 app=Path(argv[-1])/'PhotoCraft Nightly.app'; (app/'Contents/MacOS').mkdir(parents=True)
                 (app/'Contents/MacOS/PhotoCraft').write_bytes(b'synthetic')
+                (app/'Contents/MacOS/photocraft-cli').write_bytes(b'synthetic cli')
                 versions=app/'Contents/Frameworks/Fixture.framework/Versions'; (versions/'A').mkdir(parents=True)
                 (versions/'Current').symlink_to('A',target_is_directory=True)
             return 'arm64' if argv[0]=='/usr/bin/lipo' else ''
@@ -299,7 +315,7 @@ class SigningTests(unittest.TestCase):
              patch.object(s.subprocess,'run',side_effect=system):
             self.assertEqual(s.mac_verify(self.archive,'v',{},{'NIGHTLY_APPLE_TEAM_ID':'ABCDE12345'},output),'ABCDE12345')
         self.assertTrue((output/'PhotoCraft Nightly.app/Contents/Frameworks/Fixture.framework/Versions/Current').is_symlink())
-        self.assertEqual(calls,['ditto','lipo','codesign','codesign','xcrun','spctl'])
+        self.assertEqual(calls,['ditto','lipo','codesign','codesign','codesign','codesign','xcrun','spctl'])
         link=self.root/'mac-link'; link.symlink_to(self.root,target_is_directory=True)
         with patch.object(s.u,'verify_archive',return_value={}),patch.object(s,'command',side_effect=AssertionError('no tool')),\
              self.assertRaises(ValueError):

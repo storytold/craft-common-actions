@@ -47,6 +47,7 @@ runs:
             "$APP" "$ARCH" "$VERSION" "$display" "$GITHUB_SHA" >> .craft-nightly/env
           sed -e "s|@BINARY@|../libexec/$APP-nightly/gui|" -e "s|@APP_ID@|$identity|" \
             "$tools/nightly-launcher.sh.in" > .craft-nightly/launcher
+          cp "$tools/nightly_cli.py" .craft-nightly/
           scp -rq .craft-nightly "freebsd:$GITHUB_WORKSPACE/"
           ssh freebsd "cd '$GITHUB_WORKSPACE' && sh -s" < "$GITHUB_ACTION_PATH/nightly.sh"
         fi
