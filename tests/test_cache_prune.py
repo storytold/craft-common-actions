@@ -6,6 +6,7 @@ import re
 import sys
 import unittest
 import unittest.mock
+import urllib.error
 import urllib.parse
 
 import yaml
@@ -486,6 +487,75 @@ class ClearRollingTests(unittest.TestCase):
                 self.assertEqual(api.deleted, [])
         api = ClearApi(self.entries(), [others, others])
         self.assertEqual(self.clear(api)[0], 1)  # the jobs it needs stopped, so it never ran
+
+    def test_an_earlier_save_with_a_newer_family_entry_passes(self):
+        # The family holds an entry saved after the earlier attempt's save step finished.
+        others = [job(7, 'cache prune', 'completed')]
+        save = dict(step('Post Setup', 'completed', 'success'), completed_at='2026-11-19T10:40:00Z')
+        saved = warm('completed', save, conclusion='success')
+        newer = entry(9, crates('102'), '11:30')
+        api = ClearApi(self.entries() + [newer], [others, others], earlier={1: [saved]})
+        status, out = self.clear(api, attempt='2')
+        self.assertEqual((status, api.deleted), (0, []))
+        self.assertIn(f'{crates("102")}, saved after that step', out)
+        # An entry another run saved while the job was still building is not its successor.
+        during = entry(9, crates('102'), '10:20')
+        for name, entries in (('older entries only', self.entries()), ('saved during the job', self.entries() + [during])):
+            with self.subTest(name):
+                api = ClearApi(entries, [others, others], earlier={1: [saved]})
+                status, out = self.clear(api, attempt='2')
+                self.assertEqual((status, api.deleted), (1, []))
+                self.assertIn('no entry listed', out)
+        # Another family's newer entry does not qualify for the fallback.
+        other = entry(9, crates('102').replace('-gate-', '-web-'), '11:30')
+        api = ClearApi(self.entries() + [other], [others, others], earlier={1: [saved]})
+        self.assertEqual(self.clear(api, attempt='2')[0], 1)
+
+    def test_an_earlier_failed_save_with_a_newer_family_entry_fails(self):
+        others = [job(7, 'cache prune', 'completed')]
+        save = dict(step('Post Setup', 'completed', 'failure'), completed_at='2026-11-19T10:40:00Z')
+        failed = warm('completed', save, conclusion='failure')
+        api = ClearApi(self.entries() + [entry(9, crates('102'), '11:30')], [others, others], earlier={1: [failed]})
+        status, out = self.clear(api, attempt='2')
+        self.assertEqual((status, api.deleted), (1, []))
+        self.assertIn('Post Setup step ended failure', out)
+
+    def test_an_earlier_save_without_a_completion_time_fails(self):
+        others = [job(7, 'cache prune', 'completed')]
+        saved = warm('completed', step('Post Setup', 'completed', 'success'), conclusion='success')
+        api = ClearApi(self.entries() + [entry(9, crates('102'), '11:30')], [others, others], earlier={1: [saved]})
+        status, out = self.clear(api, attempt='2')
+        self.assertEqual((status, api.deleted), (1, []))
+        self.assertIn('no entry listed', out)
+        self.assertIn('save step has no completion time to compare newer entries with', out)
+
+    def test_an_earlier_save_with_a_failed_fallback_listing_fails(self):
+        others = [job(7, 'cache prune', 'completed')]
+        save = dict(step('Post Setup', 'completed', 'success'), completed_at='2026-11-19T10:40:00Z')
+        saved = warm('completed', save, conclusion='success')
+        api = ClearApi(self.entries(), [others, others], earlier={1: [saved]})
+        with unittest.mock.patch.object(api, 'caches', side_effect=[self.entries(), urllib.error.URLError('offline')]):
+            status, out = self.clear(api, attempt='2')
+        self.assertEqual((status, api.deleted), (1, []))
+        self.assertIn('::warning::listing the cache entries failed', out)
+
+    def test_an_earlier_save_after_a_failed_step_fails(self):
+        # Without its exact entry, a failed step prevents accepting a newer entry as evidence.
+        others = [job(7, 'cache prune', 'completed')]
+        save = dict(step('Post Setup', 'completed', 'success'), completed_at='2026-11-19T10:40:00Z')
+        failed = warm('completed', step('Run the warm build', 'completed', 'failure'), save, conclusion='failure')
+        api = ClearApi(self.entries() + [entry(9, crates('102'), '11:30')], [others, others], earlier={1: [failed]})
+        status, out = self.clear(api, attempt='2')
+        self.assertEqual((status, api.deleted), (1, []))
+        self.assertIn("'Run the warm build' failed", out)
+        # cache-on-failure can save the exact entry despite a non-tolerated step's failure.
+        api = ClearApi(self.entries() + [entry(9, SAVED, '10:40')], [others, others], earlier={1: [failed]})
+        self.assertEqual((self.clear(api, attempt='2')[0], api.deleted), (0, []))
+        # A tolerated step's failure does not stop the save.
+        tolerated = warm('completed', step('Trim the cache entry to this build', 'completed', 'failure'),
+                         save, conclusion='success')
+        api = ClearApi(self.entries() + [entry(9, crates('102'), '11:30')], [others, others], earlier={1: [tolerated]})
+        self.assertEqual((self.clear(api, attempt='2')[0], api.deleted), (0, []))
 
     def test_an_earlier_attempt_with_two_matching_jobs_fails(self):
         others = [job(7, 'cache prune', 'completed')]
