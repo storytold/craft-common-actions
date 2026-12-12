@@ -1,15 +1,20 @@
 name: "Rust cache"
 description: >-
   The suite's rust-cache dependency cache, with one key shared by every job that builds the same
-  workspace. The restore prefix hashes the canonical root [profile] table (a dependency, version or
-  comment edit keeps the cache), and rust-cache still keys on the lockfile, member manifests,
+  workspace. The restore prefix hashes the canonical root [profile] table without the wasm-only
+  profiles, named web or wasm (a dependency, version, comment or web-profile edit keeps the cache), and rust-cache still keys on the lockfile, member manifests,
   toolchain and build environment. Restores by default and saves only where the caller allows it.
+  CRAFT_CACHE_RESTORED_ENTRY records the workspace entry's run ID or the dependency cache's
+  exact-hit status and shared key.
 
 inputs:
   cache-version:
     description: "gate.yml's cache-version: bump it to start the dependency cache afresh"
     required: false
-    default: "v1"
+    # v2: the entries saved under v1 lost most dependencies to the old cleanup (see the Rust cache
+    # step), and rust-cache never replaces an exact-key entry, so they would be restored as they
+    # are until the lockfile changes. The new prefix makes the next default-branch run save a full one.
+    default: "v2"
   job:
     description: >-
       The job whose cache entry to use; the calling job by default. Name the job that saves the
@@ -17,27 +22,57 @@ inputs:
     required: false
     default: ""
   save-if:
-    description: "Whether to save the cache (a GitHub expression, or true/false). Empty or false restores only"
+    description: >-
+      Whether to save the cache: true or false, normally the value of a GitHub expression. Only an
+      accepted true saves (after trimming ASCII whitespace, ignoring ASCII case); empty,
+      whitespace-only or unrecognized values restore only.
     required: false
     default: "false"
   cache-on-failure:
-    description: "Save the cache even when the job fails: it holds compiled dependencies, not results"
+    description: >-
+      Save the cache even when the job fails. Off by default: a job that fails before its test
+      build (fmt, clippy) saves an entry without the test profile's dependencies, and rust-cache
+      never replaces an exact-key entry, so every run restores the half-filled entry until
+      Cargo.lock changes
     required: false
-    default: "true"
+    default: "false"
   align-environment:
     description: >-
       Drop CARGO_HOME from the cache key so it matches a leg that never had one. A toolchain action
       exports CARGO_HOME=$HOME/.cargo, which rust-cache hashes; the value changes nothing about the
       build, and the action's cached registry paths are that same directory, so it is only noise in
-      the key. Refuses to run when CARGO_HOME points somewhere else.
+      the key. Refuses to run when CARGO_HOME points somewhere else, unless it is the runner's own
+      cache that CRAFT_RUNNER_CARGO_HOME names.
     required: false
     default: "false"
+  cache-workspace-crates:
+    description: >-
+      Keep the workspace crates' compiled libraries and library unit-test executables in the entry
+      as well, in a rolling entry: a saving run writes an entry of its own, and every run restores
+      the newest one. The entry also holds .ci-cache-meta, where actions/restore-mtimes records the
+      commit it was built from; pair the two so Cargo rebuilds only what changed since then
+    required: false
+    default: "false"
+  restore:
+    description: >-
+      With cache-workspace-crates: restore the newest entry. `false` builds everything from source
+      and, where the caller saves, writes a fresh entry
+    required: false
+    default: "true"
+  save-mode:
+    description: >-
+      When a saving call saves. `post`: rust-cache's post step saves at the end of a successful job.
+      `approved`: the post step saves only when a later step of the job has written
+      `CRAFT_CACHE_SAVE_APPROVED=true` to GITHUB_ENV. The runner evaluates the post step's inputs
+      when the post step runs, so the key, paths and binary list stay the ones this call recorded.
+    required: false
+    default: "post"
 
 runs:
   using: "composite"
   steps:
-    # Root workspace profiles are not among rust-cache's member manifests. Hash only those profiles
-    # here: a dependency/version/comment change must not discard the fallback cache for every other
+    # Root workspace profiles are not among rust-cache's member manifests. Hash only the native
+    # ones here: a dependency/version/comment change must not discard the fallback cache for every other
     # dependency. rust-cache still hashes the lockfile, toolchain, member manifests and build
     # environment, and Cargo checks fingerprints.
     - name: Cache profile key
@@ -48,10 +83,16 @@ runs:
         import hashlib
         import json
         import os
+        import re
         import tomllib
         from pathlib import Path
+        # A profile named web or wasm (web, web-release, wasm-release) builds only for a wasm
+        # target, so editing it cannot change a native build's dependency artifacts.
+        wasm_only = re.compile(r"(web|wasm)([-_].*)?")
         manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
-        profiles = json.dumps(manifest.get("profile", {}), sort_keys=True, separators=(",", ":"))
+        native = {name: table for name, table in manifest.get("profile", {}).items()
+                  if not wasm_only.fullmatch(name)}
+        profiles = json.dumps(native, sort_keys=True, separators=(",", ":"))
         key = hashlib.sha256(profiles.encode("utf-8")).hexdigest()
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write(f"key={key}\n")
@@ -66,6 +107,7 @@ runs:
       env:
         PROFILE: ${{ steps.cache-profile.outputs.key }}
         JOB: ${{ inputs.job || github.job }}
+        CRATES: ${{ inputs.cache-workspace-crates }}
       run: |
         set -euo pipefail
         if [ -z "$PROFILE" ] || [ -z "$JOB" ]; then
@@ -73,23 +115,114 @@ runs:
           exit 1
         fi
         echo "key=$PROFILE-$JOB" >>"$GITHUB_OUTPUT"
+        if [ "${CRATES:-false}" = true ]; then
+          # rust-cache appends `-<os.type()>-<os.arch()>` to the shared key (src/config.ts), so a
+          # run's own entry (the Run entry step) repeats that suffix to start with the restore
+          # step's whole key.
+          case "$RUNNER_OS" in
+            Linux) os=Linux ;;
+            Windows) os=Windows_NT ;;
+            macOS) os=Darwin ;;
+            *) echo "::error::cache-workspace-crates: unknown runner OS '$RUNNER_OS'"; exit 1 ;;
+          esac
+          case "$RUNNER_ARCH" in
+            X64) arch=x64 ;;
+            ARM64) arch=arm64 ;;
+            *) echo "::error::cache-workspace-crates: unknown runner architecture '$RUNNER_ARCH'"; exit 1 ;;
+          esac
+          echo "crates=$PROFILE-$JOB-crates" >>"$GITHUB_OUTPUT"
+          echo "crates-os=$PROFILE-$JOB-crates-$os-$arch" >>"$GITHUB_OUTPUT"
+        fi
 
-    # rust-cache reads an *empty* save-if as `true`, so an empty input must become an explicit
-    # `false`: this action restores unless the caller asks it to save.
+    # rust-cache reads an *empty* save-if as `true` (it trims the input and falls back to true when
+    # nothing is left), so this action emits one canonical word and only an accepted `true` grants a
+    # save: an empty, whitespace-only or unrecognized input restores instead.
     - name: Cache save policy
       id: save
       shell: bash
       env:
         SAVE: ${{ inputs.save-if }}
+        SAVE_MODE: ${{ inputs.save-mode }}
       run: |
-        echo "save=${SAVE:-false}" >>"$GITHUB_OUTPUT"
+        set -euo pipefail
+        case "$SAVE_MODE" in
+          post|approved) ;;
+          *)
+            echo "::error::save-mode must be post or approved"
+            exit 1
+            ;;
+        esac
+        if [ "$SAVE_MODE" = approved ]; then
+          echo "CRAFT_CACHE_SAVE_APPROVED=" >>"$GITHUB_ENV"
+        fi
+        # The input is a caller's decision, never code: it is matched against two words, not
+        # evaluated. Whitespace and case are ASCII only, deliberately. rust-cache's own trim leaves
+        # U+0085 (NEL) in place and so refuses a value wrapped in it, which this matches; it does
+        # strip U+00A0 (NBSP) and the other Unicode spaces, which this deliberately does not, so the
+        # wrapper is never looser than the cache action -- only narrower.
+        LC_ALL=C
+        export LC_ALL
+        value="${SAVE-}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        case "$value" in
+          [Tt][Rr][Uu][Ee])
+            echo "save=true" >>"$GITHUB_OUTPUT"
+            ;;
+          ''|[Ff][Aa][Ll][Ss][Ee])
+            echo "save=false" >>"$GITHUB_OUTPUT"
+            ;;
+          *)
+            # Fail closed: a blank, whitespace-only or other unrecognized value never saves. One
+            # line always, so a newline in the input cannot add a second GITHUB_OUTPUT record. The
+            # value itself is never echoed: it is a caller's configuration and a misdirected one
+            # could hold a secret, which the log has no use for.
+            printf '::warning::save-if is not true or false after trimming, so this run restores only\n'
+            echo "save=false" >>"$GITHUB_OUTPUT"
+            ;;
+        esac
+
+    # rust-cache looks for the target directory at `<workspace>/<target>` (a path join), so a
+    # CARGO_TARGET_DIR outside the checkout, such as a short `D:\t` on Windows, has to reach it
+    # as a relative path. Without that it restores nothing and the save finds no path to cache
+    # (storytold/photocraft#15232). Unset, this is rust-cache's own default, `. -> target`.
+    - name: Cache target directory
+      id: target
+      shell: bash
+      run: |
+        python - <<'PYTHON'
+        import os
+        target = os.environ.get("CARGO_TARGET_DIR") or "target"
+        try:
+            relative = os.path.relpath(os.path.abspath(target), os.getcwd())
+        except ValueError:
+            print(f"::error::CARGO_TARGET_DIR {target} is on another drive than the checkout, which rust-cache can only reach by a relative path")
+            raise SystemExit(1)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"workspaces=. -> {relative.replace(os.sep, '/')}\n")
+        PYTHON
 
     # rust-cache hashes every CARGO*, CC*, CFLAGS*, CXX*, CMAKE* and RUST* variable it can see
     # (src/config.ts). A toolchain action's CARGO_HOME export therefore splits a key that should be
-    # shared; the two steps below differ only in that variable.
+    # shared; the plain and the aligned cache steps below differ only in that variable.
+    #
+    # rust-cache also caches, and at save prunes, the registry, git and bin directories under
+    # CARGO_HOME, and it has no input to leave them out. A self-hosted runner whose CARGO_HOME is a
+    # cache of its own (a node-wide crate cache that other jobs read and write at the same time)
+    # names that directory in CRAFT_RUNNER_CARGO_HOME. When the job's CARGO_HOME is that directory,
+    # rust-cache gets an unused, job-private directory as CARGO_HOME instead, so it never restores
+    # into, prunes or saves the runner's cache, and its entries hold only the target directory. For
+    # the fixed-key entry that path keeps cluster and GitHub-hosted legs apart; the rolling entry
+    # gets paths both share (Shared cache paths, below). A job that sets a CARGO_HOME of its own is
+    # not the runner's and is aligned or refused as before.
+    # Outputs: `mode` (empty for the plain steps, `aligned`, or `runner`) and the `cargo-home` the
+    # aligned steps give rust-cache.
     - name: Align the cache environment
-      if: inputs.align-environment == 'true'
+      id: cargo-home
+      if: inputs.align-environment == 'true' || runner.environment != 'github-hosted'
       shell: bash
+      env:
+        ALIGN: ${{ inputs.align-environment }}
       run: |
         set -euo pipefail
         # Compare the directories, not their spelling. On a Windows runner git-bash reports
@@ -121,30 +254,428 @@ runs:
           fi
           [ "$left" = "$right" ]
         }
-        if [ -n "${CARGO_HOME:-}" ] && ! same_directory "$CARGO_HOME" "$HOME/.cargo"; then
-          echo "::error::align-environment matches a leg with no CARGO_HOME, but this job sets $CARGO_HOME; drop the input, or stop overriding CARGO_HOME, so the cache never restores another registry directory"
-          exit 1
+        if [ -n "${CRAFT_RUNNER_CARGO_HOME:-}" ] && [ -n "${CARGO_HOME:-}" ] \
+          && same_directory "$CARGO_HOME" "$CRAFT_RUNNER_CARGO_HOME"; then
+          echo "CARGO_HOME is the runner's own cache, so rust-cache leaves it alone"
+          echo "mode=runner" >>"$GITHUB_OUTPUT"
+          echo "cargo-home=$RUNNER_TEMP/rust-cache-cargo-home" >>"$GITHUB_OUTPUT"
+        elif [ "$ALIGN" = true ]; then
+          if [ -n "${CARGO_HOME:-}" ] && ! same_directory "$CARGO_HOME" "$HOME/.cargo"; then
+            echo "::error::align-environment matches a leg with no CARGO_HOME, but this job sets $CARGO_HOME; drop the input, or stop overriding CARGO_HOME, so the cache never restores another registry directory"
+            exit 1
+          fi
+          echo "mode=aligned" >>"$GITHUB_OUTPUT"
+          echo "cargo-home=" >>"$GITHUB_OUTPUT"
         fi
 
+    # cache-workspace-crates on Linux: a main run on the cluster runners saves the rolling entry
+    # that pull requests on GitHub-hosted runners restore. GitHub returns an entry only to a restore
+    # that names the same paths, and Cargo keeps a restored dependency fresh only when its source
+    # path is spelled the same (the path is part of the fingerprint), so both runner kinds need:
+    # - The same cache paths. The checkout (`/home/runner/work/...` hosted, `/home/runner/_work/...`
+    #   on the cluster) and the cargo home rust-cache gets are reached through links in one fixed
+    #   directory per repository: `ws` is the checkout, `cargo-home` the cargo home rust-cache
+    #   would otherwise use (the job-private one for a runner-provided cargo home). The archive
+    #   stores the paths relative to the checkout, which sits at the same depth on both kinds.
+    #   Cargo still builds in the checkout: it keys workspace crates relative to the workspace root.
+    # - The same CARGO_HOME spelling. The job builds with CARGO_HOME=<that directory>/cargo for the
+    #   rest of the job, a link to its real cargo home ($HOME/.cargo hosted, the runner's crate cache
+    #   on the cluster). $HOME/.cargo itself cannot serve: the cluster image has one of its own.
+    # Another job on the same machine whose link is in the way keeps its own paths, as before.
+    # Outputs (empty when the shared paths are not used): `cargo-home` and `workspaces`.
+    - name: Shared cache paths
+      id: shared
+      if: inputs.cache-workspace-crates == 'true' && runner.os == 'Linux'
+      shell: bash
+      env:
+        MODE: ${{ steps.cargo-home.outputs.mode }}
+        RUNNER_HOME: ${{ steps.cargo-home.outputs.cargo-home }}
+        WORKSPACES: ${{ steps.target.outputs.workspaces }}
+      run: |
+        set -euo pipefail
+        physical() { (cd "$1" && pwd -P); }
+        shared="/tmp/craft-rust-cache/$GITHUB_REPOSITORY"
+        # A second call in the same job inherits the CARGO_HOME the first one exported: resolve that
+        # link to the real cargo home, or the links below would point at themselves.
+        if [ "${CARGO_HOME:-}" = "$shared/cargo" ] && [ -L "$shared/cargo" ]; then
+          CARGO_HOME=$(readlink "$shared/cargo")
+        fi
+        checkout=$(pwd -P)
+        target=${WORKSPACES#*-> }
+        case "$target" in
+          ..|../*)
+            echo "::notice::CARGO_TARGET_DIR is outside the checkout, so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
+            exit 0
+            ;;
+        esac
+        # The archive stores each path relative to GITHUB_WORKSPACE, so the links come back at the same
+        # place only from a checkout five levels below / (/home/runner/work/<repo>/<repo> hosted,
+        # /home/runner/_work/<repo>/<repo> on the cluster). Another depth would match the path list and
+        # unpack elsewhere without an error.
+        depth=$(realpath -m "$GITHUB_WORKSPACE" | tr -cd / | wc -c)
+        if [ "$depth" -ne 5 ]; then
+          echo "::notice::the checkout $GITHUB_WORKSPACE is not five levels below /, so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
+          exit 0
+        fi
+        case "$MODE" in
+          runner) home=$RUNNER_HOME; mkdir -p "$home" ;;
+          aligned) home=$HOME/.cargo ;;
+          *) home=${CARGO_HOME:-$HOME/.cargo} ;;
+        esac
+        # rust-cache read a relative CARGO_HOME from the checkout; the link must reach the same place.
+        case "$home" in /*) ;; *) home=$checkout/$home ;; esac
+        # The cargo home Cargo builds with: the same directory as rust-cache's, except on a runner
+        # cargo home, which rust-cache never touches. It must exist: Cargo, which would create an
+        # absent cargo home itself, fails with "File exists" on a link to a missing directory.
+        build=$home
+        if [ "$MODE" = runner ]; then mkdir -p "$CARGO_HOME"; build=$(physical "$CARGO_HOME"); fi
+        mkdir -p "$build"
+        # One lock (flock, released by the kernel when this step's shell exits, so a crash leaves
+        # nothing held) covers the check and the change, so two jobs on one machine cannot both
+        # claim the links. A claim whose checkout is gone (an earlier job's), or this job's own, is
+        # replaced; a live claim of another job keeps this job on its own paths.
+        parent=$(dirname "$shared")
+        mkdir -p "$parent"
+        exec 9>"$parent/.lock"
+        flock 9
+        owner=$(readlink "$shared/ws" 2>/dev/null || true)
+        if [ -n "$owner" ] && [ "$owner" != "$checkout" ] && [ -d "$shared/ws/" ]; then
+          echo "::warning::$shared belongs to another job on this machine ($owner), so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
+          exit 0
+        fi
+        if [ "$owner" != "$checkout" ] || [ "$(readlink "$shared/cargo-home" 2>/dev/null)" != "$home" ]           || [ "$(readlink "$shared/cargo" 2>/dev/null)" != "$build" ]; then
+          rm -rf "$shared"
+          mkdir "$shared"
+          ln -s "$checkout" "$shared/ws"
+          ln -s "$home" "$shared/cargo-home"
+          ln -s "$build" "$shared/cargo"
+        fi
+        exec 9>&-
+        echo "CARGO_HOME=$shared/cargo" >>"$GITHUB_ENV"
+        echo "Cargo builds with CARGO_HOME=$shared/cargo, a link to $build, spelled the same on every runner kind"
+        echo "cargo-home=$shared/cargo-home" >>"$GITHUB_OUTPUT"
+        echo "workspaces=$shared/ws -> $target" >>"$GITHUB_OUTPUT"
+
+    # v2.9.3 is the first release with both fixes the suite needs:
+    # - Cargo's new build-dir layout (`build/<package>/<hash>/`, Rust 1.100) keeps its directories.
+    #   Older cleanups cut every name at its last `-` as if it ended in `-<hash>`, so `build/cfg-if`
+    #   became `cfg` and was deleted: each saved entry lost most dependencies (Swatinem#371).
+    # - Windows saves find their paths. A bundled minimatch 3 whose `require('path')` throws in the
+    #   ES-module build fell back to `/` as the separator, and every Windows save failed with
+    #   "Path Validation Error" (#249: step-security's v2.9.2 fork has #371 but not Swatinem#355,
+    #   which uses the top-level @actions/glob instead).
+    # Every rust-cache pin in this repository stays on this commit (tests/test_rust_cache.py).
     - name: Rust cache
-      if: inputs.align-environment != 'true'
-      uses: step-security/rust-cache@8871c8ba063416da7c32246932ea6ae08700453e # v2.9.2
+      id: dependencies
+      if: inputs.cache-workspace-crates != 'true' && steps.cargo-home.outputs.mode == ''
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.key }}
-        save-if: ${{ steps.save.outputs.save }}
+        workspaces: ${{ steps.target.outputs.workspaces }}
+        # Evaluated again when the post step runs, so save-mode approved reads the job's env then.
+        save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && steps.save.outputs.save || 'false' }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
-    # An empty CARGO_HOME is falsy to rust-cache, so it leaves the variable out of the environment
-    # hash and falls back to $HOME/.cargo for the paths it caches (src/config.ts: `value &&` in the
-    # hash loop, `process.env.CARGO_HOME || path.join(HOME, ".cargo")` for the paths).
+    # An empty CARGO_HOME (align-environment) is falsy to rust-cache, so it leaves the variable out
+    # of the environment hash and falls back to $HOME/.cargo for the paths it caches
+    # (src/config.ts: `value &&` in the hash loop, `process.env.CARGO_HOME || path.join(HOME,
+    # ".cargo")` for the paths). On a runner-provided cargo home it is the job-private directory.
     - name: Rust cache (aligned environment)
-      if: inputs.align-environment == 'true'
-      uses: step-security/rust-cache@8871c8ba063416da7c32246932ea6ae08700453e # v2.9.2
+      id: dependencies-aligned
+      if: inputs.cache-workspace-crates != 'true' && steps.cargo-home.outputs.mode != ''
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       env:
-        CARGO_HOME: ""
+        CARGO_HOME: ${{ steps.cargo-home.outputs.cargo-home }}
       with:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.key }}
-        save-if: ${{ steps.save.outputs.save }}
+        workspaces: ${{ steps.target.outputs.workspaces }}
+        save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && steps.save.outputs.save || 'false' }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
+
+    # cache-workspace-crates: a rolling entry. rust-cache never replaces an entry whose key exists,
+    # and its key changes only with the lockfile, so a fixed key would keep the first saved commit
+    # until Cargo.lock changes, and the diff restore-mtimes touches would grow toward a full
+    # rebuild. Each saving run therefore writes an entry of its own (see Run entry), and the restore
+    # below leaves the environment and lockfile hashes out of its key, so rust-cache's restore key
+    # is `<job>-crates-<os>-<arch>` and GitHub returns the newest entry under that prefix. Both
+    # steps cache the same paths, so the saved entries match the restore's version. Toolchain and
+    # lockfile changes still restore the newest entry; Cargo rebuilds what they touch.
+    - name: Rust cache (newest workspace entry)
+      if: inputs.cache-workspace-crates == 'true' && inputs.restore != 'false' && steps.cargo-home.outputs.mode == '' && steps.shared.outputs.cargo-home == ''
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        prefix-key: ${{ inputs.cache-version }}-rust
+        shared-key: ${{ steps.entry.outputs.crates }}
+        add-rust-environment-hash-key: "false"
+        workspaces: ${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}
+        cache-directories: .ci-cache-meta
+        save-if: "false"
+
+    - name: Rust cache (newest workspace entry, aligned environment)
+      if: inputs.cache-workspace-crates == 'true' && inputs.restore != 'false' && (steps.cargo-home.outputs.mode != '' || steps.shared.outputs.cargo-home != '')
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      env:
+        CARGO_HOME: ${{ steps.shared.outputs.cargo-home || steps.cargo-home.outputs.cargo-home }}
+      with:
+        prefix-key: ${{ inputs.cache-version }}-rust
+        shared-key: ${{ steps.entry.outputs.crates }}
+        add-rust-environment-hash-key: "false"
+        workspaces: ${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}
+        cache-directories: .ci-cache-meta
+        save-if: "false"
+
+    # The run's entry is named after the entry the restore above brought back, by the run id that
+    # entry recorded in .ci-cache-meta/entry: `<job>-crates-<os>-<arch>-<parent run>-0`. Runs that
+    # restored the same entry, with the same lockfile and toolchain, compute the same key, and GitHub
+    # refuses to save a key that exists, so a run whose restored entry already has a newer child saves
+    # nothing (rust-cache still packs the archive; the reservation then fails with one warning). Attempt 0 never names a run, so the key
+    # cannot equal a run's own. Nothing restored gives `0-0`, so concurrent first runs save once
+    # too. A cold build, or a restored entry from before the record existed, writes the run's own
+    # `<run>-<attempt>`: a cold build must always be able to start a fresh entry.
+    - name: Run entry
+      id: run-entry
+      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true'
+      shell: bash
+      env:
+        PREFIX: ${{ steps.entry.outputs.crates-os }}
+        RESTORE: ${{ inputs.restore }}
+        RUN_ID: ${{ github.run_id }}
+        RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        META=.ci-cache-meta
+        parent=""
+        if [ -s "$META/entry" ]; then
+          parent=$(tr -d '[:space:]' < "$META/entry")
+        fi
+        if [ "$RESTORE" = false ]; then
+          suffix=$RUN
+        elif [[ "$parent" =~ ^[0-9]+$ ]]; then
+          suffix=$parent-0
+        elif [ -e "$META/commit" ]; then
+          suffix=$RUN
+        else
+          suffix=0-0
+        fi
+        mkdir -p "$META"
+        echo "key=$PREFIX-$suffix" >>"$GITHUB_OUTPUT"
+        echo "this run's entry: $PREFIX-$suffix"
+
+    # Its restore usually finds nothing and leaves the restored files alone. An overlapping run that
+    # restored the same parent may have saved this key in the seconds since the restore above: an
+    # exact match then restores that sibling's entry and the post step skips the save ("Cache
+    # up-to-date"), and a match with another lockfile hash restores it and cleans the target
+    # directory first. Either way the build stays correct. The post step trims the target directory
+    # to dependencies and workspace crates and saves.
+    - name: Rust cache (this run's workspace entry)
+      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true' && steps.cargo-home.outputs.mode != 'runner' && steps.shared.outputs.cargo-home == ''
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        prefix-key: ${{ inputs.cache-version }}-rust
+        shared-key: ${{ steps.run-entry.outputs.key }}
+        workspaces: ${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}
+        cache-directories: .ci-cache-meta
+        cache-workspace-crates: "true"
+        # Evaluated again when the post step runs, so save-mode approved reads the job's env then.
+        save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && 'true' || 'false' }}
+        cache-on-failure: ${{ inputs.cache-on-failure }}
+
+    # The same save with the shared cache paths, or else with the runner-provided cargo home's
+    # job-private stand-in, so the entry's paths match the restore's above and the runner's own
+    # cache is never pruned.
+    - name: Rust cache (this run's workspace entry, runner cargo home)
+      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true' && (steps.cargo-home.outputs.mode == 'runner' || steps.shared.outputs.cargo-home != '')
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      env:
+        CARGO_HOME: ${{ steps.shared.outputs.cargo-home || steps.cargo-home.outputs.cargo-home }}
+      with:
+        prefix-key: ${{ inputs.cache-version }}-rust
+        shared-key: ${{ steps.run-entry.outputs.key }}
+        workspaces: ${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}
+        cache-directories: .ci-cache-meta
+        cache-workspace-crates: "true"
+        save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && 'true' || 'false' }}
+        cache-on-failure: ${{ inputs.cache-on-failure }}
+
+    - name: Record the dependency cache restore
+      if: inputs.cache-workspace-crates != 'true'
+      shell: bash
+      env:
+        HIT: ${{ steps.dependencies.outputs.cache-hit || steps.dependencies-aligned.outputs.cache-hit }}
+        KEY: ${{ steps.entry.outputs.key }}
+      run: |
+        set -euo pipefail
+        # rust-cache v2.9.3 has no matched-key output. A false cache-hit covers both a fallback restore and a miss.
+        # Where CRAFT_CACHE_RESTORE_DIGEST is true (the warm-split legs and their merge), the identity of a
+        # false cache-hit also carries a digest of the restored target directory: each entry's path, mode,
+        # mtime in nanoseconds, contents and hard-link group. Windows junctions are recorded by their target, not followed.
+        # A target directory that holds only unchanged files git checked out (such as a .gitkeep) uses
+        # the digest of zero entries, as does a missing or empty target directory.
+        restored="deps-false-$KEY"
+        if [ "$HIT" = true ]; then
+          restored="deps-true-$KEY"
+        elif [ "${CRAFT_CACHE_RESTORE_DIGEST:-}" = true ]; then
+          digest=$(python - <<'PYTHON'
+        import hashlib
+        import os
+        import stat
+        import subprocess
+
+        def is_link(path, info):
+            if stat.S_ISLNK(info.st_mode):
+                return True
+            # A Windows junction is a mount-point reparse point.
+            return getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+        target = os.environ.get("CARGO_TARGET_DIR") or "target"
+
+        def walk_error(error):
+            if isinstance(error, FileNotFoundError) and os.path.abspath(error.filename) == os.path.abspath(target):
+                return
+            raise error
+
+        def key(path):
+            return os.path.normcase(os.path.abspath(path))
+
+        def confirmed_miss():
+            pathspec = ":(icase)" + target if os.name == "nt" else target
+            try:
+                listed = subprocess.run(["git", "ls-files", "-s", "-z", "--", pathspec], capture_output=True, check=True).stdout
+                clean = subprocess.run(["git", "diff", "--quiet", "HEAD", "--", pathspec], capture_output=True).returncode == 0
+                tracked = set()
+                regular = []
+                expected = []
+                for entry in listed.split(b"\0"):
+                    if not entry:
+                        continue
+                    metadata, path = entry.split(b"\t", 1)
+                    mode, object_id, stage = metadata.split()
+                    if stage != b"0":
+                        return False
+                    tracked.add(key(os.fsdecode(path)))
+                    info = os.lstat(os.fsdecode(path))
+                    if is_link(os.fsdecode(path), info):
+                        if mode != b"120000":
+                            return False
+                    elif stat.S_ISREG(info.st_mode):
+                        if mode not in (b"100644", b"100755") or info.st_nlink != 1:
+                            return False
+                        quoted = path.replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+                        regular.append(b'"' + quoted + b'"\n')
+                        expected.append(object_id)
+                    else:
+                        return False
+                if regular:
+                    hashed = subprocess.run(["git", "hash-object", "--no-filters", "--stdin-paths"],
+                                            input=b"".join(regular), capture_output=True, check=True).stdout
+                    if hashed.splitlines() != expected:
+                        return False
+            except (OSError, ValueError, subprocess.CalledProcessError):
+                return False
+            if not clean:
+                return False
+            root = key(target)
+            folders = set()
+            for path in tracked:
+                folder = os.path.dirname(path)
+                while folder.startswith(root + os.sep) and folder not in folders:
+                    folders.add(folder)
+                    folder = os.path.dirname(folder)
+            for parent, subdirs, files in os.walk(target, followlinks=False, onerror=walk_error):
+                # A link to a directory (a symlink, or a Windows junction) is a leaf that git tracks as a file.
+                linked = [name for name in subdirs if is_link(os.path.join(parent, name), os.lstat(os.path.join(parent, name)))]
+                subdirs[:] = [name for name in subdirs if name not in linked]
+                if any(key(os.path.join(parent, name)) not in tracked for name in linked):
+                    return False
+                if any(key(os.path.join(parent, name)) not in folders for name in subdirs):
+                    return False
+                if any(key(os.path.join(parent, name)) not in tracked for name in files):
+                    return False
+            return True
+
+        miss = confirmed_miss()
+        entries = []
+        hard_links = {}
+        file_groups = {}
+        for parent, subdirs, files in [] if miss else os.walk(target, followlinks=False, onerror=walk_error):
+            linked = []
+            for name in subdirs:
+                path = os.path.join(parent, name)
+                if is_link(path, os.lstat(path)):
+                    linked.append(name)
+            subdirs[:] = [name for name in subdirs if name not in linked]
+            # Directories are recorded by path and mode, without mtimes, which change as files are restored into them.
+            for name in subdirs:
+                path = os.path.join(parent, name)
+                entries.append((os.path.relpath(path, target).replace(os.sep, "/"), os.lstat(path).st_mode, 0, "dir"))
+            for name in files + linked:
+                path = os.path.join(parent, name)
+                info = os.lstat(path)
+                content = hashlib.sha256()
+                mtime = info.st_mtime_ns
+                if is_link(path, info):
+                    content.update(b"link:" + os.fsencode(os.readlink(path)))
+                    mtime = 0
+                elif not stat.S_ISREG(info.st_mode):
+                    # A pipe, socket or device is recorded by its type without being opened.
+                    content.update(b"special:%o" % stat.S_IFMT(info.st_mode))
+                else:
+                    if info.st_nlink > 1:
+                        group = (info.st_dev, info.st_ino)
+                        relative = os.path.relpath(path, target).replace(os.sep, "/")
+                        hard_links.setdefault(group, []).append(relative)
+                        file_groups[relative] = group
+                    with open(path, "rb") as data:
+                        for chunk in iter(lambda: data.read(1 << 20), b""):
+                            content.update(chunk)
+                entries.append((os.path.relpath(path, target).replace(os.sep, "/"), info.st_mode, mtime,
+                                content.hexdigest()))
+        digest = hashlib.sha256()
+        hard_links = {group: tuple(sorted(paths)) for group, paths in hard_links.items()}
+        for entry in sorted(entries):
+            entry += (hard_links.get(file_groups.get(entry[0]), ()),)
+            digest.update(repr(entry).encode("utf-8") + b"\n")
+        print(digest.hexdigest())
+        PYTHON
+          )
+          restored="deps-false-$KEY-restored-$digest"
+        fi
+        echo "CRAFT_CACHE_RESTORED_ENTRY=$restored" >> "$GITHUB_ENV"
+
+    # Every leg exports the restored identity. Only saving legs write this run's metadata.
+    - name: Record the restored cache entry
+      if: inputs.cache-workspace-crates == 'true'
+      shell: bash
+      env:
+        SAVE: ${{ steps.save.outputs.save }}
+        RUN_ID: ${{ github.run_id }}
+        RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        META=.ci-cache-meta
+        restored=""
+        if [ -s "$META/identity" ]; then
+          restored=$(cat "$META/identity")
+        elif [ -s "$META/entry" ]; then
+          restored=$(cat "$META/entry")
+        fi
+        echo "CRAFT_CACHE_RESTORED_ENTRY=$restored" >> "$GITHUB_ENV"
+        if [ "$SAVE" = true ]; then
+          mkdir -p "$META"
+          echo "$RUN_ID" > "$META/entry"
+          echo "$RUN" > "$META/identity"
+        fi
+
+    # A saving leg's build records the units it used in this file (Cargo's JSON messages), and
+    # actions/cache-trim trims the target directory to them before the post step saves. The name
+    # starts with none of the prefixes rust-cache hashes into its key (CARGO, CC, CFLAGS, CXX, CMAKE,
+    # RUST): a variable only saving legs set would split their key from every other leg's. The start
+    # time beside it lets the trim tell a unit this job built but did not record from a stale one.
+    - name: Unit record
+      if: steps.save.outputs.save == 'true'
+      shell: bash
+      run: |
+        date +%s >"$RUNNER_TEMP/craft-cache-units.start"
+        echo "CRAFT_CACHE_UNITS=$RUNNER_TEMP/craft-cache-units.jsonl" >>"$GITHUB_ENV"

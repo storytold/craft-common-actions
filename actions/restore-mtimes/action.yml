@@ -1,0 +1,83 @@
+name: "Restore mtimes"
+description: >-
+  Makes Cargo's fingerprints match a cache that keeps workspace build artifacts. `restore` reads
+  the commit the cache was built from (.ci-cache-meta/commit), gives every tracked file and
+  directory an old mtime, and touches the files that differ between that commit and HEAD (and the
+  nearest directory that holds each), so Cargo rebuilds exactly the units that read a changed file. `record` writes the marker for the next run. Without a marker,
+  when the old commit cannot be fetched, or when the entry was built in another checkout path,
+  `restore` does nothing and Cargo rebuilds the workspace crates.
+
+inputs:
+  mode:
+    description: "restore (before the build) or record (after it, in the job that saves the cache)"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Restore or record
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: |
+        set -euo pipefail
+        META=.ci-cache-meta
+        OLD=978307200 # 2001-01-01; cached outputs carry their 2026 mtimes through the tarball
+        # The commits the external checkouts are at, not the refs that named them: a branch or tag
+        # pin can move while its text stays the same.
+        pins() {
+          for d in craft-i18n craft-fonts; do
+            echo "$d=$( [ -e "$d/.git" ] && git -C "$d" rev-parse HEAD || true )"
+          done
+        }
+        if [ "$MODE" = record ]; then
+          mkdir -p "$META"
+          git rev-parse HEAD > "$META/commit"
+          pins > "$META/pins"
+          pwd -P > "$META/checkout"
+          echo "recorded cache commit $(cat "$META/commit") in $(cat "$META/checkout")"
+          exit 0
+        fi
+        if [ ! -s "$META/commit" ]; then
+          echo "no cache marker: Cargo builds everything"
+          exit 0
+        fi
+        # A workspace crate's outputs hold its checkout's absolute path (env!("CARGO_MANIFEST_DIR"),
+        # file!()), but Cargo fingerprints it relative to the workspace root, so it would reuse an
+        # xtask or test binary built in another checkout (/home/runner/_work/... on the cluster,
+        # /home/runner/work/... hosted) that then reads files there. Sources left new rebuild the
+        # workspace crates; the dependencies, under the shared CARGO_HOME spelling, stay fresh.
+        built_in=$(cat "$META/checkout" 2>/dev/null || true)
+        if [ "$built_in" != "$(pwd -P)" ]; then
+          echo "cache built in ${built_in:-an unrecorded checkout}, not $(pwd -P): Cargo rebuilds the workspace crates"
+          exit 0
+        fi
+        base=$(tr -d '[:space:]' < "$META/commit")
+        if ! git fetch --quiet --depth=1 origin "$base"; then
+          echo "::warning::cache commit $base cannot be fetched: Cargo builds everything"
+          exit 0
+        fi
+        # Directories get an old mtime too: Cargo reads a directory's own mtime when a build script
+        # watches it (cargo::rerun-if-changed=<dir>), and the checkout gave every directory a new one.
+        git ls-files -z | xargs -0 touch -d "@$OLD"
+        git ls-tree -r -d -z --name-only HEAD | xargs -0 -r touch -d "@$OLD"
+        # A changed file looks new, and so does the nearest directory that still exists above it,
+        # which is the only trace a deleted file leaves. --no-renames lists a moved file's old path too.
+        git diff --no-renames --name-only -z "$base" HEAD | while IFS= read -r -d '' f; do
+          [ -e "$f" ] && touch -- "$f" || true
+          d=$(dirname -- "$f")
+          while [ "$d" != . ] && [ ! -d "$d" ]; do d=$(dirname -- "$d"); done
+          [ "$d" = . ] || touch -- "$d"
+        done > /dev/null
+        changed=$(git diff --name-only "$base" HEAD | wc -l)
+        echo "cache commit $base, $changed changed files touched"
+        git diff --name-only "$base" HEAD | sed -n "1,50p"
+        # External checkouts: old mtimes when their pins are unchanged, else left new.
+        if [ -f "$META/pins" ] && [ "$(pins)" = "$(cat "$META/pins")" ]; then
+          for d in craft-i18n craft-fonts; do
+            [ -d "$d" ] && find "$d" -path "$d/.git" -prune -o -exec touch -h -d "@$OLD" {} + || true
+          done
+          echo "external checkouts: pins unchanged, old mtimes set"
+        else
+          echo "external checkouts: pins differ or absent, left as checked out"
+        fi

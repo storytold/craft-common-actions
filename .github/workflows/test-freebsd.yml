@@ -18,13 +18,20 @@ on:
 permissions:
   contents: read
 
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -51,7 +58,7 @@ jobs:
       - name: Configure apt mirrors
         uses: ./actions/configure-apt-mirrors
       - name: Install YAML parser
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml tcsh rpm debsigs dpkg-dev skopeo
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml tcsh rpm debsigs dpkg-dev skopeo pacman-package-manager makepkg fakeroot libarchive-tools zstd
       # On 11 Nov 2026 one run found no candidate for tcsh or debsigs right after an update that
       # fetched every index, while the runs before and after passed. These answer whether apt
       # read those indexes, and whether this CPU runs the amd64v3 packages they list.

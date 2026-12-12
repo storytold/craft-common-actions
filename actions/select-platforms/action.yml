@@ -1,0 +1,141 @@
+name: Select platform legs
+description: >-
+  The gate legs, and with select-tests the tests, a run needs. On a pull request the legs in
+  select-os run only when the change can alter platform behaviour (a crate with platform-specific
+  cfg code or one that depends on it, the build setup, the paths given, or a non-documentation file
+  outside every crate), and the tests are those of the changed crates, the crates that declare a
+  read of a changed file, and every crate that depends on them. Every other event, and a pull
+  request with the label, runs every leg and every test. Run it in a checkout of the pull request's
+  merge commit with its first parent (fetch-depth 2).
+
+inputs:
+  os:
+    description: "JSON array of every leg"
+    required: true
+  select-os:
+    description: "JSON array of the legs that run on a pull request only when it is platform-affected"
+    required: true
+  paths:
+    description: "Extra globs, one per line, whose change runs every leg and every test (`*` also matches `/`)"
+    required: false
+    default: ""
+  crates:
+    description: "Extra workspace crates, one per line, treated as having platform code"
+    required: false
+    default: ""
+  docs:
+    description: "Extra globs, one per line, of files outside every crate that no build or test reads, beside `*.md`, `docs/*` and `LICENSE*` (`*` also matches `/`)"
+    required: false
+    default: ""
+  select-tests:
+    description: >-
+      'true' also selects the tests (the tests, filter, skip and tests-reason outputs, with the
+      skipped members listed in the log) and checks that every member whose sources, or the files
+      its `#[path]` modules and literal `include!` calls name, name a path into another member's
+      directory declares it in its
+      Cargo.toml under `[package.metadata.craft] reads` (repository paths, files or directories);
+      the step fails on an undeclared or stale read. A member whose tests read the files of every
+      member sets `reads-every-member = true` there instead
+    required: false
+    default: "false"
+  label:
+    description: "A pull request label that runs every leg and every test; empty: none"
+    required: false
+    default: "full-ci"
+  inert-workflows:
+    description: >-
+      'true': a changed workflow file (.github/workflows/<name>.yml or .yaml) that runs in no pull
+      request is not build setup: before and after the change its triggers include none of
+      pull_request, pull_request_target, merge_group and workflow_call, and it does not call gate.yml
+      (a release, schedule, workflow_dispatch or workflow_run workflow). It counts as documentation:
+      it selects only the crates that declare a read of it. A workflow that cannot be read that way
+      (not a regular file, over 256 KiB, not valid YAML, no readable triggers) stays build setup.
+      'false' (default): every change under .github/ is build setup
+    required: false
+    default: "false"
+  inert-paths:
+    description: >-
+      Globs, one per line, of more files under .github/ that no build or test reads (a signing
+      policy or key, say; each glob must start with .github/, and `*` also matches /). Like the
+      inert workflows, they count as documentation instead of build setup. A path that matches
+      `paths` stays build setup. Empty (default): none
+    required: false
+    default: ""
+  shard-members:
+    description: >-
+      With select-tests: one line per test shard, in shard order, naming the members whose tests
+      that shard runs (separated by spaces), `(rest)` for every member no other line names, or
+      `(always)` for a shard that runs on every event. Shards that split the same members repeat the
+      whole line. The shards output then lists the shards that test a selected member, and the
+      `(always)` ones. The step fails on a name that is not a workspace member (on pull requests only, since other
+      events do not read the workspace), a member on two
+      different lines, and a member that no line places when there is no `(rest)` line. Empty: no
+      shards output
+    required: false
+    default: ""
+
+outputs:
+  os:
+    description: "JSON array of the legs to run"
+    value: ${{ steps.select.outputs.os }}
+  platform:
+    description: "'true' when the run needs every leg"
+    value: ${{ steps.select.outputs.platform }}
+  reason:
+    description: "Why: the first change that needs every leg, or the event or label"
+    value: ${{ steps.select.outputs.reason }}
+  tests:
+    description: "'all', 'some' or 'none' ('all' without select-tests)"
+    value: ${{ steps.select.outputs.tests }}
+  filter:
+    description: "A nextest filterset for the tests to run: all(), none(), or package(=a) | package(=b) | ..."
+    value: ${{ steps.select.outputs.filter }}
+  skip:
+    description: "The members whose tests do not run, space-separated (empty when every test runs)"
+    value: ${{ steps.select.outputs.skip }}
+  tests-reason:
+    description: "Why: the first change that needs every test, the event or label, or the members selected"
+    value: ${{ steps.select.outputs.tests-reason }}
+  shards:
+    description: "With shard-members: a JSON array of the shard numbers that run, for example [1,2,6]; empty without it"
+    value: ${{ steps.select.outputs.shards }}
+  changed-files:
+    description: >-
+      The pull request's changed files, the diff of the merge commit against its first parent with
+      renames as a removal and an addition: a JSON array of repository paths when
+      changed-files-status is ok, and [] otherwise
+    value: ${{ steps.select.outputs.changed-files }}
+  changed-files-count:
+    description: "How many files changed; empty when changed-files-status is unknown"
+    value: ${{ steps.select.outputs.changed-files-count }}
+  changed-files-status:
+    description: >-
+      'ok'; 'truncated' when the array would be longer than 20,000 characters; 'unknown' for other
+      events, a pull request with the label, and a failed diff. Anything but ok means the list is
+      not there: a job that narrows its work by it runs everything instead
+    value: ${{ steps.select.outputs.changed-files-status }}
+
+runs:
+  using: composite
+  steps:
+    - name: Select legs
+      id: select
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/select_platforms.py
+        EVENT: ${{ github.event_name }}
+        LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        OS: ${{ inputs.os }}
+        SELECT_OS: ${{ inputs.select-os }}
+        PATHS: ${{ inputs.paths }}
+        CRATES: ${{ inputs.crates }}
+        DOCS: ${{ inputs.docs }}
+        SELECT_TESTS: ${{ inputs.select-tests }}
+        LABEL: ${{ inputs.label }}
+        SHARD_MEMBERS: ${{ inputs.shard-members }}
+        INERT_WORKFLOWS: ${{ inputs.inert-workflows }}
+        INERT_PATHS: ${{ inputs.inert-paths }}
+      run: >-
+        python3 "$SCRIPT" --os "$OS" --select-os "$SELECT_OS" --paths "$PATHS" --crates "$CRATES"
+        --docs "$DOCS" --select-tests "$SELECT_TESTS" --label "$LABEL" --shard-members "$SHARD_MEMBERS"
+        --inert-workflows "$INERT_WORKFLOWS" --inert-paths "$INERT_PATHS"
