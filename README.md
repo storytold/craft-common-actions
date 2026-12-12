@@ -1616,6 +1616,58 @@ The shared `release.yml` imports the certificate with this action, so an app's o
 calls `release.yml@main` gets main's action, and one that pins `release.yml` to a commit signs with
 that commit's action.
 
+## Draft pull requests (fast path)
+
+A caller can make its own WIP jobs cheap by skipping caller-declared heavy
+jobs for draft pull requests and starting them when the pull request becomes
+**Ready for review**. This only guards jobs declared by the caller. For
+example, if the caller has one `gate` job that uses `gate.yml`, a guard on that
+job skips the entire reusable workflow, including its lint jobs; it cannot skip
+only the heavy jobs inside `gate.yml`. To keep light jobs running, declare the
+light and heavy jobs separately in the caller (or use reusable workflows that
+let the caller select those jobs).
+
+1. Trigger a run when the draft ends by adding `ready_for_review` to
+   `on.pull_request.types` (`[opened, synchronize, reopened, labeled,
+   ready_for_review]`).
+2. Guard each heavy caller job with the draft clause, and wrap the job's
+   complete normal condition in parentheses. This keeps the draft clause
+   effective when the normal condition contains `||`. A maintainer can still
+   force a full run on a draft with the `full-ci` label:
+
+   ```yaml
+   if: (<the job's complete normal condition>) && (github.event.pull_request.draft != true || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+   ```
+
+   Use `!= true`, never `== false`: `github.event.pull_request` is unset for
+   `push`, `schedule` and `workflow_dispatch`, and the unset attribute compares
+   unequal to `true`, which keeps those events running.
+3. Configure concurrency so draft and full (`ready_for_review` / `full-ci`) runs
+   for the same pull request cannot cancel one another, scoped per workflow so
+   separate caller workflows do not cancel each other. Keep cancellation within
+   each tier while guarding `cancel-in-progress` against unrelated label events:
+
+   ```yaml
+   concurrency:
+     group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}-full-{1}', github.event.pull_request.number, (github.event.pull_request.draft != true || contains(github.event.pull_request.labels.*.name, 'full-ci'))) || github.ref }}
+     cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+   ```
+
+   Separating the draft (`full-false`) and full (`full-true`) groups prevents a
+   delayed draft event from cancelling a `full-ci` or ready run. Non-PR events
+   continue to group by `github.ref` (scoped by `github.workflow`).
+
+Draft-skipped jobs are **skipped**, not absent; GitHub reports a skipped job
+as success, so it can satisfy a required check without running. A ready event
+starts a new run for the same head commit, but branch protection does not by
+itself require that run to finish. If it does not complete, the skipped draft
+checks still count as success. Repositories that require proof that heavy
+checks ran need a separate required check that verifies the ready-run results.
+
+A test in the caller's lint suite can pin the wiring (heavy caller jobs carry
+the guard, light caller jobs do not, and `ready_for_review` is in the trigger
+types); see `photocraft`'s `scripts/test-ci-draft-fast-path.py` for the pattern.
+
 ## Job time limits
 
 Limits live on executable jobs in these reusable workflows, since caller jobs
