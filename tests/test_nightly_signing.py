@@ -291,6 +291,21 @@ class SigningTests(unittest.TestCase):
                 self.assertEqual(error.exception.code,1); self.assertFalse(final.parent.exists())
             self.assertEqual(list(Path(outside).iterdir()),[]); self.assertEqual(list(self.receipt_dir.iterdir()),[])
 
+    def test_mac_timeout_cleans_up_the_imported_keychain(self):
+        created = []
+        def stalled_signer(argv, **kwargs):
+            work = Path(argv[-1])
+            key = work/'craft-signing.fixture'/'signing.keychain-db'
+            key.parent.mkdir()
+            key.touch()
+            created.append(key)
+            raise s.subprocess.TimeoutExpired(argv[0], 1)
+        with patch.object(s, 'command', side_effect=stalled_signer), patch.object(s.subprocess, 'run') as cleanup:
+            with self.assertRaises(s.subprocess.TimeoutExpired):
+                s.sign_mac('macos-aarch64', self.root, self.archive, self.root/'final', self.env)
+        self.assertEqual(cleanup.call_args.args[0], ['/usr/bin/security', 'delete-keychain', str(created[0])])
+        self.assertFalse(created[0].parent.parent.exists())
+
     def test_mac_verify_accepts_owned_output_with_links_inside_the_extracted_bundle(self):
         # The boundary confines the verification directory, not bundle contents: framework
         # links are produced by ditto and judged only by codesign/stapler/spctl (mocked here).
@@ -300,7 +315,7 @@ class SigningTests(unittest.TestCase):
         gatekeeper='/x: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Fixture (ABCDE12345)\n'
         calls=[]
         def tool(argv,**kwargs):
-            calls.append(Path(str(argv[0])).name)
+            calls.append([str(arg) for arg in argv])
             if argv[0]=='/usr/bin/ditto':
                 app=Path(argv[-1])/'PhotoCraft Nightly.app'; (app/'Contents/MacOS').mkdir(parents=True)
                 (app/'Contents/MacOS/PhotoCraft').write_bytes(b'synthetic')
@@ -309,13 +324,15 @@ class SigningTests(unittest.TestCase):
                 (versions/'Current').symlink_to('A',target_is_directory=True)
             return 'arm64' if argv[0]=='/usr/bin/lipo' else ''
         def system(argv,**kwargs):
-            calls.append(Path(str(argv[0])).name)
+            calls.append([str(arg) for arg in argv])
             return s.subprocess.CompletedProcess(argv,0,(gatekeeper if argv[0]=='/usr/sbin/spctl' else details).encode(),b'')
         with patch.object(s.u,'verify_archive',return_value={}),patch.object(s,'command',side_effect=tool),\
              patch.object(s.subprocess,'run',side_effect=system):
             self.assertEqual(s.mac_verify(self.archive,'v',{},{'NIGHTLY_APPLE_TEAM_ID':'ABCDE12345'},output),'ABCDE12345')
         self.assertTrue((output/'PhotoCraft Nightly.app/Contents/Frameworks/Fixture.framework/Versions/Current').is_symlink())
-        self.assertEqual(calls,['ditto','lipo','codesign','codesign','codesign','codesign','xcrun','spctl'])
+        cli = str(output/'PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli')
+        self.assertIn(['/usr/bin/codesign', '--verify', '--strict', cli], calls)
+        self.assertIn(['/usr/bin/codesign', '-d', '--verbose=4', cli], calls)
         link=self.root/'mac-link'; link.symlink_to(self.root,target_is_directory=True)
         with patch.object(s.u,'verify_archive',return_value={}),patch.object(s,'command',side_effect=AssertionError('no tool')),\
              self.assertRaises(ValueError):

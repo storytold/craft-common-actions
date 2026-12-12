@@ -2,6 +2,8 @@
 import argparse
 import json
 import os
+import plistlib
+import re
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -31,36 +33,49 @@ def build_cli(app, target):
         command.extend(['--features', ','.join(features)])
     subprocess.run(command, check=True)
     filename = name + ('.exe' if target.endswith('-windows-msvc') else '')
-    return Path(metadata['target_directory']) / target / 'release' / filename
+    return Path(metadata['target_directory']) / target / 'release' / filename, package['version']
 
 
-def add_to_archive(archive, binary, member_name):
-    # Create the replacement beside the original, so a failed copy leaves the GUI archive intact.
+def update_zip(archive, binary, member_name, cli_version=None):
     with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
         replacement = Path(temporary) / archive.name
-        if archive.suffix == '.zip':
-            with zipfile.ZipFile(archive) as source:
-                if member_name in source.namelist():
-                    with zipfile.ZipFile(replacement, 'w') as output:
-                        for member in source.infolist():
-                            if member.filename != member_name:
-                                with source.open(member) as src, output.open(member, 'w') as dst:
-                                    shutil.copyfileobj(src, dst)
-                else:
-                    shutil.copyfile(archive, replacement)
-            with zipfile.ZipFile(replacement, 'a', compression=zipfile.ZIP_DEFLATED) as output:
-                output.write(binary, member_name)
-        else:
-            with tarfile.open(archive, 'r:gz') as source, tarfile.open(replacement, 'w:gz') as output:
-                for member in source:
-                    if PurePosixPath(member.name) == PurePosixPath(member_name):
-                        continue
-                    if member.isfile():
-                        with source.extractfile(member) as contents:
-                            output.addfile(member, contents)
-                    else:
-                        output.addfile(member)
-                output.add(binary, arcname=member_name, recursive=False)
+        with zipfile.ZipFile(archive) as source:
+            plist_name = PurePosixPath(member_name).parents[1] / 'Info.plist' if cli_version else None
+            if cli_version or member_name in source.namelist():
+                with zipfile.ZipFile(replacement, 'w') as output:
+                    for member in source.infolist():
+                        if member.filename != member_name:
+                            if plist_name and member.filename == plist_name.as_posix():
+                                info = plistlib.loads(source.read(member))
+                                info['CraftNightlyCLIVersion'] = cli_version
+                                output.writestr(member, plistlib.dumps(info))
+                                continue
+                            with source.open(member) as src, output.open(member, 'w') as dst:
+                                shutil.copyfileobj(src, dst)
+            else:
+                shutil.copyfile(archive, replacement)
+        with zipfile.ZipFile(replacement, 'a', compression=zipfile.ZIP_DEFLATED) as output:
+            output.write(binary, member_name)
+        replacement.replace(archive)
+
+
+def update_linux_archive(archive, binary, app, version):
+    import nightly_unix as unix
+
+    with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
+        tree = Path(temporary).resolve() / 'payload'
+        unix.verify_archive(None, 'linux-x86_64', archive, version, tree, app=app)
+        shutil.copy2(binary, tree / (app + '-cli'))
+        replacement = tree.parent / archive.name
+        def portable_mode(info):
+            info.mode = 0o755 if info.isdir() or info.mode & 0o111 else 0o644
+            info.uid = info.gid = 0
+            info.uname = info.gname = ''
+            return info
+
+        with tarfile.open(replacement, 'w:gz') as output:
+            for path in sorted(tree.iterdir()):
+                output.add(path, arcname=path.name, filter=portable_mode)
         replacement.replace(archive)
 
 
@@ -70,8 +85,9 @@ def main():
                                               'macos-x86_64', 'windows-x86_64'))
     args = parser.parse_args()
     if args.platform == 'freebsd':
-        binary = build_cli(os.environ['APP'], os.environ.get('CARGO_BUILD_TARGET', ''))
-        if binary:
+        built = build_cli(os.environ['APP'], os.environ.get('CARGO_BUILD_TARGET', ''))
+        if built:
+            binary, _ = built
             destination = Path('.craft-nightly/stage/bin') / (os.environ['APP'] + '-nightly-cli')
             shutil.copy2(binary, destination)
         return
@@ -90,13 +106,34 @@ def main():
         archive = archive.with_suffix('.unsigned.zip')
     else:
         target = unix.pending_contract(None, args.platform, app.app)['rust_target']
-        unix.verify_archive(None, args.platform, archive, version, app=app.app)
         if 'CARGO_TARGET_DIR' in os.environ:
             os.environ['CARGO_TARGET_DIR'] = str(Path(os.environ['CARGO_TARGET_DIR']) / 'nightly-v1' / args.platform)
-    binary = build_cli(app.app, target)
-    if binary is not None:
-        member = PurePosixPath(app.binary(args.platform)).with_name(binary.name)
-        add_to_archive(archive, binary, member.as_posix())
+    built = build_cli(app.app, target)
+    if built is None:
+        if args.platform != 'windows-x86_64':
+            unix.verify_archive(None, args.platform, archive, version, app=app.app)
+        return
+    binary, package_version = built
+    if args.platform == 'linux-x86_64':
+        update_linux_archive(archive, binary, app.app, version)
+        return
+    cli_version = None
+    if args.platform.startswith('macos-'):
+        from nightly_macos_smoke import version_query
+        unix.verify_archive(None, args.platform, archive, version, app=app.app)
+        with tempfile.TemporaryDirectory() as home:
+            cli_version = version_query(binary, [], {'HOME': home, 'TMPDIR': home, 'PATH': '/usr/bin:/bin'})
+        verify_cli_version(cli_version, package_version, version)
+    member = PurePosixPath(app.binary(args.platform)).with_name(binary.name)
+    update_zip(archive, binary, member.as_posix(), cli_version)
+
+
+def verify_cli_version(output, package_version, nightly_version):
+    # Some CLIs display their Cargo package version and others display the full nightly identity.
+    expected = (re.escape(package_version), re.escape(nightly_version))
+    pattern = r'(?<![\w.+-])(?:' + '|'.join(expected) + r')(?![\w.+-])'
+    if not output.splitlines() or not re.search(pattern, output.splitlines()[0]):
+        raise ValueError('built CLI reports an unexpected version')
 
 
 if __name__ == '__main__':

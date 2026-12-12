@@ -1,6 +1,7 @@
 """Run version queries on the exact verified macOS download in the keyless smoke job."""
 import argparse
 import os
+import plistlib
 from pathlib import Path
 import subprocess
 import sys
@@ -43,8 +44,11 @@ def main():
         for flags in ([], ['--launch-profile', apps.CHANNEL, '--profile-root', str(root / 'profile')]):
             unix.verify_version_output(version_query(gui, flags, environment), version, name)
         cli = gui.with_name(name + '-cli')
-        if cli.is_file():
-            version_query(cli, [], environment)
+        with (gui.parent.parent / 'Info.plist').open('rb') as stream:
+            expected = plistlib.load(stream).get('CraftNightlyCLIVersion')
+        if cli.is_file() or expected is not None:
+            feed.require(cli.is_file() and expected == version_query(cli, [], environment),
+                         'signed CLI version differs from the nightly build')
 
 
 if __name__ == '__main__':

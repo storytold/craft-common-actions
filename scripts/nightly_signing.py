@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -48,8 +49,21 @@ def command(argv, *, stdin=None, env=None, timeout=3900):
     n.require(arguments and arguments[0] in tools, 'unreviewed signing executable')
     n.require(all(not any(char in value for char in '\0\r\n') for value in arguments),
               'signing arguments contain control characters')
-    result = subprocess.run(arguments, input=stdin, env=env, check=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    if arguments[:2] == ['/bin/bash', str(MAC_SIGN_SCRIPT)]:
+        with subprocess.Popen(arguments, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # The entire group exited as the timeout fired.
+                raise
+            result = subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+            result.check_returncode()
+    else:
+        result = subprocess.run(arguments, input=stdin, env=env, check=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     n.require(len(result.stdout) <= n.MAX_JSON_BYTES and len(result.stderr) <= n.MAX_JSON_BYTES,
               'signing tool output exceeds bound')
     return result.stdout.decode('utf-8-sig').strip()
@@ -217,14 +231,21 @@ def hardened_runtime(details):
 
 
 MAC_SIGN_TIMEOUT = 5400
+MAC_SIGN_SCRIPT = Path(__file__).with_name('nightly_signing_macos.sh').resolve()
 
 
 def sign_mac(platform, source, archive, output, environment):
     name = apps.current_name(environment)
     app = apps.App(name, apps.macos_registry(apps.load_registry(), name, [platform]))
-    command(['/bin/bash', Path(__file__).with_name('nightly_signing_macos.sh').resolve(),
-             app.binary(platform), name + '-cli', Path(source).resolve()/'packaging/macos/entitlements.plist',
-             '--input', Path(archive).resolve(), '--output', Path(output).resolve()], env=environment, timeout=MAC_SIGN_TIMEOUT)
+    with tempfile.TemporaryDirectory(dir=n.owned_path(environment['RUNNER_TEMP']), prefix='nightly-macos.') as temporary:
+        try:
+            command(['/bin/bash', MAC_SIGN_SCRIPT, app.binary(platform), name + '-cli',
+                     Path(source).resolve()/'packaging/macos/entitlements.plist', '--input', Path(archive).resolve(),
+                     '--output', Path(output).resolve(), temporary], env=environment, timeout=MAC_SIGN_TIMEOUT)
+        finally:
+            for keychain in Path(temporary).glob('craft-signing.*/signing.keychain-db'):
+                subprocess.run(['/usr/bin/security', 'delete-keychain', str(keychain)], check=True,
+                               env=verification_env(environment), timeout=30, capture_output=True)
 
 
 def verify_mac_signature(signed_path, identifier, team, clean):

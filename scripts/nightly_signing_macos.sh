@@ -9,13 +9,7 @@ entitlements=$3
 archive=$5
 output=$7
 bundle=${gui_path%%/*}
-work=$(mktemp -d "$RUNNER_TEMP/nightly-macos.XXXXXXXX")
-keychain=''
-cleanup() {
-  if [[ -n "$keychain" ]]; then security delete-keychain "$keychain" >/dev/null 2>&1 || true; fi
-  rm -rf "$work"
-}
-trap cleanup EXIT
+work=$8
 tools=$(cd "$(dirname "$0")/.." && pwd)
 ditto -x -k --norsrc --noextattr "$archive" "$work/payload"
 app="$work/payload/$bundle"

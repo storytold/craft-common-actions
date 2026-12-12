@@ -85,25 +85,16 @@ fails closed. A partially configured PFX must not silently select Azure instead.
 
 ## macOS aarch64: admitted, behind production signing
 
-The pending Mac build job remains on the native Arm runner and validates the
-pending aarch64 bundle inventory. Before compilation it explicitly requires
-actual app-owned `packaging/macos/nightly.sh`, `nightly-sign.sh` and
-`import-cert.sh`. Missing adapters fail closed. The proposed app interface is:
+The native Arm build job runs the app’s `packaging/macos/nightly.sh --arch aarch64`
+and adds its matching CLI when the workspace provides one. The protected source
+checkout must supply `packaging/macos/entitlements.plist` for the GUI and bundle.
 
-```
-bash packaging/macos/nightly.sh --arch aarch64
-bash packaging/macos/nightly-sign.sh --arch aarch64 --input <unsigned.zip> --output <final.zip>
-```
+The shared signer imports the certificate into a temporary keychain, signs the
+CLI and GUI before the enclosing bundle with hardened runtime and secure
+timestamps, submits the bundle for notarization, and staples the accepted ticket
+before writing the final ZIP. The Python caller owns cleanup of the keychain
+and working directory, including when signing times out.
 
-The build produces a GUI-only `PhotoCraft Nightly.app` ZIP without secrets. The
-sign adapter must reuse the stable `import-cert.sh` certificate import and
-release `codesign` hardened-runtime/secure-timestamp, `notarytool submit --wait`
-(Accepted only), and `stapler staple` route, staple the app *before* final ZIP,
-and clean up its temporary keychain on every exit. It must never run cargo,
-package hooks or downloaded executable code with credentials available.
-
-Do **not** invoke the existing stable `package.sh`/`verify.sh` with signing keys:
-those scripts execute bundled CLI code and are not this isolation boundary.
 The shared clean job independently verifies the final ZIP's exact thin arm64
 entrypoint, nightly bundle/plist identity, Developer ID authority, configured
 team, hardened runtime, secure timestamp, signature integrity, stapled ticket
