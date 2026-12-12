@@ -287,9 +287,28 @@ def saved_entry(api, ref, rolling, run, job, sleep, polls):
     return None
 
 
-def earlier_save(api, ref, rolling, run, attempt, pattern, step, sleep):
+def successor(api, ref, rolling, job, step):
+    """An entry of the rolling family created after the job's `step` finished, or None.
+    Such an entry shows that the branch holds a newer rolling entry, not that the job's save wrote
+    one."""
+    finished = [s.get('completed_at') for s in save_steps(job, step)]
+    if not finished or not all(finished):
+        return None
+    try:
+        latest = max(when(f) for f in finished)
+        return next((e for e in api.caches(ref)
+                     if family(e['key'], []) == ('rolling', rolling) and when(e['created_at']) > latest), None)
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as error:
+        print(f'::warning::listing the cache entries failed ({error!r})')
+        return None
+
+
+def earlier_save(api, ref, rolling, run, attempt, pattern, step, sleep, tolerated=()):
     """The exit status when the saving job is not part of this attempt: 0 when the latest earlier
-    attempt that ran it saved its entry."""
+    attempt that ran it succeeded at its save step and the cache list shows its exact entry.
+    If that entry is missing, an entry of the rolling family created after the save step finished
+    also counts, but only when no non-tolerated step before the save failed. This fallback passes
+    because the family holds a newer entry; it does not prove that the earlier job wrote one."""
     for earlier in range(int(attempt) - 1, 0, -1):
         matching = [j for j in api.jobs(run, earlier) if pattern.search(j['name'])]
         if len(matching) > 1:
@@ -302,7 +321,17 @@ def earlier_save(api, ref, rolling, run, attempt, pattern, step, sleep):
             if outcome == 'success' and saved_entry(api, ref, rolling, run, job, sleep, 0):
                 print(f"{job['name']} saved its entry in attempt {earlier}; nothing deleted")
                 return 0
+            failed = failed_step(job, step, tolerated) if outcome == 'success' else None
+            if failed:
+                outcome = f'the step {failed!r} failed, so the {step} step saved no entry'
+            newer = successor(api, ref, rolling, job, step) if outcome == 'success' else None
+            if newer:
+                print(f"{job['name']}'s {step} step succeeded in attempt {earlier}; the cache list no longer shows "
+                      f"an entry it saved, but {newer['key']}, saved after that step, holds {rolling}; nothing deleted")
+                return 0
             outcome = 'no entry listed' if outcome == 'success' else outcome or 'still running'
+            if outcome == 'no entry listed' and not all(s.get('completed_at') for s in save_steps(job, step)):
+                outcome += ', and the save step has no completion time to compare newer entries with'
             print(f"::error::{job['name']} did not save in attempt {earlier} ({outcome}) "
                   'and is not part of this attempt; nothing deleted')
             return 1
@@ -321,10 +350,15 @@ def clear_rolling(api, ref, rolling, run, attempt, pattern, step, dry_run, me, m
     not), and a save first seen after that deletes nothing. A job that ends without its save step
     deletes nothing and fails. When the job is not part of this
     attempt and no other job is queued or running for two polls, the latest earlier attempt that ran
-    it decides the result. After the step succeeds, the cache list must show the entry the job saved
-    (at most FINAL_POLLS more polls). Returns 1 with an error when the
-    save did not run, did not succeed or saved no entry; after a deletion the branch then holds no
-    rolling entry of the family, and the next run starts cold.
+    it decides the result: its successful save step counts when the cache list shows its exact
+    entry, even if a step before the save failed. If its exact entry is missing, an entry of the
+    family created after its save step finished counts only when no non-tolerated step before the
+    save failed. This fallback passes because the family holds a newer entry; it does not prove
+    that the earlier job wrote one. For the current attempt, after the step succeeds, the cache
+    list must show the entry the job saved (at most FINAL_POLLS more polls). Returns 1 with an error
+    when the save did not run or did not succeed, or when neither the exact entry nor an eligible
+    newer entry for an earlier attempt is listed. After a deletion, if no rolling entry of the
+    family remains, the next run starts cold.
 
     It deletes nothing and returns 1 when the run's ref is not `ref`, when the saving job does not
     save its cache (`saves` false), or when `rolling` is empty.
@@ -360,7 +394,7 @@ def clear_rolling(api, ref, rolling, run, attempt, pattern, step, dry_run, me, m
                 return 1
             idle = idle + 1 if job is None and all(j['status'] == 'completed' for j in jobs) else 0
             if idle >= 2:
-                return earlier_save(api, ref, rolling, run, attempt, pattern, step, sleep)
+                return earlier_save(api, ref, rolling, run, attempt, pattern, step, sleep, tolerated)
         if overdue(job, began, minutes, now):
             print(f'::error::no {step} step started within {minutes} minutes; nothing deleted')
             return 1

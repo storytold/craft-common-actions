@@ -994,7 +994,13 @@ compiled libraries and unit-test executables, so a change rebuilds only the crat
   deletes only after the cache list shows the new entry. When the save step was still running, the
   step deletes first, and a save that then lists no new entry leaves the branch with only the
   rolling entries that other runs saved after this run started. In either case only this step fails, so use "Re-run all jobs" to save the entry again. Run this step without `continue-on-error`,
-  so that "Re-run failed jobs" runs it again beside the re-run saving job. `watch-minutes` counts
+  so that "Re-run failed jobs" runs it again beside the re-run saving job. When the saving job is
+  not part of the re-run attempt, the latest earlier attempt that ran it decides the result: the
+  step passes when its save step succeeded and the cache list shows its exact entry, even if a
+  step before the save failed. If its exact entry is missing, an entry of `rolling-family` created
+  after its save step finished also counts, but only when no non-tolerated step before the save
+  failed. This fallback passes because the family holds a newer entry; it does not prove that the
+  earlier job wrote one. `watch-minutes` counts
   from the saving job's start, so give the caller job a `timeout-minutes` that also covers the
   wait before that job starts:
 
