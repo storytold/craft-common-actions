@@ -49,6 +49,11 @@ on:
         type: boolean
         required: false
         default: false
+      artcraft-runtime-fixtures:
+        description: "Provision FFmpeg and an isolated socket-only MySQL for ArtCraft tests"
+        type: boolean
+        required: false
+        default: false
       cargo-features:
         description: >-
           Extra cargo features for the coverage build, e.g. some-crate/skip_database_tests
@@ -500,6 +505,9 @@ jobs:
           mkdir -p "$(dirname "$target_dir")" "$NEXTEST_EXTRACT_DIR"
           ln -s "$NEXTEST_EXTRACT_DIR/target" "$target_dir"
           echo "$target_dir -> $NEXTEST_EXTRACT_DIR/target"
+      - name: Provision ArtCraft runtime fixtures
+        if: inputs.artcraft-runtime-fixtures
+        uses: storytold/craft-common-actions/actions/artcraft-runtime-fixtures@33c01eabe9495a5c53cade0dd1986367777fc4aa
       - name: Run this shard's tests
         env:
           # nextest runs each test in its own process. %4m merges the profiles of every process of
@@ -560,6 +568,9 @@ jobs:
           # Reclaim archive + extracted binary space before llvm-profdata merge (which only needs profraw + rustc-release.txt).
           rm -rf archive/nextest-archive.tar.zst "$NEXTEST_EXTRACT_DIR"
 
+      - name: Clean up ArtCraft runtime fixtures
+        if: always() && inputs.artcraft-runtime-fixtures
+        uses: storytold/craft-common-actions/actions/artcraft-runtime-fixtures-cleanup@33c01eabe9495a5c53cade0dd1986367777fc4aa
       - name: Install LLVM tools for the archive's toolchain
         run: rustup toolchain install "$(cat archive/rustc-release.txt)" --profile minimal --component llvm-tools-preview
       - name: Merge this shard's profiles
@@ -787,6 +798,9 @@ jobs:
             1|2|3|4) ;;
             *) echo "::error::build-jobs must be an integer from 1 to 4, got '$CARGO_BUILD_JOBS'"; exit 1 ;;
           esac
+      - name: Provision ArtCraft runtime fixtures
+        if: inputs.artcraft-runtime-fixtures && inputs.shards <= 1 && steps.token.outputs.available == 'true'
+        uses: storytold/craft-common-actions/actions/artcraft-runtime-fixtures@33c01eabe9495a5c53cade0dd1986367777fc4aa
       - name: Generate Rust coverage
         id: coverage
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
@@ -828,6 +842,9 @@ jobs:
           echo "test_status=$test_status" >> "$GITHUB_OUTPUT"
           cargo llvm-cov report --lcov --output-path lcov.info \
             --ignore-filename-regex "$COVERAGE_IGNORE"
+      - name: Clean up ArtCraft runtime fixtures
+        if: always() && inputs.artcraft-runtime-fixtures
+        uses: storytold/craft-common-actions/actions/artcraft-runtime-fixtures-cleanup@33c01eabe9495a5c53cade0dd1986367777fc4aa
       - name: Download shard profiles and archive
         id: shard-profiles
         if: steps.token.outputs.available == 'true' && inputs.shards > 1 && hashFiles('Cargo.toml') != ''
