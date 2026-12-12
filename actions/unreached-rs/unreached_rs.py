@@ -344,12 +344,24 @@ def changed_files(root, base, token=""):
 def unreached(root, extra=()):
     """Unreached files as repository paths. `extra` are changed files to check even when no crate holds them."""
     reached, seen, candidates = set(), set(), {}
-    ws_package = load(root / "Cargo.toml").get("workspace", {}).get("package", {})
-    for crate in workspace_crates(root):
-        for r in crate_roots(crate, ws_package):
-            scan(r, r.resolve().parent, reached, seen)
+    manifest = load(root / "Cargo.toml")
+    ws_package = manifest.get("workspace", {}).get("package", {})
+    crates = workspace_crates(root)
+    for crate in crates:
         for f in crate_files(crate):
             candidates[f.resolve()] = f
+    # A local [patch] supplies real Cargo targets even when workspace.exclude keeps the
+    # dependency out of the workspace. Diff mode checks changed files in such crates.
+    targets = set(crates)
+    for source in manifest.get("patch", {}).values():
+        for dep in source.values():
+            if isinstance(dep, dict) and "path" in dep:
+                crate = (root / dep["path"]).resolve()
+                if crate.is_relative_to(root) and any(f.is_relative_to(crate) for f in extra) and (crate / "Cargo.toml").is_file():
+                    targets.add(crate)
+    for crate in targets:
+        for r in crate_roots(crate, ws_package):
+            scan(r, r.resolve().parent, reached, seen)
     for f in extra:
         if f.is_file():
             candidates.setdefault(f.resolve(), f)
