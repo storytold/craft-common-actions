@@ -1439,6 +1439,25 @@ longer resolves upstream. Every repository with workflows runs it, and Dependabo
 lockfile in its own action-update pull requests. Callers copy the workflow from here; see
 [Keeping `actions.lock` current](docs/actions-lock.md) for the local command and the pinning rules.
 
+## Download a nightly web build
+
+Apps with a working web packager can opt in by setting `web-packages: true` on
+the unsigned caller and adding `web` to `package_formats` in the protected
+Linux OpenPGP signer policy. Existing callers do not build or require web ZIPs.
+Set the caller’s `trunk-version` to the same version as its stable web workflow.
+Verify that the extracted site launches before enabling the format. The producer
+checks the archive paths and entry point, then includes any missing licence
+notices from the pinned craft-fonts checkout. Once enabled, the web ZIP is
+required for publication alongside the native assets.
+If web packaging fails, repair it and rerun the entire unsigned workflow so
+all required artifacts and attestations come from the same attempt.
+
+The app’s GitHub prerelease then includes `<app>-<nightly-version>-web-wasm32.zip`.
+Extract the ZIP and serve the directory containing `index.html` over HTTP.
+The release includes the ZIP’s detached `.asc` signature and its digest in
+`SHA256SUMS.txt`. Each app supplies `packaging/web/package.sh`, the same
+packager used for stable web releases.
+
 ## Composite Actions
 
 Individual actions are also available for composing custom pipelines:

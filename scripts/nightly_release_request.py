@@ -40,6 +40,7 @@ LINUX_PACKAGE_ARTIFACT_KINDS = (
     'nightly-linux-arch-aarch64',
     'nightly-freebsd-x86_64',
     'nightly-freebsd-aarch64',
+    'nightly-web-wasm32',
 )
 LINUX_PACKAGE_ARCHES = ('x86_64', 'aarch64')
 LINUX_PACKAGE_FORMAT_SUFFIXES = {
@@ -50,6 +51,7 @@ LINUX_PACKAGE_FORMAT_SUFFIXES = {
     'oci': ('.oci-manifest.json',),
     'arch': ('.pkg.tar.zst',),
     'freebsd': ('.pkg', '.tar.gz'),
+    'web': ('-web-wasm32.zip',),
 }
 SUPPORTED_LINUX_PACKAGE_FORMATS = tuple(LINUX_PACKAGE_FORMAT_SUFFIXES)
 REQUEST_V2_LINUX_FIELDS = REQUEST_V2_FIELDS | {'linux_package_artifacts'}
@@ -188,7 +190,9 @@ def required_linux_package_artifact_kinds(policy):
     formats = set(policy_linux_package_formats(policy))
     if not formats:
         return ()
-    kinds = ['nightly-linux-packages-x86_64'] if formats - {'freebsd'} else []
+    kinds = ['nightly-linux-packages-x86_64'] if formats - {'freebsd', 'web'} else []
+    if 'web' in formats:
+        kinds.append('nightly-web-wasm32')
     if 'freebsd' in formats:
         kinds.extend('nightly-freebsd-' + arch for arch in LINUX_PACKAGE_ARCHES)
     if formats & {'deb', 'rpm', 'appimage', 'flatpak', 'oci'}:
@@ -205,6 +209,9 @@ def expected_linux_package_names(app, version, formats):
     names = set()
     for fmt in formats:
         n.require(fmt in LINUX_PACKAGE_FORMAT_SUFFIXES, f'unsupported Linux package format {fmt}')
+        if fmt == 'web':
+            names.add(f'{app}-{version}{LINUX_PACKAGE_FORMAT_SUFFIXES[fmt][0]}')
+            continue
         for arch in LINUX_PACKAGE_ARCHES:
             for suffix in LINUX_PACKAGE_FORMAT_SUFFIXES[fmt]:
                 system = 'freebsd' if fmt == 'freebsd' else 'linux'
@@ -660,7 +667,7 @@ def release_receipt(policy, request, unsigned_sha256, final_sha256, verified_sig
 
 
 SIGNATURE_SUPPORT_SUFFIXES = ('.asc', '.sig')
-PACKAGE_SUPPORT_SUFFIXES = ('.pkg', '.tar.gz', '.deb', '.rpm', '.pkg.tar.zst', '.AppImage', '.AppImage.zsync', '.flatpak', '.oci-manifest.json')
+PACKAGE_SUPPORT_SUFFIXES = ('-web-wasm32.zip', '.pkg', '.tar.gz', '.deb', '.rpm', '.pkg.tar.zst', '.AppImage', '.AppImage.zsync', '.flatpak', '.oci-manifest.json')
 
 
 def support_binding(support):

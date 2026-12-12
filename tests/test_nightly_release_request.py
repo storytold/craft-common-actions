@@ -76,10 +76,11 @@ class RequestTests(unittest.TestCase):
         self.pkg_x86_item = {**copy.deepcopy(self.item), 'id': 306, 'name': 'nightly-linux-packages-x86_64-100-1', 'digest': 'sha256:'+'6'*64}
         self.pkg_arm_item = {**copy.deepcopy(self.item), 'id': 308, 'name': 'nightly-linux-packages-aarch64-100-1', 'digest': 'sha256:'+'8'*64}
         self.pkg_arch_item = {**copy.deepcopy(self.item), 'id': 310, 'name': 'nightly-linux-arch-aarch64-100-1', 'digest': 'sha256:'+'9'*64}
-        self.freebsd_items = [
+        self.shared_package_items = [
             {**self.item, 'id': 312 + index, 'name': f'nightly-freebsd-{arch}-100-1'}
             for index, arch in enumerate(('x86_64', 'aarch64'))
         ]
+        self.shared_package_items.append({**self.item, 'id': 314, 'name': 'nightly-web-wasm32-100-1'})
         rows = {'/actions/runs/100': producer, '/actions/runs/100/attempts/1': copy.deepcopy(producer),
             '/actions/runs/200': signer, '/actions/runs/200/attempts/1': copy.deepcopy(signer),
             '/actions/workflows/91': {'id': 91, 'path': producer['path'], 'state': 'active'},
@@ -93,7 +94,7 @@ class RequestTests(unittest.TestCase):
             '/actions/artifacts/308': copy.deepcopy(self.pkg_arm_item),
             '/actions/artifacts/310': copy.deepcopy(self.pkg_arch_item),
             'newest': {'workflow_runs': [copy.deepcopy(producer)]}}
-        rows.update({f"/actions/artifacts/{item['id']}": copy.deepcopy(item) for item in self.freebsd_items})
+        rows.update({f"/actions/artifacts/{item['id']}": copy.deepcopy(item) for item in self.shared_package_items})
         self.api = API(rows)
         self.now = r.p.timestamp('2026-11-22T01:00:00Z')
 
@@ -732,6 +733,19 @@ class RequestTests(unittest.TestCase):
         legacy = copy.deepcopy(request); legacy['schema'] = 'craft-nightly-release-request/v1'
         with self.assertRaises(ValueError): r.request_contract(self.policy, legacy)
 
+    def test_shared_policy_requires_web_artifact_only_when_explicitly_enabled(self):
+        committed = copy.deepcopy(self.policy)
+        committed['platforms']['linux-x86_64']['package_formats'] = ['rpm', 'deb']
+        previous = copy.deepcopy(committed)
+        previous['platforms']['linux-x86_64']['package_formats'] = ['deb', 'rpm', 'freebsd']
+        self.assertEqual(r.recorded_nightly_policy(committed, r.digest(previous)), previous)
+        self.assertEqual(r.shared_nightly_policy(committed), previous)
+        self.assertNotIn('nightly-web-wasm32', r.required_linux_package_artifact_kinds(previous))
+        committed['platforms']['linux-x86_64']['package_formats'].append('web')
+        enabled = r.shared_nightly_policy(committed)
+        self.assertIn('nightly-web-wasm32', r.required_linux_package_artifact_kinds(enabled))
+        self.assertEqual(r.recorded_nightly_policy(committed, r.digest(enabled)), enabled)
+
     def test_linux_package_formats_policy_gates_package_artifacts_and_defaults_to_none(self):
         # Default v3 policy has no package_formats: Linux tarball publishes independently without package artifacts.
         self.assertEqual(r.policy_linux_package_formats(self.policy), ())
@@ -776,8 +790,8 @@ class RequestTests(unittest.TestCase):
         r.request_contract(arch_policy, arch_req)
 
         # Every configured format and architecture has a same-attempt authenticated artifact.
-        self.api.rows[key]['artifacts'].extend(self.freebsd_items)
-        self.api.rows[key]['total_count'] += len(self.freebsd_items)
+        self.api.rows[key]['artifacts'].extend(self.shared_package_items)
+        self.api.rows[key]['total_count'] += len(self.shared_package_items)
         all_policy = copy.deepcopy(self.policy)
         all_policy['platforms']['linux-x86_64']['package_formats'] = list(r.SUPPORTED_LINUX_PACKAGE_FORMATS)
         all_req = r.validate_request(all_policy, self.env, '100', '1', self.api, now=self.now)
