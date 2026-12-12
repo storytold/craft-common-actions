@@ -14,18 +14,27 @@ from .manifest import Invalid, require
 
 
 def check(binary, work, cases, evidence):
+    if not cases or any(not name or name.startswith("-") or not name.isprintable() for name in cases):
+        raise Invalid("Rust test names must be nonempty, printable, and must not start with '-'")
+
     # Artifacts extracted by workflow runners can lose their execute bit. Keep
     # the staged bytes and metadata untouched.
-    executable = work / binary.name
+    executable = work.resolve() / binary.name
     shutil.copyfile(binary, executable)
     executable.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
     inventory = subprocess.run([executable, "--list"], check=True, capture_output=True, text=True)
-    names = {line.removesuffix(": test") for line in inventory.stdout.splitlines() if line.endswith(": test")}
-    missing = set(cases) - names
+    # Resolve requests to names reported by the compiled harness.
+    listed_names = {}
+    for line in inventory.stdout.splitlines():
+        if line.endswith(": test"):
+            name = line.removesuffix(": test")
+            listed_names[name] = name
+    missing = set(cases) - listed_names.keys()
     require(not missing, f"compiled test binary is missing {', '.join(sorted(missing))}")
 
     results = []
-    for name in cases:
+    for requested in cases:
+        name = listed_names[requested]
         started = time.monotonic()
         reply = subprocess.run([executable, "--exact", "--color", "never", "--", name],
                                check=False, capture_output=True, text=True)

@@ -15,7 +15,7 @@ import xml.etree.ElementTree as xml
 from pathlib import Path
 from unittest import mock
 
-from scripts.craft_regression import manifest, runner
+from scripts.craft_regression import libtest, manifest, runner
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "craft-regression.py"
@@ -1107,6 +1107,44 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
                     process.kill()
         self.assertTrue((output / "open-portable/cleaned").is_file())
         self.assertFalse((output / "report.json").exists())
+
+
+class LibtestAdapter(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.binary = self.root / "staged-tests"
+        self.binary.touch()
+        self.work = self.root / "work"
+        self.work.mkdir()
+
+    def test_rejects_malformed_names_before_launching_the_binary(self):
+        for cases in ([], [""], ["--not-a-test-name"], ["module::case\n"]):
+            with self.subTest(cases=cases), mock.patch.object(libtest.subprocess, "run") as run:
+                with self.assertRaisesRegex(manifest.Invalid, "Rust test names must be"):
+                    libtest.check(self.binary, self.work, cases, self.root)
+                run.assert_not_called()
+
+    def test_rejects_unlisted_names_without_running_any_tests(self):
+        inventory = subprocess.CompletedProcess([], 0, stdout="paint::pressure: test\n", stderr="")
+        with mock.patch.object(libtest.subprocess, "run", return_value=inventory) as run:
+            with self.assertRaisesRegex(manifest.Invalid, "compiled test binary is missing paint::other"):
+                libtest.check(self.binary, self.work, ["paint::pressure", "paint::other"], self.root)
+        run.assert_called_once_with([self.work / self.binary.name, "--list"],
+                                    check=True, capture_output=True, text=True)
+
+    def test_runs_a_listed_name_as_one_exact_positional_argument(self):
+        name = "paint::pressure"
+        inventory = subprocess.CompletedProcess([], 0, stdout=f"{name}: test\npaint::color: test\n", stderr="")
+        passed = subprocess.CompletedProcess([], 0, stdout=f"test {name} ... ok\n", stderr="")
+        with mock.patch.object(libtest.subprocess, "run", side_effect=[inventory, passed]) as run:
+            libtest.check(self.binary, self.work, [name], self.root)
+        self.assertEqual(run.call_count, 2)
+        run.assert_called_with([self.work / self.binary.name, "--exact", "--color", "never", "--", name],
+                               check=False, capture_output=True, text=True)
+        records = json.loads((self.root / "rust-tests.json").read_text(encoding="utf-8"))
+        self.assertEqual([(row["test"], row["passed"]) for row in records], [(name, True)])
 
 
 if __name__ == "__main__":
