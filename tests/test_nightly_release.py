@@ -74,6 +74,11 @@ class InitialNightlyVersionTests(unittest.TestCase):
             self.assertEqual(b.release_base(self.registry, []),
                              {"kind": "initial-nightly", "version": "0.1.0"})
 
+    def test_loopcraft_starts_at_reviewed_version_before_stable_release(self):
+        with patch.object(b, "app_name", return_value="loopcraft"):
+            self.assertEqual(b.release_base(self.registry, []),
+                             {"kind": "initial-nightly", "version": "0.1.1"})
+
     def test_subsequent_nightly_keeps_the_initial_version(self):
         initial = {"kind": "initial-nightly", "version": "0.1.0"}
         release = {"id": 24, "tag_name": "v0.1.0-nightly.20261129.123.1.g123456789abc",
@@ -81,6 +86,18 @@ class InitialNightlyVersionTests(unittest.TestCase):
                    "body": b.MARKER_V2 + json.dumps({"plan": {"stable_base": initial}})}
         with patch.object(b, "app_name", return_value="stencilcraft"):
             self.assertEqual(b.release_base(self.registry, [release]), initial)
+
+    def test_subsequent_nightly_keeps_the_initial_version_with_published_metadata(self):
+        for app, version in (("stencilcraft", "0.1.0"), ("loopcraft", "0.1.1")):
+            with self.subTest(app=app), patch.object(b, "app_name", return_value=app):
+                initial = {"kind": "initial-nightly", "version": version}
+                release = {
+                    "id": 24, "tag_name": f"v{version}-nightly.20261129.123.1.g123456789abc",
+                    "draft": False, "prerelease": True,
+                    "body": "Nightly notes.\n\n" + b.pub.hidden_publication(
+                        b.MARKER_V2, {"plan": {"stable_base": initial}}),
+                }
+                self.assertEqual(b.release_base(self.registry, [release]), initial)
 
     def test_first_stable_release_takes_precedence(self):
         stable = {"id": 23, "tag_name": "v0.2.0", "draft": False, "prerelease": False,
@@ -345,10 +362,10 @@ class BridgeTests(unittest.TestCase):
         git("-c", "user.name=Synthetic Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Synthetic policy fixture")
         env = {**self.env, "GITHUB_SHA": b.git_head(source), "TOOLING_REVISION": policy["signer_tooling_revision"]}
         with patch.object(b.signing, "command", side_effect=AssertionError("native executable allowlist must stay unchanged")):
-            self.assertEqual(b.source_policy(source, env), policy)
+            self.assertEqual(b.source_policy(source, env), b.r.shared_nightly_policy(policy))
         # A modified/untracked worktree JSON cannot replace the committed protected root.
         (source/".github/nightly-signing-policy.json").write_text("{}")
-        self.assertEqual(b.source_policy(source, env), policy)
+        self.assertEqual(b.source_policy(source, env), b.r.shared_nightly_policy(policy))
         with self.assertRaises(ValueError): b.source_policy(source, {**env, "GITHUB_SHA": "f"*40})
         with self.assertRaises(ValueError): b.git_read(source, ["push"])
 
@@ -366,8 +383,8 @@ class BridgeTests(unittest.TestCase):
         git("add", ".github/nightly-signing-policy.json")
         git("-c", "user.name=Synthetic Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Main policy fixture")
         env = {**self.env, "GITHUB_SHA": b.git_head(source), "TOOLING_REVISION": "main"}
-        self.assertEqual(b.source_policy(source, env), policy)
-        self.assertEqual(b.source_policy(source, {**env, "DEFINING_SHA": b.git_head(ROOT)}), policy)
+        self.assertEqual(b.source_policy(source, env), b.r.shared_nightly_policy(policy))
+        self.assertEqual(b.source_policy(source, {**env, "DEFINING_SHA": b.git_head(ROOT)}), b.r.shared_nightly_policy(policy))
         with self.assertRaisesRegex(ValueError, "defining workflow SHA"):
             b.source_policy(source, {**env, "DEFINING_SHA": "f"*40})
         with self.assertRaisesRegex(ValueError, "reviewed signer pin"):
@@ -843,7 +860,8 @@ class BridgeTests(unittest.TestCase):
             output.write_bytes(source_zip.read_bytes() if unchanged else b"synthetic notarized bytes, not native qualification")
             if extra: (output.parent/"keychain-leftover").write_text("x")
             return ""
-        def verify(archive, version, pending, env, payload):
+        def verify(archive, version, pending, env, payload, platform):
+            self.assertEqual(platform, "macos-aarch64")
             calls["verify_env"] = dict(env); calls["verified_archive"] = Path(archive)
             return verified
         env = {**self.env, **{name: "synthetic-"+name for name in b.plat.signing.APPLE_SECRETS},

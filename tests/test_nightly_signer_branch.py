@@ -15,6 +15,7 @@ import nightly_app as apps
 
 WORKFLOWS = ROOT / '.github/workflows'
 GUARD = "${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}"
+FLATPAK_GUARD = "${{ !inputs.dry-run && github.ref == 'refs/heads/release' && (inputs.photocraft-024-draft-id == '' || inputs.photocraft-024-publish) && 'release' || '' }}"
 SIGNER_REFS = "(github.ref == 'refs/heads/release' || github.ref == 'refs/heads/nightly-signer') && github.ref_type == 'branch'"
 
 
@@ -55,9 +56,9 @@ class StableReleaseGuardTests(unittest.TestCase):
         self.assertEqual(sorted(bound), ['flatpak', 'linux', 'linux-riscv64', 'macos', 'release', 'windows'])
         for name, value in bound.items():
             with self.subTest(job=name):
-                self.assertEqual(value, GUARD)  # exact, so `... || true && 'release'` cannot pass
+                self.assertEqual(value, FLATPAK_GUARD if name == 'flatpak' else GUARD)  # exact, so `... || true && 'release'` cannot pass
         lines = re.findall(r"(?m)^\s*environment:\s*(.+?)\s*$", (WORKFLOWS / 'release.yml').read_text())
-        self.assertEqual(lines, [GUARD] * 6)
+        self.assertEqual(lines, [GUARD, GUARD, GUARD, FLATPAK_GUARD, GUARD, GUARD])
 
     def test_a_real_stable_run_off_release_stops_before_any_build(self):
         steps = self.RELEASE['jobs']['version']['steps']
@@ -99,12 +100,12 @@ class StableReleaseGuardTests(unittest.TestCase):
                     self.assertIn("!contains(needs.*.result, 'failure')", condition)
                     self.assertNotIn('always()', condition)
 
-    def test_only_stable_and_the_three_nightly_signers_name_the_release_environment(self):
+    def test_only_stable_and_the_native_nightly_signers_name_the_release_environment(self):
         # Stable retains its release-only expression; only the three nightly signers
         # also bind release, never validation, fresh verification or publishing.
         nightly = load('nightly-release.yml')['jobs']
         bound = {name: job['environment'] for name, job in nightly.items() if 'environment' in job}
-        self.assertEqual(bound, {name: 'release' for name in ('sign-windows', 'sign-macos', 'sign-linux')})
+        self.assertEqual(bound, {name: 'release' for name in ('sign-windows', 'sign-macos', 'sign-macos-intel', 'sign-linux')})
         named = set()
         for path in WORKFLOWS.glob('*.yml'):
             for value in re.findall(r"(?m)^\s*environment:\s*(.+?)\s*$", path.read_text()):

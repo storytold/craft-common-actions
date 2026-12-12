@@ -117,6 +117,31 @@ class RestoreMtimesTests(unittest.TestCase):
             listed = [line for line in lines[start + 1:] if not line.startswith('external checkouts')]
             self.assertEqual(len(listed), 50)
 
+    def test_an_entry_built_in_another_checkout_leaves_every_source_new(self):
+        # A cluster entry (/home/runner/_work/...) restored on a GitHub-hosted runner
+        # (/home/runner/work/...): its xtask and test binaries hold the cluster's path, so the
+        # workspace crates must rebuild here (storytold/craft-common-actions#527).
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            commit(app, 'kept.rs', 'a')
+            Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n')
+            self.run_step(app, 'record')
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+
+            self.run_step(app, 'restore')
+            self.assertEqual(os.stat(app / 'kept.rs').st_mtime, OLD)
+            os.utime(app / 'kept.rs')
+            Path(app, '.ci-cache-meta/checkout').write_text('/home/runner/_work/app/app\n')
+            self.assertIn('rebuilds the workspace crates', self.run_step(app, 'restore'))
+            self.assertGreater(os.stat(app / 'kept.rs').st_mtime, OLD)
+            # An entry saved before the checkout was recorded may come from either runner kind.
+            Path(app, '.ci-cache-meta/checkout').unlink()
+            self.run_step(app, 'restore')
+            self.assertGreater(os.stat(app / 'kept.rs').st_mtime, OLD)
+
     def test_without_a_marker_nothing_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             git(tmp, 'init', '-q', tmp)

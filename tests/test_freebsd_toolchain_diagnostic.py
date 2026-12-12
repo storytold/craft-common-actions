@@ -30,7 +30,7 @@ class ToolchainDiagnosticTests(unittest.TestCase):
         self.assertEqual(vm['with']['release'], '15.1')
         self.assertEqual(vm['with']['prepare'], original_vm['with']['prepare'].replace('${{ matrix.arch }}', 'aarch64'))
         original_cross = next(step for step in baseline if step.get('name') == 'Set up the aarch64 cross toolchain')
-        cross = next(step for step in steps if step.get('name') == 'Measure complete target toolchain setup without compiling')
+        cross = next(step for step in steps if step.get('name') == 'Measure complete target toolchain setup without building the workspace')
         self.assertEqual(cross['timeout-minutes'], '20')
         self.assertEqual(cross['shell'], original_cross['shell'])
         self.assertEqual(cross['run'], 'date -u +%s > /var/tmp/toolchain-start-epoch\n' + original_cross['run'] + '\ndate -u +%s > /var/tmp/toolchain-end-epoch\n')

@@ -106,13 +106,13 @@ class SelectPlatformsTests(unittest.TestCase):
         self.git('commit', '-q', '-m', 'change')
 
     def invoke(self, event='pull_request', labels=(), crates='', paths='', docs='', select=SELECT,
-               select_tests='true', shard_members=''):
+               select_tests='true', shard_members='', inert_workflows='false', inert_paths=''):
         output = Path(self.temp.name, 'output')
         output.write_text('')
         result = subprocess.run(
             [sys.executable, str(SCRIPT), '--os', EVERY, '--select-os', select, '--label', 'full-ci',
              '--crates', crates, '--paths', paths, '--docs', docs, '--select-tests', select_tests,
-             '--shard-members', shard_members],
+             '--shard-members', shard_members, '--inert-workflows', inert_workflows, '--inert-paths', inert_paths],
             cwd=self.repo, capture_output=True, text=True,
             env={**os.environ, 'PATH': self.path, 'EVENT': event, 'LABELS': json.dumps(list(labels)),
                  'GITHUB_OUTPUT': str(output)})
@@ -469,6 +469,164 @@ class SelectPlatformsTests(unittest.TestCase):
         result, _ = self.invoke(shard_members='leaf web\n(rest)', select_tests='false')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('shard-members needs select-tests: true', result.stderr)
+
+    RELEASE = 'name: release\non:\n  push:\n    tags: ["v*"]\n  workflow_dispatch:\njobs: {}\n'
+    ON_PULL_REQUESTS = 'name: checks\non: [push, pull_request]\njobs: {}\n'
+
+    def commit(self, files, remove=()):
+        """One commit that writes `files` ({path: text}) and removes `remove`."""
+        for path, text in files.items():
+            self.write(path, text)
+        for path in remove:
+            (self.repo / path).unlink()
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'change')
+
+    def inert_selection(self, **kwargs):
+        """(legs, tests, test filter) with inert workflows on."""
+        fields = self.run_select(inert_workflows='true', **kwargs)
+        return fields['os'], fields['tests'], fields['filter']
+
+    def test_inert_workflows_are_off_by_default(self):
+        self.commit({'.github/workflows/release.yml': self.RELEASE})
+        fields = self.run_select()
+        self.assertEqual((fields['os'], fields['tests']), (ALL, 'all'))
+
+    def test_a_workflow_that_runs_in_no_pull_request_is_not_build_setup(self):
+        for name, text in (('release.yml', self.RELEASE),
+                           ('nightly.yaml', 'on:\n  schedule:\n    - cron: "0 3 * * *"\njobs: {}\n'),
+                           ('notify.yml', '"on": release\njobs: {}\n'),
+                           ('dispatch.yml', 'on:\n  workflow_run:\n    workflows: [CI]\njobs: {}\n'),
+                           # Aliases: a cycle, and nested repeats, each read once.
+                           ('cycle.yml', 'on: workflow_dispatch\nenv: &loop {SELF: *loop}\njobs: {}\n'),
+                           ('repeats.yml', 'on: workflow_dispatch\na: &a [x, x, x, x, x, x, x, x]\n'
+                            + ''.join(f'{chr(98 + i)}: &{chr(98 + i)} [' + ', '.join([f'*{chr(97 + i)}'] * 8) + ']\n'
+                                      for i in range(8)) + 'jobs: {}\n')):
+            with self.subTest(name=name):
+                self.commit({f'.github/workflows/{name}': text})
+                self.assertEqual(self.inert_selection(), (LINUX, 'none', 'none()'))
+                self.assertIn(f'not build setup: .github/workflows/{name}', self.invoke(inert_workflows='true')[0].stdout)
+
+    def test_a_workflow_that_can_run_in_a_pull_request_stays_build_setup(self):
+        for number, text in enumerate((self.ON_PULL_REQUESTS,
+                     'on:\n  pull_request_target:\njobs: {}\n',
+                     'on: merge_group\njobs: {}\n',
+                     'on:\n  workflow_call:\njobs: {}\n',
+                     # A gate caller, whatever its triggers.
+                     'on: workflow_dispatch\njobs:\n  gate:\n    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main\n',
+                     # A gate caller that spells the path with an escape only the loaded value shows.
+                     'on: workflow_dispatch\njobs:\n  gate:\n    uses: "storytold/craft-common-actions/.github/'
+                     'workflows/gate\\u002eyml@main"\n',
+                     # Triggers that cannot be read.
+                     'on: [push\n', 'jobs: {}\n', 'on: {}\njobs: {}\n', 'on: [{push: {}}]\n', '- on\n')):
+            # A new file each time: only this text decides, with no earlier side to lean on.
+            with self.subTest(text=text):
+                self.commit({f'.github/workflows/w{number}.yml': text})
+                self.assertEqual(self.inert_selection(), (ALL, 'all', 'all()'))
+        self.commit({'.github/workflows/last.yml': self.RELEASE})
+        self.assertEqual(self.inert_selection()[0], LINUX)
+
+    def test_a_workflow_is_inert_only_on_both_sides_of_the_change(self):
+        self.commit({'.github/workflows/w.yml': self.ON_PULL_REQUESTS})
+        self.commit({'.github/workflows/w.yml': self.RELEASE})
+        self.assertEqual(self.inert_selection()[0], ALL)
+        self.commit({'.github/workflows/w.yml': self.ON_PULL_REQUESTS})
+        self.assertEqual(self.inert_selection()[0], ALL)
+        self.commit({'.github/workflows/w.yml': self.RELEASE})
+        self.commit({'.github/workflows/w.yml': self.RELEASE + '# changed\n'})
+        self.assertEqual(self.inert_selection()[0], LINUX)
+        self.commit({}, remove=['.github/workflows/w.yml'])
+        self.assertEqual(self.inert_selection()[0], LINUX)
+
+    def test_only_regular_workflow_files_of_a_reasonable_size_are_inert(self):
+        for path, text in (('.github/workflows/nested/w.yml', self.RELEASE),
+                           ('.github/workflows/w.json', self.RELEASE),
+                           ('.github/actions/a/action.yml', self.RELEASE),
+                           ('.github/workflows/big.yml', self.RELEASE + '#' * (256 * 1024) + '\n')):
+            with self.subTest(path=path):
+                self.commit({path: text})
+                self.assertEqual(self.inert_selection()[0], ALL)
+        self.write('release.yml', self.RELEASE)
+        (self.repo / '.github/workflows/link.yml').symlink_to('../../release.yml')
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'link')
+        self.assertEqual(self.inert_selection()[0], ALL)
+
+    def test_an_inert_workflow_leaves_the_other_changes_to_decide(self):
+        self.commit({'.github/workflows/release.yml': self.RELEASE, 'crates/plat/src/lib.rs': '#[cfg(windows)]\nfn g() {}\n'})
+        self.assertEqual(self.inert_selection()[0], ALL)
+        self.commit({'.github/workflows/release.yml': self.RELEASE + '# again\n', 'crates/geom/src/lib.rs': 'fn h() {}\n'})
+        self.assertEqual(self.inert_selection(), (LINUX, 'some', 'package(=geom) | package(=shape)'))
+        self.commit({'.github/workflows/release.yml': self.RELEASE + '# once more\n', 'docs/guide.md': 'x\n'})
+        self.assertEqual(self.inert_selection(paths='.github/workflows/release.yml')[:2], (ALL, 'all'))
+
+    def test_inert_paths_are_not_build_setup(self):
+        self.commit({'.github/nightly-signing-policy.json': '{}\n'})
+        self.assertEqual(self.run_select()['os'], ALL)
+        fields = self.run_select(inert_paths='.github/nightly-*.json')
+        self.assertEqual((fields['os'], fields['tests']), (LINUX, 'none'))
+        self.assertEqual(self.run_select(inert_paths='.github/nightly-*.json', paths='.github/*')['os'], ALL)
+        result, _ = self.invoke(inert_paths='.github/x.json\nCargo.lock')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('inert-paths globs must start with .github/: Cargo.lock', result.stderr)
+
+    def test_an_inert_file_runs_the_tests_of_the_members_that_declare_a_read_of_it(self):
+        self.commit({'.github/policy.json': '{}\n'})
+        self.crates['geom'] = ([], ['.github/policy.json'])
+        self.write_metadata()
+        self.commit({'.github/policy.json': '{"changed": true}\n'})
+        fields = self.run_select(inert_paths='.github/policy.json')
+        self.assertEqual((fields['os'], fields['tests'], fields['filter']),
+                         (LINUX, 'some', 'package(=geom) | package(=shape)'))
+
+    def test_a_member_that_reads_an_inert_workflow_must_declare_it(self):
+        nightly = '.github/workflows/nightly.yml'
+        self.commit({nightly: self.RELEASE,
+                     'crates/geom/src/lib.rs': 'pub const W: &str = include_str!("../../../.github/workflows/nightly.yml");\n'})
+        self.commit({nightly: self.RELEASE + '# changed\n'})
+        result, _ = self.invoke(inert_workflows='true')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('undeclared or stale cross-member reads', result.stderr)
+        self.crates['geom'] = ([], [nightly])
+        self.write_metadata()
+        self.assertEqual(self.inert_selection(), (LINUX, 'some', 'package(=geom) | package(=shape)'))
+
+    def test_the_changed_files_are_an_output(self):
+        self.commit({'crates/leaf/src/lib.rs': 'pub fn f() {}\n', 'docs/new guide.md': 'x\n', 'odd\nname.md': 'x\n'},
+                    remove=['crates/old/src/lib.rs'])
+        fields = self.run_select()
+        self.assertEqual(sorted(json.loads(fields['changed-files'])),
+                         ['crates/leaf/src/lib.rs', 'crates/old/src/lib.rs', 'docs/new guide.md', 'odd\nname.md'])
+        self.assertEqual((fields['changed-files-count'], fields['changed-files-status']), ('4', 'ok'))
+        self.assertIn('changed files: 4 (ok)', self.invoke()[0].stdout)
+
+    def test_the_changed_files_are_unknown_off_pull_requests_and_with_the_label(self):
+        self.change('crates/leaf/src/lib.rs')
+        for kwargs in ({'event': 'push'}, {'labels': ['full-ci']}):
+            with self.subTest(**kwargs):
+                fields = self.run_select(**kwargs)
+                self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                                 ('[]', '', 'unknown'))
+
+    def test_a_failed_diff_is_unknown_and_an_empty_one_is_ok(self):
+        # The base commit has no parent, so there is no diff to read.
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '', 'unknown'))
+        self.git('commit', '-q', '--allow-empty', '-m', 'empty')
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '0', 'ok'))
+
+    def test_a_long_changed_file_list_is_truncated_not_cut(self):
+        self.commit({f'docs/{"n" * 200}-{i}.md': 'x\n' for i in range(120)})
+        fields = self.run_select()
+        self.assertEqual((fields['changed-files'], fields['changed-files-count'], fields['changed-files-status']),
+                         ('[]', '120', 'truncated'))
+
+    def test_pushes_run_everything_with_inert_workflows(self):
+        self.commit({'.github/workflows/release.yml': self.RELEASE})
+        self.assertEqual(self.inert_selection(event='push'), (ALL, 'all', 'all()'))
 
 
 class PlatformCfgTests(unittest.TestCase):
@@ -1467,6 +1625,486 @@ class RunFromMemberReadTests(unittest.TestCase):
         workspace, sources = self.two_members('a/src/lib.rs', 'pub const P: &str = "../b/data/x.txt";\n')
         self.assertEqual(workspace.undeclared_reads(sources), [])
 
+    def test_literals_of_parent_steps_alone_are_not_reads(self):
+        # Bare parent paths can cover every member's files.
+        cases = (('a/tests/parse.rs', 'test', '#[test]\nfn t() { assert!(specifier.starts_with("../")); }\n'),
+                 ('a/tests/names.rs', 'test', '#[test]\nfn t() { for (n, w) in [("a", "a"), ("../.", "x")] { assert_eq!(check(n), w); } }\n'),
+                 ('a/tests/list.rs', 'test', '#[test]\nfn t() { assert!(["./", "../"].iter().any(|p| s.starts_with(p))); }\n'),
+                 ('a/tests/list.rs', 'test',
+                  r'#[test] fn t() { ["~/", "./", "../", "..\\"].iter().any(|p| t.starts_with(p)); }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (n, w) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { assert_ne!(check(n), w); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (title, name) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { assert_eq!(preview(title), name, "{title}"); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (title, p) in [("../", "local")] { std::fs::read(p); assert_eq!(preview(title), "x"); } }'),
+                 ('a/build.rs', 'custom-build',
+                  'fn main() { let root = "../".repeat(2); assert_eq!(root.len(), 6); std::fs::read(config.root()).ok(); }\n'),
+                 ('a/tests/names.rs', 'test',
+                  'use crate::normalize as check; #[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (p, expected) in [("../", "x")] { let template = "{p}"; assert_eq!(check(p), expected); } }'),
+                 ('a/tests/names.rs', 'test',
+                  'fn check(p: &str) -> String { let mut result = String::new(); for c in p.chars() { result.push(c); } result } '
+                  '#[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }'),
+                 ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(2); }\n'),
+                 ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(n); }\n'),
+                 ('a/build.rs', 'custom-build',
+                  'fn main() { let scan = |p: &str| std::fs::read_dir(p).is_ok(); '
+                  'let up = "../".repeat(2); assert_eq!(up.len(), 6); }\n'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (p, label) in [("../", "root")] { assert_eq!(check(p), label, "{p}"); } }'),
+                 ('a/tests/names.rs', 'test',
+                  'fn other() { let scan = |p| std::fs::read_dir(p); } '
+                  '#[test] fn t() { let scan = |p: &str| p.len(); '
+                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } '
+                  'let scan = |p| std::fs::read_dir(p); }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { { let scan = |p| std::fs::read_dir(p); } '
+                  'let scan = |p: &str| p.len(); '
+                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { let scan = |p: &str| { std::fs::read_dir(".").ok(); p.len() }; '
+                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
+                 ('a/tests/names.rs', 'test',
+                  '#[test] fn t() { let scan = |p| std::fs::read_dir(p); let scan = str::len; '
+                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
+                 ('a/tests/names.rs', 'test',
+                  'mod labels { pub fn scan(p: &str) -> usize { p.len() } } '
+                  '#[test] fn t() { let scan = |p| std::fs::read_dir(p); '
+                  'for (p, label) in [("../", "root")] { assert_eq!(labels::scan(p), 3); } }'))
+        for path, kind, text in cases:
+            with self.subTest(path=path):
+                workspace, sources = self.two_members(path, text, kind=kind)
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+                self.assertEqual(list(relative_paths(path, text, 'crates/a', cwd_relative=True)), [])
+        # A literal that names a file, or ends the path of a path call, is still a read.
+        workspace, sources = self.two_members('a/tests/parse.rs', '#[test]\nfn t() { read("../b/data/x.txt"); }\n',
+                                              kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/parse.rs', 'b/data/x.txt', 'a')])
+        for text in ('fn main() { std::fs::read_dir("../",).ok(); }\n',
+                     'fn main() { for (p, label) in [("../", "root")] { std::fs::read_dir(format!("{p}")).unwrap(); } }',
+                     'fn main() { let root = "../".repeat(1); let p = root; let q = &p; '
+                     'let r = q.clone(); let s = r.as_str(); std::fs::read_dir(s).unwrap(); }',
+                     'fn outer(p: &str) -> bool { inner(p) } '
+                     'fn inner(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+                     'fn main() { for (p, label) in [("../", "root")] { assert_eq!(outer(p), true); } }',
+                     'mod helper { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } '
+                     'fn main() { for (p, label) in [("../", "root")] { assert_eq!(helper::scan(p), true); } }',
+                     '#[cfg(unix)] fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+                     '#[cfg(windows)] fn scan(p: &str) -> bool { p.is_empty() } '
+                     'fn main() { for (p, label) in [("../", "root")] { assert_eq!(scan(p), true); } }',
+                     'fn main() { for (p, l) in [("../", "w")] { std::fs::read_to_string(format!("{}b/x", p)).ok(); } }\n',
+                     'fn main() { for p in ["../"] { std::fs::read_dir(p).unwrap(); } }\n',
+                     'fn main() { for p in ["../", "./"] { std::fs::read_dir(p).unwrap(); } }\n',
+                     'fn main() { crate_dir.join("../") }\n',
+                     'fn main() { std::fs::read_dir(&"../").ok(); }\n',
+                     'fn main() { std::fs::read_dir("../".repeat(1)).unwrap(); }\n',
+                     'fn main() { for (p, label) in [("../", "workspace")] { let root = p; std::fs::read_dir(root).unwrap(); } }\n',
+                     'fn main() { std::fs::read_dir("../".to_owned()).ok(); }\n',
+                     # An unknown function outside a data macro may read the path.
+                     'fn main() { for (p, label) in [("../", "workspace")] { scan(p).unwrap(); } }\n',
+                     'use std::fs::read_dir as scan; fn main() { for (p, label) in [("../", "workspace")] { assert_eq!(scan(p).unwrap().count(), 2); } }\n',
+                     'use std::fs::read_dir as scan; fn check(p: &str) -> bool { scan(p).is_ok() } '
+                     'fn main() { for (p, label) in [("../", "workspace")] { assert_eq!(check(p), true); } }\n',
+                     'fn scan(p: &str) -> usize { std::fs::read_dir(p).unwrap().count() }\n'
+                     'fn main() { for (p, label) in [("../", "workspace")] { assert_eq!(scan(p), 2); } }\n',
+                     # A repeat passed to a path call through a name or parentheses.
+                     'fn main() { let root = "../".repeat(1); std::fs::read_dir(root).unwrap(); }\n',
+                     'use std::fs::read_dir as scan; fn main() { let root = "../".repeat(1); scan(root).unwrap(); }\n',
+                     'fn main() { let root = "../".repeat(1); std::fs::read_dir(root.as_str()).unwrap(); }\n',
+                     'fn main() { std::fs::read_dir(("../".repeat(1))).unwrap(); }\n',
+                     'fn main() { consume("../".repeat(1)); }\n',
+                     # A capture inside a data macro that is also inside a path call reads.
+                     'fn main() { for (p, label) in [("../", "root")] { '
+                     'assert_eq!(std::fs::read_dir(format!("{p}")).is_ok(), true); } }\n',
+                     # A closure that reads a path is a reader.
+                     'fn main() { let scan = |p: &str| std::fs::read_dir(p).is_ok(); '
+                     'let root = "../".repeat(1); assert!(scan(&root)); }\n',
+                     'fn main() { let scan = |p| std::fs::read_dir(p); '
+                     'for (p, label) in [("../", "root")] { assert_eq!(scan(p).is_ok(), true); } }\n',
+                     'mod helper { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } '
+                     'fn main() { let scan = |p: &str| p.len(); '
+                     'for (p, label) in [("../", "root")] { assert_eq!(helper::scan(p), true); } }\n',
+                     # A function whose body reads the path, called inside a data macro.
+                     'fn inspect(p: &str, label: &str) -> bool { std::fs::read_dir(p).is_ok() && !label.is_empty() } '
+                     'fn main() { for (p, label) in [("../", "root")] { assert_eq!(inspect(p, label), true); } }\n',
+                     'fn main() { std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../")).ok(); }\n',
+                     # A join with anything but a literal leaves the base a read.
+                     'fn main() { let p = Path::new("../").join(&n); std::fs::read_dir(p).unwrap(); }\n',
+                     'fn main() { let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join(&n); '
+                     'std::fs::read_dir(p).unwrap(); }\n',
+                     'fn main() { walk(Path::new("../").join("b").join(name())); }\n',
+                     'fn main() { walk(PathBuf::from("../").join(member)); }\n',
+                     'fn main() { crate_dir.join("../").join(dir); }\n',
+                     'fn main() { let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../").join(dir()); }\n',
+                     # A repeat that reaches a read through format! or `+`.
+                     'fn main() { let up = "../".repeat(1); let path = format!("{up}b/data"); '
+                     'std::fs::read_dir(&path).unwrap(); }\n',
+                     'fn main() { let up = "../".repeat(1); std::fs::read(up + "b/data/x.txt").unwrap(); }\n',
+                     'fn main() { let up = "../".repeat(depth()); let relative = format!("{up}x"); open(&relative); }\n',
+                     'fn main() { let up = "../".repeat(1); assert_eq!(std::fs::read_dir(format!("{up}")).is_ok(), true); }\n'):
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        for call, argument, names, row in (('std::fs::read_dir', 'p', 'p, label', '"../", "workspace"'),
+                                           ('crate_dir.join', '&p', 'label, p', '"workspace", "../"')):
+            text = f'fn main() {{ for ({names}) in [({row})] {{ if ready() {{ {call}({argument}); }} }} }}'
+            with self.subTest(call=call):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        # Tuple arrays outside a recognized loop still count as reads.
+        text = 'fn main() { let paths = [("../", "workspace")]; consume(paths); }'
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        for expression in ('Path::new("../").join("b/data/x.txt")',
+                           'crate_dir.join("../").join("b/data/x.txt")',
+                           'Path::new("../").join("b").join("data/x.txt")',
+                           'Path::new("../",).join("b",).join("data/x.txt",)',
+                           'Path::new(r"../").join(r#"b/data/x.txt"#)'):
+            with self.subTest(expression=expression):
+                text = f'fn main() {{ std::fs::read({expression}).unwrap(); }}\n'
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)),
+                                 ['b/data/x.txt'])
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', 'b/data/x.txt', 'a')])
+
+    def test_a_bound_parent_path_reads_only_the_directories_it_is_joined_with(self):
+        loop = ('fn sources(path: &Path, files: &mut Vec<PathBuf>) { '
+                'for entry in read_dir(path).unwrap() { let path = entry.unwrap().path(); '
+                'if path.is_dir() { sources(&path, files); } else { files.push(path); } } } '
+                '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); let mut files = Vec::new(); '
+                'for top in ["crates", "apps"] { sources(&root.join(top), &mut files); } '
+                'assert!(files.len() > 1, "{}", root.display()); '
+                'for file in &files { file.strip_prefix(&root).unwrap(); } }\n')
+        literal = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../"); read(root.join("b/x")); }\n'
+        other = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); consume(&root); }\n'
+        prefix = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+        # Uses that may leave the joined directory keep the parent read.
+        kept = [prefix + body + ' }\n' for body in (
+            'read_dir(root.join("b".replace("b", "c")));',
+            'read_dir(root.join("b").with_file_name("c"));',
+            'read_dir(root.display().to_string()); read_dir(root.join("b"));',
+            'for top in [OTHER, "b"] { read_dir(root.join(top)); }',
+            'for top in ["b"] { let top = other(); read_dir(root.join(top)); }',
+            'read_dir((root.join("crates")).with_file_name("apps"));',
+            'read_dir((false, root.join("crates/a")).1.with_file_name("b"));',
+            'helper::read(root.join("crates/a"));',
+            'for entry in read_dir(root.join("crates/a")).unwrap() { '
+            'read_dir(entry.unwrap().path().parent().unwrap()); }',
+            'for entry in read_dir(root.join("crates/a")).unwrap() { '
+            'read_dir(entry.unwrap().path().join("..")); }',
+            'for entry in read_dir(root.join("crates/a")).unwrap() { '
+            'read_dir(entry.unwrap().path().join("nested")); }',
+            'read_dir(PathBuf::from(root.join("crates/a")).with_file_name("b"));',
+            'let path = format!("{}", root.display()); read_dir(path); read_dir(root.join("crates/a"));',
+            'let p = root.join("b"); read_dir(p.with_file_name("c"));',
+            'unknown(root.join("crates/a"));',
+            'for top in ["crates"] { let (top, _) = other(); read_dir(root.join(top)); }',
+            'for top in ["crates"] { let top; top = other(); read_dir(root.join(top)); }',
+            'for top in ["crates"] { let Some(top) = other() else { return }; read_dir(root.join(top)); }',
+            'for top in ["crates"] { if let Some(top) = other() { read_dir(root.join(top)); } }',
+            'for top in ["crates"] { match other() { Some(top) => read_dir(root.join(top)), _ => () } }',
+            'for top in ["crates"] { let scan = |top| read_dir(root.join(top)); }',
+            r'read_dir(root.join(r"crates\..\apps"));',
+            r'for top in [r"crates\..\apps"] { read_dir(root.join(top)); }',
+            'read_dir(root.join("crates")); strip_prefix(&root);',
+            'read_dir(root.join("crates")); consume(format!("{root}"));',
+            'read_dir(root.join("crates")); let path = format!("{root:?}"); consume(path);',
+            'read_dir(root.join("crates")); custom!("{root:?}");',
+            'read_dir(root.join("crates")); assert!(consume(format!("{root}")));',
+            'assert!(read_dir(format!("{}", root.display())).is_ok()); read_dir(root.join("b"));')]
+        for body in ('read_dir(path.parent().unwrap());',
+                     'read_dir(Path::parent(path).unwrap());',
+                     'for p in path.ancestors() { read_dir(p); }',
+                     'path.pop(); read_dir(path);',
+                     'path.push(part); read_dir(path);',
+                     'read_dir(path.join(".."));'):
+            kept.append('fn scan(path: &Path) { ' + body + ' } '
+                        + prefix + 'scan(root.join("crates/a")); }')
+            kept.append(prefix + 'let scan = |path: &Path| { ' + body
+                        + ' }; scan(root.join("crates/a")); }')
+        kept.append('fn read(path: &Path) { read_dir(path.parent().unwrap()); } '
+                    + prefix + 'read(root.join("crates/a")); }')
+        kept.append('mod helper { pub fn read(path: PathBuf) { read_dir(path.parent().unwrap()); } } '
+                    + prefix + 'helper::read(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { for entry in read_dir(path).unwrap() { '
+                    'read_dir(entry.unwrap().path().join("..")); } } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { for entry in read_dir(path).unwrap() { '
+                    'read_dir(entry.unwrap().path().join("nested")); } } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { for entry in read_dir(path).unwrap() { '
+                    'consume(entry.unwrap().path()); } } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { let entries = read_dir(path); consume(entries); } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { for entry in read_dir(path).unwrap() { '
+                    'read_dir(entry.unwrap().path().ancestors().last().unwrap()); } } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(path: &Path) { let mut path = path.to_path_buf(); path.set_file_name("b"); read_dir(path); } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('fn scan(mut path: PathBuf) { path.push(".."); read_dir(path); } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append(prefix + 'let p = std::fs::canonicalize(root.join("crates/a")); }')
+        kept.append('fn identity(path: PathBuf) -> PathBuf { path } '
+                    + prefix + 'read_dir(identity(root.join("crates/a")).with_file_name("b")); }')
+        kept.append('fn other() { let scan = |p| read_dir(p); } '
+                    + prefix + 'scan(root.join("crates")); }')
+        kept.append('fn up(path: &Path) { read_dir(path.parent().unwrap()); } fn scan(path: &Path) { up(path); } '
+                    + prefix + 'scan(root.join("crates/a")); }')
+        kept.append('#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("sub").join("../.."); '
+                    'read_dir(root.join("b")); }\n')
+        kept.append('#[test] fn t() { let root = { let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); p }; '
+                    'read_dir(root.join("b")); }\n')
+        collector = ('fn sources(dir: &Path, out: &mut Vec<PathBuf>) { '
+                     'let Ok(entries) = std::fs::read_dir(dir) else { return }; '
+                     'for entry in entries.flatten() { let path = entry.path(); '
+                     'let name = entry.file_name().to_string_lossy().to_string(); '
+                     'if path.is_dir() { if !matches!(name.as_str(), "tests" | "target") { sources(&path, out); } } '
+                     'else if name.ends_with(".rs") { out.push(path); } } } '
+                     '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+                     'let mut files = Vec::new(); for top in ["crates", "apps", "xtask"] { sources(&root.join(top), &mut files); } '
+                     'assert!(files.len() > 100, "found only {} source files under {}", files.len(), root.display()); '
+                     'for file in &files { let rel = file.strip_prefix(&root).unwrap(); } }\n')
+        kept.append(collector.replace('out.push(path);', 'out.push(path); read_dir(dir.parent().unwrap());'))
+        kept.append(collector.replace('sources(&path, out);', 'sources(&path.join(".."), out);'))
+        kept.append(collector.replace('out.push(path);', 'out.push(path); consume(dir);'))
+        cases = [(loop, ['crates', 'apps']), (collector, ['crates', 'apps', 'xtask']),
+                 (literal, ['crates/b/x']), (other, ['.']),
+                 ('fn scan(mut path: PathBuf) { path.push("nested"); read_dir(path); } '
+                  + prefix + 'scan(root.join("crates/a")); }', ['crates/a']),
+                 (prefix + 'std::fs::read_dir(root.join("crates")); }', ['crates']),
+                 (prefix + 'fs::read_dir(root.join("crates")); }', ['crates']),
+                 (prefix + 'let scan = |p| read_dir(p); scan(root.join("crates")); }', ['crates']),
+                 (prefix + 'read_dir(root.join("crates")); println!("{root:?}"); }', ['crates']),
+                 (prefix + 'read_dir(root.join("crates")); assert_eq!(format!("{root:?}"), "x"); }', ['crates'])]
+        cases += [(text, ['.']) for text in kept]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), expected)
+
+    def test_helpers_that_may_leave_the_joined_directory_keep_the_parent_read(self):
+        prefix = '#[test] fn t() { let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."); '
+        kept = [
+            # A join argument that is more than one literal.
+            'fn scan(path: &Path) { read_dir(path.join("nested".replace("nested", ".."))); } '
+            + prefix + 'scan(root.join("crates")); }',
+            # A local module named fs.
+            'mod fs { pub fn read(p: PathBuf) { std::fs::read_dir(p.parent().unwrap()); } } '
+            + prefix + 'fs::read(root.join("crates")); }',
+            'use crate::helpers as fs; ' + prefix + 'fs::read(root.join("crates")); }',
+            'use crate::io::fs; ' + prefix + 'fs::read_dir (root.join("crates")); }',
+            'use crate::walkers::fs::{self}; ' + prefix + 'fs::read_dir (root.join("crates")); }',
+            prefix + 'mod fs {} fs::read_dir(root.join("crates")); }',
+            prefix + 'use crate::walkers::fs; fs::read_dir(root.join("crates")); }',
+            'use crate::{io, helpers::fs}; ' + prefix + 'fs::read_dir(root.join("crates")); }',
+            # A read_dir that takes the path after another argument.
+            'use crate::walk::read_dir; ' + prefix + 'read_dir(1, root.join("crates")); }',
+            'use crate::walk::read_dir; ' + prefix + 'read_dir (root.join("crates")); }',
+            'use crate::walk::{read_dir}; ' + prefix + 'read_dir(root.join("crates")); }',
+            # A raw identifier names the same item as the plain one.
+            'use crate::walk::scan as r#read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            'use crate::walk::r#read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            # Any reader name imported from another path.
+            'use crate::walkers::scan as read; ' + prefix + 'read(root.join("crates")); }',
+            'use crate::walkers::read_to_string; ' + prefix + 'read_to_string(root.join("crates")); }',
+            'use crate::walkers::{metadata}; ' + prefix + 'metadata(root.join("crates")); }',
+            # The innermost alias in scope at the import, and an outer import a `cfg` may leave in force.
+            'use std::fs as files; ' + prefix + 'use crate::walkers as files; use files::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use crate::walkers::read_dir; ' + prefix + '#[cfg(unix)] use std::fs::read_dir; '
+            'read_dir(root.join("crates")); }',
+            '#[cfg(unix)] use std::fs as files; #[cfg(not(unix))] use crate::walkers as files; '
+            'use files::read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            '#[cfg(unix)] use crate::walkers as files; #[cfg(not(unix))] use std::fs as files; '
+            'use files::read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            'use crate::walkers as files; ' + prefix + '#[cfg(unix)] use std::fs as files; '
+            'use files::read_dir; read_dir(root.join("crates")); }',
+            '#[cfg(unix)] use std::fs as files; #[cfg(not(unix))] use crate::walkers as files; '
+            'use files as readers; use readers::read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+            'use std::fs as files; ' + prefix + 'mod files {} use files::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use std::fs as files; ' + prefix + 'mod r#files {} use files::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use std::fs as files; ' + prefix + '#[cfg(unix)] mod files {} use files::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use crate::walkers::read_dir; ' + prefix
+            + '#[cfg(unix)] #[allow(unused_imports)] use std::fs::read_dir; '
+            'read_dir(root.join("crates")); }',
+            'use second as files; use files as second; use files::read_dir; '
+            + prefix + 'read_dir(root.join("crates")); }',
+            # A local function out of scope at the call, or beside the import, does not bind the name.
+            'use crate::walkers::read_dir; mod sibling { pub fn read_dir(p: PathBuf) { std::fs::metadata(p).unwrap(); } } '
+            + prefix + 'read_dir(root.join("crates")); }',
+            'use crate::walkers::read; fn other() { fn read(p: PathBuf) { std::fs::metadata(p).unwrap(); } } '
+            + prefix + 'read(root.join("crates")); }',
+            'use crate::walkers::read_dir; mod sibling { fn other() { '
+            'let read_dir = |p: PathBuf| { std::fs::metadata(p).unwrap(); }; } } '
+            + prefix + 'read_dir(root.join("crates")); }',
+            # A read_dir under another name whose entries are walked, in the test or in a helper.
+            'use std::fs::read_dir as read; ' + prefix
+            + 'for entry in read(root.join("crates")).unwrap() { consume(entry); } }',
+            'use std::fs::read_dir as read; fn scan(path: &Path) { for entry in read(path).unwrap() { consume(entry); } } '
+            + prefix + 'scan(root.join("crates")); }',
+            # A collection the helper declares, then hands back.
+            'fn stash(path: PathBuf, out: &mut Option<HashSet<PathBuf>>) { let mut seen = HashSet::new(); '
+            'seen.insert(path); *out = Some(seen); } '
+            + prefix + 'let mut saved = None; stash(root.join("crates"), &mut saved); }',
+            # A helper that stores the path where the caller can reach it.
+            'fn stash(path: PathBuf, out: &mut Option<PathBuf>) { *out = Some(path); } '
+            + prefix + 'let mut saved = None; stash(root.join("crates"), &mut saved); '
+            'read_dir(saved.unwrap().parent().unwrap()); }',
+            'fn stash(path: PathBuf, out: &mut Option<PathBuf>) { let kept = path; *out = Some(kept); } '
+            + prefix + 'let mut saved = None; stash(root.join("crates"), &mut saved); }',
+            'fn stash(path: PathBuf, out: &mut PathBuf) { *out = path.clone(); } '
+            + prefix + 'let mut saved = PathBuf::new(); stash(root.join("crates"), &mut saved); }',
+            'fn stash(path: PathBuf, out: &mut HashSet<PathBuf>) { out.insert(path); } '
+            + prefix + 'let mut saved = HashSet::new(); stash(root.join("crates"), &mut saved); }',
+            'fn stash(path: PathBuf, out: &mut VecDeque<PathBuf>) { out.push_back(path); } '
+            + prefix + 'let mut saved = VecDeque::new(); stash(root.join("crates"), &mut saved); }']
+        cases = [(text, ['.']) for text in kept]
+        cases += [(prefix + 'std::fs::read_dir (root.join("crates")); }', ['crates']),
+                  (prefix + 'read_dir ( root.join("crates")).unwrap(); }', ['crates']),
+                  ('use std::fs as fs; ' + prefix + 'fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::{fs, io}; ' + prefix + 'fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::fs; mod helpers { mod fs {} } '
+                   + prefix + 'fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::fs; ' + prefix + '{ mod fs {} } fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::fs; ' + prefix + '{ use crate::walkers::fs; } '
+                   'fs::read_dir(root.join("crates")); }', ['crates']),
+                  ('fn scan(path: &Path, data: &mut Vec<u8>) { *data = std::fs::read(path).unwrap(); } '
+                   + prefix + 'let mut data = Vec::new(); scan(root.join("crates"), &mut data); }', ['crates']),
+                  ('fn scan(path: &Path, data: &mut String) { let text = std::fs::read_to_string(path).unwrap(); '
+                   '*data = text; } ' + prefix
+                   + 'let mut data = String::new(); scan(root.join("crates"), &mut data); }', ['crates']),
+                  ('fn scan(path: &Path, data: &mut Option<Vec<u8>>) { '
+                   'data.replace(std::fs::read(path).unwrap()); } ' + prefix
+                   + 'let mut data = None; scan(root.join("crates"), &mut data); }', ['crates']),
+                  # An assignment to a binding the helper declares stays inside the helper.
+                  ('fn scan(path: &Path) { let dir; dir = path; std::fs::read_dir(dir).unwrap(); } '
+                   + prefix + 'scan(root.join("crates")); }', ['crates']),
+                  ('fn scan(path: &Path) { let mut seen = HashSet::new(); seen.insert(path.to_path_buf()); '
+                   'std::fs::read_dir(path).unwrap(); } '
+                   + prefix + 'scan(root.join("crates")); }', ['crates']),
+                  ('use std::fs::r#read_dir; ' + prefix + 'read_dir(root.join("crates")); }', ['crates']),
+                  ('use std::fs::read; ' + prefix + 'read(root.join("crates")); }', ['crates']),
+                  ('use std::fs as files; use files::read; ' + prefix + 'read(root.join("crates")); }', ['crates']),
+                  ('use crate::walkers as files; ' + prefix + 'use std::fs as files; use files::read_dir; '
+                   'read_dir(root.join("crates")); }', ['crates']),
+                  ('#[cfg(unix)] use std::fs as files; #[cfg(not(unix))] use ::std::fs as files; '
+                   'use files::read_dir; ' + prefix + 'read_dir(root.join("crates")); }', ['crates']),
+                  ('use crate::walkers::read; ' + prefix + 'use std::fs::read; read(root.join("crates")); }',
+                   ['crates']),
+                  ('use std::fs::read_to_string as read; ' + prefix + 'read(root.join("crates")); }', ['crates']),
+                  # A module is not a function, `use std::{self}` names the crate, an inline module does
+                  # not see its parent's imports, and a local function is followed through its body.
+                  ('use std::fs::read; ' + prefix + 'mod read {} read(root.join("crates")); }', ['crates']),
+                  ('use std::{self, fs}; use std::fs::read_dir; ' + prefix + 'read_dir(root.join("crates")); }',
+                   ['crates']),
+                  ('use crate::rootwalk as std; mod child { use std::fs::read_dir; '
+                   + prefix + 'read_dir(root.join("crates")); } }', ['crates']),
+                  ('use crate::walkers::read; ' + prefix
+                   + 'fn read(p: PathBuf) { std::fs::metadata(p).unwrap(); } read(root.join("crates")); }',
+                   ['crates']),
+                  # A discarded read_dir under another name still narrows.
+                  ('use std::fs::read_dir as read; ' + prefix + 'read(root.join("crates")).unwrap(); }',
+                   ['crates']),
+                  ('use crate::custom as std; use ::std::fs::read_dir; '
+                   + prefix + 'read_dir(root.join("crates")); }', ['crates']),
+                  ('use crate::helpers::fs::read_text; use std::fs; '
+                   + prefix + 'fs::read_dir(root.join("crates")); }', ['crates'])]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('crates/a/tests/t.rs', text, 'crates/a')), expected)
+        # A closure that passes its parameter to a read through a let alias.
+        text = ('fn main() { let scan = |p: &str| { let dir = p; std::fs::read_dir(dir).is_ok() }; '
+                'let root = "../".repeat(1); assert!(scan(&root)); }\n')
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        # A binding derived from the parameter, or a shadow that ends with its block, keeps the read.
+        for body in ('{ let p = "."; } std::fs::read_dir(p).is_ok()',
+                     'let input = p; let mut p = "."; p = input; std::fs::read_dir(p).is_ok()',
+                     'let p = p.trim(); std::fs::read_dir(p).is_ok()',
+                     'let (p, _) = (".", std::fs::read_dir(p)); true',
+                     'let (p, _) = ({ let local = "."; local }, std::fs::read_dir(p)); true',
+                     'let p = { std::fs::read_dir(p); "." }; true',
+                     'let dir; (dir, _) = (p, 0); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, _) = (p, 0); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, ..) = (p, 0); std::fs::read_dir(dir).is_ok()',
+                     'let dir; (dir, ..) = (p, 0); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, ..) = (p, 0, 1); std::fs::read_dir(dir).is_ok()',
+                     'let ((dir, _), _) = ((p, 0), 0); std::fs::read_dir(dir).is_ok()',
+                     'let r = p; let [r#type] = ["."]; std::fs::read_dir(r).is_ok()',
+                     'let (limits :: p, [ignored]) = (q(), [0]); std::fs::read_dir(p).is_ok()',
+                     'stringify!(let [p] = ["."];); std::fs::read_dir(p).is_ok()',
+                     'let [p, ..] = [["."], [p]][1]; std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'assert!({ let [p] = [input]; std::fs::read_dir(p).is_ok() }); true',
+                     'let input = p; let [p] = ["."]; '
+                     'let [_unused] = { let [p] = [input]; std::fs::read_dir(p).ok(); [0] }; true',
+                     'let input = p; let [p] = ["."]; '
+                     'let [p]: [&str; 1] = [input]; std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'let r#type(p) = r#type(input); std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'if let Some(p) = Some(input) { std::fs::read_dir(p).ok(); } true',
+                     'let input = p; let [p] = ["."]; '
+                     'while let Some(p) = Some(input) { std::fs::read_dir(p).ok(); break; } true',
+                     'let input = p; let [p] = ["."]; '
+                     'if ready() && let Some(p) = Some(input) { std::fs::read_dir(p).ok(); } true',
+                     'let input = p; let [p] = ["."]; '
+                     'if let Some(p) = { Some(input) } { std::fs::read_dir(p).ok(); } true',
+                     'let ' + '(' * 600 + 'dir' + ', _)' * 600 + ' = '
+                     + '(' * 600 + '"."' + ', p)' * 600 + '; std::fs::read_dir(dir).is_ok()',
+                     'let [dir] = [p]; std::fs::read_dir(dir).is_ok()',
+                     'let Wrapper { p: ignored } = wrap(0); std::fs::read_dir(p).is_ok()',
+                     'if let Some(p) = other() {} let n = 0; std::fs::read_dir(p).is_ok()',
+                     'if ready() && let Some(p) = other() {} let n = 0; std::fs::read_dir(p).is_ok()',
+                     'let (limits::p, [ignored]) = (q(), [0]); std::fs::read_dir(p).is_ok()',
+                     'let dir; { let alias = p; dir = alias; } std::fs::read_dir(dir).is_ok()',
+                     'let dir = { let tmp = p; tmp }; std::fs::read_dir(dir).is_ok()',
+                     'let mut dir = "."; dir = { let _ = 0; p }; std::fs::read_dir(dir).is_ok()',
+                     'let mut dir = p; (dir, _) = (".", std::fs::read_dir(dir)); true'):
+            text = ('fn main() { let scan = |p: &str| { ' + body + ' }; '
+                    'let root = "../".repeat(1); assert!(scan(&root)); }\n')
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        # A later `let` of the alias shadows it.
+        # A later `let` of the alias shadows it, a `let` in a block that ended before the read does
+        # not bind it, and a closure that reads only the unchanged "." reads nothing.
+        for body in ('let dir = p; let dir = "."; std::fs::read_dir(dir).is_ok()',
+                     'let dir = "."; { let dir = p; } std::fs::read_dir(dir).is_ok()',
+                     'let dir; (dir, _) = (".", p); std::fs::read_dir(dir).is_ok()',
+                     'let mut dir; (dir, _) = (p, 0); (dir, _) = (".", 0); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, _) = (".", p,); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, ..) = (".", p); std::fs::read_dir(dir).is_ok()',
+                     'let ((dir, _), _) = ((".", 0), p); std::fs::read_dir(dir).is_ok()',
+                     'let Pair { dir, .. } = Pair { dir: ".", other: p }; std::fs::read_dir(dir).is_ok()',
+                     'let Pair(dir, _) = Pair(".", p); std::fs::read_dir(dir).is_ok()',
+                     'let [.., dir] = [p, "."]; std::fs::read_dir(dir).is_ok()',
+                     'if let Some(p) = Some(".") { std::fs::read_dir(p).ok(); } true',
+                     'while let Some(p) = Some(".") { std::fs::read_dir(p).ok(); break; } true',
+                     'if ready() && let Some(p) = Some(".") { std::fs::read_dir(p).ok(); } true',
+                     'let input = p; if let Some(p) = Some(".") && input.is_dir() '
+                     '{ std::fs::read_dir(p).ok(); } true',
+                     'let input = p; let [p] = ["."]; '
+                     'if let Some(p) = Some(input) {} std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'while let Some(p) = Some(input) { break; } std::fs::read_dir(p).is_ok()',
+                     'let input = p; let [p] = ["."]; '
+                     'if ready() && let Some(p) = Some(input) {} std::fs::read_dir(p).is_ok()',
+                     'let (dir, mut other) = (".", p); std::fs::read_dir(dir).is_ok()',
+                     'let (dir, _) = (".", pair::<&str, Vec<u8>>(p, true)); std::fs::read_dir(dir).is_ok()'):
+            text = ('fn main() { let scan = |p: &str| { ' + body + ' }; '
+                    'let root = "../".repeat(1); assert!(scan(&root)); }\n')
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+
     def test_a_read_of_documentation_outside_every_member_must_be_declared(self):
         text = '#[test]\nfn t() { std::fs::read("../docs/guide.md").ok(); }\n'
         workspace, sources = self.two_members('a/tests/docs.rs', text, kind='test')
@@ -1540,20 +2178,23 @@ class GateSelectJobTests(unittest.TestCase):
     def test_every_job_reads_its_legs_from_the_select_job_or_os(self):
         # Without test-shards no `result` job reports `gate (<os>)`, so the gate legs still start
         # after a failed select and their `Selection passed` step fails them.
-        starts = {'gate': "${{ !cancelled() && (needs.select.result != 'failure' || inputs.test-shards == 0)"}
+        # Every job also waits for the main CI turn, which skips them all when a newer commit supersedes the run.
+        turn = "${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && "
+        starts = {'gate': turn + "(needs.select.result != 'failure' || inputs.test-shards == 0)"}
         for name in ('build', 'lint', 'gate'):
             with self.subTest(job=name):
                 job = GATE['jobs'][name]
                 self.assertIn('select', job['needs'])
                 self.assertEqual(job['strategy']['matrix']['os'], '${{ fromJSON(needs.select.outputs.os || inputs.os) }}')
-                start = starts.get(name, "${{ !cancelled() && needs.select.result != 'failure'")
+                start = starts.get(name, turn + "needs.select.result != 'failure'")
                 self.assertTrue(job['if'].startswith(start), job['if'])
 
     def test_select_runs_only_with_select_os_select_tests_shards_an_archive_or_a_split_warm(self):
         select = GATE['jobs']['select']
-        self.assertEqual(select['if'], "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
+        self.assertEqual(select['if'], "${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && ("
+                                       "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
                                        " || inputs.shard-members != '' || inputs.test-shards != 0"
-                                       " || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split")
+                                       " || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split) }}")
         inputs = GATE['on']['workflow_call']['inputs']
         self.assertEqual(inputs['select-os']['default'], '[]')
         self.assertEqual((inputs['select-tests']['type'], inputs['select-tests']['default']), ('boolean', 'false'))
@@ -1562,7 +2203,9 @@ class GateSelectJobTests(unittest.TestCase):
         self.assertEqual(checkout['with']['fetch-depth'], '2')
         # select-tests alone checks out the pull request and runs the selection.
         runs = "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
-        self.assertEqual(checkout['if'], f"github.event_name == 'pull_request' && ({runs})")
+        # markdown-only-skips-tests with test-shards also checks out the pull request, for the Markdown-only step.
+        markdown = "(inputs.test-shards != 0 && inputs.markdown-only-skips-tests && github.event.action != 'closed')"
+        self.assertEqual(checkout['if'], f"github.event_name == 'pull_request' && ({runs} || {markdown})")
         step = next(s for s in select['steps'] if s.get('id') == 'select')
         self.assertEqual(step['if'], runs)
         self.assertEqual((step['with']['select-tests'], step['with']['shard-members']),
@@ -1570,6 +2213,22 @@ class GateSelectJobTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in select['outputs'].items() if k.startswith('test')}, {
             'tests': '${{ steps.select.outputs.tests }}', 'test-filter': '${{ steps.select.outputs.filter }}',
             'test-skip': '${{ steps.select.outputs.skip }}'})
+
+    def test_inert_workflows_and_paths_are_off_by_default_and_reach_the_script(self):
+        inputs = GATE['on']['workflow_call']['inputs']
+        self.assertEqual((inputs['select-inert-workflows']['type'], inputs['select-inert-workflows']['default']),
+                         ('boolean', 'false'))
+        self.assertEqual(inputs['select-inert-paths']['default'], '')
+        step = next(s for s in GATE['jobs']['select']['steps'] if s.get('id') == 'select')
+        self.assertEqual((step['with']['inert-workflows'], step['with']['inert-paths']),
+                         ('${{ inputs.select-inert-workflows }}', '${{ inputs.select-inert-paths }}'))
+        action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual((action['inputs']['inert-workflows']['default'], action['inputs']['inert-paths']['default']),
+                         ('false', ''))
+        run = action['runs']['steps'][0]
+        self.assertEqual((run['env']['INERT_WORKFLOWS'], run['env']['INERT_PATHS']),
+                         ('${{ inputs.inert-workflows }}', '${{ inputs.inert-paths }}'))
+        self.assertIn('--inert-workflows "$INERT_WORKFLOWS" --inert-paths "$INERT_PATHS"', run['run'])
 
     def test_the_action_passes_shard_members_and_returns_the_shards(self):
         action = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)

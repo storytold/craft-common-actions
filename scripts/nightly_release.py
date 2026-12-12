@@ -106,7 +106,7 @@ def release_base(registry, rows):
         body = previous.get("body")
         n.require(isinstance(body, str) and body.count(MARKER_V2) == 1 and MARKER not in body,
                   "initial nightly version requires recorded publication history")
-        prior = loads(body.split(MARKER_V2, 1)[1].encode())
+        prior = loads(pub.publication_text(body, MARKER_V2).encode())
         n.require(isinstance(prior, dict) and isinstance(prior.get("plan"), dict)
                   and prior["plan"].get("stable_base") == initial,
                   "initial nightly base differs from recorded history")
@@ -285,7 +285,8 @@ def prior_policy(api, policy, request, current_request):
         0 < blob["size"] <= n.MAX_JSON_BYTES and isinstance(blob.get("content"), str), "missing bounded prior protected policy")
     raw = base64.b64decode(blob["content"].replace("\n", ""), validate=True)
     n.require(len(raw) == blob["size"], "prior policy size differs")
-    old_policy = loads(raw); r.request_contract(old_policy, request)
+    old_policy = r.recorded_nightly_policy(loads(raw), request.get("policy_sha256"))
+    r.request_contract(old_policy, request)
     n.require(old_policy["repository"] == policy["repository"] and old_policy["repository_id"] == policy["repository_id"] and
         old_policy["signer_workflow_path"] == policy["signer_workflow_path"], "historical trust root differs")
     return old_policy
@@ -318,7 +319,7 @@ def previous_publication(api, registry, policy, current_request, rows):
     n.require(isinstance(body, str), "invalid prior release body")
     if MARKER_V2 in body:
         n.require(body.count(MARKER_V2) == 1 and MARKER not in body, "ambiguous previous-publication marker")
-        prior = loads(body.split(MARKER_V2, 1)[1].encode())
+        prior = loads(pub.publication_text(body, MARKER_V2).encode())
         n.fields(prior, {"schema", "request", "plan", "quality", "signing"}, "published release policy")
         n.require(prior["schema"] == "craft-nightly-release-publication/v2", "unknown prior publication")
         request = prior["request"]; producer = request["producer"]
@@ -355,7 +356,7 @@ def previous_publication(api, registry, policy, current_request, rows):
         prior = p.verify_prior(api, registry, release)  # Frozen legacy historical parser, no process-env substitution.
         return {"identity": prior["identity"], "run": prior["run"]}
     n.require(body.count(MARKER) == 1, "ambiguous previous-publication marker")
-    prior = loads(body.split(MARKER, 1)[1].encode())
+    prior = loads(pub.publication_text(body, MARKER).encode())
     n.fields(prior, {"schema", "request", "plan", "quality", "signing"}, "published release policy")
     n.require(prior["schema"] == "craft-nightly-release-publication/v1", "unknown prior publication")
     request = prior["request"]; producer = request["producer"]
@@ -431,7 +432,7 @@ def linux_package_paths(pkg_dir, version, *, app=None, formats=None):
     for entry in sorted(root.iterdir()):
         if entry.is_dir() and not entry.is_symlink():
             continue
-        n.require(n.NAME.fullmatch(entry.name) and f"-{version}-linux-" in entry.name and
+        n.require(n.NAME.fullmatch(entry.name) and any(f"-{version}-{os_name}-" in entry.name for os_name in ("linux", "freebsd", "web")) and
             entry.name.endswith(r.PACKAGE_SUPPORT_SUFFIXES), f"invalid Linux package {entry.name}")
         present[entry.name] = entry
     if formats is not None:
@@ -803,7 +804,7 @@ def source_policy(source, environment):
         n.require(tooling_head ==
             policy["signer_tooling_revision"] == environment.get("TOOLING_REVISION"),
             "executing tooling checkout differs from reviewed signer pin")
-    return policy
+    return r.shared_nightly_policy(policy)
 
 
 def main():
@@ -821,6 +822,9 @@ def main():
             n.require(args.platform in plat.SUPPORTED, "unsupported release-ref platform")
         if args.mode.startswith("main-"):
             n.require(args.platform, "exact producer platform required")
+            platforms = json.loads(env.get("NIGHTLY_PLATFORMS", "[]"))
+            n.require(isinstance(platforms, list), "expected a producer platform list")
+            registry = apps.macos_registry(registry, app_name(), platforms)
             repository = n.trusted_context(registry, app_name(), env)["repository"]
             api = pub.HTTPTransport(repository, env.get("GH_TOKEN", ""))
             plan, producer = unsigned_plan(api, registry, env)
@@ -862,6 +866,7 @@ def main():
             outputs(plan_outputs(plan, args.platform)); return
         n.require(args.source, "actual protected release checkout required")
         policy = source_policy(args.source, env)
+        registry = apps.macos_registry(registry, app_name(), r.policy_platforms(policy))
         n.require(policy["schema"] == r.LIVE_POLICY, "live release-ref signing requires policy v3")
         api = pub.HTTPTransport(policy["repository"], env.get("GH_TOKEN", "")); sonar = SonarTransport()
         if args.mode == "admit":
