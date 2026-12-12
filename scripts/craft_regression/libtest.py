@@ -1,0 +1,58 @@
+"""Run exact named checks from a Rust test binary built by an existing CI job."""
+
+import argparse
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from .manifest import Invalid, require
+
+
+def check(binary, work, cases, evidence):
+    # Artifacts extracted by workflow runners can lose their execute bit. Keep
+    # the staged bytes and metadata untouched.
+    executable = work / binary.name
+    shutil.copyfile(binary, executable)
+    executable.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+    inventory = subprocess.run([executable, "--list"], check=True, capture_output=True, text=True)
+    names = {line.removesuffix(": test") for line in inventory.stdout.splitlines() if line.endswith(": test")}
+    missing = set(cases) - names
+    require(not missing, f"compiled test binary is missing {', '.join(sorted(missing))}")
+
+    results = []
+    for name in cases:
+        started = time.monotonic()
+        reply = subprocess.run([executable, "--exact", "--color", "never", "--", name],
+                               check=False, capture_output=True, text=True)
+        print(reply.stdout, end="")
+        print(reply.stderr, file=sys.stderr, end="")
+        passed = reply.returncode == 0 and f"test {name} ... ok" in reply.stdout.splitlines()
+        results.append({"test": name, "passed": passed, "seconds": round(time.monotonic() - started, 6)})
+        (evidence / "rust-tests.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    failed = [row["test"] for row in results if not row["passed"]]
+    require(not failed, f"Rust checks failed: {', '.join(failed)}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("tests", nargs="+")
+    args = parser.parse_args()
+    try:
+        require(len(set(args.tests)) == len(args.tests), "duplicate Rust test names")
+        check(args.binary, args.work, args.tests, Path(os.environ["CRAFT_REGRESSION_EVIDENCE"]))
+        verdict = {"version": 1, "status": "passed"}
+    except (Invalid, OSError, ValueError, subprocess.SubprocessError) as error:
+        verdict = {"version": 1, "status": "failed", "message": str(error)}
+    Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps(verdict) + "\n", encoding="utf-8")
+    return int(verdict["status"] == "failed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

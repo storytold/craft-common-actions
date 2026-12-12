@@ -1,6 +1,8 @@
 """release.yml's macos-architectures input: per-arch macOS legs with backward-compatible universal default."""
+import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -61,7 +63,7 @@ class MacosArchitecturesTests(unittest.TestCase):
         cache_step = next(s for s in STEPS if s.get('uses', '').startswith('Swatinem/rust-cache@'))
         self.assertEqual(cache_step['with']['key'], 'release-macos-${{ matrix.arch }}')
 
-        upload_step = next(s for s in STEPS if s.get('uses', '').startswith('actions/upload-artifact@'))
+        upload_step = step('Upload macOS release package')
         self.assertEqual(upload_step['with']['name'], 'release-macos-${{ matrix.arch }}')
 
     def test_architecture_check_accepts_supported_values_and_rejects_others(self):
@@ -209,6 +211,193 @@ class MacosArchitecturesTests(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn('::error::', res.stdout)
+
+        result = subprocess.run(
+            ['bash', '-euo', 'pipefail', '-c', validate['run']],
+            env=dict(os.environ, MACOS_ARCHITECTURES='["aarch64"]', REGRESSION_MANIFEST='catalog.json'),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('requires a universal macOS package', result.stdout)
+
+    def test_staged_release_check_runs_before_the_draft_and_blocks_a_failed_package(self):
+        check = step('Check the staged macOS release')
+        evidence_upload = step('Upload macOS regression evidence')
+        upload = step('Upload macOS release package')
+        draft = DATA['jobs']['release']
+        version_steps = DATA['jobs']['version']['steps']
+        prepare = next(s for s in version_steps if s.get('name') == 'Validate macOS regression catalog')
+        resolve = next(s for s in version_steps if s.get('id') == 'v')
+        self.assertLess(version_steps.index(prepare), version_steps.index(resolve))
+        self.assertIn('version', DATA['jobs']['macos-build']['needs'])
+        self.assertIn('preflight-release', prepare['run'])
+        self.assertLess(STEPS.index(check), STEPS.index(evidence_upload))
+        self.assertLess(STEPS.index(evidence_upload), STEPS.index(upload))
+        self.assertEqual(evidence_upload['with']['name'], 'macos-regression-results-${{ github.run_attempt }}')
+        self.assertEqual(evidence_upload['with']['path'], '${{ steps.macos-regression.outputs.evidence-path }}')
+        self.assertNotIn('if', upload)
+        self.assertEqual(
+            upload['with']['overwrite'],
+            "${{ github.run_attempt > 1 && matrix.arch == 'universal' && "
+            "steps.macos-regression.outputs.approved-candidate != '' }}",
+        )
+        self.assertIn("matrix.arch == 'universal'", check['if'])
+        self.assertIn('macos', draft['needs'])
+        self.assertIn("inputs.macos-regression-manifest == '' || needs.macos.result == 'success'", draft['if'])
+        self.assertEqual(MACOS['outputs']['approved-regression-candidate'], '${{ steps.macos-regression.outputs.approved-candidate }}')
+        draft_action = next(s for s in draft['steps'] if s.get('uses') == '$/actions/draft-release')
+        self.assertEqual(draft_action['with']['tested-candidate'], '${{ needs.macos.outputs.approved-regression-candidate }}')
+
+        require_candidate = next(s for s in draft['steps'] if s.get('name') == 'Require approved regression evidence')
+        rejected = subprocess.run(
+            ['bash', '-euo', 'pipefail', '-c', require_candidate['run']],
+            env=dict(os.environ, APPROVED_CANDIDATE=''), capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('no approved candidate', rejected.stderr)
+
+        system = platform.system()
+        host = 'macos' if system == 'Darwin' else system.lower()
+        machine = platform.machine().lower()
+        arch = {'aarch64': 'arm64', 'amd64': 'x64', 'x86_64': 'x64', 'i386': 'x86', 'i686': 'x86'}.get(machine, machine)
+        adapter = """
+import json
+import os
+from pathlib import Path
+import sys
+
+passed = Path(sys.argv[1]).read_bytes() == b"valid demo package"
+result = {"version": 1, "status": "passed"} if passed else {
+    "version": 1, "status": "failed", "message": "demo package failed its check"
+}
+Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps(result))
+sys.exit(int(not passed))
+"""
+        catalog = {
+            'version': 1,
+            'app': 'demo',
+            'targets': {'macos-arm64': {'host_os': host, 'host_arch': arch}},
+            'interactions': {'launch': {'cli': ['macos-arm64']}},
+            'scenarios': {
+                'launch': {
+                    'profiles': ['release'], 'targets': ['macos-arm64'], 'timeout_seconds': 10,
+                    'covers': [{'interaction': 'launch', 'entry_point': 'cli'}],
+                    'artifacts': ['macos-universal-dmg'], 'adapter_files': ['probe.py'],
+                    'command': ['{python}', '-B', 'probe.py', '{artifact:macos-universal-dmg}'],
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(['git', 'init', '-q', root], check=True)
+            subprocess.run(
+                ['git', '-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                 '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture', '--allow-empty'],
+                check=True,
+            )
+            (root / 'release-regression-tooling').symlink_to(ROOT, target_is_directory=True)
+            (root / 'probe.py').write_text(adapter, encoding='utf-8')
+            catalog_path = root / 'catalog.json'
+            catalog['targets']['macos-arm64'] = {'host_os': 'macos', 'host_arch': 'arm64'}
+            catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+            preflight = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', prepare['run']],
+                cwd=root, env=dict(os.environ, REGRESSION_MANIFEST='catalog.json', APP_NAME='demo'),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(preflight.returncode, 0, preflight.stderr)
+            self.assertFalse((root / 'dist').exists())
+
+            catalog['targets']['macos-arm64'] = {'host_os': host, 'host_arch': arch}
+            catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+            stage = root / 'dist/release'
+            stage.mkdir(parents=True)
+            runner_temp = root / 'runner temp'
+            runner_temp.mkdir()
+            old_evidence = root / 'macos-regression-results'
+            old_evidence.mkdir()
+            (old_evidence / 'report.json').write_text('old evidence', encoding='utf-8')
+            env = dict(os.environ, REGRESSION_MANIFEST='catalog.json', GITHUB_STEP_SUMMARY=str(root / 'summary.md'),
+                       RUNNER_TEMP=str(runner_temp))
+
+            package = stage / 'demo-macos-universal.dmg'
+            observed_paths = set()
+            for expected, payload in [(2, None), (0, b'valid demo package'), (1, b'invalid demo package')]:
+                with self.subTest(exit_code=expected):
+                    step_output = root / f'step-output-{expected}'
+                    if payload is not None:
+                        package.write_bytes(payload)
+                    result = subprocess.run(
+                        ['bash', '-euo', 'pipefail', '-c', check['run']],
+                        cwd=root, env=dict(env, GITHUB_OUTPUT=str(step_output)),
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    outputs = dict(line.split('=', 1) for line in step_output.read_text(encoding='utf-8').splitlines())
+                    evidence = Path(outputs.pop('evidence-path'))
+                    self.assertEqual(evidence.parent.parent, runner_temp)
+                    self.assertNotIn(evidence, observed_paths)
+                    observed_paths.add(evidence)
+                    stderr_log = evidence / 'launch/stderr.log'
+                    details = result.stdout + result.stderr
+                    if stderr_log.is_file():
+                        details += stderr_log.read_text(encoding='utf-8')
+                    self.assertEqual(result.returncode, expected, details)
+                    if payload is None:
+                        problem = json.loads((evidence / 'preflight-error.json').read_text(encoding='utf-8'))
+                        self.assertIn('found 0', problem['message'])
+                        self.assertFalse((evidence / 'release-decision.json').exists())
+                    else:
+                        decision = json.loads((evidence / 'release-decision.json').read_text(encoding='utf-8'))
+                        self.assertEqual((decision['allowed'], decision['required']), (expected == 0, 1))
+                        receipt = json.loads((evidence / 'candidate.json').read_text(encoding='utf-8'))
+                        self.assertEqual(receipt['artifacts']['macos-universal-dmg']['path'], package.name)
+                    if expected == 0:
+                        self.assertEqual(json.loads(outputs.pop('approved-candidate')), receipt)
+                    else:
+                        self.assertNotIn('approved-candidate', outputs)
+                    self.assertFalse(outputs)
+
+            self.assertEqual((old_evidence / 'report.json').read_text(encoding='utf-8'), 'old evidence')
+
+    def test_draft_checksum_step_requires_the_tested_revision_and_downloaded_bytes(self):
+        action_dir = ROOT / 'actions/draft-release'
+        action = yaml.load((action_dir / 'action.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+        steps = action['runs']['steps']
+        check = next(s for s in steps if s.get('name') == 'Compute checksums')
+        upload = next(s for s in steps if s.get('name') == 'Create or update draft release')
+        self.assertLess(steps.index(check), steps.index(upload))
+
+        revision = 'a' * 40
+        filename = 'demo-macos-universal.dmg'
+        tested_bytes = b'tested demo package'
+        candidate = {
+            'version': 1, 'app': 'demo', 'revision': revision,
+            'artifacts': {'macos-universal-dmg': {'path': filename, 'sha256': hashlib.sha256(tested_bytes).hexdigest()}},
+        }
+        env = dict(os.environ, GITHUB_ACTION_PATH=str(action_dir), SIGNING_ENABLED='false',
+                   TESTED_CANDIDATE=json.dumps(candidate))
+        for payload, source, error in [
+            (tested_bytes, revision, ''),
+            (b'different downloaded bytes', revision, 'release SHA-256 differs'),
+            (None, revision, 'found 0'),
+            (tested_bytes, 'b' * 40, 'differs from the release source revision'),
+        ]:
+            with self.subTest(payload=payload, source=source), tempfile.TemporaryDirectory() as directory:
+                artifacts = Path(directory)
+                (artifacts / 'untested.zip').touch()
+                if payload is not None:
+                    (artifacts / filename).write_bytes(payload)
+                result = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', check['run']],
+                    cwd=artifacts, env=dict(env, GITHUB_SHA=source),
+                    capture_output=True, text=True, timeout=10,
+                )
+                if error:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(error, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn('Verified 1 tested release assets against SHA256SUMS', result.stdout)
 
     def test_packaged_filename_check_prevents_cross_leg_collisions(self):
         check = step('Check packaged macOS filenames')

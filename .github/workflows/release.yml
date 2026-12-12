@@ -34,6 +34,10 @@ on:
         type: boolean
         required: false
         default: false
+      macos-regression-manifest:
+        description: "Optional app catalog for release checks on the staged universal DMG (macos-arm64 target, macos-universal-dmg artifact)."
+        type: string
+        default: ""
       macos-cargo-features:
         description: "Cargo features for the macos-split-build compile jobs, comma-separated (e.g. heif). Pass the features the app's package.sh builds with, or the split binaries lack them"
         type: string
@@ -333,6 +337,7 @@ jobs:
       - name: Validate macos-architectures
         env:
           MACOS_ARCHITECTURES: ${{ inputs.macos-architectures }}
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
         run: |
           python3 - <<'PY'
           import json, os, sys
@@ -353,7 +358,28 @@ jobs:
           if len(set(arches)) != len(arches):
               print(f"::error::duplicate entries in macos-architectures: {arches}")
               sys.exit(1)
+          if os.environ.get("REGRESSION_MANIFEST") and "universal" not in arches:
+              print("::error::macos-regression-manifest requires a universal macOS package")
+              sys.exit(1)
           PY
+      - name: Check out release regression preflight
+        if: inputs.macos-regression-manifest != '' && inputs.photocraft-024-draft-id == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-regression-tooling
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Validate macOS regression catalog
+        if: inputs.macos-regression-manifest != '' && inputs.photocraft-024-draft-id == ''
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+        run: |
+          python3 -B release-regression-tooling/scripts/craft-regression.py preflight-release \
+            --manifest "$REGRESSION_MANIFEST" --app "$APP_NAME" \
+            --target macos-arm64 --host macos arm64 --artifact-id macos-universal-dmg
       - id: v
         name: Resolve version
         uses: storytold/craft-common-actions/actions/resolve-version@main
@@ -447,6 +473,9 @@ jobs:
     needs: [version, macos-build]
     runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
+    outputs:
+      # Only the universal packaging leg can set an approved candidate.
+      approved-regression-candidate: ${{ steps.macos-regression.outputs.approved-candidate }}
     strategy:
       fail-fast: false
       matrix:
@@ -636,15 +665,49 @@ jobs:
                 ;;
             esac
           done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-macos-${{ matrix.arch }}
-          path: dist/release/*
-          if-no-files-found: error
       - name: Remove temporary keychain
         if: always()
         run: |
           if [ -n "${MACOS_KEYCHAIN:-}" ]; then security delete-keychain "$MACOS_KEYCHAIN" || true; fi
+      - name: Check out release regression tooling
+        if: matrix.arch == 'universal' && inputs.macos-regression-manifest != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-regression-tooling
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Check the staged macOS release
+        if: matrix.arch == 'universal' && inputs.macos-regression-manifest != ''
+        id: macos-regression
+        shell: bash
+        env:
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+        run: |
+          work="$(mktemp -d "$RUNNER_TEMP/macos-regression.XXXXXX")"
+          results="$work/results"
+          printf 'evidence-path=%s\n' "$results" >> "$GITHUB_OUTPUT"
+          python3 -B release-regression-tooling/scripts/craft-regression.py check-release \
+            --manifest "$REGRESSION_MANIFEST" --target macos-arm64 \
+            --artifacts-dir dist/release --artifact-glob macos-universal-dmg '*.dmg' \
+            --output "$results" --summary "$GITHUB_STEP_SUMMARY" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Upload macOS regression evidence
+        if: always() && steps.macos-regression.outputs.evidence-path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-regression-results-${{ github.run_attempt }}
+          path: ${{ steps.macos-regression.outputs.evidence-path }}
+          if-no-files-found: warn
+      - name: Upload macOS release package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/release/*
+          if-no-files-found: error
+          # Replace a prior upload only after a retry approves the new package.
+          overwrite: ${{ github.run_attempt > 1 && matrix.arch == 'universal' && steps.macos-regression.outputs.approved-candidate != '' }}
 
   windows:
     if: inputs.photocraft-024-draft-id == ''
@@ -1865,7 +1928,7 @@ jobs:
   release:
     timeout-minutes: 10
     name: Draft GitHub Release
-    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) }}
+    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}
     needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
@@ -1876,13 +1939,23 @@ jobs:
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
-      - uses: storytold/craft-common-actions/actions/draft-release@main
+      - name: Require approved regression evidence
+        if: inputs.macos-regression-manifest != ''
+        env:
+          APPROVED_CANDIDATE: ${{ needs.macos.outputs.approved-regression-candidate }}
+        run: |
+          if [ -z "$APPROVED_CANDIDATE" ]; then
+            echo "::error::The macOS release check produced no approved candidate." >&2
+            exit 1
+          fi
+      - uses: $/actions/draft-release
         with:
           version: ${{ needs.version.outputs.version }}
           app-title: ${{ inputs.app-title }}
           prerelease: ${{ needs.version.outputs.prerelease }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           signing-key: ${{ github.ref == 'refs/heads/release' && secrets.LINUX_SIGNING_KEY || '' }}
+          tested-candidate: ${{ needs.macos.outputs.approved-regression-candidate }}
       - name: Publish the release
         if: inputs.publish && !inputs.dry-run && github.ref == 'refs/heads/release'
         env:

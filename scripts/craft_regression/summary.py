@@ -1,0 +1,71 @@
+"""Summaries for local files and GitHub Actions."""
+
+from html import escape
+
+
+def append_summary(path, lines):
+    if path is not None:
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write("\n".join(lines) + "\n")
+
+
+def append_reason(lines, message, indent):
+    reason = next((line.strip() for line in message.splitlines() if line.strip()), "")
+    if reason:
+        preview = reason[:240] + ("…" if len(reason) > 240 else "")
+        lines.append(f"{indent}- <code>{escape(preview)}</code>")
+
+
+def suite_summary_lines(report):
+    lines = [
+        f"### Craft regression · {report['profile']} · {report['target']}",
+        "",
+        f"Elapsed time {report['seconds']:.2f}s",
+        "",
+    ]
+    if not report["results"]:
+        lines.append("No scenarios matched the changed paths.")
+    for name, result in report["results"].items():
+        lines.append(f"- `{name}` · **{result['status']}**")
+        append_reason(lines, result.get("message", ""), "  ")
+        for budget in result.get("budgets", []):
+            if budget["status"] != "passed":
+                lines.append(f"  - `{budget['metric']}` · {budget['status']}")
+                append_reason(lines, budget.get("reason", ""), "    ")
+    return lines
+
+
+def release_summary(path, decision):
+    if path is None:
+        return
+    timing = decision["timing"]
+    verdict = "allowed" if decision["allowed"] else "blocked"
+    lines = [
+        f"### Release promotion {verdict}",
+        "",
+        f"- {decision['accepted']} of {decision['required']} required cases accepted",
+    ]
+    if check := decision.get("check_timing"):
+        lines.extend([
+            f"- {check['total_seconds']:.2f}s from catalog validation through the release decision",
+            f"  - {check['catalog_and_inventory_seconds']:.2f}s for catalog validation and package inventory",
+            f"  - {check['suite_seconds']:.2f}s for the test suite",
+            f"  - {check['verification_seconds']:.2f}s for evidence verification",
+        ])
+    elif timing["timed_reports"]:
+        lines.extend([
+            f"- {timing['runner_seconds']:.2f}s of runner time",
+            f"- {timing['active_wall_seconds']:.2f}s with tests running",
+            f"- {timing['wall_seconds']:.2f}s from first report start to last finish",
+        ])
+    if timing["untimed_reports"]:
+        lines.append(f"- {timing['untimed_reports']} reports without usable timing")
+    blocked = [case for case in decision["required_cases"] if case["status"] != "accepted"]
+    if blocked:
+        lines.extend(["", "| Target | Required case | Evidence |", "| --- | --- | --- |"])
+        for case in blocked:
+            lines.append(f"| `{case['target']}` | `{case['scenario']}` | {case['status']} |")
+    if decision["reasons"]:
+        lines.extend(["", "First blocking reason", ""])
+        lines.extend(f"    {line}" for line in decision["reasons"][0].splitlines())
+    append_summary(path, lines)

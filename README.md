@@ -49,6 +49,15 @@ Every build job sets `VERSION`, `BUILD_DATE` and `BUILD_SHA`, and the app's own
 new app needs no change here; without that line it is `app-name` in capitals (`craft-anything`:
 `CRAFT_ANYTHING`).
 
+#### Release regression checks
+
+An app can set `macos-regression-manifest` to check its universal DMG before draft creation.
+GitHub Actions validates the catalog before building, runs the app's checks on the packaging
+worker, uploads the evidence, and verifies that the draft receives the tested DMG. The app
+owns its test cases and fixtures. The shared Python runner executes the cases, records the
+results, and makes the release decision. See [shared regression suites](docs/regression.md)
+for the local command and the reusable quick and release matrix workflows.
+
 #### Cutting a release
 
 `scripts/cut_release.py <owner/app>` cuts a release without a version-bump pull request, so a
