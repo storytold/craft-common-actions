@@ -1,0 +1,56 @@
+id: string-error
+language: rust
+severity: error
+message: String as an error type
+note: |
+  Return a #[derive(thiserror::Error)] enum, so a caller can match on what failed and the
+  messages live with their variants.
+rule:
+  any:
+    - pattern:
+        context: type T = Result<$OK, String>;
+        selector: generic_type
+    - pattern:
+        context: type T = std::result::Result<$OK, String>;
+        selector: generic_type
+    - pattern:
+        context: type T = Result<$OK, std::string::String>;
+        selector: generic_type
+    - pattern:
+        context: type T = std::result::Result<$OK, std::string::String>;
+        selector: generic_type
+    # A renamed std::result::Result import, where the file brings it in under that name.
+    - all:
+        - any:
+            - pattern:
+                context: type T = $R<$OK, String>;
+                selector: generic_type
+            - pattern:
+                context: type T = $R<$OK, std::string::String>;
+                selector: generic_type
+        # Only where the import is visible: a direct item of the file, a block or a module body around the type.
+        - any:
+            - inside:
+                kind: source_file
+                stopBy: end
+                has:
+                  pattern: use std::result::Result as $R;
+            - inside:
+                kind: block
+                stopBy: end
+                has:
+                  pattern: use std::result::Result as $R;
+            - inside:
+                kind: declaration_list
+                stopBy: end
+                has:
+                  pattern: use std::result::Result as $R;
+    - pattern: Err(format!($$$))
+    - pattern: Err($S.to_string())
+    - pattern: Err(String::from($$$))
+    - all:
+        - pattern: Err($S)
+        - has:
+            kind: arguments
+            has:
+              kind: string_literal

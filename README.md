@@ -1284,6 +1284,31 @@ Findings show up as annotations on the pull request; a failing scan also lists e
 error-severity finding fails the job. ast-grep is pinned and its download checked against a
 SHA256 kept in the action, since its releases publish none; pass `sha256` with another `version`.
 
+The rules of [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
+(Craft CLI conventions) are kept here, so an app does not copy them. `shared-rules` names the sets to
+apply, separated by spaces; each set's own rule tests run before the scan, and the scan uses the same
+paths as the app's own config:
+
+| Set | Rules |
+|---|---|
+| `rfc-0018` | `args-os` (no `std::env::args()`, rule 1.5), `clap-error-message` and `clap-error-message-variable` (no string passed to clap's `Command::error`, rule 2.2) |
+| `rfc-0018-string-error` | `string-error` (no `Result<_, String>`, rule 2.2). It is a separate set because most apps return `Result<_, String>` somewhere today: an app turns it on once it has none left |
+
+An app with no rules of its own passes `config: ""`:
+
+```yaml
+jobs:
+  ast-grep:
+    uses: storytold/craft-common-actions/.github/workflows/ast-grep.yml@main
+    with:
+      config: ""
+      shared-rules: rfc-0018
+      paths: apps/photocraft-cli
+```
+
+With a `config` as well, both run. Existing callers that pass only `config` and `paths` are unchanged. A
+rule that is only specific to one app stays in that app's `sgconfig.yml`.
+
 #### Caller Example:
 ```yaml
 jobs:
@@ -1479,7 +1504,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/msi-lint`: Fails when a built MSI has a script custom action (JScript, VBScript), or a custom action whose program or arguments name a script host (PowerShell, `cmd`, `wscript`, `cscript`, `mshta`, `rundll32`, `regsvr32`), looking in its `Target`, the property, file name or binary its program comes from (a binary by its name and by the version resource of its stream), every property value (a `[#File]` reference counts as the file's name), and the registry, file and folder searches whose result an action or property uses (a prerequisite check that only reads PowerShell's key passes); a script file (`.bat`, `.cmd`, `.vbs`, `.js`, `.ps1`, ...) or `%ComSpec%` counts too. Reads the MSI's tables and binary streams; nothing in it runs. `msi-glob` defaults to `dist/release/*.msi`; none matching is a warning. Tested by `test-msi-lint.yml`.
 - `actions/windows-install-policy`: Builds and checks metadata-only Windows installer fixtures, or checks an existing MSI against the caller's installation policy (see "Windows installation policy").
 - `actions/setup-windows-signing`: Exports the shared Authenticode signing script (`CRAFT_SIGN_SCRIPT`) for the app's packaging step (see "Windows code signing").
-- `actions/ast-grep`: Installs a pinned ast-grep, runs the caller's rule tests and scans with its `sgconfig.yml` (see `ast-grep.yml`).
+- `actions/ast-grep`: Installs a pinned ast-grep, runs the caller's rule tests and scans with its `sgconfig.yml` and the shared RFC-0018 rule sets it names in `shared-rules` (see `ast-grep.yml`).
 - `actions/export-app-build-env`: Sets the app's own `<PREFIX>_VERSION`, `<PREFIX>_BUILD_DATE` and `<PREFIX>_BUILD_SHA` for the steps after it, with the prefix its `packaging/env.sh` reads (or `env-prefix`); its `names` output lists them for a VM's `envs`.
 - `actions/release-codegen-units`: Checks `release.yml`'s `codegen-units` input and, when it is set, exports `CARGO_PROFILE_RELEASE_CODEGEN_UNITS` for the rest of the job; an empty value exports nothing. A value that is not a whole number from 1 to 4294967295 fails the step. Run it before the Rust cache step, since rust-cache keys on `CARGO_*` variables.
 - `actions/check-git-sources`: The check `git-sources.yml` runs, for a job that has already checked out the app; `allowed-prefix` changes where git dependencies may come from (default `git+https://github.com/storytold/`).
