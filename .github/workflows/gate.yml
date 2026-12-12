@@ -187,6 +187,21 @@ on:
         type: string
         required: false
         default: "cargo-nextest@0.9.150"
+      runtime-only-shards:
+        description: "Skip build-only setup on archive-backed test shards (opt-in)"
+        type: boolean
+        required: false
+        default: false
+      runtime-packages:
+        description: "Linux runtime-only apt packages for archive shards when runtime-only-shards is true"
+        type: string
+        required: false
+        default: ""
+      runtime-tools:
+        description: "Tools installed on archive shards when runtime-only-shards is true"
+        type: string
+        required: false
+        default: "cargo-nextest@0.9.150"
       env:
         description: "KEY=VALUE lines added to the environment of every leg before the cache is restored"
         type: string
@@ -1002,6 +1017,9 @@ jobs:
           toolchain: ${{ inputs.toolchain }}
           targets: ${{ inputs.targets }}
           tools: ${{ inputs.tools }}
+          runtime-only: ${{ inputs.runtime-only-shards && matrix.part == 'shard' && inputs.archive-command != '' }}
+          runtime-packages: ${{ inputs.runtime-packages }}
+          runtime-tools: ${{ inputs.runtime-tools }}
           rust-cache: ${{ !(matrix.part == 'shard' && inputs.archive-command != '') }}
           cache-version: ${{ inputs.cache-version }}
           cache-job: ${{ inputs.cache-name != '' && format('gate-{0}', inputs.cache-name) || 'gate' }}
