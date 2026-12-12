@@ -88,9 +88,19 @@ def fetch_issues(
         request = urllib.request.Request(f"{base_url.rstrip('/')}/api/issues/search?{query}", headers=headers)
         with open_url(request, timeout=60) as response:
             payload = json.load(response)
-        page_issues = payload.get("issues") or []
+        if not isinstance(payload, dict):
+            raise ValueError("SonarCloud response must be a JSON object")
+        page_issues = payload.get("issues")
+        if page_issues is None:
+            page_issues = []
+        if not isinstance(page_issues, list):
+            raise ValueError("SonarCloud response must contain an issues list")
+        paging = payload.get("paging")
+        raw_total = paging.get("total") if isinstance(paging, dict) else None
+        if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+            raise ValueError("SonarCloud response must contain a non-negative paging.total")
         issues.extend(page_issues)
-        total = int((payload.get("paging") or {}).get("total") or len(issues))
+        total = raw_total
         if total >= SONAR_PAGING_CAP:
             raise ValueError(
                 f"SonarCloud reports {total} unresolved issues (cap {SONAR_PAGING_CAP}); "
@@ -101,10 +111,11 @@ def fetch_issues(
         page += 1
 
 
-def reduce_issue(issue: dict) -> dict:
+def reduce_issue(issue: dict, project_key: str) -> dict:
     """Keep the file, position, rule and message an AI needs to fix one finding."""
     component = issue.get("component") or ""
-    file = component.split(":", 1)[1] if ":" in component else component
+    prefix = f"{project_key}:"
+    file = component[len(prefix):] if component.startswith(prefix) else component
     text_range = issue.get("textRange") or {}
     return {
         "file": file,
@@ -130,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
         print(f"sonar_issues: {error}", file=sys.stderr)
         return 1
-    output = {"total": total, "issues": [reduce_issue(issue) for issue in issues]}
+    output = {"total": total, "issues": [reduce_issue(issue, args.project_key) for issue in issues]}
     text = json.dumps(output, indent=2) + "\n"
     try:
         if args.out:

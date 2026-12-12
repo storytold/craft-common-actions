@@ -39,7 +39,7 @@ class SonarIssuesTests(unittest.TestCase):
             "message": "Do not use a variable in a path.",
         }
         self.assertEqual(
-            sonar_issues.reduce_issue(issue),
+            sonar_issues.reduce_issue(issue, "storytold_craft-common-actions"),
             {
                 "file": "actions/packaging-lint/action.yml",
                 "line": 79,
@@ -54,7 +54,7 @@ class SonarIssuesTests(unittest.TestCase):
 
     def test_reduce_issue_keeps_file_level_issues(self):
         self.assertEqual(
-            sonar_issues.reduce_issue({"component": "project:README.md", "rule": "x:1", "message": "m"}),
+            sonar_issues.reduce_issue({"component": "project:README.md", "rule": "x:1", "message": "m"}, "project"),
             {
                 "file": "README.md",
                 "line": None,
@@ -66,6 +66,10 @@ class SonarIssuesTests(unittest.TestCase):
                 "message": "m",
             },
         )
+
+    def test_reduce_issue_strips_a_project_key_containing_a_colon(self):
+        issue = {"component": "org:project:src/a.py", "rule": "x:1", "message": "m"}
+        self.assertEqual(sonar_issues.reduce_issue(issue, "org:project")["file"], "src/a.py")
 
     def test_fetch_issues_follows_paging(self):
         pages = [
@@ -85,6 +89,19 @@ class SonarIssuesTests(unittest.TestCase):
         self.assertIn("resolved=false", requests[0])
         self.assertIn("p=2", requests[1])
 
+    def test_fetch_issues_rejects_malformed_payloads(self):
+        cases = (
+            ([], "JSON object"),
+            ({"paging": {}, "issues": []}, "paging.total"),
+            ({"paging": {"total": "1"}, "issues": []}, "paging.total"),
+            ({"paging": {"total": 1}, "issues": {}}, "issues list"),
+        )
+        for payload, message in cases:
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, message):
+                sonar_issues.fetch_issues(
+                    "p", "https://sonar.example", opener=lambda *_args, **_kwargs: FakeResponse(payload)
+                )
+
     def test_main_writes_the_filtered_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "issues.json"
@@ -92,7 +109,7 @@ class SonarIssuesTests(unittest.TestCase):
             with mock.patch.object(sonar_issues, "fetch_issues", return_value=(1, [issue])):
                 self.assertEqual(sonar_issues.main(["p", "--out", str(out)]), 0)
             written = json.loads(out.read_text())
-        self.assertEqual(written, {"total": 1, "issues": [sonar_issues.reduce_issue(issue)]})
+        self.assertEqual(written, {"total": 1, "issues": [sonar_issues.reduce_issue(issue, "p")]})
 
     def test_base_url_must_be_https_and_credential_free(self):
         for url in (
