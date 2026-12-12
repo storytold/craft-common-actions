@@ -268,10 +268,14 @@ def execute(args):
     if args.base:
         require(args.profile == "quick", "--base is only supported in the quick profile")
         try:
-            changes = (changes or []) + changed_from(root, args.base)
+            from_base = changed_from(root, args.base)
         except subprocess.CalledProcessError:
+            from_base = None
+        if from_base is None:
             print("Git base unavailable, running all quick scenarios", file=sys.stderr)
             changes = None
+        else:
+            changes = (changes or []) + from_base
     if args.target is None:
         matrix = manifest.plan_matrix(args.profile, args.scenario, changes, root=root)
         print(json.dumps({

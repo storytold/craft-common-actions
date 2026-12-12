@@ -48,10 +48,16 @@ def revision(root):
 
 
 def changed_from(root, base):
-    resolved = subprocess.run(["git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"],
-                              cwd=root, check=True, capture_output=True, text=True)
-    ancestor = resolved.stdout.strip()
-    require(COMMIT.fullmatch(ancestor), "Git base did not resolve to a full commit ID")
+    if not base or not base.isprintable():
+        return None
+    # Feed one revision expression as data. Only a verified commit ID becomes a diff argument.
+    resolved = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        input=f"{base}^{{commit}}\n", cwd=root, check=True, capture_output=True, encoding="utf-8",
+    )
+    ancestor, _, kind = resolved.stdout.strip().partition(" ")
+    if kind != "commit" or not COMMIT.fullmatch(ancestor):
+        return None
     changed = subprocess.check_output(
         ["git", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", f"{ancestor}...HEAD", "--"],
         cwd=root,

@@ -942,7 +942,11 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
     def test_path_selection_and_explicit_scenario_selection(self):
         args = ["--profile", "quick", "--target", "native"]
         self.assertEqual(json.loads(self.cli("plan", *args, "--changed-path", "notes.md").stdout)["scenarios"], [])
-        self.assertEqual(json.loads(self.cli("plan", *args, "--base", self.revision).stdout)["scenarios"], [])
+        self.git("branch", "comparison")
+        for base in (self.revision, "comparison", "HEAD"):
+            with self.subTest(base=base):
+                plan = json.loads(self.cli("plan", *args, "--base", base).stdout)
+                self.assertEqual(plan["scenarios"], [])
         for selected in (("--changed-path", "src/editor.rs"), ("--scenario", "open-cli"), ("--base", "unknown")):
             found = json.loads(self.cli("plan", *args, *selected).stdout)["scenarios"]
             self.assertEqual([row["id"] for row in found], ["open-cli"])
