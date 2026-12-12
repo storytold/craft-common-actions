@@ -234,6 +234,12 @@ runs:
         mode: restore
 
     # After rust-cache, so its key does not depend on RUSTC_WRAPPER.
+    # Tool source and integrity: the action itself is pinned to a full commit SHA (v0.0.11);
+    # its `version` input selects a release tag published on mozilla/sccache GitHub releases,
+    # which the action downloads together with that release's .sha256 sidecar and verifies
+    # (a mismatch fails this step). This verifies the downloaded archive; existing tool-cache
+    # entries are not verified, and the sidecar does not protect against a binary and sidecar
+    # changed together.
     - name: Install sccache
       if: inputs.sccache == 'true'
       uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -246,29 +252,31 @@ runs:
       env:
         WRITES: ${{ inputs.writes }}
         # sccache leaves `--check-cfg` out of its key, so after a change to the expected cfgs a
-        # cached compile would replay its old `unexpected_cfgs` warnings. A change to the files
-        # that declare them (Cargo.toml lints, build scripts), or to cache-version, starts a
-        # fresh sccache cache instead.
+        # cached compile would replay its old `unexpected_cfgs` warnings. On the GitHub Actions
+        # cache backend, a change to `Cargo.toml`/`build.rs` or `cache-version` rotates
+        # `SCCACHE_GHA_VERSION` to a fresh cache; S3 and WebDAV backends are scoped by
+        # `cache-version` (`sccache/$CACHE_VERSION`) unless overridden by their key-prefix vars.
         VERSION: ${{ inputs.cache-version }}-${{ hashFiles('**/Cargo.toml', '**/build.rs') }}
         CACHE_VERSION: ${{ inputs.cache-version }}
       run: |
         echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-        if [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
-          # Runner pod provides WebDAV sccache (read-write on trusted runners with writer
-          # credentials, anonymous read-only on untrusted runners). The prefix is cache-version
-          # alone, not the Cargo.toml hash, so every repository shares one store and dependency
-          # compiles hit across apps: dependencies build with --cap-lints allow and replay no
-          # warnings, and a stale workspace warning after a lints change is fixed by bumping
-          # cache-version.
+        echo "SCCACHE_BASEDIRS=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+        echo "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS=CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH" >> "$GITHUB_ENV"
+        if [ -n "${SCCACHE_BUCKET:-}" ]; then
+          if [ -z "${SCCACHE_S3_KEY_PREFIX:-}" ]; then
+            echo "SCCACHE_S3_KEY_PREFIX=sccache/$CACHE_VERSION" >> "$GITHUB_ENV"
+          fi
+          echo "SCCACHE_GHA_VERSION=" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
+          if [ -z "${SCCACHE_S3_RW_MODE:-}" ] && [ "$WRITES" != true ]; then
+            echo "SCCACHE_S3_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
+          fi
+        elif [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
           if [ -z "${SCCACHE_WEBDAV_KEY_PREFIX:-}" ]; then
             echo "SCCACHE_WEBDAV_KEY_PREFIX=sccache/$CACHE_VERSION" >> "$GITHUB_ENV"
           fi
-          # sccache picks the GitHub Actions backend before WebDAV whenever SCCACHE_GHA_VERSION
-          # is set, so a caller's value would win; an empty version and `false` turn it off.
           echo "SCCACHE_GHA_VERSION=" >> "$GITHUB_ENV"
           echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
-          # A run that doesn't save caches only reads, on any runner: the server refuses writes
-          # without the writer credential, and sccache doesn't attempt them.
           if [ -z "${SCCACHE_WEBDAV_RW_MODE:-}" ] && [ "$WRITES" != true ]; then
             echo "SCCACHE_WEBDAV_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
           fi
