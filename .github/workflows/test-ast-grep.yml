@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -41,30 +41,30 @@ jobs:
             github.com:443
             objects.githubusercontent.com:443
             release-assets.githubusercontent.com:443
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Clean code passes
-        uses: ./actions/ast-grep
+        uses: $/actions/ast-grep
         with:
           config: tests/ast-grep/sgconfig.yml
           paths: tests/ast-grep/clean
       - name: A config without rule tests scans
-        uses: ./actions/ast-grep
+        uses: $/actions/ast-grep
         with:
           config: tests/ast-grep/no-tests.yml
           paths: tests/ast-grep/clean
       - name: A finding fails
         id: finding
         continue-on-error: true
-        uses: ./actions/ast-grep
+        uses: $/actions/ast-grep
         with:
           config: tests/ast-grep/sgconfig.yml
           paths: tests/ast-grep/finding
       - name: A path outside the repository is refused
         id: outside
         continue-on-error: true
-        uses: ./actions/ast-grep
+        uses: $/actions/ast-grep
         with:
           config: tests/ast-grep/sgconfig.yml
           paths: ../
@@ -73,7 +73,7 @@ jobs:
       - name: A symlink leading outside the repository is refused
         id: link
         continue-on-error: true
-        uses: ./actions/ast-grep
+        uses: $/actions/ast-grep
         with:
           config: tests/ast-grep/sgconfig.yml
           paths: tests/ast-grep/link-out

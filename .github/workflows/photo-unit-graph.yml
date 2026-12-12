@@ -18,14 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+      - uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -p test_compare_cargo_units.py -v
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           repository: storytold/photocraft
           ref: 057297bb0b0872244ac0910e640db8d87e46572f
@@ -48,7 +48,7 @@ jobs:
           pathlib.Path('photo-source-identity.json').write_text(json.dumps(identity, sort_keys=True))
           PYCODE
       - name: Prepare native FreeBSD host, without application compilation
-        uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128
+        uses: step-security/freebsd-vm@v1.5.9
         with:
           release: '15.1'
           usesh: 'true'

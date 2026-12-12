@@ -6,9 +6,13 @@ no workflow scripts, nextest executable, test binary or recording are executed.
 from copy import deepcopy
 from pathlib import Path
 import re
+import sys
 import unittest
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_ref
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = 'cargo-nextest@0.9.150'
@@ -165,7 +169,9 @@ class NextestVersionTests(unittest.TestCase):
         found = list(nextest_installer_steps(documents))
         self.assertEqual(sorted(filename for filename, _ in found), [SONAR, SONAR, GATE_SETUP])
         for filename, step in found:
-            ref = step['uses'].split()[0]
+            raw_ref = step['uses'].split()[0]
+            workflow = filename if filename.startswith('.github/workflows/') else None
+            ref = resolve_pinned_ref(raw_ref, workflow=workflow) or raw_ref
             self.assertIn(ref, NEWEST_NEXTEST,
                           f'{filename}: record the newest cargo-nextest in {ref} manifests/cargo-nextest.json')
             self.assertGreaterEqual(version_tuple(NEWEST_NEXTEST[ref]), version_tuple(PIN.split('@', 1)[1]),

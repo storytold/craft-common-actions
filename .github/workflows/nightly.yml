@@ -101,11 +101,11 @@ jobs:
       sha256: ${{ steps.seal.outputs.sha256 }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
       - name: Read exact application source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -140,7 +140,7 @@ jobs:
               assert re.fullmatch('[0-9a-f]{64}',expected) and digest==expected, 'independent reviewed baseline policy digest required'
           PY
       - name: Check out the defining job's own immutable tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -170,7 +170,7 @@ jobs:
         run: python3 -B .nightly-tools/scripts/nightly_artifacts.py seal --kind identity --directory .nightly-input
       - name: Upload the producer-bound identity
         id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           include-hidden-files: true
           name: nightly-identity-${{ github.run_id }}-${{ github.run_attempt }}
@@ -310,7 +310,7 @@ jobs:
       NIGHTLY_LINUX_SIGNING_FINGERPRINT: ${{ inputs.linux-signing-fingerprint }}
     steps:
       - name: Read exact application source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -345,7 +345,7 @@ jobs:
               assert re.fullmatch('[0-9a-f]{64}',expected) and digest==expected, 'independent reviewed baseline policy digest required'
           PY
       - name: Check out the defining job's own immutable tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -366,7 +366,7 @@ jobs:
           RECEIPT_SHA256: ${{ needs.build-windows.outputs.receipt-sha256 }}
         run: python3 -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$RECEIPT_ID" --expected-sha256 "$RECEIPT_SHA256"
       - name: Download original Windows signer receipt by exact ID
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.build-windows.outputs.receipt-artifact-id }}
           path: .nightly-signing-windows-x86_64
@@ -391,7 +391,7 @@ jobs:
           RECEIPT_SHA256: ${{ needs.build-macos.outputs.receipt-sha256 }}
         run: python3 -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$RECEIPT_ID" --expected-sha256 "$RECEIPT_SHA256"
       - name: Download original macOS signer receipt by exact ID
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.build-macos.outputs.receipt-artifact-id }}
           path: .nightly-signing-macos-aarch64
@@ -416,7 +416,7 @@ jobs:
           RECEIPT_SHA256: ${{ needs.build-linux.outputs.receipt-sha256 }}
         run: python3 -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$RECEIPT_ID" --expected-sha256 "$RECEIPT_SHA256"
       - name: Download original Linux signer receipt by exact ID
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.build-linux.outputs.receipt-artifact-id }}
           path: .nightly-signing-linux-x86_64
@@ -452,21 +452,21 @@ jobs:
           python -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$WINDOWS_ID" --expected-sha256 "$WINDOWS_SHA256"
           python -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$MACOS_ID" --expected-sha256 "$MACOS_SHA256"
       - name: Download exact identity artifact ID, never a name replacement
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.identity.outputs.artifact-id }}
           path: .nightly-input
           merge-multiple: true
           digest-mismatch: error
       - name: Download exact final signed Windows ZIP artifact ID, never a name replacement
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.build-windows.outputs.artifact-id }}
           path: .nightly-build-windows-x86_64
           merge-multiple: true
           digest-mismatch: error
       - name: Download exact final signed Linux package and detached signature by artifact ID
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.build-linux.outputs.artifact-id }}
           path: .nightly-build-linux-x86_64
@@ -486,7 +486,7 @@ jobs:
             --unsigned-sha256 "$UNSIGNED_SHA256" --final-sha256 "$SIGNED_SHA256" \
             --package-directory .nightly-build-linux-x86_64 --source .
       - name: Download exact final notarized macOS ZIP artifact ID, never a name replacement
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.build-macos.outputs.artifact-id }}
           path: .nightly-build-macos-aarch64
@@ -526,7 +526,7 @@ jobs:
         run: python3 -B .nightly-tools/scripts/nightly_artifacts.py seal --kind packet --directory .nightly-publish --asset "$WINDOWS_ASSET,$LINUX_ASSET,$MACOS_ASSET" --zip-sha256 "$WINDOWS_SHA256,$LINUX_SHA256,$MACOS_SHA256"
       - name: Upload the stage-producer-bound packet
         id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           include-hidden-files: true
           name: nightly-packet-${{ github.run_id }}-${{ github.run_attempt }}
@@ -549,7 +549,7 @@ jobs:
       NIGHTLY_WINDOWS_PUBLISHER_SUBJECT: ${{ inputs.windows-publisher-subject }}
     steps:
       - name: Read exact application source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -584,7 +584,7 @@ jobs:
               assert re.fullmatch('[0-9a-f]{64}',expected) and digest==expected, 'independent reviewed baseline policy digest required'
           PY
       - name: Check out the defining job's own immutable tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -605,7 +605,7 @@ jobs:
           RECEIPT_SHA256: ${{ needs.build-windows.outputs.receipt-sha256 }}
         run: python3 -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$RECEIPT_ID" --expected-sha256 "$RECEIPT_SHA256"
       - name: Download original signer receipt by exact ID
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.build-windows.outputs.receipt-artifact-id }}
           path: .nightly-signing
@@ -632,14 +632,14 @@ jobs:
           python -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$IDENTITY_ID" --expected-sha256 "$IDENTITY_SHA256"
           python -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$PACKET_ID" --expected-sha256 "$PACKET_SHA256"
       - name: Download exact identity artifact ID, never a name replacement
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.identity.outputs.artifact-id }}
           path: .nightly-input
           merge-multiple: true
           digest-mismatch: error
       - name: Download exact staged packet artifact ID, never a name replacement
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.stage-nightly.outputs.artifact-id }}
           path: .nightly-publish
@@ -665,7 +665,7 @@ jobs:
             --unsigned-sha256 "$ORIGINAL_UNSIGNED_SHA256"
       # Official pinned v3.2.0; provenance is neither signing nor quality proof.
       - name: Attest the final signed producer-bound package
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-name: ${{ steps.subject.outputs.name }}
           subject-digest: ${{ steps.subject.outputs.digest }}
@@ -687,7 +687,7 @@ jobs:
       NIGHTLY_WINDOWS_PUBLISHER_SUBJECT: ${{ inputs.windows-publisher-subject }}
     steps:
       - name: Read exact application source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -722,7 +722,7 @@ jobs:
               assert re.fullmatch('[0-9a-f]{64}',expected) and digest==expected, 'independent reviewed baseline policy digest required'
           PY
       - name: Check out the defining job's own immutable tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -743,7 +743,7 @@ jobs:
           RECEIPT_SHA256: ${{ needs.build-windows.outputs.receipt-sha256 }}
         run: python3 -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$RECEIPT_ID" --expected-sha256 "$RECEIPT_SHA256"
       - name: Download original signer receipt by exact ID
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.build-windows.outputs.receipt-artifact-id }}
           path: .nightly-signing
@@ -770,14 +770,14 @@ jobs:
           python -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$IDENTITY_ID" --expected-sha256 "$IDENTITY_SHA256"
           python -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$PACKET_ID" --expected-sha256 "$PACKET_SHA256"
       - name: Download exact identity artifact ID, never a name replacement
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.identity.outputs.artifact-id }}
           path: .nightly-input
           merge-multiple: true
           digest-mismatch: error
       - name: Download exact staged packet artifact ID, never a name replacement
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ needs.stage-nightly.outputs.artifact-id }}
           path: .nightly-publish
@@ -806,7 +806,7 @@ jobs:
             --ownership-directory .nightly-ownership
       - name: Upload nightly ownership receipt
         id: ownership-upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           include-hidden-files: true
           name: ${{ steps.publish.outputs.ownership-artifact-name }}
@@ -831,7 +831,7 @@ jobs:
       - name: Upload nightly prune plan before any deletion
         if: steps.prune-plan.outcome == 'success'
         id: prune-plan-upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           include-hidden-files: true
           name: nightly-prune-plan-${{ github.run_id }}-${{ github.run_attempt }}

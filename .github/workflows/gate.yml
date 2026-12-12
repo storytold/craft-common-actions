@@ -334,7 +334,7 @@ jobs:
       decision: ${{ steps.turn.outputs.decision }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
       - name: Wait for the turn
@@ -366,7 +366,7 @@ jobs:
       warm-namespace: ${{ steps.warm-namespace.outputs.namespace }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
       - name: Name this call's warm artifacts
@@ -381,7 +381,7 @@ jobs:
               out.write(f'namespace={uuid.uuid4().hex}\n')
           PY
       # The merge commit and its first parent. Other events run every leg without a checkout.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         if: github.event_name == 'pull_request' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || (inputs.test-shards != 0 && inputs.markdown-only-skips-tests && github.event.action != 'closed'))
         with:
           persist-credentials: false
@@ -597,7 +597,7 @@ jobs:
     steps:
       - &harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
           allowed-endpoints: >
@@ -633,7 +633,7 @@ jobs:
             static.crates.io:443
             static.rust-lang.org:443
       - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -744,7 +744,7 @@ jobs:
       # Uncompressed: a zstd archive barely shrinks, and level 0 uploads it in seconds.
       - name: Upload the test archive
         if: ${{ !inputs.shard-archives }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-archive-${{ matrix.os }}
           path: ${{ runner.temp }}/${{ inputs.archive-file }}
@@ -758,7 +758,7 @@ jobs:
       # step takes one artifact name, hence one step for each of up to eight shards.
       - name: Upload shard 1's test archive
         if: inputs.shard-archives && inputs.test-shards >= 1
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-archive-${{ matrix.os }}-1
           path: ${{ runner.temp }}/gate-archives/1/${{ inputs.archive-file }}
@@ -769,7 +769,7 @@ jobs:
 
       - name: Upload shard 2's test archive
         if: inputs.shard-archives && inputs.test-shards >= 2
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-archive-${{ matrix.os }}-2
           path: ${{ runner.temp }}/gate-archives/2/${{ inputs.archive-file }}
@@ -780,7 +780,7 @@ jobs:
 
       - name: Upload shard 3's test archive
         if: inputs.shard-archives && inputs.test-shards >= 3
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-archive-${{ matrix.os }}-3
           path: ${{ runner.temp }}/gate-archives/3/${{ inputs.archive-file }}
@@ -791,7 +791,7 @@ jobs:
 
       - name: Upload shard 4's test archive
         if: inputs.shard-archives && inputs.test-shards >= 4
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-archive-${{ matrix.os }}-4
           path: ${{ runner.temp }}/gate-archives/4/${{ inputs.archive-file }}
@@ -802,7 +802,7 @@ jobs:
 
       - name: Upload shard 5's test archive
         if: inputs.shard-archives && inputs.test-shards >= 5
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-archive-${{ matrix.os }}-5
           path: ${{ runner.temp }}/gate-archives/5/${{ inputs.archive-file }}
@@ -813,7 +813,7 @@ jobs:
 
       - name: Upload shard 6's test archive
         if: inputs.shard-archives && inputs.test-shards >= 6
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-archive-${{ matrix.os }}-6
           path: ${{ runner.temp }}/gate-archives/6/${{ inputs.archive-file }}
@@ -824,7 +824,7 @@ jobs:
 
       - name: Upload shard 7's test archive
         if: inputs.shard-archives && inputs.test-shards >= 7
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-archive-${{ matrix.os }}-7
           path: ${{ runner.temp }}/gate-archives/7/${{ inputs.archive-file }}
@@ -835,7 +835,7 @@ jobs:
 
       - name: Upload shard 8's test archive
         if: inputs.shard-archives && inputs.test-shards >= 8
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-archive-${{ matrix.os }}-8
           path: ${{ runner.temp }}/gate-archives/8/${{ inputs.archive-file }}
@@ -874,7 +874,7 @@ jobs:
 
       - name: Upload the build's result
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-build-${{ matrix.os }}
           path: ${{ runner.temp }}/gate-result/gate-build-${{ matrix.os }}
@@ -1017,7 +1017,7 @@ jobs:
 
       - name: Download the test archive
         if: matrix.part == 'shard' && inputs.archive-command != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           name: gate-archive-${{ matrix.os }}${{ inputs.shard-archives && format('-{0}', matrix.shard) || '' }}
           path: ${{ runner.temp }}/gate-archive
@@ -1073,7 +1073,7 @@ jobs:
       # Only the unsharded test/build producer uploads: warm/shard parts must not race it.
       - name: Upload artifact
         if: inputs.artifact-name != '' && matrix.part == 'test'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ inputs.artifact-name }}-${{ matrix.os }}
           path: ${{ inputs.artifact-path }}
@@ -1106,7 +1106,7 @@ jobs:
 
       - name: Upload the leg's result
         if: always() && matrix.part == 'shard'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: gate-shard-${{ matrix.os }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/gate-result/gate-shard-${{ matrix.os }}-${{ matrix.shard }}
@@ -1430,7 +1430,7 @@ jobs:
           PY
 
       - name: Upload the build's files
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ steps.warm-names.outputs.prefix }}${{ matrix.shard }}
           path: ${{ runner.temp }}/gate-warm-out
@@ -1517,7 +1517,7 @@ jobs:
 
       # All archives must fit before extraction; warm-merge deletes each after unpacking it.
       - name: Download the warm legs' files
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           pattern: ${{ steps.warm-names.outputs.pattern }}
           path: ${{ runner.temp }}/gate-warm-in
@@ -1611,20 +1611,20 @@ jobs:
         os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
       # Each marker is a file named after its leg, so the markers merge into one directory however
       # many there are; a runner with no recorded leg downloads none.
       - name: Download the shards' results
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           pattern: gate-shard-${{ matrix.os }}-*
           path: ${{ runner.temp }}/gate-result
           merge-multiple: true
       - name: Download the build's result
         if: inputs.archive-command != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           pattern: gate-build-${{ matrix.os }}
           path: ${{ runner.temp }}/gate-result

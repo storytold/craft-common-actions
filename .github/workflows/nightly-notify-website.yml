@@ -16,7 +16,7 @@ jobs:
     continue-on-error: true
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
       - name: Trigger website repo version bump

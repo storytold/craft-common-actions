@@ -28,11 +28,11 @@ jobs:
       NIX_INSTALLER_URL: https://install.determinate.systems/nix-installer/stable/x86_64-linux
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@v2.23.0
         with:
           egress-policy: audit
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -51,7 +51,7 @@ jobs:
       - name: Restore Nix installer
         if: steps.nix-key.outputs.key != ''
         id: nix-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/craft-nix-installer/nix-installer-x86_64-linux
           key: ${{ steps.nix-key.outputs.key }}
@@ -81,7 +81,7 @@ jobs:
           fi
           chmod 0755 -- "$binary"
 
-      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - uses: DeterminateSystems/nix-installer-action@v23
         with:
           local-root: ${{ runner.temp }}/craft-nix-installer
 
@@ -91,7 +91,7 @@ jobs:
           steps.nix-cache.outputs.cache-hit != 'true' &&
           github.event_name != 'pull_request' &&
           github.event_name != 'pull_request_target'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/save@v6.1.0
         with:
           path: ${{ runner.temp }}/craft-nix-installer/nix-installer-x86_64-linux
           key: ${{ steps.nix-key.outputs.key }}
