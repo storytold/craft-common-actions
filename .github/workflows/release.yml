@@ -1734,7 +1734,8 @@ jobs:
           if-no-files-found: error
 
   web-optimize:
-    timeout-minutes: 90
+    # VectorCraft: 14 minutes, 13 of them wasm-opt.
+    timeout-minutes: 45
     name: Web (wasm) optimize
     if: ${{ inputs.photocraft-024-draft-id == '' && needs.web.outputs.deferred == 'true' }}
     needs: [version, web]

@@ -1641,6 +1641,7 @@ using `uses` cannot set `timeout-minutes`.
 | Windows installation policy | 10 |
 | Release version / draft publication | 10 |
 | Release macOS, Windows, Linux, Flatpak, web, RISC-V and server builds | 90 |
+| Release web-optimize (wasm-opt and packaging) | 45 |
 | Release FreeBSD | 300 |
 | Standalone FreeBSD build, test and optional package | 300 |
 | Windows ARM64 package / install | 150 / 30 |
