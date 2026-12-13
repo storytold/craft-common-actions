@@ -166,6 +166,11 @@ class DeferWasmOptTests(unittest.TestCase):
         self.assertEqual(runs, ['deferred'])
         unoptimized = (self.root / 'dist/web/app-1a2b_bg.wasm').read_bytes()
         self.assertIn(b'unoptimized', unoptimized)
+        # A loader that names the wasm by digest, itself named by digest in the page.
+        loader = f'fetch("./app-1a2b_bg.wasm", {{integrity: "{sri(unoptimized)}"}})'.encode()
+        (self.root / 'dist/web/loader.js').write_bytes(loader)
+        with open(self.root / 'dist/web/index.html', 'a') as f:
+            f.write(f'<script src="./loader.js" integrity="{sri(loader)}"></script>')
         self.assertEqual(self.finish()['deferred'], 'true')
         self.assertFalse((self.root / 'dist').exists())
         self.assertFalse((self.out / 'dist/release').exists())
@@ -181,6 +186,9 @@ class DeferWasmOptTests(unittest.TestCase):
         html = (site / 'index.html').read_text()
         self.assertIn(sri(optimized), html)
         self.assertNotIn(sri(unoptimized), html)
+        loader = (site / 'loader.js').read_bytes()
+        self.assertIn(sri(optimized).encode(), loader)
+        self.assertIn(sri(loader), html)
 
         (self.root / 'dist/release').mkdir()
         (self.root / 'dist/release/app-web-1.0.zip').write_bytes(b'zip')

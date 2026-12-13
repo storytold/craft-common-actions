@@ -33,6 +33,7 @@ STATE_ENV = 'DEFER_WASM_OPT_STATE'
 TRUNK_DEFAULT_WASM_OPT = {'0.21.14': 'version_123'}
 SKIP_DIRS = {'.git', 'target', 'dist', 'node_modules', 'craft-fonts', 'craft-i18n'}
 SRI_ALGORITHMS = ('sha256', 'sha384', 'sha512')
+MAX_DIGEST_PASSES = 8
 # Trunk's `-O<level>` argument: plain `-O` for a release build with no data-wasm-opt.
 LEVELS = {'-O', '-O0', '-O1', '-O2', '-O3', '-O4', '-Os', '-Oz'}
 # The test every Craft app's packaging/web/package.sh makes before its build:
@@ -317,13 +318,17 @@ def binaryen(version, cache):
     return tool
 
 
-def digest_values(path):
-    """The file's SHA-2 digests as subresource integrity values and as hex."""
+def digest_values(source):
+    """SHA-2 digests of a file (a path) or of bytes, as subresource integrity values and as hex."""
     digests = {name: hashlib.new(name) for name in SRI_ALGORITHMS}
-    with open(path, 'rb') as f:
-        for block in iter(lambda: f.read(1 << 20), b''):
-            for digest in digests.values():
-                digest.update(block)
+    if isinstance(source, bytes):
+        for digest in digests.values():
+            digest.update(source)
+    else:
+        with open(source, 'rb') as f:
+            for block in iter(lambda: f.read(1 << 20), b''):
+                for digest in digests.values():
+                    digest.update(block)
     values = {}
     for name, d in digests.items():
         values[f'{name}-sri'] = f'{name}-{base64.b64encode(d.digest()).decode()}'.encode()
@@ -364,17 +369,29 @@ def replay(args):
             shutil.copyfile(optimized, path)
             print(f'{record["site_path"]}: {record["size"]} -> {optimized.stat().st_size} bytes '
                   f'in {time.monotonic() - started:.0f} s', flush=True)
-    # One pass, so a value just written is never replaced again.
-    pattern = re.compile(b'|'.join(re.escape(old) for old in replacements))
-    for path in site_files(dist):
-        if path.suffix == '.wasm':
-            continue
-        data = path.read_bytes()
-        changed = pattern.sub(lambda match: replacements[match.group(0)], data)
-        if changed != data:
-            path.write_bytes(changed)
-            print(f'updated digests in {path.relative_to(root).as_posix()}')
-    return 0
+    # A file whose digests change here can itself be named by a digest elsewhere (a loader script
+    # with an integrity value in index.html), so each pass replaces the digests of the files the
+    # pass before it changed. Within a pass every value is replaced once.
+    for _ in range(MAX_DIGEST_PASSES):
+        if not replacements:
+            return 0
+        pattern = re.compile(b'|'.join(re.escape(old) for old in replacements))
+        changed_files = {}
+        for path in site_files(dist):
+            if path.suffix == '.wasm':
+                continue
+            data = path.read_bytes()
+            changed = pattern.sub(lambda match: replacements[match.group(0)], data)
+            if changed != data:
+                path.write_bytes(changed)
+                print(f'updated digests in {path.relative_to(root).as_posix()}')
+                before, after = digest_values(data), digest_values(changed)
+                changed_files.update({value: after[name] for name, value in before.items()})
+        replacements = changed_files
+    if not replacements:
+        return 0
+    print(f'defer-wasm-opt replay: digests still changing after {MAX_DIGEST_PASSES} passes', file=sys.stderr)
+    return 1
 
 
 def check_names(args):
