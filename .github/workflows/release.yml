@@ -50,6 +50,17 @@ on:
         type: boolean
         required: false
         default: false
+      web-defer-wasm-opt:
+        description: >-
+          Run the web build's wasm-opt in a separate web-optimize job: the web job compiles and
+          uploads dist/ with the unoptimized wasm, and web-optimize runs Trunk's recorded wasm-opt
+          calls with the same Binaryen release and packages the site. The web job keeps wasm-opt
+          when the app does not build with Trunk, when its wasm-opt version is not known, or when
+          a post_build hook renames or rewrites the wasm (see actions/defer-wasm-opt). false keeps
+          wasm-opt in the web job
+        type: boolean
+        required: false
+        default: true
       version:
         description: "Version override for a test run (empty: read from Cargo.toml)"
         type: string
@@ -1596,6 +1607,9 @@ jobs:
     if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-web) }}
     needs: [version]
     runs-on: ubuntu-latest
+    outputs:
+      deferred: ${{ steps.defer.outputs.deferred }}
+      craft-fonts-commit: ${{ steps.craft-fonts-commit.outputs.commit }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -1653,20 +1667,143 @@ jobs:
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
           ref: ${{ inputs.craft-fonts-ref }}
+      # web-optimize packages the font licences from the same craft-fonts commit.
+      - name: Record the craft-fonts commit
+        id: craft-fonts-commit
+        if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
+        run: echo "commit=$(git -C craft-fonts rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Check out craft-i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - name: Apply version override
         if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
+      - name: Defer wasm-opt to the web-optimize job
+        uses: $/actions/defer-wasm-opt
+        with:
+          mode: prepare
+          trunk-version: ${{ inputs.trunk-version }}
+          enabled: ${{ inputs.web-defer-wasm-opt }}
+      # The runner has about 16 GB of memory and 2 GB of swap. Linking the wasm, and wasm-opt when
+      # it runs here, can use more, so add a swap file as the FreeBSD jobs do: up to 16 GiB,
+      # leaving 20 GiB of the free space on / for the build.
+      - name: Add swap for the wasm build
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /
+          size=$(( $(df --output=avail -B1G / | tail -n 1 | tr -dc '0-9') - 20 ))
+          if [ "$size" -gt 16 ]; then size=16; fi
+          if [ "$size" -lt 2 ]; then
+            echo "::warning::too little free space on / for a swap file; building without one"
+            exit 0
+          fi
+          sudo fallocate -l "${size}G" /craft-web-swap
+          sudo chmod 600 /craft-web-swap
+          sudo mkswap /craft-web-swap >/dev/null
+          sudo swapon /craft-web-swap
+          swapon --show
+          free -b
       - name: Build and zip
         if: ${{ !(inputs.web-craft-fonts && inputs.craft-fonts-ref != '') }}
-        run: packaging/web/package.sh
+        run: '"$DEFER_WASM_OPT_BUILD" packaging/web/package.sh'
       - name: Build and zip (with craft-fonts)
         if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: packaging/web/package.sh
+        run: '"$DEFER_WASM_OPT_BUILD" packaging/web/package.sh'
+      - name: Hand the site to the web-optimize job
+        id: defer
+        uses: $/actions/defer-wasm-opt
+        with:
+          mode: finish
+      - name: Upload the site with the unoptimized wasm
+        if: steps.defer.outputs.deferred == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-site-unoptimized
+          path: ${{ steps.defer.outputs.path }}
+          include-hidden-files: true
+          if-no-files-found: error
+      - if: steps.defer.outputs.deferred != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-web
+          path: dist/release/*
+          if-no-files-found: error
+
+  web-optimize:
+    # VectorCraft: 14 minutes, 13 of them wasm-opt.
+    timeout-minutes: 45
+    name: Web (wasm) optimize
+    if: ${{ inputs.photocraft-024-draft-id == '' && needs.web.outputs.deferred == 'true' }}
+    needs: [version, web]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_DATE: ${{ needs.version.outputs.date }}
+      BUILD_SHA: ${{ github.sha }}
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Export the app's build variables
+        id: app-env
+        uses: storytold/craft-common-actions/actions/export-app-build-env@main
+        with:
+          app-name: ${{ inputs.app-name }}
+          version: ${{ needs.version.outputs.version }}
+          date: ${{ needs.version.outputs.date }}
+      - name: Check out craft-fonts
+        if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ needs.web.outputs.craft-fonts-commit }}
+      # wasm-opt -Oz on a large app's wasm needs more than the runner's 16 GB of memory: up to
+      # 16 GiB of swap, leaving 20 GiB of the free space on / for the site and the zip.
+      - name: Add swap for wasm-opt
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /
+          size=$(( $(df --output=avail -B1G / | tail -n 1 | tr -dc '0-9') - 20 ))
+          if [ "$size" -gt 16 ]; then size=16; fi
+          if [ "$size" -lt 2 ]; then
+            echo "::warning::too little free space on / for a swap file; optimizing without one"
+            exit 0
+          fi
+          sudo fallocate -l "${size}G" /craft-web-swap
+          sudo chmod 600 /craft-web-swap
+          sudo mkswap /craft-web-swap >/dev/null
+          sudo swapon /craft-web-swap
+          swapon --show
+          free -b
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-site-unoptimized
+          path: ${{ runner.temp }}/defer-wasm-opt-site
+      - uses: $/actions/defer-wasm-opt
+        with:
+          mode: replay
+      - name: Zip
+        if: ${{ !(inputs.web-craft-fonts && inputs.craft-fonts-ref != '') }}
+        run: packaging/web/package.sh --skip-build
+      - name: Zip (with craft-fonts)
+        if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: packaging/web/package.sh --skip-build
+      - uses: $/actions/defer-wasm-opt
+        with:
+          mode: check-names
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-web
@@ -1866,7 +2003,7 @@ jobs:
     timeout-minutes: 10
     name: Draft GitHub Release
     if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) }}
-    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, server]
+    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, web-optimize, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     permissions:

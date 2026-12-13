@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -157,13 +158,18 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
             for step in settings.get('steps', []):
                 if step.get('uses', '').startswith('actions/upload-artifact@'):
                     name = step['with']['name'].replace('${{ matrix.arch }}', 'x86_64')
-                    filename = f'fixture-{job}.tar.gz'
+                    # One file per artifact name: the web and web-optimize jobs both upload
+                    # release-web, and only one of them does in a run.
+                    filename = 'fixture-' + re.sub(r'[^A-Za-z0-9.-]', '_', name) + '.tar.gz'
                     data = f'package from {job}'.encode()
                     artifacts[name] = {filename: data}
-                    # Split compilation uploads unsigned inputs for the signing job, not a
-                    # distributable package. Keep them in the download fixture so the exact
-                    # checksum/upload assertions below prove they cannot escape into a release.
-                    if job != 'macos-build':
+                    # Split compilation uploads unsigned inputs for the signing job, the Flatpak job
+                    # stages its OCI layout for publish-flatpak-oci, and the web job uploads the
+                    # site for web-optimize: none is a distributable package. Keep them in the
+                    # download fixture so the exact checksum/upload assertions below prove they
+                    # cannot escape into a release.
+                    if (job != 'macos-build' and name != 'web-site-unoptimized'
+                            and not name.startswith('staged-flatpak-oci-')):
                         packages[filename] = data
         self.assertTrue(any(name.startswith('macos-binaries-') for name in artifacts))
         self.assertTrue(packages, 'The fixture must include real release artifact producers')
