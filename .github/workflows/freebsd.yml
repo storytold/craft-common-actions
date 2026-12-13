@@ -96,7 +96,9 @@ jobs:
   freebsd:
     name: FreeBSD 15 ${{ matrix.arch }} (build + test)
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    # With run-package-check, the x86_64 leg builds and tests in up to 260 minutes and then
+    # builds the release package in 53 to 81 more. GitHub stops a hosted job at 360 minutes.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -417,8 +419,8 @@ jobs:
           fi
           tar -xzf "$archive" -C /usr/local/bin cargo-nextest
           /usr/local/bin/cargo-nextest nextest --version
-      # Ends 40 minutes before the job's 300, which leaves time to stop the guest build and
-      # save the Cargo cache when the build runs out of time.
+      # Runs at most 260 of the job's 360 minutes, which leaves time to stop the guest build and
+      # save the Cargo cache when the build runs out of time, or to build the package.
       - name: Build and test
         id: build
         if: inputs.nightly-app == ''
@@ -994,7 +996,7 @@ jobs:
       # Saves after a failed or timed-out build too, so the next run continues from the units
       # this one compiled. A build that failed after its restore failed started from an empty
       # target and is not saved. With the 10-minute restore, the 260-minute build, 2 minutes to
-      # stop it and 2 for the final report, 15 minutes keeps 10 of the 300 for VM setup.
+      # stop it and 2 for the final report, 15 minutes keeps 70 of the 360 for VM setup.
       - name: Save FreeBSD Cargo cache
         if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true

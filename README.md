@@ -535,7 +535,7 @@ craft-fonts ref and FreeBSD release), not on all its inputs: `contributors-artif
 names the run, so a key that held it could never be restored, and a `dry-run` shares
 the release's entry, so a dry run restores the cache a release saved and saves none. Non-PR runs save caches on a
 best-effort basis, after a failed build too; PRs only restore. A run whose restore failed and whose build then failed saves
-nothing. The build step stops after 260 minutes, 40 minutes before the job's limit, and a step then kills the process groups of `cargo`
+nothing. The build step stops when it has run for 260 minutes (the job's limit is 300 minutes in `release.yml` and 360 in `freebsd.yml`), and a step then kills the process groups of `cargo`
 and `rustc` in the guest, linkers and build scripts included, so the save can copy what the build compiled; the next run continues from it. Restore, checkpoint and save
 failures are non-blocking. Restore and checkpoint each have a 10-minute time budget.
 The save step in `freebsd.yml` has 15 minutes; `release.yml` keeps 10 minutes. A failed
@@ -1634,8 +1634,8 @@ using `uses` cannot set `timeout-minutes`.
 | Release version / draft publication | 10 |
 | Release macOS, Windows, Linux, Flatpak, web, RISC-V and server builds | 90 |
 | Release FreeBSD | 300 |
-| Standalone FreeBSD build, test and optional package | 300 |
-| Windows ARM64 package / install | 150 / 30 |
+| Standalone FreeBSD build, test and optional package | 360 |
+| Windows ARM64 package / install | 180 / 30 |
 | CI gate, per leg (`timeout-minutes` input) | 60 |
 | Changed paths | 5 |
 | Git sources | 5 |
@@ -1705,9 +1705,9 @@ coverage merges and removes the shard profiles before extracting the test archiv
 releases the compressed archive and temporary binaries as they are consumed.
 Disk-space snapshots in the logs show headroom before cleanup and aggregation.
 
-The new limits leave headroom over sampled Craft app job timings. The existing
-FreeBSD limits and the ARM64 install limit are retained, and the ARM64 package
-limit is 150 minutes. Treat these as initial limits, review
+The new limits leave headroom over sampled Craft app job timings. The release
+FreeBSD limit and the ARM64 install limit are retained, the standalone FreeBSD
+limit is 360 minutes, and the ARM64 package limit is 180 minutes. Treat these as initial limits, review
 successful cold builds after rollout and lower them when the evidence supports it.
 These are per-job limits, not a total workflow duration or spend budget.
 
