@@ -3,30 +3,8 @@
 import math
 import statistics
 
-from .manifest import Invalid, identifier, number, object_fields, require
-
-
-def adapter_result(raw):
-    object_fields(raw, ("version", "status"), ("message", "environment", "measurements"), label="adapter result")
-    require(type(raw["version"]) is int and raw["version"] == 1, "unsupported adapter result version")
-    require(raw["status"] in ("passed", "failed", "skipped"), "invalid adapter result status")
-    require(isinstance(raw.get("message", ""), str), "invalid adapter result message")
-    require(raw["status"] == "passed" or bool(raw.get("message", "").strip()),
-            "failed and skipped adapter results need a reason")
-    environment = raw.get("environment", {})
-    require(isinstance(environment, dict) and all(isinstance(v, str) for v in environment.values()),
-            "adapter environment must map labels to strings")
-    measurements = raw.get("measurements", {})
-    require(isinstance(measurements, dict), "measurements must be an object")
-    for key, measurement in measurements.items():
-        identifier(key, "metric name")
-        object_fields(measurement, ("unit", "samples"), label=f"metric {key}")
-        identifier(measurement["unit"], "metric unit")
-        samples = measurement["samples"]
-        require(isinstance(samples, list) and 1 <= len(samples) <= 10000, f"{key}: invalid sample count")
-        for sample in samples:
-            number(sample, f"{key} sample")
-    return raw
+from .manifest import Invalid, require
+from .results import adapter_result, validate_passed_checks
 
 
 def statistic(samples, name):
@@ -35,6 +13,16 @@ def statistic(samples, name):
     if name == "max":
         return max(samples)
     return sorted(samples)[math.ceil(len(samples) * 0.95) - 1]
+
+
+def observations(adapter):
+    summaries = {}
+    for name, metric in sorted(adapter.get("measurements", {}).items()):
+        samples = metric["samples"]
+        summaries[name] = {"unit": metric["unit"], "count": len(samples),
+                           "median": statistic(samples, "median"), "p95": statistic(samples, "p95"),
+                           "max": statistic(samples, "max")}
+    return summaries
 
 
 def measurement_value(adapter, budget):
@@ -58,11 +46,13 @@ def baseline_for(report, baseline, row):
     baseline_results = baseline.get("results")
     require(isinstance(baseline_results, dict), "baseline lacks scenario results")
     prior = baseline_results.get(row["scenario"])
-    require(isinstance(prior, dict) and type(prior.get("exit_code")) is int and prior["exit_code"] == 0
-            and prior.get("scenario_digest") == row["scenario_digest"],
+    require(isinstance(prior, dict) and type(prior.get("exit_code")) is int and prior["exit_code"] == 0,
             "baseline lacks a completed run of this scenario definition")
+    digest = "workload_digest" if "workload_digest" in prior and "workload_digest" in row else "scenario_digest"
+    require(prior.get(digest) == row[digest], "baseline was collected with a different scenario workload")
     previous = adapter_result(prior.get("adapter"))
     require(previous["status"] == "passed", "baseline behavior did not pass")
+    validate_passed_checks(previous, row["adapter"].get("checks", {}))
     require(previous.get("environment", {}) == row["adapter"].get("environment", {}),
             "adapter environments differ")
     return previous

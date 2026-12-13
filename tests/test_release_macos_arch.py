@@ -267,7 +267,7 @@ from pathlib import Path
 import sys
 
 passed = Path(sys.argv[1]).read_bytes() == b"valid demo package"
-result = {"version": 1, "status": "passed"} if passed else {
+result = {"version": 1, "status": "passed", "measurements": {"launch-time": {"unit": "ms", "samples": [8, 9, 10]}}} if passed else {
     "version": 1, "status": "failed", "message": "demo package failed its check"
 }
 Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps(result))
@@ -317,7 +317,8 @@ sys.exit(int(not passed))
             old_evidence = root / 'macos-regression-results'
             old_evidence.mkdir()
             (old_evidence / 'report.json').write_text('old evidence', encoding='utf-8')
-            env = dict(os.environ, REGRESSION_MANIFEST='catalog.json', GITHUB_STEP_SUMMARY=str(runner_temp / 'summary.md'),
+            env = dict(os.environ, REGRESSION_MANIFEST='catalog.json', REGRESSION_RUNNER_CLASS='fixture',
+                       GITHUB_STEP_SUMMARY=str(runner_temp / 'summary.md'),
                        RUNNER_TEMP=str(runner_temp))
 
             package = stage / 'demo-macos-universal.dmg'
@@ -353,11 +354,30 @@ sys.exit(int(not passed))
                         self.assertEqual(receipt['artifacts']['macos-universal-dmg']['path'], package.name)
                     if expected == 0:
                         self.assertEqual(json.loads(outputs.pop('approved-candidate')), receipt)
+                        (root / 'baseline.json').write_bytes((evidence / 'report.json').read_bytes())
                     else:
                         self.assertNotIn('approved-candidate', outputs)
                     self.assertFalse(outputs)
 
             self.assertEqual((old_evidence / 'report.json').read_text(encoding='utf-8'), 'old evidence')
+
+            catalog['scenarios']['launch']['budgets'] = [{
+                'metric': 'launch-time', 'unit': 'ms', 'statistic': 'p95', 'min_samples': 3, 'mode': 'required',
+                'max_regression_percent': 20,
+            }]
+            catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+            package.write_bytes(b'valid demo package')
+            step_output = runner_temp / 'step-output-paired'
+            paired = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', check['run']], cwd=root,
+                env=dict(env, GITHUB_OUTPUT=str(step_output), REGRESSION_BASELINE='baseline.json'),
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(paired.returncode, 0, paired.stdout + paired.stderr)
+            outputs = dict(line.split('=', 1) for line in step_output.read_text(encoding='utf-8').splitlines())
+            decision = json.loads((Path(outputs['evidence-path']) / 'release-decision.json').read_bytes())
+            budget = decision['required_cases'][0]['evidence']['budgets'][0]
+            self.assertEqual((budget['status'], budget['baseline'], budget['actual']), ('passed', 10, 10))
 
     def test_draft_checksum_step_requires_the_tested_revision_and_downloaded_bytes(self):
         action_dir = ROOT / 'actions/draft-release'

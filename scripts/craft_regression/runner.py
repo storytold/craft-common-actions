@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import metrics
 from .manifest import COMMIT, Invalid, canonical_digest, digest_file, pinned_path, read_json, require
+from .results import adapter_result, validate_passed_checks
 
 
 HOST_OS = {"Linux": "linux", "Darwin": "macos", "Windows": "windows", "FreeBSD": "freebsd"}
@@ -65,7 +66,7 @@ def changed_from(root, base):
     return [os.fsdecode(path) for path in changed.split(b"\0") if path]
 
 
-def scenario_digest(manifest, name):
+def scenario_inputs(manifest, name):
     scenario = manifest.scenarios[name]
     fixtures = {key: manifest.fixtures[key] for key in scenario.get("fixtures", [])}
     inputs = {"scenario": scenario, "fixtures": fixtures}
@@ -77,7 +78,16 @@ def scenario_digest(manifest, name):
         adapter_files[filename] = digest_file(path)
     if adapter_files:
         inputs["adapter_files"] = adapter_files
-    return canonical_digest(inputs)
+    return inputs
+
+
+def scenario_digest(manifest, name):
+    return canonical_digest(scenario_inputs(manifest, name))
+
+
+def workload_digest(inputs):
+    scenario = {key: value for key, value in inputs["scenario"].items() if key != "budgets"}
+    return canonical_digest({**inputs, "scenario": scenario})
 
 
 def verify_files(root, inventory, names, label):
@@ -167,7 +177,9 @@ def run_case(manifest, name, root, output, report, candidate, artifact_root, bas
     row = {"scenario": name, "status": "failed", "fixtures": {}, "artifacts": {}, "evidence": name}
     start = time.monotonic()
     try:
-        row["scenario_digest"] = scenario_digest(manifest, name)
+        inputs = scenario_inputs(manifest, name)
+        row["scenario_digest"] = canonical_digest(inputs)
+        row["workload_digest"] = workload_digest(inputs)
         fixtures = verify_files(root, manifest.fixtures, scenario.get("fixtures", []), "fixture")
         artifacts = verify_files(artifact_root, candidate["artifacts"] if candidate else {},
                                  scenario.get("artifacts", []), "artifact")
@@ -192,13 +204,14 @@ def run_case(manifest, name, root, output, report, candidate, artifact_root, bas
             raise Invalid(f"adapter produced no result{detail}")
         require(not result_file.is_symlink() and result_file.is_file(),
                 "adapter result must be a regular file")
-        row["adapter"] = metrics.adapter_result(read_json(result_file)[0])
+        row["adapter"] = adapter_result(read_json(result_file)[0])
         if row["exit_code"]:
             raise Invalid(row["adapter"].get("message") or f"adapter exited with code {row['exit_code']}")
         row["status"] = row["adapter"]["status"]
         if row["status"] != "passed":
             row["message"] = row["adapter"]["message"]
         else:
+            validate_passed_checks(row["adapter"], scenario.get("checks", []))
             row["budgets"] = metrics.evaluate(scenario.get("budgets", []), report, baseline, row)
             required_failures = [
                 budget["metric"] for budget in row["budgets"]

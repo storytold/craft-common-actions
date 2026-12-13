@@ -349,7 +349,7 @@ def load_manifest(path):
 def validate_scenario(key, scenario, targets, fixtures, catalog):
     identifier(key, "scenario ID")
     object_fields(scenario, ("profiles", "targets", "covers", "command", "timeout_seconds"),
-                  ("fixtures", "artifacts", "executables", "paths", "required", "budgets", "adapter_files"),
+                  ("fixtures", "artifacts", "executables", "paths", "required", "checks", "budgets", "adapter_files"),
                   label=f"scenario {key}")
     profiles = ids(scenario["profiles"], f"{key} profiles")
     require(profiles and set(profiles) <= set(PROFILES), f"{key}: unknown or empty profiles")
@@ -371,6 +371,7 @@ def validate_scenario(key, scenario, targets, fixtures, catalog):
     require(set(ids(scenario.get("executables", []), f"{key} executables")) <= set(artifacts),
             f"{key}: executable must be a declared artifact")
     require(type(scenario.get("required", True)) is bool, f"{key}: required must be a boolean")
+    ids(scenario.get("checks", []), f"{key} checks")
     integer(scenario["timeout_seconds"], f"{key} timeout")
     command = scenario["command"]
     require(isinstance(command, list) and command and all(isinstance(arg, str) and "\0" not in arg for arg in command)

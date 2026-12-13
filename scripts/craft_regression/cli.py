@@ -59,6 +59,8 @@ def parser():
     preflight.add_argument("--artifact-id", action="append", required=True, help="ID of an artifact the release job will stage")
     preflight.add_argument("--app", help="app ID expected by the release workflow")
     preflight.add_argument("--host", nargs=2, metavar=("OS", "ARCH"), help="host OS and architecture expected by the release workflow")
+    preflight.add_argument("--checkout-baseline", help="trusted baseline report relative to the app checkout")
+    preflight.add_argument("--runner-class")
 
     check = commands.add_parser("check-release", help="inventory, test, and verify a staged candidate on one target")
     check.add_argument("--manifest", type=Path, required=True)
@@ -68,7 +70,9 @@ def parser():
     check.add_argument("--artifact", action="append", nargs=2, metavar=("ID", "RELATIVE_PATH"), default=[])
     check.add_argument("--artifact-glob", action="append", nargs=2, metavar=("ID", "PATTERN"), default=[],
                        help="match exactly one staged filename in the artifact directory")
-    check.add_argument("--baseline", type=Path, help="trusted earlier runner report for this target")
+    baseline = check.add_mutually_exclusive_group()
+    baseline.add_argument("--baseline", type=Path, help="trusted earlier runner report for this target")
+    baseline.add_argument("--checkout-baseline", help="trusted baseline report relative to the app checkout")
     check.add_argument("--runner-class")
     check.add_argument("--output", type=Path, required=True)
     check.add_argument("--summary", type=Path, help="append a Markdown release summary")
@@ -131,6 +135,20 @@ def release_reports(args):
     return reports, cases
 
 
+def checkout_baseline(args, manifest, root):
+    path = inventory_path(root, args.checkout_baseline, "release baseline")
+    require(args.runner_class and args.runner_class.strip(), "a release baseline needs a configured runner class")
+    baseline, _ = read_json(path)
+    require(isinstance(baseline, dict) and type(baseline.get("version")) is int and baseline["version"] == 1,
+            "unrecognized baseline report")
+    host = baseline.get("host")
+    require(baseline.get("app") == manifest.app and baseline.get("profile") == "release"
+            and baseline.get("target") == args.target and isinstance(host, dict)
+            and host.get("runner_class") == args.runner_class,
+            "baseline app, profile, target, or runner class differs")
+    return baseline
+
+
 def check_release(args):
     started = time.monotonic()
     output = args.output.resolve()
@@ -141,13 +159,17 @@ def check_release(args):
         entries = args.artifact + [staged_artifact_match(artifacts, *entry) for entry in args.artifact_glob]
         require(entries, "provide at least one --artifact or --artifact-glob")
         single_target_release_cases(manifest, args.target, [name for name, _ in entries])
-        worker_host(manifest, args.target, args.runner_class)
+        runner_class = args.runner_class or None
+        worker_host(manifest, args.target, runner_class)
         planned = manifest.plan("release", args.target)
-        baseline = read_json(args.baseline)[0] if args.baseline else None
+        if args.checkout_baseline:
+            baseline = checkout_baseline(args, manifest, root)
+        else:
+            baseline = read_json(args.baseline)[0] if args.baseline else None
         candidate = candidate_inventory(manifest, revision(root), artifacts, entries)
         suite_started = time.monotonic()
         report = run(manifest, root, output, "release", args.target, planned,
-                     candidate=candidate, artifact_root=artifacts, baseline=baseline, runner_class=args.runner_class)
+                     candidate=candidate, artifact_root=artifacts, baseline=baseline, runner_class=runner_class)
     except (Invalid, OSError, subprocess.CalledProcessError) as error:
         if output.exists():
             raise
@@ -199,6 +221,13 @@ def execute(args):
         require(args.app is None or args.app == manifest.app,
                 f"release expects app {args.app}, catalog names {manifest.app}")
         count = preflight_release(manifest, root, args.target, args.artifact_id, expected_host=args.host)
+        needs_baseline = any(
+            budget["mode"] == "required" and "max_regression_percent" in budget
+            for scenario in manifest.required_release().values() for budget in scenario.get("budgets", [])
+        )
+        require(args.checkout_baseline or not needs_baseline, "required relative performance budgets need a baseline report")
+        if args.checkout_baseline:
+            checkout_baseline(args, manifest, root)
         print(f"Validated {count} required release scenarios for {manifest.app}/{args.target}.")
         return 0
 

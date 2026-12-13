@@ -5,6 +5,7 @@ from html import escape
 from pathlib import Path
 
 from .manifest import Invalid
+from .metrics import observations
 
 
 def append_lines(path, root, lines):
@@ -37,6 +38,20 @@ def append_reason(lines, message, indent):
         lines.append(f"{indent}- <code>{escape(preview)}</code>")
 
 
+def append_interaction_evidence(lines, checks, measurements, budgets):
+    for name, check in checks.items():
+        lines.append(f"  - `{name}` · {check['status']}")
+        append_reason(lines, check.get("message", ""), "    ")
+    for name, metric in measurements.items():
+        lines.append(f"  - `{name}` · {metric['count']} samples · "
+                     f"median {metric['median']:.4g}, p95 {metric['p95']:.4g}, max {metric['max']:.4g} {metric['unit']}")
+    for budget in budgets:
+        mode = budget.get("mode")
+        label = f"{mode} budget" if mode in ("advisory", "required") else "budget"
+        lines.append(f"  - `{budget['metric']}` {label} · {budget['status']}")
+        append_reason(lines, budget.get("reason", ""), "    ")
+
+
 def suite_summary_lines(report):
     lines = [
         f"### Craft regression · {report['profile']} · {report['target']}",
@@ -49,10 +64,8 @@ def suite_summary_lines(report):
     for name, result in report["results"].items():
         lines.append(f"- `{name}` · **{result['status']}**")
         append_reason(lines, result.get("message", ""), "  ")
-        for budget in result.get("budgets", []):
-            if budget["status"] != "passed":
-                lines.append(f"  - `{budget['metric']}` · {budget['status']}")
-                append_reason(lines, budget.get("reason", ""), "    ")
+        adapter = result.get("adapter", {})
+        append_interaction_evidence(lines, adapter.get("checks", {}), observations(adapter), result.get("budgets", []))
     return lines
 
 
@@ -79,6 +92,11 @@ def release_summary(decision, path=None, *, root=None):
         ])
     if timing["untimed_reports"]:
         lines.append(f"- {timing['untimed_reports']} reports without usable timing")
+    for case in decision["required_cases"]:
+        evidence = case.get("evidence", {})
+        if any(evidence.values()):
+            lines.append(f"- `{case['scenario']}` on `{case['target']}`")
+            append_interaction_evidence(lines, evidence["checks"], evidence["observations"], evidence["budgets"])
     blocked = [case for case in decision["required_cases"] if case["status"] != "accepted"]
     if blocked:
         lines.extend(["", "| Target | Required case | Evidence |", "| --- | --- | --- |"])

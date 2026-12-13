@@ -36,6 +36,8 @@ rendered = fixture.strip() if package.get("trim", True) else fixture
 result = {"version": 1, "status": "passed"}
 if rendered != "document body":
     result = {"version": 1, "status": "failed", "message": "open: unexpected document text"}
+if "checks" in package:
+    result["checks"] = package["checks"]
 if "metric" in package:
     result["measurements"] = {"open": {"unit": "ms", "samples": package["metric"]}}
     result["environment"] = {"renderer": package.get("renderer", "cpu")}
@@ -1064,6 +1066,78 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
         self.assertIn("open-cli is unavailable for release", wrong_profile.stderr)
         quick = json.loads(self.cli("plan", "--profile", "quick", "--changed-path", "notes.md").stdout)
         self.assertEqual(quick["targets"], [])
+
+    def test_interaction_evidence_requires_each_check_and_reports_observations(self):
+        self.definition["scenarios"]["open-portable"]["checks"] = ["visible", "round-trips"]
+        self.save_manifest()
+        passing = {"status": "passed"}
+        self.stage(checks={"visible": passing})
+        incomplete, _ = self.report("missing-check", exit_code=1)
+        self.assertIn("missing behavior check: round-trips", incomplete["results"]["open-portable"]["message"])
+
+        self.stage(checks={"visible": passing, "round-trips": passing}, metric=[5, 1, 3])
+        output = self.root / "measured"
+        summary_path = self.root / "interaction-summary.md"
+        self.cli("check-release", "--target", "native", "--artifacts-dir", self.artifacts,
+                 "--artifact", "portable", self.package.name, "--output", output, "--summary", summary_path)
+        decision = json.loads((output / "release-decision.json").read_bytes())
+        evidence = decision["required_cases"][0]["evidence"]
+        self.assertEqual(evidence["checks"], {"visible": passing, "round-trips": passing})
+        self.assertEqual(evidence["observations"]["open"], {"unit": "ms", "count": 3, "median": 3, "p95": 5, "max": 5})
+        self.assertIn("3 samples · median 3, p95 5", summary_path.read_text(encoding="utf-8"))
+
+        report = json.loads((output / "report.json").read_bytes())
+        report["results"]["open-portable"]["adapter"]["checks"]["round-trips"] = {
+            "status": "failed", "message": "saved text differs",
+        }
+        inconsistent = self.root / "failed-round-trip.json"
+        inconsistent.write_text(json.dumps(report), encoding="utf-8")
+        blocked = self.decision(inconsistent, allowed=False)
+        self.assertIn("behavior check round-trips failed: saved text differs", blocked["reasons"][0])
+
+    def test_checkout_baseline_can_compare_an_existing_workload_under_a_new_budget(self):
+        scenario = self.definition["scenarios"]["open-portable"]
+        scenario["adapter_files"] = ["probe.py"]
+        self.save_manifest()
+        self.stage(metric=[1, 2, 3])
+        _, original = self.report("initial-observation", extra=("--runner-class", "native"))
+        original.replace(self.repo / "baseline.json")
+        scenario["budgets"] = [{"metric": "open", "unit": "ms", "statistic": "p95", "min_samples": 3,
+                                "mode": "required", "max_regression_percent": 25}]
+        self.save_manifest()
+
+        preflight = ("preflight-release", "--target", "native", "--artifact-id", "portable")
+        self.assertIn("need a baseline report", self.cli(*preflight, exit_code=2).stderr)
+        baseline_args = ("--checkout-baseline", "baseline.json", "--runner-class", "native")
+        self.cli(*preflight, *baseline_args)
+        mismatch = self.cli(*preflight, *baseline_args[:-1], "other-worker", exit_code=2)
+        self.assertIn("baseline app, profile, target, or runner class differs", mismatch.stderr)
+
+        check = ("check-release", "--target", "native", "--artifacts-dir", self.artifacts,
+                 "--artifact", "portable", self.package.name)
+        self.stage(metric=[1, 2, 3.5])
+        self.cli(*check, *baseline_args, "--output", self.root / "within-calibrated-budget")
+        self.stage(metric=[1, 2, 6])
+        output = self.root / "over-calibrated-budget"
+        self.cli(*check, *baseline_args, "--output", output, exit_code=1)
+        result = json.loads((output / "report.json").read_bytes())["results"]["open-portable"]
+        self.assertEqual(result["budgets"][0]["reason"], "relative limit exceeded")
+
+        scenario["budgets"][0]["mode"] = "advisory"
+        self.save_manifest()
+        output = self.root / "over-advisory-budget"
+        self.cli(*check, *baseline_args, "--output", output)
+        decision = json.loads((output / "release-decision.json").read_bytes())
+        self.assertTrue(decision["allowed"])
+        self.assertEqual(decision["required_cases"][0]["evidence"]["budgets"][0]["status"], "failed")
+
+        scenario["budgets"][0]["mode"] = "required"
+        self.save_manifest()
+        (self.repo / "probe.py").write_text(ADAPTER + "\n# a different probe\n", encoding="utf-8")
+        output = self.root / "different-workload"
+        self.cli(*check, *baseline_args, "--output", output, exit_code=1)
+        result = json.loads((output / "report.json").read_bytes())["results"]["open-portable"]
+        self.assertIn("different scenario workload", result["budgets"][0]["reason"])
 
     def test_respects_required_budget_and_rejects_mismatched_baseline(self):
         self.definition["scenarios"]["open-portable"]["budgets"] = [{

@@ -38,6 +38,14 @@ on:
         description: "Optional app catalog for release checks on the staged universal DMG (macos-arm64 target, macos-universal-dmg artifact)."
         type: string
         default: ""
+      macos-regression-runner-class:
+        description: "Stable label for comparable macOS regression workers."
+        type: string
+        default: ""
+      macos-regression-baseline:
+        description: "Optional trusted report from a known-good release, relative to the app checkout."
+        type: string
+        default: ""
       macos-cargo-features:
         description: "Cargo features for the macos-split-build compile jobs, comma-separated (e.g. heif). Pass the features the app's package.sh builds with, or the split binaries lack them"
         type: string
@@ -338,6 +346,8 @@ jobs:
         env:
           MACOS_ARCHITECTURES: ${{ inputs.macos-architectures }}
           REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
         run: |
           python3 - <<'PY'
           import json, os, sys
@@ -361,6 +371,9 @@ jobs:
           if os.environ.get("REGRESSION_MANIFEST") and "universal" not in arches:
               print("::error::macos-regression-manifest requires a universal macOS package")
               sys.exit(1)
+          if (os.environ.get("REGRESSION_BASELINE") or os.environ.get("REGRESSION_RUNNER_CLASS")) and not os.environ.get("REGRESSION_MANIFEST"):
+              print("::error::macOS regression baseline and runner class inputs require a catalog")
+              sys.exit(1)
           PY
       - name: Check out release regression preflight
         if: inputs.macos-regression-manifest != '' && inputs.photocraft-024-draft-id == ''
@@ -376,10 +389,13 @@ jobs:
         env:
           APP_NAME: ${{ inputs.app-name }}
           REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
         run: |
           python3 -B release-regression-tooling/scripts/craft-regression.py preflight-release \
             --manifest "$REGRESSION_MANIFEST" --app "$APP_NAME" \
-            --target macos-arm64 --host macos arm64 --artifact-id macos-universal-dmg
+            --target macos-arm64 --host macos arm64 --artifact-id macos-universal-dmg \
+            --checkout-baseline="${REGRESSION_BASELINE:-}" --runner-class="${REGRESSION_RUNNER_CLASS:-}"
       - id: v
         name: Resolve version
         uses: storytold/craft-common-actions/actions/resolve-version@main
@@ -684,6 +700,8 @@ jobs:
         shell: bash
         env:
           REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
         run: |
           work="$(mktemp -d "$RUNNER_TEMP/macos-regression.XXXXXX")"
           results="$work/results"
@@ -691,6 +709,7 @@ jobs:
           python3 -B release-regression-tooling/scripts/craft-regression.py check-release \
             --manifest "$REGRESSION_MANIFEST" --target macos-arm64 \
             --artifacts-dir dist/release --artifact-glob macos-universal-dmg '*.dmg' \
+            --checkout-baseline="${REGRESSION_BASELINE:-}" --runner-class="${REGRESSION_RUNNER_CLASS:-}" \
             --output "$results" --github-output
       - name: Upload macOS regression evidence
         if: always() && steps.macos-regression.outputs.evidence-path != ''

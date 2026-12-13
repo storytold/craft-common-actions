@@ -4,7 +4,8 @@ from datetime import datetime
 
 from . import metrics
 from .manifest import Invalid, canonical_digest, number, read_json, relative_path, require
-from .runner import scenario_digest, verify_files
+from .results import adapter_result, validate_passed_checks
+from .runner import scenario_digest, scenario_inputs, verify_files, workload_digest
 
 
 def verify_asset_checksums(candidate, expected_revision, checksums):
@@ -47,27 +48,34 @@ def validate_report(report, manifest, candidate, release_digest, legacy_digests)
 
 def validate_pass(row, name, manifest, candidate, report, baseline):
     require(isinstance(row, dict) and row.get("scenario") == name, f"malformed result for {name}")
-    require(row.get("scenario_digest") == scenario_digest(manifest, name), f"stale scenario definition for {name}")
+    inputs = scenario_inputs(manifest, name)
+    require(row.get("scenario_digest") == canonical_digest(inputs), f"stale scenario definition for {name}")
+    if "workload_digest" in row:
+        require(row["workload_digest"] == workload_digest(inputs), f"stale scenario workload for {name}")
     require(row.get("status") == "passed", f"{name} did not pass: {row.get('message', row.get('status'))}")
     require(type(row.get("exit_code")) is int and row["exit_code"] == 0, f"{name}: no successful adapter exit")
-    require(metrics.adapter_result(row.get("adapter"))["status"] == "passed",
-            f"{name}: no passing adapter result")
-    scenario = manifest.scenarios[name]
+    adapter = adapter_result(row.get("adapter"))
+    require(adapter["status"] == "passed", f"{name}: no passing adapter result")
+    scenario = inputs["scenario"]
+    validate_passed_checks(adapter, scenario.get("checks", []))
     fixtures = {key: manifest.fixtures[key]["sha256"] for key in scenario.get("fixtures", [])}
     require(row.get("fixtures") == fixtures, f"{name}: fixture evidence differs")
     artifacts = {key: candidate["artifacts"][key]["sha256"] for key in scenario.get("artifacts", [])}
     require(row.get("artifacts") == artifacts, f"{name}: artifact evidence differs")
-    checks = row.get("budgets", [])
-    require(isinstance(checks, list) and all(isinstance(check, dict) for check in checks),
+    budgets = row.get("budgets", [])
+    require(isinstance(budgets, list) and all(isinstance(budget, dict) for budget in budgets),
             f"{name}: malformed budget results")
-    required = [budget for budget in scenario.get("budgets", []) if budget["mode"] == "required"]
-    for evaluation in metrics.evaluate(required, report, baseline, row):
+    evaluations = metrics.evaluate(scenario.get("budgets", []), report, baseline, row)
+    for evaluation in evaluations:
+        if evaluation["mode"] != "required":
+            continue
         metric = evaluation["metric"]
         require(evaluation["status"] == "passed",
                 f"{name}: required performance budget {metric}: {evaluation.get('reason')}")
-        matching = [check for check in checks if check.get("metric") == metric and check.get("mode") == "required"]
+        matching = [budget for budget in budgets if budget.get("metric") == metric and budget.get("mode") == "required"]
         require(len(matching) == 1 and all(matching[0].get(key) == value for key, value in evaluation.items()),
                 f"{name}: recorded performance verdict for {metric} differs from the measurements")
+    return {"checks": adapter.get("checks", {}), "observations": metrics.observations(adapter), "budgets": evaluations}
 
 
 def release_timing(reports):
@@ -217,17 +225,18 @@ def verify_release(manifest, candidate, artifact_root, report_paths, report_case
             if len(case["reports"]) > 1:
                 reason = f"duplicate evidence for {name}/{target}"
                 issues.append(f"{path}: {reason}")
+                case.pop("evidence", None)
                 case.update(status="duplicate", reason=reason)
                 continue
             try:
                 unavailable = unusable_artifacts.intersection(expected[pair].get("artifacts", []))
                 require(not unavailable, f"unverified staged artifacts: {', '.join(sorted(unavailable))}")
-                validate_pass(row, name, manifest, candidate, report, baseline)
+                evidence = validate_pass(row, name, manifest, candidate, report, baseline)
             except (Invalid, KeyError, OSError) as error:
                 case.update(status="rejected", reason=str(error))
                 issues.append(f"{path} ({name}/{target}): {error}")
             else:
-                case["status"] = "accepted"
+                case.update(status="accepted", evidence=evidence)
 
     accepted = 0
     release_coverage = set(manifest.release_coverage)

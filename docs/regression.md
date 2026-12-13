@@ -56,6 +56,30 @@ List adapter scripts and their local support files in `adapter_files`, using pat
 
 The runner starts adapters from the app checkout with a temporary profile and an allowlist of inherited environment settings. Adapters write one version 1 JSON object to `CRAFT_REGRESSION_RESULT` and put relevant screenshots, traces, or other diagnostics in `CRAFT_REGRESSION_EVIDENCE`. The result has a `status` of `passed`, `failed`, or `skipped`, with a `message` on failures and skips. Reuse `craft_testkit::regression::Report` in Rust adapters. A passing adapter also exits successfully.
 
+### Build an interaction suite
+
+1. Pick one interaction, entry point, and representative fixture. Launch the staged app once and reuse the session for its checks.
+2. Name the behaviors that matter in the scenario's `checks` array. Check the direct result and any durable effect the interaction promises, such as retaining the change after reopening a document.
+3. Collect performance samples from the same operation where possible. Warm up the session, reset the input state between samples, and time a documented boundary. Record the unit and environment. Use separate scenarios for entry points or environments that need different fixtures, processes, or hardware.
+4. Save diagnostics that explain a failed assertion, such as measured dimensions or the document that was reopened. Start by observing performance and calibrate a budget once you have comparable runs.
+
+For a scenario declaring `"checks": ["document-changes", "change-survives-reopen"]`, one adapter verdict might look like this:
+
+```json
+{
+  "version": 1,
+  "status": "passed",
+  "checks": {
+    "document-changes": {"status": "passed"},
+    "change-survives-reopen": {"status": "passed"}
+  },
+  "environment": {"renderer": "cpu", "transport": "stdio"},
+  "measurements": {"command-round-trip": {"unit": "ms", "samples": [1.2, 1.3, 1.4]}}
+}
+```
+
+A passing verdict must report every declared check exactly once, with status `passed`. Failed checks include a message. If setup or a check fails, report the completed checks and the failure as the scenario verdict. The runner and release verifier both enforce this contract. Catalogs that report a single overall verdict can omit `checks`. JUnit retains one entry per scenario.
+
 Adapters close the OS resources they start. On POSIX, an adapter timeout or a CLI interruption sends `SIGTERM` to the adapter's process group and allows up to 30 seconds for cleanup. The macOS disk-image adapter uses this interval to eject its private mount. A timeout fails the scenario. An interrupted CLI exits with a nonzero status. Use isolated test workers with access limited to the packages and fixtures under test.
 
 The runner preserves logs and the verdict for each scenario, plus `report.json` and `junit.xml`. It publishes `report.json` only after both report files have been written. The JSON report includes interaction coverage, elapsed time, the source commit and catalog fingerprint, and verified input hashes. Every invocation uses a new output directory, so reruns preserve first-attempt evidence.
@@ -145,6 +169,8 @@ Selected cases go through the same validation as whole reports, and the verifier
 
 An adapter can add `"environment": {"renderer": "cpu"}` and `"measurements": {"frame-time": {"unit": "ms", "samples": [9.2, 10.0, 9.5]}}` to its result. Record only measurements actually collected by the adapter. For frame timings, reuse samples from the Craft automation frame trace or existing benchmarks and keep renderer identity, viewport, and refresh-rate conditions in the environment labels.
 
+The job summary and release decision show the sample count, median, p95, and maximum for each metric. The runner report retains the raw samples. Scenario and job durations measure the regression runner's overhead and help diagnose slow CI.
+
 A scenario can declare a budget such as:
 
 ```json
@@ -162,6 +188,10 @@ A scenario can declare a budget such as:
 Budgets support `median`, `p95` (nearest rank), and `max`. Use an absolute `max`, a relative `max_regression_percent`, or both. A relative comparison requires a passing behavioral observation from a known-good report and an explicit runner class. Run both builds under the same scenario definition, fixtures, host environment, and adapter environment, and pass the earlier `report.json` as `--baseline`. The baseline can still supply its measurements if only the comparison against an earlier baseline was unverified. Review noise before changing a budget to required.
 
 The release verifier recalculates required budgets from the recorded samples. Pass the trusted baseline to `verify-release --baseline PATH` for relative budgets. Repeat the flag for multiple targets. The decision records the baseline digests. Use `check-release --baseline PATH --runner-class CLASS` to run and verify a single target in one command.
+
+Changing a budget preserves a baseline when the workload is unchanged. The runner fingerprints the workload separately from the full scenario policy. A change to the adapter, fixture, or scenario settings requires fresh comparable samples. The release verifier still checks the full scenario fingerprint when authorizing the current package.
+
+For the built-in macOS release gate, set `macos-regression-runner-class` to a stable label for the worker configuration. Start with observation-only runs. When you have a known-good `report.json` from that class, review it and store it in the app checkout. Point `macos-regression-baseline` at its relative path and add a budget to the catalog. Preflight checks the report's app, profile, target, and runner class. The worker also checks the actual host and adapter environment before comparing samples.
 
 ## Reuse in Actions
 
