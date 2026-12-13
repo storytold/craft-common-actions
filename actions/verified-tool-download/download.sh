@@ -30,7 +30,7 @@ download_cached_tool_file() {
   shift 3
   if [[ "$retry_http_618" == 'true' ]]; then
     source "${BASH_SOURCE[0]%/*}/../download-release-asset.sh" || return
-    fetch_release_asset "$url" "$destination"
+    fetch_release_asset "$url" "$destination" "$@"
   else
     download_tool_file "$@" -o "$destination" "$url"
   fi

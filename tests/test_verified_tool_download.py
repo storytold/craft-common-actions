@@ -70,7 +70,7 @@ class VerifiedToolDownloadTests(unittest.TestCase):
             timeout=15,
         )
 
-    def fetch(self, response, *, trunk=False):
+    def fetch(self, response, *, retry_download=True, retry_http_618=False):
         (self.workspace / "response").write_bytes(response)
         return self.run_helper(
             FAKE_CURL + action_script("Verify or fetch the archive") + "\nprintf 'verified\\n' > ready\n",
@@ -78,23 +78,28 @@ class VerifiedToolDownloadTests(unittest.TestCase):
             ARCHIVE_PATH=self.relative_archive,
             DIGEST=DIGEST,
             URL=URL,
-            RETRY_DOWNLOAD="false" if trunk else "true",
-            RETRY_HTTP_618="true" if trunk else "false",
-            FAIL_FIRST_WITH_618="true" if trunk else "false",
+            RETRY_DOWNLOAD=str(retry_download).lower(),
+            RETRY_HTTP_618=str(retry_http_618).lower(),
+            FAIL_FIRST_WITH_618=str(retry_http_618).lower(),
         )
 
     def assert_fetched_once(self):
         arguments = (self.workspace / "curl-arguments").read_text().splitlines()
         self.assertEqual(arguments.count(URL), 1)
+        self.assert_download_retry_options(arguments)
+
+    def assert_download_retry_options(self, arguments):
         for option, value in (
             ("--proto", "=https"),
             ("--proto-redir", "=https"),
             ("--connect-timeout", "15"),
             ("--max-time", "60"),
             ("--retry", "3"),
+            ("--retry-max-time", "120"),
         ):
             self.assertIn(option, arguments)
-            self.assertEqual(arguments[arguments.index(option) + 1], value)
+            self.assertEqual([arguments[index + 1] for index, arg in enumerate(arguments) if arg == option][-1], value)
+        self.assertIn("--retry-connrefused", arguments)
 
     def assert_archive_ready(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -122,13 +127,21 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         self.assertEqual(pinned["uses"], "$/actions/verified-tool-download")
         self.assertEqual(pinned["with"]["retry-http-618"], "true")
 
-        self.assert_archive_ready(self.fetch(ARCHIVE, trunk=True))
+        self.assert_archive_ready(self.fetch(ARCHIVE, retry_download=False, retry_http_618=True))
         arguments = (self.workspace / "curl-arguments").read_text().splitlines()
         self.assertEqual(arguments.count(URL), 2)
         self.assertEqual(arguments[arguments.index("--max-time") + 1], "120")
 
+    def test_combined_retry_options_survive_618_recovery(self):
+        self.assert_archive_ready(self.fetch(ARCHIVE, retry_http_618=True))
+        arguments = (self.workspace / "curl-arguments").read_text().splitlines()
+        self.assertEqual(arguments.count(URL), 2)
+        first_end = arguments.index(URL)
+        self.assert_download_retry_options(arguments[:first_end])
+        self.assert_download_retry_options(arguments[first_end + 1:])
+
     def test_trunk_cache_miss_refuses_bad_checksum_after_618(self):
-        result = self.fetch(b"corrupt release response", trunk=True)
+        result = self.fetch(b"corrupt release response", retry_download=False, retry_http_618=True)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.workspace / "curl-arguments").read_text().splitlines().count(URL), 2)
         self.assertEqual(list(self.archive.parent.iterdir()), [])
