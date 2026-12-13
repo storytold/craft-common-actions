@@ -388,7 +388,9 @@ def replay(args):
                 before, after = digest_values(data), digest_values(changed)
                 changed_files.update({value: after[name] for name, value in before.items()})
         replacements = changed_files
-    if not replacements:
+    # The last pass's changes need no further pass when no file names their earlier digests.
+    pending = re.compile(b'|'.join(re.escape(old) for old in replacements)) if replacements else None
+    if pending is None or not any(pending.search(p.read_bytes()) for p in site_files(dist) if p.suffix != '.wasm'):
         return 0
     print(f'defer-wasm-opt replay: digests still changing after {MAX_DIGEST_PASSES} passes', file=sys.stderr)
     return 1
