@@ -42,6 +42,7 @@ jobs:
           path: app
           ref: ${{ inputs.source_ref || github.sha }}
           fetch-depth: ${{ inputs.base != '' && '0' || '1' }}
+          filter: ${{ inputs.base != '' && 'blob:none' || '' }}
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

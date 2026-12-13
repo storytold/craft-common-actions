@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from .manifest import (
-    Invalid, PROFILES, candidate_inventory, file_within, ids, inventory_path, load_candidate,
+    Invalid, PROFILES, candidate_inventory, checkout_manifest, file_within, ids, inventory_path, load_candidate,
     load_interaction_inventory, load_manifest, parse_json, read_json, require, staged_artifact_match, validate_candidate,
 )
 from .release import preflight_release, single_target_release_cases, verify_asset_checksums, verify_release
@@ -135,8 +135,8 @@ def check_release(args):
     started = time.monotonic()
     output = args.output.resolve()
     try:
-        manifest = load_manifest(args.manifest)
         root = args.root.resolve(strict=True)
+        manifest = load_manifest(checkout_manifest(root, args.manifest))
         artifacts = args.artifacts_dir.resolve(strict=True)
         entries = args.artifact + [staged_artifact_match(artifacts, *entry) for entry in args.artifact_glob]
         require(entries, "provide at least one --artifact or --artifact-glob")
@@ -193,15 +193,16 @@ def execute(args):
         print(f"Verified {len(candidate['artifacts'])} tested release assets against SHA256SUMS.")
         return 0
 
-    manifest = load_manifest(args.manifest)
     if args.action == "preflight-release":
+        root = args.root.resolve(strict=True)
+        manifest = load_manifest(checkout_manifest(root, args.manifest))
         require(args.app is None or args.app == manifest.app,
                 f"release expects app {args.app}, catalog names {manifest.app}")
-        count = preflight_release(manifest, args.root.resolve(strict=True), args.target, args.artifact_id,
-                                  expected_host=args.host)
+        count = preflight_release(manifest, root, args.target, args.artifact_id, expected_host=args.host)
         print(f"Validated {count} required release scenarios for {manifest.app}/{args.target}.")
         return 0
 
+    manifest = load_manifest(args.manifest)
     if args.action == "inventory":
         source = revision(args.root)
         artifact_root = args.artifacts_dir.resolve(strict=True)

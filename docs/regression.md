@@ -90,7 +90,7 @@ Use `--artifact-glob ID PATTERN` when the staged filename varies by release. Quo
 
 The reusable `release.yml` runs this command in the universal macOS packaging job when the caller sets `macos-regression-manifest`. The catalog uses the `macos-arm64` target and `macos-universal-dmg` artifact ID. Each attempt writes to a fresh runner directory and uploads its own evidence even when the check fails. After a passing check and evidence upload, the job uploads the DMG for draft creation. A successful retry can replace the previous package upload. A passing `check-release --github-output` passes the approved inventory to the draft job. That job compares the downloaded asset's checksum with the tested digest using the `SHA256SUMS.txt` it already generates.
 
-The version job runs `preflight-release` before build jobs start, including on scheduled dry runs. It validates the catalog against the release job's app, host, artifact IDs, and required coverage, then checks the required fixtures and adapter files. Run the same check locally without a package.
+The version job runs `preflight-release` before build jobs start, including on scheduled dry runs. Both packaging checks require the catalog to resolve inside the app checkout. Preflight validates the catalog against the release job's app, host, artifact IDs, and required coverage, then checks the required fixtures and adapter files. Run the same check locally without a package.
 
 ```sh
 python3 -B "$RUNNER" preflight-release --manifest tests/regression/brush-pressure.json \
@@ -199,4 +199,4 @@ python3 -B -m unittest discover -s tests -p test_craft_regression.py -v
 
 The tests use an authored miniature document reader and local package fixtures. They exercise the actual CLI with a known-bad and corrected package and cover rejected missing, failed, stale, and mutated release evidence. Product adapters supply the real app, OS, and hardware scenarios.
 
-In the shared repository, `test-craft-regression.yml` runs the runner fixtures on Python 3.9 and 3.13. The Python 3.13 job also runs the release workflow's shell command with passing, failing, and missing staged packages. These fixture checks run on Linux and require no product build, signing credentials, or test VM.
+In the shared repository, `test-craft-regression.yml` runs the runner fixtures on Python 3.9 and 3.13 on Linux. The Python 3.13 job also runs the release workflow's shell command with passing, failing, and missing staged packages. A macOS job checks the bundle revision and mount cleanup using an authored disk image. These checks require no product build, signing credentials, or test VM.

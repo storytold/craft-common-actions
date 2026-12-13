@@ -103,6 +103,12 @@ def file_within(root, path, label):
     return path
 
 
+def checkout_manifest(root, path):
+    # Keep the catalog's checkout path for quick selection, including when it is a symlink.
+    file_within(root, path, "catalog")
+    return path
+
+
 def inventory_path(root, filename, label):
     return file_within(root, root.joinpath(*relative_path(filename, label).parts), label)
 

@@ -13,7 +13,7 @@ from io import StringIO
 from pathlib import Path
 
 from craft_regression import cli
-from craft_regression.manifest import Invalid, file_within, identifier, ids, inventory_path, object_fields, read_json, require
+from craft_regression.manifest import Invalid, checkout_manifest, file_within, identifier, ids, inventory_path, object_fields, read_json, require
 from craft_regression.runner import revision
 from craft_regression.summary import append_summary, suite_summary_lines
 
@@ -47,9 +47,7 @@ def matrix_outputs(plan, root):
 
 def app_catalog():
     root = Path("app").resolve()
-    manifest = root / os.environ["CRAFT_MANIFEST"]
-    require(root in manifest.resolve().parents, "the catalog must be inside the app checkout")
-    return root, manifest
+    return root, checkout_manifest(root, root / os.environ["CRAFT_MANIFEST"])
 
 
 def selection_args():
@@ -148,13 +146,15 @@ def verify(directory):
         if os.environ["CRAFT_REPORT_DOWNLOAD"] != "success":
             return verification_error(directory, "report-download", "The regression reports could not be downloaded.")
     try:
-        _, manifest = app_catalog()
+        root, manifest = app_catalog()
+        source = revision(root)
+        require(source == os.environ["CRAFT_SOURCE_REF"], "app checkout differs from the authorized source revision")
         candidate = staged_directory(directory, "staged-candidate")
         inventory = inventory_path(candidate, "candidate.json", "staged candidate inventory")
         args = [
             "verify-release",
             "--manifest", str(manifest), "--candidate", str(inventory),
-            "--artifacts-dir", str(candidate), f"--expected-revision={os.environ['CRAFT_SOURCE_REF']}",
+            "--artifacts-dir", str(candidate), f"--expected-revision={source}",
         ]
         for baseline in staged_baselines(candidate).values():
             args.extend(["--baseline", str(baseline)])
@@ -177,7 +177,7 @@ def verify(directory):
             sys.stderr.write(stderr.getvalue())
             return code
         return verification_error(directory, "verification", stderr.getvalue().strip() or "The verifier produced no decision.")
-    except (Invalid, OSError) as error:
+    except (Invalid, OSError, subprocess.CalledProcessError) as error:
         return verification_error(directory, "verification", str(error))
 
 

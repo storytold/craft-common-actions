@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import platform
+import plistlib
 import shutil
 import signal
 import subprocess
@@ -126,10 +127,10 @@ class RegressionCLI(unittest.TestCase):
             "artifacts": {"portable": inventory(self.package)},
         }), encoding="utf-8")
 
-    def cli(self, action, *args, exit_code=0):
+    def cli(self, action, *args, exit_code=0, timeout=20):
         result = subprocess.run(
             [sys.executable, "-B", str(SCRIPT), action, "--manifest", str(self.manifest), *map(str, args)],
-            cwd=self.repo, capture_output=True, text=True, timeout=20,
+            cwd=self.repo, capture_output=True, text=True, timeout=timeout,
         )
         self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
         return result
@@ -171,6 +172,48 @@ class RegressionCLI(unittest.TestCase):
         bad_ref = self.cli("verify-release", "--candidate", self.candidate, "--artifacts-dir", self.artifacts,
                            "--report", good_path, "--expected-revision", "a" * 40, exit_code=2)
         self.assertIn("authorized source revision", bad_ref.stderr)
+
+    @unittest.skipUnless(platform.system() == "Darwin", "requires macOS disk-image tools")
+    def test_macos_adapter_checks_bundle_revision_and_ejects_the_image(self):
+        contents = self.root / "image" / "Fixture.app" / "Contents"
+        contents.mkdir(parents=True)
+        (contents / "document.txt").write_text("document body", encoding="utf-8")
+        (self.repo / "probe.py").write_text("""
+import json
+import os
+from pathlib import Path
+
+bundle = Path(os.environ["CRAFT_REGRESSION_BUNDLE"])
+fixture = Path(os.environ["CRAFT_REGRESSION_FIXTURE"])
+assert (bundle / "Contents/document.txt").read_text() == fixture.read_text().strip()
+(Path(os.environ["CRAFT_REGRESSION_EVIDENCE"]) / "mount.txt").write_text(str(bundle.parent))
+Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1, "status": "passed"}))
+""", encoding="utf-8")
+        release = self.definition["scenarios"]["open-portable"]
+        release.update(timeout_seconds=75, command=[
+            "{python}", "-B", "-m", "craft_regression.macos", "{artifact:portable}", "{work}",
+            "{fixture:document}", "Fixture.app", "BuildCommit", "{revision}", "{python}", "probe.py",
+        ])
+        self.save_manifest()
+
+        for label, build_commit in (("wrong", "0" * 40), ("correct", self.revision)):
+            with self.subTest(label=label):
+                (contents / "Info.plist").write_bytes(plistlib.dumps({"BuildCommit": build_commit}))
+                image = self.artifacts / f"{label}.dmg"
+                subprocess.run(["/usr/bin/hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "UDZO",
+                                "-srcfolder", contents.parents[1], image], check=True, timeout=30)
+                output = self.root / f"macos-{label}"
+                passed = build_commit == self.revision
+                self.cli("check-release", "--target", "native", "--artifacts-dir", self.artifacts,
+                         "--artifact", "portable", image.name, "--output", output, exit_code=int(not passed), timeout=100)
+                result = json.loads((output / "report.json").read_bytes())["results"]["open-portable"]
+                mount = output / "open-portable" / "mount.txt"
+                if passed:
+                    self.assertEqual(result["status"], "passed")
+                    self.assertFalse(Path(mount.read_text(encoding="utf-8")).exists())
+                else:
+                    self.assertIn("bundle build commit differs", result["message"])
+                    self.assertFalse(mount.exists(), "the probe ran against a package from the wrong commit")
 
     def test_failed_junit_write_does_not_publish_release_evidence(self):
         catalog = manifest.load_manifest(self.manifest)
@@ -373,6 +416,20 @@ class RegressionCLI(unittest.TestCase):
         self.assertIn("fixture document SHA-256 mismatch", self.cli(*configured, exit_code=2).stderr)
         adapter.unlink()
         self.assertIn("adapter file probe.py must exist", self.cli(*configured, exit_code=2).stderr)
+
+    @unittest.skipUnless(os.name == "posix", "uses symbolic links")
+    def test_packaging_gate_requires_the_catalog_to_resolve_inside_the_checkout(self):
+        outside = self.root / "external-catalog.json"
+        self.manifest.rename(outside)
+        self.manifest.symlink_to(outside)
+        expected = "catalog must be a file inside"
+        result = self.cli("preflight-release", "--target", "native", "--artifact-id", "portable", exit_code=2)
+        self.assertIn(expected, result.stderr)
+
+        output = self.root / "catalog-rejected"
+        self.cli("check-release", "--target", "native", "--artifacts-dir", self.artifacts,
+                 "--artifact", "portable", self.package.name, "--output", output, exit_code=2)
+        self.assertIn(expected, json.loads((output / "preflight-error.json").read_bytes())["message"])
 
     def test_release_preflight_requires_one_staged_file_and_preserves_failure_evidence(self):
         flags = ("--target", "native", "--artifacts-dir", self.artifacts, "--artifact-glob", "portable", "*.package")
@@ -782,7 +839,7 @@ class RegressionCLI(unittest.TestCase):
             ("report-download-failed", "verify", {"CRAFT_REPORT_DOWNLOAD": "failure"}, 2, "report-download",
              "reports could not be downloaded"),
             ("bad-source-revision", "verify", {"CRAFT_SOURCE_REF": "0" * 40}, 2, "verification",
-             "candidate differs from the authorized source revision"),
+             "app checkout differs from the authorized source revision"),
             ("cancelled-matrix", "verify", {"CRAFT_MATRIX_RESULT": "cancelled"}, 1, None, "matrix result was cancelled"),
             ("passing", "verify", {}, 0, None, "1 of 1 required cases accepted"),
         ):
