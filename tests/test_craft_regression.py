@@ -1412,6 +1412,13 @@ class LibtestAdapter(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0][1:], ["--list"])
 
+    def test_windows_libtest_requires_a_native_executable_extension(self):
+        script = self.binary.with_suffix(".cmd")
+        with mock.patch.object(libtest.os, "name", "nt"), mock.patch.object(libtest.subprocess, "run") as run:
+            with self.assertRaisesRegex(manifest.Invalid, "must have an .exe extension"):
+                libtest.check(script, self.work, ["paint::pressure"], self.root)
+            run.assert_not_called()
+
     def test_runs_a_listed_name_as_one_exact_positional_argument(self):
         name = "paint::pressure"
         inventory = subprocess.CompletedProcess([], 0, stdout=f"{name}: test\npaint::color: test\n", stderr="")

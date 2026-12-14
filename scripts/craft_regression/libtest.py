@@ -17,6 +17,9 @@ from .manifest import Invalid, require
 def check(binary, work, cases, evidence):
     if not cases or any(not name or name.startswith("-") or not name.isprintable() for name in cases):
         raise Invalid("Rust test names must be nonempty, printable, and must not start with '-'")
+    if os.name == "nt":
+        # Windows can interpret batch files with a shell even when subprocess is shell-free.
+        require(binary.suffix.lower() == ".exe", "Windows Rust test binaries must have an .exe extension")
 
     # Artifacts extracted by workflow runners can lose their execute bit. Keep
     # the staged bytes and metadata untouched.
