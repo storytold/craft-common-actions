@@ -75,9 +75,10 @@ class NightlyCliTests(unittest.TestCase):
                         self.assertEqual((output.extractfile(gui).read(), output.extractfile(member).read()), (elf, elf + b'rebuilt'))
 
     def test_linux_repack_places_the_cli_next_to_a_nested_gui(self):
-        import nightly_app as apps
         import nightly_unix as unix
 
+        # Patch the verifier’s module instance; full discovery can re-import nightly_app.
+        apps = unix.apps
         version = '1.2.3-nightly.20261212.1.1.gabcdefabcdef'
         registry = apps.load_registry()
         registry['apps']['photocraft']['entrypoints']['linux-x86_64'] = {
