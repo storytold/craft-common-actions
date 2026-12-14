@@ -231,7 +231,8 @@ def execute(args):
         label = "Other checksummed files outside the regression gate"
         print(verified)
         if untested:
-            print(f"{label}: " + ", ".join(repr(name) for name in untested))
+            line = f"{label}: " + ", ".join(repr(name) for name in untested)
+            print(console_text(line, sys.stdout))
             append_summary([verified, "", f"**{label}**", "", *[f"- <code>{escape(repr(name))}</code>" for name in untested]])
         return 0
 

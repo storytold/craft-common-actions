@@ -1,6 +1,7 @@
 """Exercise the installed CLI contract with authored local packages and fixtures."""
 
 import hashlib
+import io
 import json
 import os
 import platform
@@ -1379,12 +1380,16 @@ class AdapterCleanup(unittest.TestCase):
     def test_workspace_cleanup_error_preserves_completed_exit_code(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
+            stderr = io.TextIOWrapper(io.BytesIO(), encoding="ascii", errors="strict")
             with mock.patch.object(runner.tempfile, "TemporaryDirectory") as temporary, \
-                    mock.patch.object(runner, "execute", return_value=0), mock.patch("sys.stderr"):
+                    mock.patch.object(runner, "execute", return_value=0), mock.patch("sys.stderr", stderr):
                 temporary.return_value.name = directory
-                temporary.return_value.cleanup.side_effect = OSError("workspace still in use")
+                temporary.return_value.cleanup.side_effect = OSError("workspace still in use by café")
                 scenario = {"command": ["adapter"], "timeout_seconds": 5}
                 self.assertEqual(runner.run_adapter(scenario, work, work, {}, {}, "fixture"), 0)
+            with stderr:
+                stderr.flush()
+                self.assertIn(rb"workspace still in use by caf\xe9", stderr.buffer.getvalue())
 
     @unittest.skipUnless(os.name == "posix", "process-group cleanup uses POSIX signals")
     def test_waits_for_the_group_after_the_leader_exits(self):

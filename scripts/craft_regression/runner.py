@@ -18,6 +18,7 @@ from pathlib import Path
 from . import metrics
 from .manifest import COMMIT, Invalid, canonical_digest, digest_file, pinned_path, read_json, require
 from .results import adapter_result, validate_passed_checks
+from .summary import console_text
 
 
 HOST_OS = {"Linux": "linux", "Darwin": "macos", "Windows": "windows", "FreeBSD": "freebsd"}
@@ -208,7 +209,8 @@ def run_adapter(scenario, root, output, fixtures, artifacts, source):
         try:
             directory.cleanup()
         except OSError as error:
-            print(f"craft-regression: could not clean adapter workspace: {error}", file=sys.stderr)
+            message = f"craft-regression: could not clean adapter workspace: {error}"
+            print(console_text(message, sys.stderr), file=sys.stderr)
 
 
 def run_case(manifest, name, root, output, report, candidate, artifact_root, baseline, restore_executable_modes):
