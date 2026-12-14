@@ -83,7 +83,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.prepare.outputs.directory != ''
         with:
-          name: regression-release-decision-${{ inputs.candidate_artifact_id }}-${{ github.run_attempt }}
+          name: regression-release-decision-${{ inputs.candidate_artifact_id }}-${{ github.run_attempt }}-${{ job.check_run_id }}
           path: |
             ${{ steps.prepare.outputs.directory }}/release-decision.json
             ${{ steps.prepare.outputs.directory }}/preflight-error.json

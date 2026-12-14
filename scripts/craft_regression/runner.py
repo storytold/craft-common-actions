@@ -121,8 +121,10 @@ def adapter_env(work, output):
 def signal_group(process, signum):
     try:
         os.killpg(process.pid, signum)
-    except ProcessLookupError:
-        pass
+    except (ProcessLookupError, PermissionError):
+        # An exiting group can still exist without any process this user can signal.
+        return False
+    return True
 
 
 def terminate(process):
@@ -132,12 +134,18 @@ def terminate(process):
         if process.poll() is None:
             process.kill()
     else:
-        try:
-            signal_group(process, signal.SIGTERM)
-            process.wait(timeout=30)
-            return
-        except subprocess.TimeoutExpired:
-            signal_group(process, signal.SIGKILL)
+        signal_group(process, signal.SIGTERM)
+        deadline = time.monotonic() + 30
+        while True:
+            # Reap the leader without treating its exit as completion of child cleanup.
+            process.poll()
+            if not signal_group(process, 0):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                signal_group(process, signal.SIGKILL)
+                break
+            time.sleep(min(0.05, remaining))
     process.wait(timeout=10)
 
 
@@ -160,21 +168,28 @@ def execute(command, root, work, output, timeout):
 
 
 def run_adapter(scenario, root, output, fixtures, artifacts, source):
-    with tempfile.TemporaryDirectory(prefix="craft-regression-") as directory:
-        work = Path(directory)
+    directory = tempfile.TemporaryDirectory(prefix="craft-regression-")
+    work = Path(directory.name)
+    try:
         substitutions = {"{root}": str(root), "{work}": str(work),
                          "{python}": sys.executable, "{revision}": source}
         substitutions.update((f"{{fixture:{key}}}", str(path)) for key, path in fixtures.items())
         substitutions.update((f"{{artifact:{key}}}", str(path)) for key, path in artifacts.items())
         command = [substitutions.get(arg, arg) for arg in scenario["command"]]
         return execute(command, root, work, output, scenario["timeout_seconds"])
+    finally:
+        try:
+            directory.cleanup()
+        except OSError as error:
+            print(f"craft-regression: could not clean adapter workspace: {error}", file=sys.stderr)
 
 
 def run_case(manifest, name, root, output, report, candidate, artifact_root, baseline, restore_executable_modes):
     scenario = manifest.scenarios[name]
-    case_output = output / name
+    case_output = output / "scenarios" / name
     case_output.mkdir()
-    row = {"scenario": name, "status": "failed", "fixtures": {}, "artifacts": {}, "evidence": name}
+    row = {"scenario": name, "status": "failed", "fixtures": {}, "artifacts": {},
+           "evidence": case_output.relative_to(output).as_posix()}
     start = time.monotonic()
     try:
         inputs = scenario_inputs(manifest, name)
@@ -276,6 +291,7 @@ def run(manifest, root, output, profile, target, planned, *, candidate=None, art
     if candidate is not None:
         require(candidate["revision"] == source, "candidate revision differs from checkout")
     output.mkdir(parents=True, exist_ok=False)
+    (output / "scenarios").mkdir()
     start = time.monotonic()
     report = {"version": 1, "app": manifest.app, "manifest_digest": manifest.digest,
               "profile": profile, "target": target, "host": host, "revision": source,

@@ -2,6 +2,7 @@
 
 import math
 import statistics
+from decimal import Decimal
 
 from .manifest import Invalid, require
 from .results import adapter_result, validate_passed_checks
@@ -31,7 +32,9 @@ def measurement_value(adapter, budget):
     require(metric is not None, f"{name}: measurement is missing")
     require(metric["unit"] == budget["unit"], f"{name}: unit differs from budget")
     require(len(metric["samples"]) >= budget["min_samples"], f"{name}: insufficient samples")
-    return statistic(metric["samples"], budget["statistic"])
+    samples, kind = metric["samples"], budget["statistic"]
+    # Keep the existing report statistic for evidence. Budget arithmetic uses decimal values.
+    return statistic(samples, kind), statistic([Decimal(str(sample)) for sample in samples], kind)
 
 
 def baseline_for(report, baseline, row):
@@ -43,6 +46,13 @@ def baseline_for(report, baseline, row):
     require(baseline.get("app") == report["app"] and baseline.get("target") == report["target"]
             and baseline.get("profile") == report["profile"] and baseline.get("host") == report["host"],
             "baseline app, profile, target, or runner environment differs")
+    previous = baseline_scenario(baseline, row, row["adapter"].get("checks", {}))
+    require(previous.get("environment", {}) == row["adapter"].get("environment", {}),
+            "adapter environments differ")
+    return previous
+
+
+def baseline_scenario(baseline, row, checks):
     baseline_results = baseline.get("results")
     require(isinstance(baseline_results, dict), "baseline lacks scenario results")
     prior = baseline_results.get(row["scenario"])
@@ -52,9 +62,7 @@ def baseline_for(report, baseline, row):
     require(prior.get(digest) == row[digest], "baseline was collected with a different scenario workload")
     previous = adapter_result(prior.get("adapter"))
     require(previous["status"] == "passed", "baseline behavior did not pass")
-    validate_passed_checks(previous, row["adapter"].get("checks", {}))
-    require(previous.get("environment", {}) == row["adapter"].get("environment", {}),
-            "adapter environments differ")
+    validate_passed_checks(previous, checks)
     return previous
 
 
@@ -64,15 +72,14 @@ def evaluate(budgets, report, baseline, row):
         result = {"metric": budget["metric"], "unit": budget["unit"], "statistic": budget["statistic"],
                   "mode": budget["mode"], "status": "passed"}
         try:
-            actual = measurement_value(row["adapter"], budget)
-            result["actual"] = actual
-            if "max" in budget and actual > budget["max"]:
+            result["actual"], actual = measurement_value(row["adapter"], budget)
+            if "max" in budget and actual > Decimal(str(budget["max"])):
                 result.update(status="failed", reason="absolute limit exceeded")
             if "max_regression_percent" in budget:
-                previous = measurement_value(baseline_for(report, baseline, row), budget)
-                result["baseline"] = previous
+                result["baseline"], previous = measurement_value(baseline_for(report, baseline, row), budget)
                 delta = actual - previous
-                limit = max(previous * (budget["max_regression_percent"] / 100), budget.get("min_delta", 0))
+                percent = Decimal(str(budget["max_regression_percent"]))
+                limit = max(previous * percent / 100, Decimal(str(budget.get("min_delta", 0))))
                 if delta > limit:
                     reason = "absolute and relative limits exceeded" if result["status"] == "failed" else "relative limit exceeded"
                     result.update(status="failed", reason=reason)

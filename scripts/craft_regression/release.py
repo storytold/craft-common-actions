@@ -1,5 +1,6 @@
 """Dry-run the promotion decision against local packages and runner reports."""
 
+import re
 from datetime import datetime
 
 from . import metrics
@@ -8,20 +9,34 @@ from .results import adapter_result, validate_passed_checks
 from .runner import scenario_digest, scenario_inputs, verify_files, workload_digest
 
 
+CHECKSUM_ESCAPES = {b"n": b"\n", b"r": b"\r", b"\\": b"\\"}
+
+
 def verify_asset_checksums(candidate, expected_revision, checksums):
     require(candidate["revision"] == expected_revision, "tested candidate differs from the release source revision")
     published = {}
-    for line in checksums.splitlines():
+    for line in checksums.split(b"\n"):
+        line = line.removesuffix(b"\r")
+        escaped = line.startswith(b"\\")
+        if escaped:
+            line = line[1:]
         if line[64:66] in (b"  ", b" *"):
-            published.setdefault(line[66:], []).append(line[:64])
+            filename = line[66:]
+            if escaped:
+                filename = re.sub(rb"\\([\\nr])", lambda match: CHECKSUM_ESCAPES[match[1]], filename)
+            published.setdefault(filename, []).append(line[:64])
+    tested = set()
     for artifact in candidate["artifacts"].values():
         filename = artifact["path"]
         require(relative_path(filename, "tested asset").name == filename,
                 f"tested asset {filename!r} must be at the root of the draft")
-        matches = published.get(filename.encode("utf-8"), [])
+        encoded_name = filename.encode("utf-8")
+        matches = published.get(encoded_name, [])
         require(len(matches) == 1, f"expected one release checksum for tested asset {filename!r}; found {len(matches)}")
         require(matches[0] == artifact["sha256"].encode("ascii"),
                 f"release SHA-256 differs from the tested asset {filename!r}")
+        tested.add(encoded_name)
+    return sorted(name.decode("utf-8", errors="backslashreplace") for name in published.keys() - tested)
 
 
 def validate_report(report, manifest, candidate, release_digest, legacy_digests):

@@ -242,8 +242,14 @@ class MacosArchitecturesTests(unittest.TestCase):
             "steps.macos-regression.outputs.approved-candidate != '' }}",
         )
         self.assertIn("matrix.arch == 'universal'", check['if'])
+        self.assertIn('exec python3 -B', check['run'])
         self.assertIn('macos', draft['needs'])
-        self.assertIn("inputs.macos-regression-manifest == '' || needs.macos.result == 'success'", draft['if'])
+        self.assertIn('web-optimize', draft['needs'])
+        self.assertEqual(
+            draft['if'],
+            "${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && "
+            "!contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}",
+        )
         self.assertEqual(MACOS['outputs']['approved-regression-candidate'], '${{ steps.macos-regression.outputs.approved-candidate }}')
         draft_action = next(s for s in draft['steps'] if s.get('uses') == '$/actions/draft-release')
         self.assertEqual(draft_action['with']['tested-candidate'], '${{ needs.macos.outputs.approved-regression-candidate }}')
@@ -388,23 +394,24 @@ sys.exit(int(not passed))
         self.assertLess(steps.index(check), steps.index(upload))
 
         revision = 'a' * 40
-        filename = 'demo-macos-universal.dmg'
         tested_bytes = b'tested demo package'
-        candidate = {
-            'version': 1, 'app': 'demo', 'revision': revision,
-            'artifacts': {'macos-universal-dmg': {'path': filename, 'sha256': hashlib.sha256(tested_bytes).hexdigest()}},
-        }
-        env = dict(os.environ, GITHUB_ACTION_PATH=str(action_dir), SIGNING_ENABLED='false',
-                   TESTED_CANDIDATE=json.dumps(candidate))
-        for payload, source, existing, error in [
-            (tested_bytes, revision, False, ''),
-            (b'different downloaded bytes', revision, False, 'release SHA-256 differs'),
-            (None, revision, False, 'found 0'),
-            (tested_bytes, 'b' * 40, False, 'differs from the release source revision'),
-            (tested_bytes, revision, True, 'already contain SHA256SUMS.txt'),
+        ordinary = 'demo-macos-universal.dmg'
+        for filename, payload, source, existing, error in [
+            (ordinary, tested_bytes, revision, False, ''),
+            (ordinary, b'different downloaded bytes', revision, False, 'release SHA-256 differs'),
+            (ordinary, None, revision, False, 'found 0'),
+            (ordinary, tested_bytes, 'b' * 40, False, 'differs from the release source revision'),
+            (ordinary, tested_bytes, revision, True, 'already contain SHA256SUMS.txt'),
         ]:
-            with self.subTest(payload=payload, source=source), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(filename=filename, payload=payload, source=source), tempfile.TemporaryDirectory() as directory:
                 artifacts = Path(directory)
+                summary = artifacts / '.summary.md'
+                candidate = {
+                    'version': 1, 'app': 'demo', 'revision': revision,
+                    'artifacts': {'macos-universal-dmg': {'path': filename, 'sha256': hashlib.sha256(tested_bytes).hexdigest()}},
+                }
+                env = dict(os.environ, GITHUB_ACTION_PATH=str(action_dir), SIGNING_ENABLED='false',
+                           TESTED_CANDIDATE=json.dumps(candidate), RUNNER_TEMP=directory, GITHUB_STEP_SUMMARY=str(summary))
                 (artifacts / 'untested.zip').touch()
                 if existing:
                     (artifacts / 'SHA256SUMS.txt').write_text('staged checksum data\n', encoding='utf-8')
@@ -421,6 +428,8 @@ sys.exit(int(not passed))
                 else:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertIn('Verified 1 tested release assets against SHA256SUMS', result.stdout)
+                    self.assertIn('Other checksummed files outside the regression gate', summary.read_text())
+                    self.assertIn('untested.zip', summary.read_text())
 
     def test_packaged_filename_check_prevents_cross_leg_collisions(self):
         check = step('Check packaged macOS filenames')

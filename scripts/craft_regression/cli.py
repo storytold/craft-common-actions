@@ -7,14 +7,16 @@ import signal
 import subprocess
 import sys
 import time
+from html import escape
 from pathlib import Path
 
+from . import metrics
 from .manifest import (
-    Invalid, PROFILES, candidate_inventory, checkout_manifest, file_within, ids, inventory_path, load_candidate,
+    Invalid, PROFILES, candidate_inventory, canonical_digest, checkout_manifest, file_within, ids, inventory_path, load_candidate,
     load_interaction_inventory, load_manifest, parse_json, read_json, require, staged_artifact_match, validate_candidate,
 )
 from .release import preflight_release, single_target_release_cases, verify_asset_checksums, verify_release
-from .runner import changed_from, revision, run, scenario_digest, worker_host
+from .runner import changed_from, revision, run, scenario_digest, scenario_inputs, worker_host, workload_digest
 from .summary import append_github_file, append_summary, release_summary
 
 
@@ -146,6 +148,19 @@ def checkout_baseline(args, manifest, root):
             and baseline.get("target") == args.target and isinstance(host, dict)
             and host.get("runner_class") == args.runner_class,
             "baseline app, profile, target, or runner class differs")
+    for (name, target), scenario in manifest.required_release().items():
+        budgets = [budget for budget in scenario.get("budgets", [])
+                   if budget["mode"] == "required" and "max_regression_percent" in budget]
+        if target != args.target or not budgets:
+            continue
+        inputs = scenario_inputs(manifest, name)
+        row = {"scenario": name, "scenario_digest": canonical_digest(inputs), "workload_digest": workload_digest(inputs)}
+        try:
+            previous = metrics.baseline_scenario(baseline, row, scenario.get("checks", []))
+            for budget in budgets:
+                metrics.measurement_value(previous, budget)
+        except Invalid as error:
+            raise Invalid(f"release baseline for {name}: {error}") from error
     return baseline
 
 
@@ -211,8 +226,13 @@ def execute(args):
     if args.action == "verify-release-assets":
         candidate = validate_candidate(parse_json(sys.stdin.buffer.read(), "approved candidate"))
         checksums = inventory_path(Path.cwd().resolve(), "SHA256SUMS.txt", "draft checksums")
-        verify_asset_checksums(candidate, args.expected_revision, checksums.read_bytes())
-        print(f"Verified {len(candidate['artifacts'])} tested release assets against SHA256SUMS.")
+        untested = verify_asset_checksums(candidate, args.expected_revision, checksums.read_bytes())
+        verified = f"Verified {len(candidate['artifacts'])} tested release assets against SHA256SUMS."
+        label = "Other checksummed files outside the regression gate"
+        print(verified)
+        if untested:
+            print(f"{label}: " + ", ".join(repr(name) for name in untested))
+            append_summary([verified, "", f"**{label}**", "", *[f"- <code>{escape(repr(name))}</code>" for name in untested]])
         return 0
 
     if args.action == "preflight-release":

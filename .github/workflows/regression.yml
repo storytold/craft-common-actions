@@ -138,7 +138,7 @@ jobs:
         id: evidence
         if: always() && steps.prepare.outputs.directory != ''
         with:
-          name: ${{ inputs.report_artifact_name || format('regression-{0}-{1}-{2}-{3}', inputs.profile, inputs.target, inputs.scenario || 'all', github.run_attempt) }}
+          name: ${{ inputs.report_artifact_name || format('regression-{0}-{1}-{2}-{3}-{4}', inputs.profile, inputs.target, inputs.scenario || 'all', github.run_attempt, job.check_run_id) }}
           path: ${{ steps.prepare.outputs.directory }}/regression-results/
           if-no-files-found: warn
       - name: Publish latest matrix report

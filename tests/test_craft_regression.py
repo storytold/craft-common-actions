@@ -16,7 +16,7 @@ import xml.etree.ElementTree as xml
 from pathlib import Path
 from unittest import mock
 
-from scripts.craft_regression import libtest, manifest, runner, summary
+from scripts.craft_regression import libtest, macos, manifest, release, runner, summary
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "craft-regression.py"
@@ -130,9 +130,11 @@ class RegressionCLI(unittest.TestCase):
         }), encoding="utf-8")
 
     def cli(self, action, *args, exit_code=0, timeout=20):
+        env = dict(os.environ)
+        env.pop("GITHUB_STEP_SUMMARY", None)
         result = subprocess.run(
             [sys.executable, "-B", str(SCRIPT), action, "--manifest", str(self.manifest), *map(str, args)],
-            cwd=self.repo, capture_output=True, text=True, timeout=timeout,
+            cwd=self.repo, env=env, capture_output=True, text=True, timeout=timeout,
         )
         self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
         return result
@@ -209,7 +211,7 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
                 self.cli("check-release", "--target", "native", "--artifacts-dir", self.artifacts,
                          "--artifact", "portable", image.name, "--output", output, exit_code=int(not passed), timeout=100)
                 result = json.loads((output / "report.json").read_bytes())["results"]["open-portable"]
-                mount = output / "open-portable" / "mount.txt"
+                mount = output / "scenarios/open-portable/mount.txt"
                 if passed:
                     self.assertEqual(result["status"], "passed")
                     self.assertFalse(Path(mount.read_text(encoding="utf-8")).exists())
@@ -233,8 +235,8 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
                            catalog.plan("release", "native"), candidate=candidate,
                            artifact_root=self.artifacts.resolve())
 
-        self.assertTrue((output / "open-portable/adapter.json").is_file())
-        self.assertEqual([path.name for path in output.iterdir()], ["open-portable"])
+        self.assertTrue((output / "scenarios/open-portable/adapter.json").is_file())
+        self.assertEqual([path.name for path in output.iterdir()], ["scenarios"])
         blocked = self.decision(output / "report.json", allowed=False)
         self.assertEqual(blocked["accepted"], 0)
         self.assertEqual(blocked["required_cases"][0]["status"], "missing")
@@ -646,7 +648,20 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
         report, path = self.report("quick", profile="quick")
         self.assertEqual([row["status"] for row in report["coverage"]], ["failed", "not_run"])
         self.assertIn("produced no result", report["results"]["open-cli"]["message"])
-        self.assertIn("no verdict", (path.parent / "open-cli" / "stdout.log").read_text())
+        self.assertIn("no verdict", (path.parent / "scenarios/open-cli/stdout.log").read_text())
+
+    def test_suite_report_names_can_also_be_scenario_names(self):
+        quick = self.definition["scenarios"].pop("open-cli")
+        for name in ("report.json", "junit.xml"):
+            self.definition["scenarios"][name] = quick
+        self.save_manifest()
+        report, path = self.report("suite-names", profile="quick")
+        for name in ("report.json", "junit.xml"):
+            result = report["results"][name]
+            self.assertEqual(result["status"], "passed")
+            self.assertEqual(result["evidence"], f"scenarios/{name}")
+            self.assertTrue((path.parent / result["evidence"] / "adapter.json").is_file())
+        xml.parse(path.with_name("junit.xml"))
 
     def test_quick_can_consume_a_separately_built_artifact_for_this_commit(self):
         quick = self.definition["scenarios"]["open-cli"]
@@ -1047,6 +1062,23 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
         self.assertEqual(list(selected["results"]), ["open-cli"])
         self.assertIn("fixture document SHA-256 mismatch", selected["results"]["open-cli"]["message"])
 
+    @unittest.skipUnless(os.name == "posix", "uses symbolic links")
+    def test_quick_plan_notices_changed_links_along_inputs(self):
+        target = self.repo / "v2"
+        target.mkdir()
+        (target / "probe.py").write_text(ADAPTER)
+        linked_fixture = target / self.fixture.name
+        shutil.copyfile(self.fixture, linked_fixture)
+        (self.repo / "active").symlink_to(target, target_is_directory=True)
+        self.definition["scenarios"]["open-cli"]["adapter_files"] = ["active/probe.py"]
+        self.definition["fixtures"]["document"]["path"] = f"active/{self.fixture.name}"
+        self.save_manifest()
+        for changed in ("active", "v2/probe.py", f"v2/{self.fixture.name}"):
+            with self.subTest(changed=changed):
+                plan = json.loads(self.cli("plan", "--profile", "quick", "--target", "native",
+                                           "--changed-path", changed).stdout)
+                self.assertEqual([row["id"] for row in plan["scenarios"]], ["open-cli"])
+
     def test_plan_matrix_lists_only_eligible_targets_for_the_selection(self):
         self.definition["targets"]["second"] = self.host_target()
         self.definition["interactions"]["open"]["desktop"].append("second")
@@ -1134,10 +1166,29 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
         scenario["budgets"][0]["mode"] = "required"
         self.save_manifest()
         (self.repo / "probe.py").write_text(ADAPTER + "\n# a different probe\n", encoding="utf-8")
+        rejected = self.cli(*preflight, *baseline_args, exit_code=2)
+        self.assertIn("different scenario workload", rejected.stderr)
         output = self.root / "different-workload"
-        self.cli(*check, *baseline_args, "--output", output, exit_code=1)
-        result = json.loads((output / "report.json").read_bytes())["results"]["open-portable"]
-        self.assertIn("different scenario workload", result["budgets"][0]["reason"])
+        self.cli(*check, *baseline_args, "--output", output, exit_code=2)
+        result = json.loads((output / "preflight-error.json").read_bytes())
+        self.assertIn("different scenario workload", result["message"])
+
+    def test_relative_budget_includes_the_exact_decimal_limit(self):
+        self.stage(metric=[0.3])
+        _, baseline = self.report("decimal-baseline", extra=("--runner-class", "native"))
+        self.definition["scenarios"]["open-portable"]["budgets"] = [{
+            "metric": "open", "unit": "ms", "statistic": "median", "min_samples": 1,
+            "mode": "required", "max_regression_percent": 10,
+        }]
+        self.save_manifest()
+        for samples, allowed in (([0.329], True), ([0.33], True), ([0.32, 0.34], True), ([0.331], False)):
+            with self.subTest(samples=samples):
+                self.stage(metric=samples)
+                report, path = self.report(f"decimal-{samples[0]}", exit_code=int(not allowed),
+                                           extra=("--runner-class", "native", "--baseline", baseline))
+                row = report["results"]["open-portable"]
+                self.assertEqual(row["budgets"][0]["status"], "passed" if allowed else "failed")
+                self.decision(path, allowed=allowed, baselines=[baseline])
 
     def test_respects_required_budget_and_rejects_mismatched_baseline(self):
         self.definition["scenarios"]["open-portable"]["budgets"] = [{
@@ -1215,7 +1266,7 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
         (self.repo / "probe.py").write_text(INTERRUPTIBLE_ADAPTER, encoding="utf-8")
         report, path = self.report("timeout", exit_code=1)
         self.assertIn("timed out", report["results"]["open-portable"]["message"])
-        self.assertTrue((path.parent / "open-portable/cleaned").is_file())
+        self.assertTrue((path.parent / "scenarios/open-portable/cleaned").is_file())
         self.assertEqual(self.decision(path, allowed=False)["accepted"], 0)
 
     @unittest.skipUnless(os.name == "posix", "POSIX adapters can handle SIGTERM")
@@ -1232,7 +1283,7 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
         with subprocess.Popen(command, cwd=self.repo) as process:
             try:
                 deadline = time.monotonic() + 10
-                ready = output / "open-portable/ready"
+                ready = output / "scenarios/open-portable/ready"
                 while time.monotonic() < deadline and process.poll() is None and not ready.exists():
                     time.sleep(0.05)
                 self.assertTrue(ready.is_file(), "adapter did not start")
@@ -1241,7 +1292,7 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
             finally:
                 if process.poll() is None:
                     process.kill()
-        self.assertTrue((output / "open-portable/cleaned").is_file())
+        self.assertTrue((output / "scenarios/open-portable/cleaned").is_file())
         self.assertFalse((output / "report.json").exists())
 
 
@@ -1256,13 +1307,85 @@ class OutputBoundaries(unittest.TestCase):
             inside = runner_temp / "summary.md"
             with mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(inside), RUNNER_TEMP=str(runner_temp)):
                 summary.append_summary(["first"])
-                summary.append_summary(["second"])
-            self.assertEqual(inside.read_text(encoding="utf-8"), "first\nsecond\n")
+                summary.append_summary(["renamed \ud800"])
+            self.assertEqual(inside.read_text(encoding="utf-8"), "first\nrenamed \\ud800\n")
             with mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(outside), RUNNER_TEMP=str(runner_temp)):
                 with self.assertRaisesRegex(manifest.Invalid, "must be a regular file inside"):
                     summary.append_summary(["unexpected write"])
             self.assertEqual(outside.read_text(encoding="utf-8"), "keep me\n")
 
+
+class InputBoundaries(unittest.TestCase):
+    def test_checksums_match_gnu_escaped_names_and_identify_other_assets(self):
+        digest = hashlib.sha256(b"tested package").hexdigest()
+        filename = "app\n-macos-universal.dmg"
+        source = "a" * 40
+        candidate = {"revision": source, "artifacts": {"dmg": {"path": filename, "sha256": digest}}}
+        record = b"\\" + digest.encode("ascii") + b"  app\\n-macos-universal.dmg\n"
+        checksums = record + digest.encode("ascii") + b"  app-cli.zip\n"
+        self.assertEqual(release.verify_asset_checksums(candidate, source, checksums), ["app-cli.zip"])
+        with self.assertRaisesRegex(manifest.Invalid, "found 2"):
+            release.verify_asset_checksums(candidate, source, checksums + record)
+
+    def test_evidence_json_validates_float_values_and_nesting_errors(self):
+        self.assertEqual(manifest.parse_json('{"samples":[1e3]}', "result"), {"samples": [1000.0]})
+        for data in ('{"samples":[1e999]}', '{"samples":[Infinity]}'):
+            with self.subTest(data=data), self.assertRaisesRegex(manifest.Invalid, "non-finite JSON number"):
+                manifest.parse_json(data, "result")
+        with mock.patch.object(manifest.json, "loads", side_effect=RecursionError):
+            with self.assertRaisesRegex(manifest.Invalid, "result: JSON nesting limit exceeded"):
+                manifest.parse_json("[]", "result")
+
+
+class AdapterCleanup(unittest.TestCase):
+    def test_workspace_cleanup_error_preserves_completed_exit_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            with mock.patch.object(runner.tempfile, "TemporaryDirectory") as temporary, \
+                    mock.patch.object(runner, "execute", return_value=0), mock.patch("sys.stderr"):
+                temporary.return_value.name = directory
+                temporary.return_value.cleanup.side_effect = OSError("workspace still in use")
+                scenario = {"command": ["adapter"], "timeout_seconds": 5}
+                self.assertEqual(runner.run_adapter(scenario, work, work, {}, {}, "fixture"), 0)
+
+    @unittest.skipUnless(os.name == "posix", "process-group cleanup uses POSIX signals")
+    def test_waits_for_the_group_after_the_leader_exits(self):
+        process = mock.Mock()
+        process.poll.return_value = 0
+        with mock.patch.object(runner, "signal_group", side_effect=[True, True, False]) as send, \
+                mock.patch.object(runner.time, "sleep") as wait:
+            runner.terminate(process)
+        self.assertEqual(send.call_args_list, [mock.call(process, signal.SIGTERM), mock.call(process, 0), mock.call(process, 0)])
+        wait.assert_called_once()
+
+    @unittest.skipUnless(os.name == "posix", "process-group cleanup uses POSIX signals")
+    def test_exiting_process_group_may_no_longer_accept_signals(self):
+        with mock.patch.object(runner.os, "killpg", side_effect=PermissionError):
+            self.assertFalse(runner.signal_group(mock.Mock(), 0))
+
+    @unittest.skipUnless(os.name == "posix", "the disk-image adapter handles POSIX cancellation")
+    def test_disk_image_cleanup_finishes_before_propagating_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            work = root / "work"
+            work.mkdir()
+            image = root / "fixture.dmg"
+            image.touch()
+            device = "/dev/disk99"
+            listing = {"images": [{"image-path": str(work / "candidate.dmg"), "system-entities": [{"dev-entry": device}]}]}
+
+            def cancel_during_listing(*args, **kwargs):
+                signal.raise_signal(signal.SIGTERM)
+                return plistlib.dumps(listing)
+
+            with mock.patch.object(macos.subprocess, "run") as command, \
+                    mock.patch.object(macos.subprocess, "check_output", side_effect=cancel_during_listing):
+                with self.assertRaises(InterruptedError):
+                    with macos.mounted_disk_image(image, work) as mount:
+                        self.assertTrue(mount.is_dir())
+            command.assert_called_with(["/usr/bin/hdiutil", "detach", "-force", device],
+                                       check=True, timeout=15, start_new_session=True)
+            self.assertFalse(mount.exists())
 
 class LibtestAdapter(unittest.TestCase):
     def setUp(self):
@@ -1286,20 +1409,32 @@ class LibtestAdapter(unittest.TestCase):
         with mock.patch.object(libtest.subprocess, "run", return_value=inventory) as run:
             with self.assertRaisesRegex(manifest.Invalid, "compiled test binary is missing paint::other"):
                 libtest.check(self.binary, self.work, ["paint::pressure", "paint::other"], self.root)
-        run.assert_called_once_with([self.work / self.binary.name, "--list"],
-                                    check=True, capture_output=True, text=True)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][1:], ["--list"])
 
     def test_runs_a_listed_name_as_one_exact_positional_argument(self):
         name = "paint::pressure"
         inventory = subprocess.CompletedProcess([], 0, stdout=f"{name}: test\npaint::color: test\n", stderr="")
-        passed = subprocess.CompletedProcess([], 0, stdout=f"test {name} ... ok\n", stderr="")
+        passed = subprocess.CompletedProcess([], 0, stdout=f"test {name} - should panic ... ok\n", stderr="")
+        self.binary = self.binary.with_name("tmp")
+        self.binary.touch()
+        (self.work / "tmp").mkdir()
         with mock.patch.object(libtest.subprocess, "run", side_effect=[inventory, passed]) as run:
             libtest.check(self.binary, self.work, [name], self.root)
         self.assertEqual(run.call_count, 2)
-        run.assert_called_with([self.work / self.binary.name, "--exact", "--color", "never", "--", name],
+        executable = run.call_args_list[0].args[0][0]
+        self.assertEqual((executable.parent.parent, executable.name), (self.work, "tmp"))
+        run.assert_called_with([executable, "--exact", "--color", "never", "--", name],
                                check=False, capture_output=True, text=True)
         records = json.loads((self.root / "rust-tests.json").read_text(encoding="utf-8"))
         self.assertEqual([(row["test"], row["passed"]) for row in records], [(name, True)])
+
+        not_run = subprocess.CompletedProcess([], 0, stdout="running 0 tests\n", stderr="")
+        with mock.patch.object(libtest.subprocess, "run", side_effect=[inventory, not_run]):
+            with self.assertRaisesRegex(manifest.Invalid, "Rust checks failed"):
+                libtest.check(self.binary, self.work, [name], self.root)
+        records = json.loads((self.root / "rust-tests.json").read_bytes())
+        self.assertEqual([(row["test"], row["passed"]) for row in records], [(name, False)])
 
 
 if __name__ == "__main__":

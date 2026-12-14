@@ -13,7 +13,7 @@ def append_lines(path, root, lines):
     if (root.resolve() not in destination.parents or path.is_symlink()
             or (destination.exists() and not destination.is_file())):
         raise Invalid(f"{path.name} must be a regular file inside {root}")
-    with destination.open("a", encoding="utf-8") as stream:
+    with destination.open("a", encoding="utf-8", errors="backslashreplace") as stream:
         stream.write("\n".join(lines) + "\n")
 
 

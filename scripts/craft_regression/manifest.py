@@ -49,9 +49,18 @@ def invalid_number(value):
     raise Invalid(f"non-finite JSON number {value}")
 
 
+def finite_float(value):
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        invalid_number(value)
+    return parsed
+
+
 def parse_json(data, label):
     try:
-        return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_number)
+        return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_number, parse_float=finite_float)
+    except RecursionError as error:
+        raise Invalid(f"{label}: JSON nesting limit exceeded") from error
     except (ValueError, UnicodeError) as error:
         raise Invalid(f"{label}: {error}") from error
 
@@ -202,7 +211,12 @@ class Manifest:
         changed = set(changed_paths)
 
         def inside_changed(path):
-            return path.is_relative_to(root) and path.relative_to(root).as_posix() in changed
+            for component in (path, *path.parents):
+                if component == root:
+                    break
+                if component.is_relative_to(root) and component.relative_to(root).as_posix() in changed:
+                    return True
+            return False
 
         def file_changed(path):
             if inside_changed(path):

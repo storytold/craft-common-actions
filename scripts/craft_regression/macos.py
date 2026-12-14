@@ -38,22 +38,40 @@ def mounted_disk_image(image, work):
         )
         yield mount
     finally:
-        # Locate this clone even if attach timed out after creating a device.
-        listing = subprocess.check_output(["/usr/bin/hdiutil", "info", "-plist"], timeout=10)
-        for item in plistlib.loads(listing).get("images", []):
-            if item.get("image-path") == str(private_image):
-                device = next((entry["dev-entry"] for entry in item.get("system-entities", [])
-                               if re.fullmatch(r"/dev/disk[0-9]+", entry.get("dev-entry", ""))), None)
-                require(device is not None, "could not identify the private regression disk device")
-                # The image is a private read-only clone. Eject it even if a
-                # terminated test left a process holding a file open.
-                subprocess.run(["/usr/bin/hdiutil", "detach", "-force", device], check=True, timeout=15)
-                break
-        mount.rmdir()
+        with defer_interrupt():
+            # Locate this clone even if attach timed out after creating a device.
+            # Cleanup commands have their own deadlines and must survive the adapter group's SIGTERM.
+            listing = subprocess.check_output(["/usr/bin/hdiutil", "info", "-plist"], timeout=10, start_new_session=True)
+            for item in plistlib.loads(listing).get("images", []):
+                if item.get("image-path") == str(private_image):
+                    device = next((entry["dev-entry"] for entry in item.get("system-entities", [])
+                                   if re.fullmatch(r"/dev/disk[0-9]+", entry.get("dev-entry", ""))), None)
+                    require(device is not None, "could not identify the private regression disk device")
+                    # Eject this private read-only clone even if a test left a file open.
+                    subprocess.run(["/usr/bin/hdiutil", "detach", "-force", device], check=True, timeout=15, start_new_session=True)
+                    break
+            mount.rmdir()
 
 
 def interrupt(_signum, _frame):
     raise InterruptedError("macOS regression adapter was terminated")
+
+
+@contextmanager
+def defer_interrupt():
+    requested = False
+
+    def remember_interrupt(_signum, _frame):
+        nonlocal requested
+        requested = True
+
+    previous = signal.signal(signal.SIGTERM, remember_interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    if requested:
+        interrupt(signal.SIGTERM, None)
 
 
 def main():

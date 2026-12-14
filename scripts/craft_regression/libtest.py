@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -19,7 +20,7 @@ def check(binary, work, cases, evidence):
 
     # Artifacts extracted by workflow runners can lose their execute bit. Keep
     # the staged bytes and metadata untouched.
-    executable = work.resolve() / binary.name
+    executable = Path(tempfile.mkdtemp(prefix="libtest-", dir=work.resolve())) / binary.name
     shutil.copyfile(binary, executable)
     executable.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
     inventory = subprocess.run([executable, "--list"], check=True, capture_output=True, text=True)
@@ -40,7 +41,8 @@ def check(binary, work, cases, evidence):
                                check=False, capture_output=True, text=True)
         print(reply.stdout, end="")
         print(reply.stderr, file=sys.stderr, end="")
-        passed = reply.returncode == 0 and f"test {name} ... ok" in reply.stdout.splitlines()
+        successes = {f"test {name} ... ok", f"test {name} - should panic ... ok"}
+        passed = reply.returncode == 0 and not successes.isdisjoint(reply.stdout.splitlines())
         results.append({"test": name, "passed": passed, "seconds": round(time.monotonic() - started, 6)})
         (evidence / "rust-tests.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     failed = [row["test"] for row in results if not row["passed"]]
