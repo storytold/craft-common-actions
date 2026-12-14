@@ -220,7 +220,7 @@ class Manifest:
                 while pending:
                     current = pending.pop()
                     for component in (current, *current.parents):
-                        if not component.is_relative_to(root) or component == root:
+                        if component == root:
                             break
                         if component in visited:
                             continue

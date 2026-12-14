@@ -63,7 +63,8 @@ def changed_from(root, base):
     if kind != "commit" or not COMMIT.fullmatch(ancestor):
         return None
     changed = subprocess.check_output(
-        ["git", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", f"{ancestor}...HEAD", "--"],
+        ["git", "diff", "--relative", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+         f"{ancestor}...HEAD", "--"],
         cwd=root,
     )
     return [os.fsdecode(path) for path in changed.split(b"\0") if path]
@@ -149,8 +150,8 @@ def defer_signals(*signals):
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
-    if received is not None:
-        signal.raise_signal(received)
+        if received is not None:
+            signal.raise_signal(received)
 
 
 def terminate(process):

@@ -1029,6 +1029,36 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
             found = json.loads(self.cli("plan", *args, *selected).stdout)["scenarios"]
             self.assertEqual([row["id"] for row in found], ["open-cli"])
 
+    def test_quick_plan_resolves_git_changes_relative_to_the_app_root(self):
+        app = self.repo / "app"
+        self.manifest = app / "catalog.json"
+        (app / "src").mkdir(parents=True)
+        self.save_manifest()
+        args = ("--profile", "quick", "--target", "native", "--root", app)
+        (app / "src" / "editor.rs").touch()
+        self.git("add", "app/src/editor.rs")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgSign=false", "commit", "-qm", "edit the app")
+        plan = json.loads(self.cli("plan", *args, "--base", self.revision).stdout)
+        self.assertEqual([row["id"] for row in plan["scenarios"]], ["open-cli"])
+        app_change = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "unrelated.rs").touch()
+        self.git("add", "src/unrelated.rs")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgSign=false", "commit", "-qm", "edit outside the app")
+        plan = json.loads(self.cli("plan", *args, "--base", app_change).stdout)
+        self.assertEqual(plan["scenarios"], [])
+
+    @unittest.skipUnless(os.name == "posix", "uses a symbolic link to the checkout")
+    def test_quick_plan_matches_a_catalog_loaded_through_a_checkout_alias(self):
+        alias = self.root / "checkout"
+        alias.symlink_to(self.repo, target_is_directory=True)
+        self.manifest = alias / self.manifest.name
+        result = self.cli("plan", "--profile", "quick", "--target", "native",
+                          "--root", self.repo, "--changed-path", self.manifest.name)
+        self.assertEqual([row["id"] for row in json.loads(result.stdout)["scenarios"]], ["open-cli"])
+
     def test_quick_plans_include_changed_catalog_fixtures_and_adapters(self):
         self.manifest = self.repo / "regression/catalog.json"
         self.manifest.parent.mkdir()
@@ -1472,23 +1502,26 @@ class AdapterCleanup(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "process-group cleanup uses POSIX signals")
     def test_cancellation_during_timeout_cleanup_is_delivered_after_waiting(self):
-        process = mock.Mock()
-        process.poll.return_value = 0
+        for wait_error in (None, subprocess.TimeoutExpired("adapter", 10)):
+            with self.subTest(wait_error=wait_error):
+                process = mock.Mock()
+                process.poll.return_value = 0
+                process.wait.side_effect = wait_error
 
-        def cancel(_signum, _frame):
-            process.wait.assert_called_once_with(timeout=10)
-            raise SystemExit(143)
+                def cancel(_signum, _frame):
+                    process.wait.assert_called_once_with(timeout=10)
+                    raise SystemExit(143)
 
-        previous = signal.signal(signal.SIGTERM, cancel)
-        try:
-            with mock.patch.object(runner, "signal_group", side_effect=[True, True, False]) as send, \
-                    mock.patch.object(runner.time, "sleep", side_effect=lambda _: signal.raise_signal(signal.SIGTERM)):
-                with self.assertRaises(SystemExit) as raised:
-                    runner.terminate(process)
-            self.assertEqual(raised.exception.code, 143)
-            self.assertEqual(send.call_args_list, [mock.call(process, signal.SIGTERM), mock.call(process, 0), mock.call(process, 0)])
-        finally:
-            signal.signal(signal.SIGTERM, previous)
+                previous = signal.signal(signal.SIGTERM, cancel)
+                try:
+                    with mock.patch.object(runner, "signal_group", side_effect=[True, True, False]) as send, \
+                            mock.patch.object(runner.time, "sleep", side_effect=lambda _: signal.raise_signal(signal.SIGTERM)):
+                        with self.assertRaises(SystemExit) as raised:
+                            runner.terminate(process)
+                    self.assertEqual(raised.exception.code, 143)
+                    self.assertEqual(send.call_args_list, [mock.call(process, signal.SIGTERM), mock.call(process, 0), mock.call(process, 0)])
+                finally:
+                    signal.signal(signal.SIGTERM, previous)
 
 class LibtestAdapter(unittest.TestCase):
     def setUp(self):
