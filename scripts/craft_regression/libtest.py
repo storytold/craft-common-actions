@@ -12,18 +12,20 @@ import time
 from pathlib import Path
 
 from .manifest import Invalid, require
+from .summary import console_text
 
 
 def check(binary, work, cases, evidence):
     if not cases or any(not name or name.startswith("-") or not name.isprintable() for name in cases):
         raise Invalid("Rust test names must be nonempty, printable, and must not start with '-'")
+
     # The artifact's basename must not select the launcher. In particular, Windows can apply
     # shell semantics to a batch suffix. Preserve the staged artifact and launch a private copy.
     program = "rust-tests.exe" if os.name == "nt" else "rust-tests"
     executable = Path(tempfile.mkdtemp(prefix="libtest-", dir=work.resolve())) / program
     shutil.copyfile(binary, executable)
     executable.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-    inventory = subprocess.run([executable, "--list"], check=True, capture_output=True, text=True)
+    inventory = subprocess.run([executable, "--list"], check=True, capture_output=True, encoding="utf-8", errors="replace")
     # Resolve requests to names reported by the compiled harness.
     listed_names = {}
     for line in inventory.stdout.splitlines():
@@ -38,9 +40,9 @@ def check(binary, work, cases, evidence):
         name = listed_names[requested]
         started = time.monotonic()
         reply = subprocess.run([executable, "--exact", "--color", "never", "--", name],
-                               check=False, capture_output=True, text=True)
-        print(reply.stdout, end="")
-        print(reply.stderr, file=sys.stderr, end="")
+                               check=False, capture_output=True, encoding="utf-8", errors="replace")
+        print(console_text(reply.stdout, sys.stdout), end="")
+        print(console_text(reply.stderr, sys.stderr), file=sys.stderr, end="")
         successes = {f"test {name} ... ok", f"test {name} - should panic ... ok"}
         passed = reply.returncode == 0 and not successes.isdisjoint(reply.stdout.splitlines())
         results.append({"test": name, "passed": passed, "seconds": round(time.monotonic() - started, 6)})

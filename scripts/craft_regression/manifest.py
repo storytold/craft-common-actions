@@ -97,7 +97,7 @@ def identifier(value, label, *, pattern=ID):
 
 
 def relative_path(value, label):
-    require(isinstance(value, str) and value and "\\" not in value and ":" not in value,
+    require(isinstance(value, str) and value and not any(character in value for character in ("\\", ":", "\0")),
             f"{label} must be a portable relative path")
     path = PurePosixPath(value)
     parts = value.split("/")
@@ -211,21 +211,30 @@ class Manifest:
         changed = set(changed_paths)
 
         def inside_changed(path):
-            for component in (path, *path.parents):
-                if component == root:
-                    break
-                if component.is_relative_to(root) and component.relative_to(root).as_posix() in changed:
-                    return True
-            return False
+            return path.is_relative_to(root) and path.relative_to(root).as_posix() in changed
 
         def file_changed(path):
-            if inside_changed(path):
-                return True
+            pending = [path]
+            visited = set()
             try:
-                return inside_changed(path.resolve())
+                while pending:
+                    current = pending.pop()
+                    for component in (current, *current.parents):
+                        if not component.is_relative_to(root) or component == root:
+                            break
+                        if component in visited:
+                            continue
+                        visited.add(component)
+                        # Resolve the parent so the link itself remains visible.
+                        resolved = component.parent.resolve() / component.name
+                        if inside_changed(component) or inside_changed(resolved):
+                            return True
+                        if resolved.is_symlink():
+                            pending.append(resolved.parent / resolved.readlink())
             except (OSError, RuntimeError):
                 # Let the scenario report an unreadable or cyclic input.
                 return True
+            return False
 
         if not changed or not available:
             return {key: scenario for key, scenario in available.items() if not scenario.get("paths")}

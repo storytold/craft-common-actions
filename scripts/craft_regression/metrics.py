@@ -32,9 +32,8 @@ def measurement_value(adapter, budget):
     require(metric is not None, f"{name}: measurement is missing")
     require(metric["unit"] == budget["unit"], f"{name}: unit differs from budget")
     require(len(metric["samples"]) >= budget["min_samples"], f"{name}: insufficient samples")
-    samples, kind = metric["samples"], budget["statistic"]
-    # Keep the existing report statistic for evidence. Budget arithmetic uses decimal values.
-    return statistic(samples, kind), statistic([Decimal(str(sample)) for sample in samples], kind)
+    # Use the same decimal statistic for the comparison and the recorded value.
+    return statistic([Decimal(str(sample)) for sample in metric["samples"]], budget["statistic"])
 
 
 def baseline_for(report, baseline, row):
@@ -72,11 +71,13 @@ def evaluate(budgets, report, baseline, row):
         result = {"metric": budget["metric"], "unit": budget["unit"], "statistic": budget["statistic"],
                   "mode": budget["mode"], "status": "passed"}
         try:
-            result["actual"], actual = measurement_value(row["adapter"], budget)
+            actual = measurement_value(row["adapter"], budget)
+            result["actual"] = float(actual)
             if "max" in budget and actual > Decimal(str(budget["max"])):
                 result.update(status="failed", reason="absolute limit exceeded")
             if "max_regression_percent" in budget:
-                result["baseline"], previous = measurement_value(baseline_for(report, baseline, row), budget)
+                previous = measurement_value(baseline_for(report, baseline, row), budget)
+                result["baseline"] = float(previous)
                 delta = actual - previous
                 percent = Decimal(str(budget["max_regression_percent"]))
                 limit = max(previous * percent / 100, Decimal(str(budget.get("min_delta", 0))))

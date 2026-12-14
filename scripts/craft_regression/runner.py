@@ -8,8 +8,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as xml
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -127,13 +129,38 @@ def signal_group(process, signum):
     return True
 
 
+@contextmanager
+def defer_signals(*signals):
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    received = None
+
+    def remember(signum, _frame):
+        nonlocal received
+        if received is None:
+            received = signum
+
+    previous = {signum: signal.signal(signum, remember) for signum in signals}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if received is not None:
+        signal.raise_signal(received)
+
+
 def terminate(process):
     if os.name == "nt":
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
         if process.poll() is None:
             process.kill()
-    else:
+        process.wait(timeout=10)
+        return
+    with defer_signals(signal.SIGTERM, signal.SIGINT):
         signal_group(process, signal.SIGTERM)
         deadline = time.monotonic() + 30
         while True:
@@ -146,7 +173,7 @@ def terminate(process):
                 signal_group(process, signal.SIGKILL)
                 break
             time.sleep(min(0.05, remaining))
-    process.wait(timeout=10)
+        process.wait(timeout=10)
 
 
 def execute(command, root, work, output, timeout):

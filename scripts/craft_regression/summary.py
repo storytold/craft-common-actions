@@ -8,6 +8,11 @@ from .manifest import Invalid
 from .metrics import observations
 
 
+def console_text(text, stream):
+    encoding = stream.encoding or "utf-8"
+    return text.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
 def append_lines(path, root, lines):
     destination = path.resolve()
     if (root.resolve() not in destination.parents or path.is_symlink()

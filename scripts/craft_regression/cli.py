@@ -17,7 +17,7 @@ from .manifest import (
 )
 from .release import preflight_release, single_target_release_cases, verify_asset_checksums, verify_release
 from .runner import changed_from, revision, run, scenario_digest, scenario_inputs, worker_host, workload_digest
-from .summary import append_github_file, append_summary, release_summary
+from .summary import append_github_file, append_summary, console_text, release_summary
 
 
 def parser():
@@ -373,8 +373,9 @@ def execute(args):
 
 def print_summary(report, output):
     for name, row in report["results"].items():
-        print(f"{row['status']:7} {name} ({row['seconds']:.3f}s) {row.get('message', '')}".rstrip())
-    print(f"{len(report['results'])} scenarios, {report['seconds']:.3f}s; evidence: {output}")
+        line = f"{row['status']:7} {name} ({row['seconds']:.3f}s) {row.get('message', '')}".rstrip()
+        print(console_text(line, sys.stdout))
+    print(console_text(f"{len(report['results'])} scenarios, {report['seconds']:.3f}s; evidence: {output}", sys.stdout))
 
 
 def exit_on_sigterm(signum, _frame):
@@ -391,5 +392,5 @@ def main(argv=None):
     try:
         return execute(args)
     except (Invalid, OSError, subprocess.CalledProcessError) as error:
-        print(f"craft-regression: {error}", file=sys.stderr)
+        print(console_text(f"craft-regression: {error}", sys.stderr), file=sys.stderr)
         return 2

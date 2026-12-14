@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 import xml.etree.ElementTree as xml
+from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
@@ -695,7 +696,8 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
         output = self.root / "step-output.txt"
         args = [sys.executable, "-B", str(SCRIPT.with_name("craft-regression-workflow.py"))]
         env = dict(os.environ, CRAFT_MANIFEST=self.manifest.name, CRAFT_PROFILE="quick", CRAFT_TARGET="native",
-                   CRAFT_BASE=self.revision, CRAFT_SCENARIO="", CRAFT_CANDIDATE="", GITHUB_OUTPUT=str(output))
+                   CRAFT_BASE=self.revision, CRAFT_SCENARIO="", CRAFT_CANDIDATE="", CRAFT_SELECTED_SCENARIOS="",
+                   CRAFT_RUN_DIR=str(self.root), GITHUB_OUTPUT=str(output))
 
         subprocess.run([*args, "plan"], cwd=self.root, env=env, check=True, timeout=10)
         self.assertEqual(output.read_text(), "has_scenarios=false\n")
@@ -1005,7 +1007,8 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
         downloaded = self.root / "staged-candidate"
         shutil.copytree(self.artifacts, downloaded)
         env = dict(os.environ, CRAFT_MANIFEST=self.manifest.name, CRAFT_PROFILE="quick", CRAFT_TARGET="native",
-                   CRAFT_BASE="", CRAFT_SCENARIO="", CRAFT_CANDIDATE="1234")
+                   CRAFT_BASE="", CRAFT_SCENARIO="", CRAFT_CANDIDATE="1234", CRAFT_SELECTED_SCENARIOS="",
+                   CRAFT_RUN_DIR=str(self.root))
         command = [sys.executable, "-B", str(SCRIPT.with_name("craft-regression-workflow.py")), "run"]
         subprocess.run(command, cwd=self.root, env=env, check=True, timeout=10, capture_output=True)
         restored = json.loads((self.root / "regression-results/report.json").read_text())
@@ -1069,11 +1072,14 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
         (target / "probe.py").write_text(ADAPTER)
         linked_fixture = target / self.fixture.name
         shutil.copyfile(self.fixture, linked_fixture)
-        (self.repo / "active").symlink_to(target, target_is_directory=True)
-        self.definition["scenarios"]["open-cli"]["adapter_files"] = ["active/probe.py"]
-        self.definition["fixtures"]["document"]["path"] = f"active/{self.fixture.name}"
+        real = self.repo / "real"
+        real.mkdir()
+        (self.repo / "entry").symlink_to(real, target_is_directory=True)
+        (real / "alias").symlink_to("../v2", target_is_directory=True)
+        self.definition["scenarios"]["open-cli"]["adapter_files"] = ["entry/alias/probe.py"]
+        self.definition["fixtures"]["document"]["path"] = f"entry/alias/{self.fixture.name}"
         self.save_manifest()
-        for changed in ("active", "v2/probe.py", f"v2/{self.fixture.name}"):
+        for changed in ("entry", "real/alias", "v2/probe.py", f"v2/{self.fixture.name}"):
             with self.subTest(changed=changed):
                 plan = json.loads(self.cli("plan", "--profile", "quick", "--target", "native",
                                            "--changed-path", changed).stdout)
@@ -1189,6 +1195,30 @@ Path(os.environ["CRAFT_REGRESSION_RESULT"]).write_text(json.dumps({"version": 1,
                 row = report["results"]["open-portable"]
                 self.assertEqual(row["budgets"][0]["status"], "passed" if allowed else "failed")
                 self.decision(path, allowed=allowed, baselines=[baseline])
+
+    def test_budget_report_records_the_statistic_used_for_its_verdict(self):
+        budget = {"metric": "open", "unit": "ms", "statistic": "median", "min_samples": 2, "mode": "required", "max": 0.15}
+        self.definition["scenarios"]["open-portable"]["budgets"] = [budget]
+        self.save_manifest()
+        self.stage(metric=[0.1, 0.2])
+        report, path = self.report("exact-median")
+        actual = report["results"]["open-portable"]["budgets"][0]
+        self.assertEqual((actual["actual"], actual["status"]), (0.15, "passed"))
+        self.decision(path, allowed=True)
+
+    def test_console_encoding_keeps_the_quick_run_exit_status(self):
+        result = {"version": 1, "status": "failed", "message": "description \ud800"}
+        (self.repo / "probe.py").write_text(
+            "import os\nfrom pathlib import Path\n"
+            f"Path(os.environ['CRAFT_REGRESSION_RESULT']).write_text({json.dumps(result)!r})",
+            encoding="utf-8",
+        )
+        output = self.root / "unicode-result"
+        with mock.patch.dict(os.environ, PYTHONIOENCODING="utf-8:strict"):
+            reply = self.cli("run", "--profile", "quick", "--target", "native", "--output", output)
+        self.assertIn(r"description \ud800", reply.stdout)
+        report = json.loads((output / "report.json").read_bytes())
+        self.assertEqual(report["results"]["open-cli"]["message"], result["message"])
 
     def test_respects_required_budget_and_rejects_mismatched_baseline(self):
         self.definition["scenarios"]["open-portable"]["budgets"] = [{
@@ -1327,6 +1357,14 @@ class InputBoundaries(unittest.TestCase):
         with self.assertRaisesRegex(manifest.Invalid, "found 2"):
             release.verify_asset_checksums(candidate, source, checksums + record)
 
+        candidate["artifacts"]["dmg"]["path"] = "app.dmg\r"
+        literal_carriage_return = digest.encode("ascii") + b"  app.dmg\r\n"
+        self.assertEqual(release.verify_asset_checksums(candidate, source, literal_carriage_return), [])
+
+    def test_inventory_paths_reject_nul_before_filesystem_access(self):
+        with self.assertRaisesRegex(manifest.Invalid, "fixture must be a portable relative path"):
+            manifest.relative_path("file\0name", "fixture")
+
     def test_evidence_json_validates_float_values_and_nesting_errors(self):
         self.assertEqual(manifest.parse_json('{"samples":[1e3]}', "result"), {"samples": [1000.0]})
         for data in ('{"samples":[1e999]}', '{"samples":[Infinity]}'):
@@ -1364,6 +1402,25 @@ class AdapterCleanup(unittest.TestCase):
             self.assertFalse(runner.signal_group(mock.Mock(), 0))
 
     @unittest.skipUnless(os.name == "posix", "the disk-image adapter handles POSIX cancellation")
+    def test_disk_image_cleanup_uses_the_device_reported_by_attach(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            work = root / "work"
+            work.mkdir()
+            image = root / "fixture.dmg"
+            image.touch()
+            device = "/dev/disk99"
+            attachment = subprocess.CompletedProcess([], 0, stdout=plistlib.dumps({"system-entities": [{"dev-entry": device}]}))
+            with mock.patch.object(macos.subprocess, "run", return_value=attachment) as command, \
+                    mock.patch.object(macos.subprocess, "check_output") as discovery:
+                with macos.mounted_disk_image(image, work) as mount:
+                    self.assertTrue(mount.is_dir())
+            discovery.assert_not_called()
+            command.assert_called_with(["/usr/bin/hdiutil", "detach", "-force", device],
+                                       check=True, timeout=15, start_new_session=True)
+            self.assertFalse(mount.exists())
+
+    @unittest.skipUnless(os.name == "posix", "the disk-image adapter handles POSIX cancellation")
     def test_disk_image_cleanup_finishes_before_propagating_cancellation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -1378,14 +1435,55 @@ class AdapterCleanup(unittest.TestCase):
                 signal.raise_signal(signal.SIGTERM)
                 return plistlib.dumps(listing)
 
-            with mock.patch.object(macos.subprocess, "run") as command, \
-                    mock.patch.object(macos.subprocess, "check_output", side_effect=cancel_during_listing):
-                with self.assertRaises(InterruptedError):
-                    with macos.mounted_disk_image(image, work) as mount:
-                        self.assertTrue(mount.is_dir())
+            previous = signal.signal(signal.SIGTERM, macos.interrupt)
+            try:
+                with mock.patch.object(macos.subprocess, "run", side_effect=[subprocess.TimeoutExpired("hdiutil", 30), None]) as command, \
+                        mock.patch.object(macos.subprocess, "check_output", side_effect=cancel_during_listing):
+                    with self.assertRaises(InterruptedError):
+                        with macos.mounted_disk_image(image, work):
+                            self.fail("timed-out attach yielded a mount")
+            finally:
+                signal.signal(signal.SIGTERM, previous)
             command.assert_called_with(["/usr/bin/hdiutil", "detach", "-force", device],
                                        check=True, timeout=15, start_new_session=True)
+            attachment_command = command.call_args_list[0].args[0]
+            mount = attachment_command[attachment_command.index("-mountpoint") + 1]
             self.assertFalse(mount.exists())
+
+    def test_invalid_bundle_metadata_gets_a_failed_verdict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mount = Path(directory).resolve()
+            contents = mount / "Fixture.app" / "Contents"
+            contents.mkdir(parents=True)
+            (contents / "Info.plist").write_bytes(plistlib.dumps([]))
+            result = mount / "verdict.json"
+            args = ["craft-regression-macos", "image.dmg", "work", "fixture", "Fixture.app", "BuildCommit", "a" * 40, "adapter"]
+            with mock.patch.object(macos, "mounted_disk_image", return_value=nullcontext(mount)), \
+                    mock.patch.object(macos.signal, "signal"), mock.patch.object(sys, "argv", args), \
+                    mock.patch.dict(os.environ, CRAFT_REGRESSION_RESULT=str(result)):
+                self.assertEqual(macos.main(), 1)
+            verdict = json.loads(result.read_bytes())
+            self.assertEqual(verdict, {"version": 1, "status": "failed", "message": "macOS bundle build info must be a dictionary"})
+
+    @unittest.skipUnless(os.name == "posix", "process-group cleanup uses POSIX signals")
+    def test_cancellation_during_timeout_cleanup_is_delivered_after_waiting(self):
+        process = mock.Mock()
+        process.poll.return_value = 0
+
+        def cancel(_signum, _frame):
+            process.wait.assert_called_once_with(timeout=10)
+            raise SystemExit(143)
+
+        previous = signal.signal(signal.SIGTERM, cancel)
+        try:
+            with mock.patch.object(runner, "signal_group", side_effect=[True, True, False]) as send, \
+                    mock.patch.object(runner.time, "sleep", side_effect=lambda _: signal.raise_signal(signal.SIGTERM)):
+                with self.assertRaises(SystemExit) as raised:
+                    runner.terminate(process)
+            self.assertEqual(raised.exception.code, 143)
+            self.assertEqual(send.call_args_list, [mock.call(process, signal.SIGTERM), mock.call(process, 0), mock.call(process, 0)])
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
 class LibtestAdapter(unittest.TestCase):
     def setUp(self):
@@ -1413,7 +1511,7 @@ class LibtestAdapter(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][1:], ["--list"])
 
     def test_runs_a_listed_name_as_one_exact_positional_argument(self):
-        name = "paint::pressure"
+        name = "paint::café"
         inventory = subprocess.CompletedProcess([], 0, stdout=f"{name}: test\npaint::color: test\n", stderr="")
         passed = subprocess.CompletedProcess([], 0, stdout=f"test {name} - should panic ... ok\n", stderr="")
         self.binary = self.binary.with_name("tmp")
@@ -1427,7 +1525,7 @@ class LibtestAdapter(unittest.TestCase):
         self.assertEqual(executable.name, "rust-tests.exe" if os.name == "nt" else "rust-tests")
         self.assertTrue(self.binary.is_file())
         run.assert_called_with([executable, "--exact", "--color", "never", "--", name],
-                               check=False, capture_output=True, text=True)
+                               check=False, capture_output=True, encoding="utf-8", errors="replace")
         records = json.loads((self.root / "rust-tests.json").read_text(encoding="utf-8"))
         self.assertEqual([(row["test"], row["passed"]) for row in records], [(name, True)])
 

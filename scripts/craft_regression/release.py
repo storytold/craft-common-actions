@@ -16,7 +16,6 @@ def verify_asset_checksums(candidate, expected_revision, checksums):
     require(candidate["revision"] == expected_revision, "tested candidate differs from the release source revision")
     published = {}
     for line in checksums.split(b"\n"):
-        line = line.removesuffix(b"\r")
         escaped = line.startswith(b"\\")
         if escaped:
             line = line[1:]
