@@ -97,6 +97,12 @@ class ArchActionTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         return self._pacman_conf_entries(conf.read_text(encoding="utf-8"))
 
+    def _expanded_pacman_options(self, conf):
+        """Returns the [options] entries that pacman-conf reports for a file."""
+        res = subprocess.run(["pacman-conf", "--config", str(conf)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return self._pacman_conf_entries(res.stdout)["options"]
+
     def _write_sample_pacman_conf(self, tmp_path):
         (tmp_path / "repos.conf").write_text("[community]\nServer = file:///srv/community\n", encoding="utf-8")
         conf = tmp_path / "pacman.conf"
@@ -151,16 +157,76 @@ class ArchActionTests(unittest.TestCase):
                 ).stdout.split(),
                 ["core", "extra", "community"],
             )
+            before = self._expanded_pacman_options(conf)
             entries = self._rewrite_pacman_conf(conf, os.environ["PATH"])
             self.assertEqual(list(entries), ["options"])
             self.assertEqual(entries["options"]["HoldPkg"], ["pacman", "glibc"])
             self.assertEqual(entries["options"]["NoExtract"], ["usr/share/help/*", "!usr/share/help/en*"])
             self.assertIn("Architecture", entries["options"])
+            # The sample sets no path, so none of the built-in default paths is written. pacman 7.1
+            # resolves a path a file sets and fails when the directory does not exist.
+            self.assertEqual(entries["options"]["RootDir"], ["/"])
+            for key in ("DBPath", "CacheDir", "HookDir", "GPGDir", "LogFile"):
+                self.assertNotIn(key, entries["options"])
             res = subprocess.run(
                 ["pacman-conf", "--config", str(conf), "--repo-list"], capture_output=True, text=True
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.split(), [])
+            self.assertEqual(self._expanded_pacman_options(conf), before)
+
+    @unittest.skipUnless(shutil.which("pacman-conf"), "pacman-conf required")
+    def test_container_pacman_conf_keeps_options_that_differ_from_the_defaults(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            (tmp_path / "cache").mkdir()
+            (tmp_path / "hooks").mkdir()
+            conf = tmp_path / "pacman.conf"
+            conf.write_text(
+                "[options]\n"
+                f"CacheDir = {tmp_path / 'cache'}/\n"
+                f"HookDir = {tmp_path / 'hooks'}/\n"
+                "Color\n"
+                "SigLevel = Never\n"
+                "ParallelDownloads = 1\n"
+                "\n"
+                "[core]\n"
+                "Server = file:///srv/core\n",
+                encoding="utf-8",
+            )
+            before = self._expanded_pacman_options(conf)
+            entries = self._rewrite_pacman_conf(conf, os.environ["PATH"])
+            self.assertEqual(list(entries), ["options"])
+            self.assertEqual(entries["options"]["CacheDir"], before["CacheDir"])
+            self.assertEqual(entries["options"]["HookDir"], before["HookDir"])
+            self.assertEqual(entries["options"]["SigLevel"], before["SigLevel"])
+            self.assertIn("Color", entries["options"])
+            # ParallelDownloads = 1 is the default value, so the rewritten file leaves it out.
+            self.assertNotIn("ParallelDownloads", entries["options"])
+            self.assertNotIn("DBPath", entries["options"])
+            self.assertEqual(self._expanded_pacman_options(conf), before)
+
+    @unittest.skipUnless(shutil.which("pacman-conf"), "pacman-conf required")
+    def test_container_pacman_conf_compares_paths_with_the_defaults_under_its_root(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            root = tmp_path / "root"
+            root.mkdir()
+            conf = tmp_path / "pacman.conf"
+            # Under a RootDir other than /, pacman places the default DBPath and LogFile below the
+            # root, so an explicit LogFile of /var/log/pacman.log is not a default there.
+            conf.write_text(
+                f"[options]\nRootDir = {root}/\nLogFile = /var/log/pacman.log\n\n[core]\nServer = file:///srv/core\n",
+                encoding="utf-8",
+            )
+            before = self._expanded_pacman_options(conf)
+            entries = self._rewrite_pacman_conf(conf, os.environ["PATH"])
+            self.assertEqual(list(entries), ["options"])
+            self.assertEqual(entries["options"]["RootDir"], before["RootDir"])
+            self.assertEqual(entries["options"]["LogFile"], ["/var/log/pacman.log"])
+            # The default DBPath below the root does not exist, so writing it would fail to parse.
+            self.assertNotIn("DBPath", entries["options"])
+            self.assertEqual(self._expanded_pacman_options(conf), before)
 
     def test_arch_script_requires_tarball(self):
         res = subprocess.run([str(ARCH_SCRIPT)], capture_output=True, text=True)
