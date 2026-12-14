@@ -3007,13 +3007,15 @@ class MarkdownOnlyTests(unittest.TestCase):
 
     def test_a_failed_matcher_does_not_skip_the_shards(self):
         script = "python3() { echo 'Matcher failed' >&2; return 1; }\n" + self.STEP['run']
-        status, out, outputs, _ = run_script(script, {'LABEL': '', 'LABELS': '[]', 'PATHS': 'docs/*'})
+        status, out, outputs, _ = run_script(script, {'LABEL': '', 'LABELS': '[]', 'PATHS': 'docs/*',
+                                                        'CHECKOUT_OUTCOME': 'success'})
         self.assertIn('Matcher failed', out)
         self.assertNotIn('markdown-only=true', outputs, out)
         self.assertEqual(status, 0, out)
         self.assertEqual(outputs, ['markdown-only=false'], out)
 
-    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False, base=None, messages=None):
+    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False, base=None, messages=None,
+                 checkout_outcome='success'):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
                 subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
@@ -3056,7 +3058,7 @@ class MarkdownOnlyTests(unittest.TestCase):
                 status, out, outputs, _ = run_script(
                     self.STEP['run'],
                     {'LABEL': label, 'LABELS': labels, 'PATHS': paths, 'GITHUB_WORKSPACE': directory,
-                     'RUNNER_TEMP': temp}, working_directory)
+                     'RUNNER_TEMP': temp, 'CHECKOUT_OUTCOME': checkout_outcome}, working_directory)
             self.assertEqual(status, 0, out)
             if messages is not None:
                 messages.append(out)
@@ -3090,6 +3092,20 @@ class MarkdownOnlyTests(unittest.TestCase):
             with self.subTest(path=path):
                 result, _ = self.run_decision(self.raw_entry('README.md') + self.raw_entry(path))
                 self.assertEqual(result, 'false')
+
+    def test_markdown_only_checkout_failure_keeps_the_full_gate(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        call = dict(event='pull_request', markdown_only_skips_tests=True, archive_command='cargo nextest archive', **SHARDED)
+        for extra, optional in (({}, True), ({'select_os': '["ubuntu-24.04"]'}, False),
+                                ({'select_tests': True}, False)):
+            with self.subTest(extra=extra):
+                expression = Expression(caller(**call, **extra))
+                self.assertEqual(expression(checkout.get('continue-on-error', '${{ false }}')), optional)
+        outputs = self.run_step({'README.md': '# changed\n'}, checkout_outcome='failure')
+        self.assertEqual(outputs, ['markdown-only=false'])
+        legs = graph(**call, select_outputs=dict(line.split('=', 1) for line in outputs))
+        self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in legs])
+        self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in legs])
 
     def test_the_step_runs_outside_the_checkout(self):
         self.assertEqual(self.STEP.get('working-directory', '').strip(), '${{ runner.temp }}')
@@ -3199,6 +3215,8 @@ class MarkdownOnlyTests(unittest.TestCase):
         archive = dict(archive_command='cargo nextest archive', **SHARDED)
         legs = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'true'}, **archive)
         self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
+        marker_steps = {"Download the shards' results", "Download the build's result"}
+        self.assertTrue(marker_steps.isdisjoint(name for name, _, _ in legs[0][3]))
         result = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
         status, out, _, _ = run_script(result['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
                                                        'BUILD': 'true', 'MARKDOWN_ONLY': 'true',
@@ -3211,6 +3229,7 @@ class MarkdownOnlyTests(unittest.TestCase):
         unchanged = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'false'}, **archive)
         self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
         self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
+        self.assertTrue(marker_steps.issubset(name for name, _, _ in leg(unchanged, 'gate (ubuntu-24.04)')))
 
 
 class TestSelectionTests(unittest.TestCase):

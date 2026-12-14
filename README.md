@@ -39,7 +39,14 @@ FreeBSD Cargo cache keeps a separate entry for each value. A value that is not a
 - **Flatpak** (x86_64, aarch64 bundle generation)
 - **FreeBSD** (FreeBSD 15.1-STABLE VM build & packaging for x86_64 and aarch64; aarch64 is cross-compiled in the same x86_64 VM and set by default through `freebsd-architectures`, see #39)
 - **Arch Linux** (x86_64, aarch64 `.pkg.tar.zst` built via `makepkg` from release tarball, named by bundle id; set `has-arch: false` to skip)
-- **WebAssembly** (wasm32-unknown-unknown with Trunk)
+- **WebAssembly** (wasm32-unknown-unknown with Trunk). The `web` job compiles the app and uploads
+  `dist/` with the unoptimized wasm; the `web-optimize` job runs Trunk's `wasm-opt` calls with the
+  same Binaryen release, updates the page's integrity values and runs `packaging/web/package.sh
+  --skip-build`. Both jobs add up to 16 GiB of swap. The `web` job keeps `wasm-opt` when the app
+  does not build with Trunk, when its `wasm-opt` version is not known, when the build with
+  `wasm-opt` deferred fails (a size check on the unoptimized wasm), or when a `post_build` hook
+  renames, rewrites or precompresses the wasm; pass `web-defer-wasm-opt: false` to keep it there
+  always (see `actions/defer-wasm-opt`)
 - **Linux RISC-V 64** (cross-compilation for riscv64gc-unknown-linux-gnu, producing deb, rpm, and tar.gz via SHA256-verified nfpm; built on Ubuntu 24.04, so it sets `GLIBC_FLOOR=2.39` for the app's `nfpm.yaml` to declare, see #44)
 - **Draft Release** (signs the Linux packages, computes and signs `SHA256SUMS.txt`, and publishes/updates draft GitHub Release; see [Linux package signing](#linux-package-signing))
 
@@ -544,7 +551,7 @@ craft-fonts ref and FreeBSD release), not on all its inputs: `contributors-artif
 names the run, so a key that held it could never be restored, and a `dry-run` shares
 the release's entry, so a dry run restores the cache a release saved and saves none. Non-PR runs save caches on a
 best-effort basis, after a failed build too; PRs only restore. A run whose restore failed and whose build then failed saves
-nothing. The build step stops after 260 minutes, 40 minutes before the job's limit, and a step then kills the process groups of `cargo`
+nothing. The build step stops when it has run for 260 minutes (the job's limit is 300 minutes in `release.yml` and 360 in `freebsd.yml`), and a step then kills the process groups of `cargo`
 and `rustc` in the guest, linkers and build scripts included, so the save can copy what the build compiled; the next run continues from it. Restore, checkpoint and save
 failures are non-blocking. Restore and checkpoint each have a 10-minute time budget.
 The save step in `freebsd.yml` has 15 minutes; `release.yml` keeps 10 minutes. A failed
@@ -1487,6 +1494,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/configure-apt-mirrors`: Points the runner's Ubuntu archive sources at a mirror list that reaches beyond ubuntu.com, with the mirrors that answer first: the image's own mirrors (azure.archive, archive and security.ubuntu.com, or ports.ubuntu.com on arm), then `mirrors.edge.kernel.org` and `mirrors.dotsrc.org` (amd64) or `mirrors.dotsrc.org` and `ftp.tu-chemnitz.de` (arm). `install-apt-packages` runs it before every download attempt; run it before a plain `apt-get update`. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
 - `actions/install-riscv64-cross`: Installs Ubuntu ports RISC-V multiarch and cross-compilers. amd64 and riscv64 come from one pair of mirrors serving the same snapshot: Ubuntu's own (archive, security and ports.ubuntu.com), then `mirrors.dotsrc.org` for both, then `mirrors.edge.kernel.org` with `ftp.tu-chemnitz.de` (ports); the image's own Ubuntu sources are disabled in that job. Each Multi-Arch: same package installed on the runner is pinned to the newest version both architectures have when an upload has reached only one of them, which can move an installed package back a version. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
 - `actions/install-trunk`: Installs Trunk for WebAssembly builds.
+- `actions/defer-wasm-opt`: Moves a Trunk build's `wasm-opt` from `release.yml`'s `web` job to its `web-optimize` job. `mode: prepare` exports `DEFER_WASM_OPT_BUILD`, a command that runs the packaging command with a `wasm-opt` stand-in on `PATH` and runs it again with Trunk's own `wasm-opt` when deferral cannot be used; `finish` hands `dist/` over for upload; `replay` runs the recorded calls with the Binaryen release Trunk would have downloaded (checked against its published SHA-256) and updates the integrity values; `check-names` checks the packaged file names.
 - `actions/draft-release`: Collects artifacts, signs the Linux packages when given `signing-key`, calculates (and signs) SHA256 checksums, and publishes/updates draft GitHub release.
 - `actions/import-signing-key`: Imports an ASCII-armored OpenPGP signing key into a private `GNUPGHOME` and exports `GNUPGHOME`, `SIGNING_FPR` and `SIGNING_PUBKEY`; an empty key does nothing.
 - `actions/import-macos-certificate`: Imports a Developer ID Application certificate into a private temporary keychain and exports `MACOS_SIGN_IDENTITY` and `MACOS_KEYCHAIN` (see "macOS code signing").
@@ -1642,9 +1650,10 @@ using `uses` cannot set `timeout-minutes`.
 | Windows installation policy | 10 |
 | Release version / draft publication | 10 |
 | Release macOS, Windows, Linux, Flatpak, web, RISC-V and server builds | 90 |
+| Release web-optimize (wasm-opt and packaging) | 45 |
 | Release FreeBSD | 300 |
-| Standalone FreeBSD build, test and optional package | 300 |
-| Windows ARM64 package / install | 150 / 30 |
+| Standalone FreeBSD build, test and optional package | 360 |
+| Windows ARM64 package / install | 180 / 30 |
 | CI gate, per leg (`timeout-minutes` input) | 60 |
 | Changed paths | 5 |
 | Git sources | 5 |
@@ -1714,9 +1723,9 @@ coverage merges and removes the shard profiles before extracting the test archiv
 releases the compressed archive and temporary binaries as they are consumed.
 Disk-space snapshots in the logs show headroom before cleanup and aggregation.
 
-The new limits leave headroom over sampled Craft app job timings. The existing
-FreeBSD limits and the ARM64 install limit are retained, and the ARM64 package
-limit is 150 minutes. Treat these as initial limits, review
+The new limits leave headroom over sampled Craft app job timings. The release
+FreeBSD limit and the ARM64 install limit are retained, the standalone FreeBSD
+limit is 360 minutes, and the ARM64 package limit is 180 minutes. Treat these as initial limits, review
 successful cold builds after rollout and lower them when the evidence supports it.
 These are per-job limits, not a total workflow duration or spend budget.
 

@@ -359,7 +359,7 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
     RELEASE_INPUTS_OUTSIDE_THE_KEY = {
         "photocraft-024-draft-id",  # Promotion skips the FreeBSD job altogether.
         "photocraft-024-publish",  # This cannot affect a normal FreeBSD build.
-        "app-title", "web-craft-fonts", "version", "contributors-artifact", "has-web", "has-riscv64",
+        "app-title", "web-craft-fonts", "web-defer-wasm-opt", "version", "contributors-artifact", "has-web", "has-riscv64",
         "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
         "freebsd-architectures", "has-server", "dry-run", "publish", "allow-fewer-assets",
         "macos-runner", "macos-architectures", "macos-split-build", "macos-cargo-features", "macos-regression-manifest",
