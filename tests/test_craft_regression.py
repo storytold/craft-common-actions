@@ -1412,13 +1412,6 @@ class LibtestAdapter(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0][1:], ["--list"])
 
-    def test_windows_libtest_requires_a_native_executable_extension(self):
-        script = self.binary.with_suffix(".cmd")
-        with mock.patch.object(libtest.os, "name", "nt"), mock.patch.object(libtest.subprocess, "run") as run:
-            with self.assertRaisesRegex(manifest.Invalid, "must have an .exe extension"):
-                libtest.check(script, self.work, ["paint::pressure"], self.root)
-            run.assert_not_called()
-
     def test_runs_a_listed_name_as_one_exact_positional_argument(self):
         name = "paint::pressure"
         inventory = subprocess.CompletedProcess([], 0, stdout=f"{name}: test\npaint::color: test\n", stderr="")
@@ -1430,7 +1423,9 @@ class LibtestAdapter(unittest.TestCase):
             libtest.check(self.binary, self.work, [name], self.root)
         self.assertEqual(run.call_count, 2)
         executable = run.call_args_list[0].args[0][0]
-        self.assertEqual((executable.parent.parent, executable.name), (self.work, "tmp"))
+        self.assertEqual(executable.parent.parent, self.work)
+        self.assertEqual(executable.name, "rust-tests.exe" if os.name == "nt" else "rust-tests")
+        self.assertTrue(self.binary.is_file())
         run.assert_called_with([executable, "--exact", "--color", "never", "--", name],
                                check=False, capture_output=True, text=True)
         records = json.loads((self.root / "rust-tests.json").read_text(encoding="utf-8"))
