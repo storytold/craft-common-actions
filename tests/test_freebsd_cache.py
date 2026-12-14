@@ -314,6 +314,7 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
     def test_save_copies_only_what_changed_since_the_restore(self):
         for path, value in (("target/release/deps/libsame.rlib", "same"), ("target/release/deps/libchanged.rlib", "old"),
                             ("target/release/deps/libsubsecond.rlib", "old"),
+                            ("target/release/build/dependency/out/generated.rs", "old"), ("target/release/libbundled.so", "old"),
                             ("target/release/deps/libremoved.rlib", "gone"), ("target/release/incremental/state", "stale"),
                             ("registry/src/dependency/lib.rs", "source"), ("git/db/repository/objects/pack/data", "object")):
             self.write(self.cache, path, value)
@@ -327,6 +328,11 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         self.write(guest_target, "deps/libsubsecond.rlib", "new")
         rewritten = restored - 1 if restored % 10**9 else restored + 1
         os.utime(guest_target / "deps/libsubsecond.rlib", ns=(rewritten, rewritten))
+        # Build and packaging scripts that extract files with the archive's fixed mtime.
+        for path in ("build/dependency/out/generated.rs", "libbundled.so"):
+            extracted = (guest_target / path).stat().st_mtime_ns
+            (guest_target / path).write_text("new")
+            os.utime(guest_target / path, ns=(extracted, extracted))
         (guest_target / "deps/libremoved.rlib").unlink()
         self.write(guest_target, "deps/libadded.rlib", "added")
         # Same size and mtime as the guest's files, different content: only a full copy rewrites them.
@@ -343,6 +349,8 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         saved = self.cache / "target/release"
         self.assertEqual((saved / "deps/libchanged.rlib").read_text(), "new")
         self.assertEqual((saved / "deps/libsubsecond.rlib").read_text(), "new")
+        self.assertEqual((saved / "build/dependency/out/generated.rs").read_text(), "new")
+        self.assertEqual((saved / "libbundled.so").read_text(), "new")
         self.assertEqual((saved / "deps/libadded.rlib").read_text(), "added")
         self.assertFalse((saved / "deps/libremoved.rlib").exists())
         self.assertFalse((saved / "incremental").exists())
