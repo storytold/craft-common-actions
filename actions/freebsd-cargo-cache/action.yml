@@ -139,9 +139,13 @@ runs:
           # shellcheck disable=SC2016
           has_data=$(printf 'if [ -d "%s" ] && [ -n "$(ls -A "%s")" ]; then echo true; else echo false; fi\n' "$2" "$2" | ssh freebsd 'sh -eu')
           case "$has_data" in true) ;; false) return 0 ;; *) return 1 ;; esac
-          rm -rf "${cache:?}/$1"
+          # Update the restored host copy in place: rsync then skips every file whose size
+          # and mtime, to the nanosecond, match the guest, and copies only what the build
+          # changed. Cargo gives every file it rebuilds a new mtime, and registry and git
+          # sources sit under paths named by version and revision. --delete and
+          # --delete-excluded leave the host copy equal to a fresh export.
           mkdir -p "$cache/$1"
-          local options=(--timeout=1800)
+          local options=(--timeout=1800 --delete-excluded --modify-window=-1)
           # Dependency source directories named incremental must survive intact.
           case "$1" in target/*) options+=(--exclude /incremental --exclude-from="$excludes") ;; esac
           if rsync -a --delete "${options[@]}" -e "$ssh_args" --rsync-path="$remote_rsync" \
