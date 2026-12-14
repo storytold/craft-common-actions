@@ -437,7 +437,7 @@ jobs:
           test "$REQUESTED_PLATFORM" = macos-aarch64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -m)" = arm64
-          python3 -B .nightly-tools/scripts/nightly_signing.py adapter --platform macos-aarch64 --source .
+          python3 -B .nightly-tools/scripts/nightly_signing.py producer-adapter --platform macos-aarch64 --source .
           python3 -B .nightly-tools/scripts/nightly_unix.py check \
             --registry .nightly-tools/nightly-apps.json --pending .nightly-tools/nightly-unix-pending.json \
             --platform macos-aarch64 --identity .nightly-input/nightly-identity.json --policy .nightly-input/nightly-producer-policy.json \

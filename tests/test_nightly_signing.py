@@ -140,6 +140,21 @@ class SigningTests(unittest.TestCase):
         with self.assertRaises(ValueError): s.require_config('linux-x86_64',{})
         self.assertTrue(s.require_config('linux-x86_64',{'LINUX_SIGNING_KEY':'fixture','NIGHTLY_LINUX_SIGNING_FINGERPRINT':'A'*40}))
 
+    def test_mac_producer_and_signer_require_their_own_checkout_inputs(self):
+        packaging = self.root / 'packaging/macos'
+        packaging.mkdir(parents=True)
+        script = packaging / 'nightly.sh'
+        script.write_text('#!/bin/sh\n')
+        with patch.object(s, 'command', side_effect=AssertionError('process forbidden')):
+            self.assertTrue(s.producer_adapter('macos-aarch64', self.root))
+            with self.assertRaisesRegex(ValueError, 'entitlements.plist'):
+                s.adapter('macos-aarch64', self.root)
+            script.unlink()
+            (packaging / 'entitlements.plist').write_text('fixture')
+            self.assertTrue(s.adapter('macos-aarch64', self.root))
+            with self.assertRaisesRegex(ValueError, 'nightly.sh'):
+                s.producer_adapter('macos-aarch64', self.root)
+
     def test_missing_mac_actual_adapter_refuses_without_any_process(self):
         with patch.object(s,'command',side_effect=AssertionError('process forbidden')),self.assertRaisesRegex(ValueError,'missing actual'):
             s.adapter('macos-aarch64',self.root)
@@ -503,7 +518,8 @@ class SigningWorkflowTests(unittest.TestCase):
             self.assertNotIn('${{ false }}',block)
             self.assertIn('inputs.production-signing == true',block)
             self.assertIn("inputs.platform == '"+platform+"'",block)
-        self.assertIn('nightly_signing.py adapter --platform macos-aarch64',self.unix)
+        self.assertIn('nightly_signing.py producer-adapter --platform macos-aarch64',self.unix)
+        self.assertIn('nightly_signing.py adapter --platform macos-aarch64',self.sign_unix)
         self.assertNotIn('schedule:',self.main)
 
     def test_public_signer_identities_are_reviewed_caller_source_never_repository_variables(self):

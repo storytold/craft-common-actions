@@ -143,6 +143,16 @@ def adapter(platform, source):
     return True
 
 
+def producer_adapter(platform, source):
+    """Check the app packaging script in the secret-free macOS producer checkout."""
+    n.require(platform in ('macos-aarch64', 'macos-x86_64'), 'unsupported macOS producer adapter')
+    source = n.owned_path(source)
+    script = n.owned_path(source / 'packaging/macos/nightly.sh')
+    n.require(script.is_file() and source in script.resolve().parents,
+              'missing macOS producer packaging/macos/nightly.sh')
+    return True
+
+
 def windows_unpack(archive, output):
     """Validate the app and optional console CLI before signing the flat ZIP."""
     exe = windows_names()[0]
@@ -513,7 +523,7 @@ def sign_linux(source, archive, output, environment):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('config', 'adapter', 'hash', 'sign', 'verify-receipt'))
+    parser.add_argument('mode', choices=('config', 'adapter', 'producer-adapter', 'hash', 'sign', 'verify-receipt'))
     parser.add_argument('--platform', required=True, choices=tuple(PLATFORMS))
     parser.add_argument('--source', default='.')
     parser.add_argument('--archive'); parser.add_argument('--output'); parser.add_argument('--asset')
@@ -525,6 +535,7 @@ def main():
     try:
         if args.mode == 'config': require_config(args.platform, os.environ); return
         if args.mode == 'adapter': adapter(args.platform, args.source); return
+        if args.mode == 'producer-adapter': producer_adapter(args.platform, args.source); return
         if args.mode == 'hash':
             n.require(Path(args.archive).name == args.asset and n.NAME.fullmatch(args.asset), 'exact archive name required')
             digest = sha(args.archive)

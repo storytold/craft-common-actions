@@ -64,8 +64,9 @@ def update_linux_archive(archive, binary, app, version):
 
     with tempfile.TemporaryDirectory(dir=archive.parent) as temporary:
         tree = Path(temporary).resolve() / 'payload'
-        unix.verify_archive(None, 'linux-x86_64', archive, version, tree, app=app)
-        shutil.copy2(binary, tree / (app + '-cli'))
+        inventory = unix.verify_archive(None, 'linux-x86_64', archive, version, tree, app=app)
+        gui = PurePosixPath(inventory.get('binary', inventory['entrypoint']))
+        shutil.copy2(binary, tree / gui.with_name(app + '-cli'))
         replacement = tree.parent / archive.name
         def portable_mode(info):
             info.mode = 0o755 if info.isdir() or info.mode & 0o111 else 0o644
@@ -76,6 +77,7 @@ def update_linux_archive(archive, binary, app, version):
         with tarfile.open(replacement, 'w:gz') as output:
             for path in sorted(tree.iterdir()):
                 output.add(path, arcname=path.name, filter=portable_mode)
+        unix.verify_archive(None, 'linux-x86_64', replacement, version, app=app)
         replacement.replace(archive)
 
 

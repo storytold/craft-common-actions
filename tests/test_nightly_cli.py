@@ -74,6 +74,36 @@ class NightlyCliTests(unittest.TestCase):
                         self.assertFalse(output.getmember('NOTICE').mode & 0o111)
                         self.assertEqual((output.extractfile(gui).read(), output.extractfile(member).read()), (elf, elf + b'rebuilt'))
 
+    def test_linux_repack_places_the_cli_next_to_a_nested_gui(self):
+        import nightly_app as apps
+        import nightly_unix as unix
+
+        version = '1.2.3-nightly.20261212.1.1.gabcdefabcdef'
+        registry = apps.load_registry()
+        registry['apps']['photocraft']['entrypoints']['linux-x86_64'] = {
+            'entrypoint': 'photocraft', 'binary': 'libexec/photocraft',
+        }
+        elf = b'\x7fELF\x02\x01\x01' + bytes(9) + b'\x02\0\x3e\0' + bytes(44)
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, RUNNER_TEMP=temporary):
+            root = Path(temporary)
+            archive = root / f'photocraft-{version}-linux-x86_64-nightly.tar.gz'
+            binary = root / 'photocraft-cli'
+            binary.write_bytes(elf + b'CLI')
+            binary.chmod(0o755)
+            launcher = apps.render_launcher('photocraft', registry=registry)
+            with patch.object(apps, 'load_registry', return_value=registry):
+                with tarfile.open(archive, 'w:gz') as output:
+                    for name, contents in (('photocraft', launcher), ('libexec/photocraft', elf)):
+                        info = tarfile.TarInfo(name)
+                        info.size = len(contents)
+                        info.mode = 0o755
+                        output.addfile(info, io.BytesIO(contents))
+                cli.update_linux_archive(archive, binary, 'photocraft', version)
+                unix.verify_archive(None, 'linux-x86_64', archive, version, app='photocraft')
+                with tarfile.open(archive) as output:
+                    self.assertNotIn('photocraft-cli', output.getnames())
+                    self.assertEqual(output.extractfile('libexec/photocraft-cli').read(), elf + b'CLI')
+
     def test_linux_repack_preserves_original_when_gui_inventory_is_invalid(self):
         version = '1.2.3-nightly.20261212.1.1.gabcdefabcdef'
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, RUNNER_TEMP=temporary):
