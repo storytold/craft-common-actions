@@ -26,6 +26,7 @@ MIRROR_V2_87_32 = 'step-security/taiki-e-install-action@76747d22a7567cc4438546a8
 NEWEST_NEXTEST = {
     MIRROR_V2_87_32: '0.9.149',
     'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83': '0.9.152',
+    'taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6': '0.9.152',
 }
 
 
