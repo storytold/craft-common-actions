@@ -61,7 +61,8 @@ if [ -f "$metainfo" ]; then
   date=$(printf '%s\n' "$VERSION" | sed -n 's/.*-nightly\.\([0-9][0-9][0-9][0-9]\)\([0-9][0-9]\)\([0-9][0-9]\)\..*/\1-\2-\3/p')
   mkdir -p "$prefix/share/metainfo"
   # The whole document at once, so the rewrite doesn't depend on how the XML is laid out: every
-  # <name> outside <developer> (the app's name and its translations) gets " Nightly".
+  # <name> outside <developer> (the app's name and its translations) gets " Nightly". A comment is
+  # copied as opaque text, so tags written in it neither open nor close an element.
   awk -v stable="$stable" -v id="$id" -v app="$APP" -v version="$VERSION" -v date="$date" '
     function swap(s, from, to,    at, out) {
       out = ""
@@ -79,28 +80,35 @@ if [ -f "$metainfo" ]; then
       doc = swap(doc, ">" stable ".desktop</launchable>", ">" id ".desktop</launchable>")
       doc = swap(doc, ">" stable "</icon>", ">" id "</icon>")
       doc = swap(doc, "<binary>" app "</binary>", "<binary>" app "-nightly</binary>")
-      out = ""; developer = 0
-      while (match(doc, /<\/?(developer|name)[ \t\n\/>]/)) {
+      out = ""; developer = 0; naming = 0
+      while (match(doc, /<!--|<\/?(developer|name)[ \t\n\/>]/)) {
         out = out substr(doc, 1, RSTART - 1)
         doc = substr(doc, RSTART)
+        if (substr(doc, 1, 4) == "<!--") {
+          close_at = index(substr(doc, 5), "-->")
+          if (!close_at) break
+          out = out substr(doc, 1, close_at + 6)
+          doc = substr(doc, close_at + 7)
+          continue
+        }
         close_at = index(doc, ">")
         if (!close_at) break
         tag = substr(doc, 1, close_at)
         doc = substr(doc, close_at + 1)
-        out = out tag
         if (tag ~ /^<developer/) { if (tag !~ /\/>$/) developer = 1 }
         else if (tag ~ /^<\/developer/) developer = 0
-        else if (tag ~ /^<name/ && tag !~ /\/>$/ && !developer) {
-          end = index(doc, "</name>")
-          if (end) {
-            text = substr(doc, 1, end - 1)
-            match(text, /[ \t\n]*$/)
-            body = substr(text, 1, RSTART - 1); space = substr(text, RSTART)
-            if (body !~ / Nightly$/) body = body " Nightly"
-            out = out body space
-            doc = substr(doc, end)
-          }
+        else if (tag ~ /^<name/ && tag !~ /\/>$/ && !developer) { naming = 1; name_at = length(out tag) }
+        else if (tag ~ /^<\/name/ && naming) {
+          # The app name is everything since its <name> tag, comments included; " Nightly" goes
+          # after it, before any trailing white space.
+          naming = 0
+          text = substr(out, name_at + 1)
+          match(text, /[ \t\n]*$/)
+          body = substr(text, 1, RSTART - 1); space = substr(text, RSTART)
+          if (body !~ / Nightly$/) body = body " Nightly"
+          out = substr(out, 1, name_at) body space
         }
+        out = out tag
       }
       printf "%s", out doc
     }

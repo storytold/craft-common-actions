@@ -106,6 +106,24 @@ class NightlyDesktopTests(unittest.TestCase):
         self.assertIn('<developer_name>Legacy Maker</developer_name>', info)
         self.assertEqual(info.count('Nightly'), 2)
 
+    def test_comments_do_not_decide_which_name_is_the_apps(self):
+        (self.app / 'packaging/linux/ai.storyteller.studio.metainfo.xml.in').write_text(
+            '<component type="desktop-application">\n  <id>ai.storyteller.studio</id>\n'
+            '  <!-- The app name comes first; the <developer> block below\n'
+            '       names who makes it. -->\n'
+            '  <name>Studio</name>\n  <developer id="ai.storyteller">\n'
+            '    <!-- This <name> is the maker\'s, not the app\'s: keep it\n'
+            '         as the website spells it, up to </developer>. -->\n'
+            '    <name>Maker</name>\n  </developer>\n'
+            '  <launchable type="desktop-id">ai.storyteller.studio.desktop</launchable>\n</component>\n')
+        self.run_script('...ai.storyteller.studio.nightly-v1...')
+        info = (self.prefix / 'share/metainfo/ai.storyteller.studio.nightly-v1.metainfo.xml').read_text()
+        self.assertIn('<name>Studio Nightly</name>', info)
+        self.assertIn('<name>Maker</name>', info, 'the developer keeps its name')
+        self.assertEqual(info.count('Nightly'), 1, 'only the app name is suffixed')
+        self.assertIn('names who makes it. -->\n', info)
+        self.assertIn('up to </developer>. -->\n', info)
+
     def test_an_app_without_a_desktop_entry_gets_none(self):
         (self.app / 'packaging/linux/ai.storyteller.studio.desktop').unlink()
         self.run_script('')
