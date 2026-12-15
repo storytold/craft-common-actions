@@ -19,6 +19,11 @@ that lie in a unit directory are removed, largest first: integration tests, benc
 before unit-test harnesses and binaries, until the units fit. Nothing depends on an executable, so
 the next run links only the ones removed. Build scripts and libraries are never removed for the cap.
 Empty means no cap; any other value must be a positive number of gigabytes (10^9 bytes).
+
+CRAFT_CACHE_DROP_EXECUTABLES names packages (separated by spaces or commas) whose recorded
+executables are removed before the cap applies. They suit packages that depend on nearly the whole
+workspace, so almost every change rebuilds their executables anyway and keeping them only costs
+cache space and restore time. Their libraries and build scripts stay.
 """
 import json
 import math
@@ -96,11 +101,14 @@ def max_bytes(value):
     return int(amount * 1e9)
 
 
-def cap(found, used, record, limit, kept_bytes):
-    """Removes executable units, rank 0 first and the largest first within a rank, until the kept
-    units hold at most `limit` bytes. Returns (units removed, bytes removed, bytes still kept)."""
-    if limit is None or kept_bytes <= limit:
-        return 0, 0, kept_bytes
+def drop_packages(value):
+    """The package names CRAFT_CACHE_DROP_EXECUTABLES lists."""
+    return {name for name in re.split(r'[\s,]+', value) if name}
+
+
+def executable_units(found, used, record):
+    """The kept units that hold a recorded executable other than a build script, without another
+    hard link: ({unit key: (package, unit)} of the kept units, {unit key: rank})."""
     kept = {key(unit): (package, unit) for package, unit in found if key(unit) in used}
     ranks, by_identity = {}, None
     for path, rank in recorded_executables(record):
@@ -122,6 +130,47 @@ def cap(found, used, record, limit, kept_bytes):
         except OSError:
             continue
         ranks[key(unit)] = min(rank, ranks.get(key(unit), rank))
+    return kept, ranks
+
+
+def drop(found, used, record, packages):
+    """Removes the kept executable units of the named packages and takes them out of `used`.
+    Returns (units removed, bytes removed)."""
+    if not packages:
+        return 0, 0
+    kept, ranks = executable_units(found, used, record)
+    removed = removed_bytes = 0
+    names = []
+    for name in sorted(ranks):
+        package, unit = kept[name]
+        if package not in packages:
+            continue
+        amount = size(unit)
+        shutil.rmtree(unit, ignore_errors=True)
+        removed_bytes += amount - (size(unit) if unit.exists() else 0)
+        if not unit.exists():
+            removed += 1
+            used.discard(name)
+            names.append(f'{package}/{unit.name}')
+            try:
+                unit.parent.rmdir()
+            except OSError:
+                pass
+    print(f'cache-trim: removed {removed} executable units ({gb(removed_bytes)}) of '
+          f'{", ".join(sorted(packages))}, which are rebuilt on the next run')
+    if names:
+        print('::group::executables removed by package')
+        print('\n'.join(names))
+        print('::endgroup::')
+    return removed, removed_bytes
+
+
+def cap(found, used, record, limit, kept_bytes):
+    """Removes executable units, rank 0 first and the largest first within a rank, until the kept
+    units hold at most `limit` bytes. Returns (units removed, bytes removed, bytes still kept)."""
+    if limit is None or kept_bytes <= limit:
+        return 0, 0, kept_bytes
+    kept, ranks = executable_units(found, used, record)
     candidates = sorted(((rank, -size(kept[name][1]), name) for name, rank in ranks.items()))
     removed = removed_bytes = 0
     names = []
@@ -266,7 +315,7 @@ def gb(n):
     return f'{n / 1e9:.2f} GB'
 
 
-def trim(target, record, limit=None):
+def trim(target, record, limit=None, packages=frozenset()):
     if not record or not Path(record).is_file() or Path(record).stat().st_size == 0:
         print('cache-trim: no unit record, so the target directory stays as it is (rust-cache trims by package name)')
         return 0
@@ -322,7 +371,8 @@ def trim(target, record, limit=None):
         print('::group::removed units')
         print('\n'.join(details))
         print('::endgroup::')
-    return removed + cap(found, used, record, limit, kept_bytes)[0]
+    dropped, dropped_bytes = drop(found, used, record, packages)
+    return removed + dropped + cap(found, used, record, limit, kept_bytes - dropped_bytes)[0]
 
 
 def main():
@@ -333,7 +383,8 @@ def main():
         print(f'::error::cache-trim: {error}; nothing is trimmed')
         return 2
     try:
-        trim(target, os.environ.get('CRAFT_CACHE_UNITS', ''), limit)
+        trim(target, os.environ.get('CRAFT_CACHE_UNITS', ''), limit,
+             drop_packages(os.environ.get('CRAFT_CACHE_DROP_EXECUTABLES', '')))
     except Exception as error:  # noqa: BLE001 - a trim failure leaves a usable cache
         print(f'::warning::cache-trim stopped: {error!r}. The entry is saved with whatever trimming completed')
         return 1

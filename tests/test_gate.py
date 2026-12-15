@@ -172,6 +172,10 @@ class Expression:
             return json.loads(args[0])
         if name == 'toJSON':
             return json.dumps(args[0])
+        if name == 'contains':
+            if isinstance(args[0], list):
+                return any(self.compare('==', item, args[1]) for item in args[0])
+            return self.string(args[1]).casefold() in self.string(args[0]).casefold()
         if name == 'cancelled':
             return self.context.get('cancelled', False)
         if name == 'always':
@@ -394,10 +398,13 @@ class GateWorkflowTests(unittest.TestCase):
         for name, step in trims:
             with self.subTest(job=name):
                 self.assertEqual(step.get('with', {}).get('max-size'), '${{ inputs.cache-max-size }}')
+                self.assertEqual(step.get('with', {}).get('drop-executables'), '${{ inputs.cache-drop-executables }}')
         self.assertEqual(INPUTS['cache-max-size']['default'], '15')
+        self.assertEqual(INPUTS['cache-drop-executables']['default'], '')
 
     def test_first_party_actions_share_reviewed_revision(self):
-        expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge'}
+        expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge',
+                    'cache-prune'}
         actual = set()
         prefix = 'storytold/craft-common-actions/actions/'
         for _, job in JOBS.items():
@@ -3000,13 +3007,15 @@ class MarkdownOnlyTests(unittest.TestCase):
 
     def test_a_failed_matcher_does_not_skip_the_shards(self):
         script = "python3() { echo 'Matcher failed' >&2; return 1; }\n" + self.STEP['run']
-        status, out, outputs, _ = run_script(script, {'LABEL': '', 'LABELS': '[]', 'PATHS': 'docs/*'})
+        status, out, outputs, _ = run_script(script, {'LABEL': '', 'LABELS': '[]', 'PATHS': 'docs/*',
+                                                        'CHECKOUT_OUTCOME': 'success'})
         self.assertIn('Matcher failed', out)
         self.assertNotIn('markdown-only=true', outputs, out)
         self.assertEqual(status, 0, out)
         self.assertEqual(outputs, ['markdown-only=false'], out)
 
-    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False, base=None, messages=None):
+    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False, base=None, messages=None,
+                 checkout_outcome='success'):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
                 subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
@@ -3049,7 +3058,7 @@ class MarkdownOnlyTests(unittest.TestCase):
                 status, out, outputs, _ = run_script(
                     self.STEP['run'],
                     {'LABEL': label, 'LABELS': labels, 'PATHS': paths, 'GITHUB_WORKSPACE': directory,
-                     'RUNNER_TEMP': temp}, working_directory)
+                     'RUNNER_TEMP': temp, 'CHECKOUT_OUTCOME': checkout_outcome}, working_directory)
             self.assertEqual(status, 0, out)
             if messages is not None:
                 messages.append(out)
@@ -3083,6 +3092,20 @@ class MarkdownOnlyTests(unittest.TestCase):
             with self.subTest(path=path):
                 result, _ = self.run_decision(self.raw_entry('README.md') + self.raw_entry(path))
                 self.assertEqual(result, 'false')
+
+    def test_markdown_only_checkout_failure_keeps_the_full_gate(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        call = dict(event='pull_request', markdown_only_skips_tests=True, archive_command='cargo nextest archive', **SHARDED)
+        for extra, optional in (({}, True), ({'select_os': '["ubuntu-24.04"]'}, False),
+                                ({'select_tests': True}, False)):
+            with self.subTest(extra=extra):
+                expression = Expression(caller(**call, **extra))
+                self.assertEqual(expression(checkout.get('continue-on-error', '${{ false }}')), optional)
+        outputs = self.run_step({'README.md': '# changed\n'}, checkout_outcome='failure')
+        self.assertEqual(outputs, ['markdown-only=false'])
+        legs = graph(**call, select_outputs=dict(line.split('=', 1) for line in outputs))
+        self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in legs])
+        self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in legs])
 
     def test_the_step_runs_outside_the_checkout(self):
         self.assertEqual(self.STEP.get('working-directory', '').strip(), '${{ runner.temp }}')
@@ -3192,6 +3215,8 @@ class MarkdownOnlyTests(unittest.TestCase):
         archive = dict(archive_command='cargo nextest archive', **SHARDED)
         legs = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'true'}, **archive)
         self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
+        marker_steps = {"Download the shards' results", "Download the build's result"}
+        self.assertTrue(marker_steps.isdisjoint(name for name, _, _ in legs[0][3]))
         result = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
         status, out, _, _ = run_script(result['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
                                                        'BUILD': 'true', 'MARKDOWN_ONLY': 'true',
@@ -3204,6 +3229,7 @@ class MarkdownOnlyTests(unittest.TestCase):
         unchanged = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'false'}, **archive)
         self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
         self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
+        self.assertTrue(marker_steps.issubset(name for name, _, _ in leg(unchanged, 'gate (ubuntu-24.04)')))
 
 
 class TestSelectionTests(unittest.TestCase):
@@ -3610,6 +3636,76 @@ class GateCacheContractTests(unittest.TestCase):
 
 ARCHIVED = dict(SHARDED, archive_command='cargo xtask ci archive', lint_command='cargo clippy',
                 warm_command='cargo test --no-run')
+
+REPLACE_JOBS = ('cache-replace', 'cache-replace-gate')
+REPLACING = dict(cache_workspace_crates=True, cache_replace=True)
+
+
+def replacing(results=None, cancelled=False, turn=None, **call):
+    """The cache replace jobs that run, given the results of the jobs they need (others skipped)."""
+    context = caller(**call)
+    context['cancelled'] = cancelled
+    context['needs'] = {job: {'result': 'skipped', 'outputs': {}} for job in
+                        ('main-ci-turn', 'build', 'gate', 'warm-single', 'warm-superseding', 'warm-merge')}
+    context['needs']['main-ci-turn']['outputs'] = dict(turn or {})
+    for job, result in (results or {}).items():
+        context['needs'][job]['result'] = result
+    expression = Expression(context)
+    return {job for job in REPLACE_JOBS
+            if Expression.truthy(expression.evaluate(JOBS[job]['if'].strip().removeprefix('${{').removesuffix('}}')))}
+
+
+class CacheReplaceTests(unittest.TestCase):
+    def test_off_by_default(self):
+        self.assertEqual(INPUTS['cache-replace']['default'], 'false')
+        self.assertEqual(replacing({'build': 'success'}, **ARCHIVED, cache_workspace_crates=True), set())
+        self.assertEqual(replacing({'build': 'success'}, **ARCHIVED, cache_replace=True), set())
+
+    def test_runs_once_the_saving_job_has_ended(self):
+        for saver in ('build', 'warm-single', 'warm-superseding', 'warm-merge'):
+            for result in ('success', 'failure'):
+                with self.subTest(saver=saver, result=result):
+                    self.assertEqual(replacing({saver: result}, **ARCHIVED, **REPLACING), {'cache-replace'})
+        for result in ('skipped', 'cancelled'):
+            with self.subTest(result=result):
+                self.assertEqual(replacing({'build': result}, **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, cancelled=True, **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, turn={'run': 'false'}, **ARCHIVED, **REPLACING), set())
+
+    def test_where_the_gate_legs_save_it_waits_for_them(self):
+        plain = dict(SHARDED, warm_command='', archive_command='', **REPLACING)
+        self.assertEqual(replacing({'gate': 'success'}, **plain), {'cache-replace-gate'})
+        self.assertEqual(replacing({'gate': 'failure'}, **plain), {'cache-replace-gate'})
+        self.assertEqual(replacing({'gate': 'skipped'}, **plain), set())
+        # With a build job or a warm leg, the gate legs do not save, so the later job never runs.
+        self.assertEqual(replacing({'gate': 'success', 'build': 'success'}, **ARCHIVED, **REPLACING), {'cache-replace'})
+        warm = dict(SHARDED, warm_command='cargo test --no-run', archive_command='', **REPLACING)
+        self.assertEqual(replacing({'gate': 'success', 'warm-single': 'success'}, **warm), {'cache-replace'})
+
+    def test_only_runs_that_save_the_cache(self):
+        self.assertEqual(replacing({'build': 'success'}, event='pull_request', ref='7/merge', **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, ref='feature', **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, event='workflow_dispatch', ref='feature', **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, event='workflow_dispatch', ref='feature', cache_save_on_dispatch=True,
+                                   **ARCHIVED, **REPLACING), {'cache-replace'})
+
+    def test_deletes_only_this_calls_rolling_entries_with_the_callers_token(self):
+        self.assertEqual(len({JOBS[name]['name'] for name in REPLACE_JOBS}), len(REPLACE_JOBS))
+        for name in REPLACE_JOBS:
+            with self.subTest(job=name):
+                job = JOBS[name]
+                # Inherits the caller's token: `actions: write` here would fail every caller that does not grant it.
+                self.assertNotIn('permissions', job)
+                prune_step = next(s for s in job['steps'] if 'actions/cache-prune@' in s.get('uses', ''))
+                self.assertEqual(prune_step.get('continue-on-error'), 'true')
+                self.assertEqual(prune_step['with']['ref'], '${{ github.ref }}')
+                self.assertEqual(set(prune_step['with']), {'ref', 'replace-rolling'})
+                for call, version, job_name in (({}, 'v2', 'gate'), ({'cache_name': 'web', 'cache_version': 'v3'}, 'v3', 'gate-web')):
+                    expression = Expression(caller(**call))
+                    self.assertEqual(expression(prune_step['with']['replace-rolling']), f'{version}-rust-{job_name}')
+                    # The same cache job the saving legs' setup writes under.
+                    self.assertEqual(expression(setup('build')['cache-job']), job_name)
+                    self.assertEqual(expression(setup('build')['cache-version']), version)
 
 
 class ArchiveTests(unittest.TestCase):

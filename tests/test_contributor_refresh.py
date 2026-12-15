@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -143,7 +144,7 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
             self.assertIn('linux', jobs[name]['needs'])
 
     def test_snapshots_stay_out_of_draft_release_assets_and_checksums(self):
-        """Exclude rerun snapshots and unsigned intermediate binaries from release uploads."""
+        """Keep workflow evidence and intermediate packages out of the draft."""
         refresh = load('refresh-contributors.yml')['jobs']['refresh']
         snapshot_name = refresh['steps'][-1]['with']['name']
         artifacts = {
@@ -156,16 +157,23 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
         for job, settings in load('release.yml')['jobs'].items():
             for step in settings.get('steps', []):
                 if step.get('uses', '').startswith('actions/upload-artifact@'):
-                    name = step['with']['name'].replace('${{ matrix.arch }}', 'x86_64')
-                    filename = f'fixture-{job}.tar.gz'
+                    name = (step['with']['name'].replace('${{ matrix.arch }}', 'x86_64')
+                            .replace('${{ github.run_attempt }}', '1'))
+                    # One file per artifact name: the web and web-optimize jobs both upload
+                    # release-web, and only one of them does in a run.
+                    filename = 'fixture-' + re.sub(r'[^A-Za-z0-9.-]', '_', name) + '.tar.gz'
                     data = f'package from {job}'.encode()
                     artifacts[name] = {filename: data}
-                    # Split compilation uploads unsigned inputs for the signing job, not a
-                    # distributable package. Keep them in the download fixture so the exact
-                    # checksum/upload assertions below prove they cannot escape into a release.
-                    if job != 'macos-build':
+                    # Split compilation uploads unsigned inputs for the signing job, the Flatpak job
+                    # stages its OCI layout for publish-flatpak-oci, and the web job uploads the
+                    # site for web-optimize. Regression results are CI evidence. Keep them in the
+                    # download fixture so the checksum/upload assertions prove that only
+                    # distributable packages enter a release.
+                    if (job != 'macos-build' and name != 'web-site-unoptimized'
+                            and not name.startswith(('staged-flatpak-oci-', 'macos-regression-results-'))):
                         packages[filename] = data
         self.assertTrue(any(name.startswith('macos-binaries-') for name in artifacts))
+        self.assertIn('macos-regression-results-1', artifacts)
         self.assertTrue(packages, 'The fixture must include real release artifact producers')
 
         action = yaml.load((ROOT / 'actions/draft-release/action.yml').read_text(),
@@ -203,7 +211,7 @@ elif args[:2] in (['release', 'create'], ['release', 'upload']):
                 gh.chmod(0o755)
                 env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
                            VERSION='1.2.3', APP_TITLE='Fixture', PRERELEASE='false',
-                           GITHUB_SHA='release-commit', GITHUB_STEP_SUMMARY=str(root / 'summary'),
+                           GITHUB_SHA='release-commit', RUNNER_TEMP=str(root), GITHUB_STEP_SUMMARY=str(root / 'summary'),
                            EXISTING_DRAFT=str(is_draft).lower(), UPLOAD_LOG=str(root / 'upload.json'))
                 for step in steps:
                     if 'run' in step:

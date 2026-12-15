@@ -211,9 +211,10 @@ runs:
     # cache of its own (a node-wide crate cache that other jobs read and write at the same time)
     # names that directory in CRAFT_RUNNER_CARGO_HOME. When the job's CARGO_HOME is that directory,
     # rust-cache gets an unused, job-private directory as CARGO_HOME instead, so it never restores
-    # into, prunes or saves the runner's cache, and its entries hold only the target directory. That path
-    # differs from a GitHub-hosted leg's, so the two never restore each other's entries. A job that
-    # sets a CARGO_HOME of its own is not the runner's and is aligned or refused as before.
+    # into, prunes or saves the runner's cache, and its entries hold only the target directory. For
+    # the fixed-key entry that path keeps cluster and GitHub-hosted legs apart; the rolling entry
+    # gets paths both share (Shared cache paths, below). A job that sets a CARGO_HOME of its own is
+    # not the runner's and is aligned or refused as before.
     # Outputs: `mode` (empty for the plain steps, `aligned`, or `runner`) and the `cargo-home` the
     # aligned steps give rust-cache.
     - name: Align the cache environment
@@ -267,6 +268,94 @@ runs:
           echo "cargo-home=" >>"$GITHUB_OUTPUT"
         fi
 
+    # cache-workspace-crates on Linux: a main run on the cluster runners saves the rolling entry
+    # that pull requests on GitHub-hosted runners restore. GitHub returns an entry only to a restore
+    # that names the same paths, and Cargo keeps a restored dependency fresh only when its source
+    # path is spelled the same (the path is part of the fingerprint), so both runner kinds need:
+    # - The same cache paths. The checkout (`/home/runner/work/...` hosted, `/home/runner/_work/...`
+    #   on the cluster) and the cargo home rust-cache gets are reached through links in one fixed
+    #   directory per repository: `ws` is the checkout, `cargo-home` the cargo home rust-cache
+    #   would otherwise use (the job-private one for a runner-provided cargo home). The archive
+    #   stores the paths relative to the checkout, which sits at the same depth on both kinds.
+    #   Cargo still builds in the checkout: it keys workspace crates relative to the workspace root.
+    # - The same CARGO_HOME spelling. The job builds with CARGO_HOME=<that directory>/cargo for the
+    #   rest of the job, a link to its real cargo home ($HOME/.cargo hosted, the runner's crate cache
+    #   on the cluster). $HOME/.cargo itself cannot serve: the cluster image has one of its own.
+    # Another job on the same machine whose link is in the way keeps its own paths, as before.
+    # Outputs (empty when the shared paths are not used): `cargo-home` and `workspaces`.
+    - name: Shared cache paths
+      id: shared
+      if: inputs.cache-workspace-crates == 'true' && runner.os == 'Linux'
+      shell: bash
+      env:
+        MODE: ${{ steps.cargo-home.outputs.mode }}
+        RUNNER_HOME: ${{ steps.cargo-home.outputs.cargo-home }}
+        WORKSPACES: ${{ steps.target.outputs.workspaces }}
+      run: |
+        set -euo pipefail
+        physical() { (cd "$1" && pwd -P); }
+        shared="/tmp/craft-rust-cache/$GITHUB_REPOSITORY"
+        # A second call in the same job inherits the CARGO_HOME the first one exported: resolve that
+        # link to the real cargo home, or the links below would point at themselves.
+        if [ "${CARGO_HOME:-}" = "$shared/cargo" ] && [ -L "$shared/cargo" ]; then
+          CARGO_HOME=$(readlink "$shared/cargo")
+        fi
+        checkout=$(pwd -P)
+        target=${WORKSPACES#*-> }
+        case "$target" in
+          ..|../*)
+            echo "::notice::CARGO_TARGET_DIR is outside the checkout, so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
+            exit 0
+            ;;
+        esac
+        # The archive stores each path relative to GITHUB_WORKSPACE, so the links come back at the same
+        # place only from a checkout five levels below / (/home/runner/work/<repo>/<repo> hosted,
+        # /home/runner/_work/<repo>/<repo> on the cluster). Another depth would match the path list and
+        # unpack elsewhere without an error.
+        depth=$(realpath -m "$GITHUB_WORKSPACE" | tr -cd / | wc -c)
+        if [ "$depth" -ne 5 ]; then
+          echo "::notice::the checkout $GITHUB_WORKSPACE is not five levels below /, so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
+          exit 0
+        fi
+        case "$MODE" in
+          runner) home=$RUNNER_HOME; mkdir -p "$home" ;;
+          aligned) home=$HOME/.cargo ;;
+          *) home=${CARGO_HOME:-$HOME/.cargo} ;;
+        esac
+        # rust-cache read a relative CARGO_HOME from the checkout; the link must reach the same place.
+        case "$home" in /*) ;; *) home=$checkout/$home ;; esac
+        # The cargo home Cargo builds with: the same directory as rust-cache's, except on a runner
+        # cargo home, which rust-cache never touches. It must exist: Cargo, which would create an
+        # absent cargo home itself, fails with "File exists" on a link to a missing directory.
+        build=$home
+        if [ "$MODE" = runner ]; then mkdir -p "$CARGO_HOME"; build=$(physical "$CARGO_HOME"); fi
+        mkdir -p "$build"
+        # One lock (flock, released by the kernel when this step's shell exits, so a crash leaves
+        # nothing held) covers the check and the change, so two jobs on one machine cannot both
+        # claim the links. A claim whose checkout is gone (an earlier job's), or this job's own, is
+        # replaced; a live claim of another job keeps this job on its own paths.
+        parent=$(dirname "$shared")
+        mkdir -p "$parent"
+        exec 9>"$parent/.lock"
+        flock 9
+        owner=$(readlink "$shared/ws" 2>/dev/null || true)
+        if [ -n "$owner" ] && [ "$owner" != "$checkout" ] && [ -d "$shared/ws/" ]; then
+          echo "::warning::$shared belongs to another job on this machine ($owner), so this job keeps its own cache paths: a leg on another runner kind cannot restore its entry"
+          exit 0
+        fi
+        if [ "$owner" != "$checkout" ] || [ "$(readlink "$shared/cargo-home" 2>/dev/null)" != "$home" ]           || [ "$(readlink "$shared/cargo" 2>/dev/null)" != "$build" ]; then
+          rm -rf "$shared"
+          mkdir "$shared"
+          ln -s "$checkout" "$shared/ws"
+          ln -s "$home" "$shared/cargo-home"
+          ln -s "$build" "$shared/cargo"
+        fi
+        exec 9>&-
+        echo "CARGO_HOME=$shared/cargo" >>"$GITHUB_ENV"
+        echo "Cargo builds with CARGO_HOME=$shared/cargo, a link to $build, spelled the same on every runner kind"
+        echo "cargo-home=$shared/cargo-home" >>"$GITHUB_OUTPUT"
+        echo "workspaces=$shared/ws -> $target" >>"$GITHUB_OUTPUT"
+
     # v2.9.3 is the first release with both fixes the suite needs:
     # - Cargo's new build-dir layout (`build/<package>/<hash>/`, Rust 1.100) keeps its directories.
     #   Older cleanups cut every name at its last `-` as if it ended in `-<hash>`, so `build/cfg-if`
@@ -314,26 +403,26 @@ runs:
     # steps cache the same paths, so the saved entries match the restore's version. Toolchain and
     # lockfile changes still restore the newest entry; Cargo rebuilds what they touch.
     - name: Rust cache (newest workspace entry)
-      if: inputs.cache-workspace-crates == 'true' && inputs.restore != 'false' && steps.cargo-home.outputs.mode == ''
+      if: inputs.cache-workspace-crates == 'true' && inputs.restore != 'false' && steps.cargo-home.outputs.mode == '' && steps.shared.outputs.cargo-home == ''
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.crates }}
         add-rust-environment-hash-key: "false"
-        workspaces: ${{ steps.target.outputs.workspaces }}
+        workspaces: ${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}
         cache-directories: .ci-cache-meta
         save-if: "false"
 
     - name: Rust cache (newest workspace entry, aligned environment)
-      if: inputs.cache-workspace-crates == 'true' && inputs.restore != 'false' && steps.cargo-home.outputs.mode != ''
+      if: inputs.cache-workspace-crates == 'true' && inputs.restore != 'false' && (steps.cargo-home.outputs.mode != '' || steps.shared.outputs.cargo-home != '')
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       env:
-        CARGO_HOME: ${{ steps.cargo-home.outputs.cargo-home }}
+        CARGO_HOME: ${{ steps.shared.outputs.cargo-home || steps.cargo-home.outputs.cargo-home }}
       with:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.entry.outputs.crates }}
         add-rust-environment-hash-key: "false"
-        workspaces: ${{ steps.target.outputs.workspaces }}
+        workspaces: ${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}
         cache-directories: .ci-cache-meta
         save-if: "false"
 
@@ -381,29 +470,30 @@ runs:
     # directory first. Either way the build stays correct. The post step trims the target directory
     # to dependencies and workspace crates and saves.
     - name: Rust cache (this run's workspace entry)
-      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true' && steps.cargo-home.outputs.mode != 'runner'
+      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true' && steps.cargo-home.outputs.mode != 'runner' && steps.shared.outputs.cargo-home == ''
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.run-entry.outputs.key }}
-        workspaces: ${{ steps.target.outputs.workspaces }}
+        workspaces: ${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}
         cache-directories: .ci-cache-meta
         cache-workspace-crates: "true"
         # Evaluated again when the post step runs, so save-mode approved reads the job's env then.
         save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && 'true' || 'false' }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
 
-    # The same save with the runner-provided cargo home's job-private stand-in, so the entry's paths
-    # match the restore's above and the runner's own cache is never pruned.
+    # The same save with the shared cache paths, or else with the runner-provided cargo home's
+    # job-private stand-in, so the entry's paths match the restore's above and the runner's own
+    # cache is never pruned.
     - name: Rust cache (this run's workspace entry, runner cargo home)
-      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true' && steps.cargo-home.outputs.mode == 'runner'
+      if: inputs.cache-workspace-crates == 'true' && steps.save.outputs.save == 'true' && (steps.cargo-home.outputs.mode == 'runner' || steps.shared.outputs.cargo-home != '')
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       env:
-        CARGO_HOME: ${{ steps.cargo-home.outputs.cargo-home }}
+        CARGO_HOME: ${{ steps.shared.outputs.cargo-home || steps.cargo-home.outputs.cargo-home }}
       with:
         prefix-key: ${{ inputs.cache-version }}-rust
         shared-key: ${{ steps.run-entry.outputs.key }}
-        workspaces: ${{ steps.target.outputs.workspaces }}
+        workspaces: ${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}
         cache-directories: .ci-cache-meta
         cache-workspace-crates: "true"
         save-if: ${{ (inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true') && 'true' || 'false' }}

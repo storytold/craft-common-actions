@@ -100,12 +100,12 @@ class StableReleaseGuardTests(unittest.TestCase):
                     self.assertIn("!contains(needs.*.result, 'failure')", condition)
                     self.assertNotIn('always()', condition)
 
-    def test_only_stable_and_the_three_nightly_signers_name_the_release_environment(self):
+    def test_only_stable_and_the_native_nightly_signers_name_the_release_environment(self):
         # Stable retains its release-only expression; only the three nightly signers
         # also bind release, never validation, fresh verification or publishing.
         nightly = load('nightly-release.yml')['jobs']
         bound = {name: job['environment'] for name, job in nightly.items() if 'environment' in job}
-        self.assertEqual(bound, {name: 'release' for name in ('sign-windows', 'sign-macos', 'sign-linux')})
+        self.assertEqual(bound, {name: 'release' for name in ('sign-windows', 'sign-macos', 'sign-macos-intel', 'sign-linux')})
         named = set()
         for path in WORKFLOWS.glob('*.yml'):
             for value in re.findall(r"(?m)^\s*environment:\s*(.+?)\s*$", path.read_text()):

@@ -311,6 +311,50 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         for path in dependencies:
             self.assertEqual((saved / path).read_text(), "dependency", path)
 
+    def test_save_copies_only_what_changed_since_the_restore(self):
+        for path, value in (("target/release/deps/libsame.rlib", "same"), ("target/release/deps/libchanged.rlib", "old"),
+                            ("target/release/deps/libsubsecond.rlib", "old"),
+                            ("target/release/build/dependency/out/generated.rs", "old"), ("target/release/libbundled.so", "old"),
+                            ("target/release/deps/libremoved.rlib", "gone"), ("target/release/incremental/state", "stale"),
+                            ("registry/src/dependency/lib.rs", "source"), ("git/db/repository/objects/pack/data", "object")):
+            self.write(self.cache, path, value)
+        self.transfer("restore", CACHE_PROFILE="release")
+        guest_target = self.guest / "var/tmp/craft-target/release"
+        self.write(guest_target, "deps/libchanged.rlib", "new")
+        later = (guest_target / "deps/libchanged.rlib").stat().st_mtime + 100
+        os.utime(guest_target / "deps/libchanged.rlib", (later, later))
+        # A rewrite with the same size, within the same second as the restored file.
+        restored = (guest_target / "deps/libsubsecond.rlib").stat().st_mtime_ns
+        self.write(guest_target, "deps/libsubsecond.rlib", "new")
+        rewritten = restored - 1 if restored % 10**9 else restored + 1
+        os.utime(guest_target / "deps/libsubsecond.rlib", ns=(rewritten, rewritten))
+        # Build and packaging scripts that extract files with the archive's fixed mtime.
+        for path in ("build/dependency/out/generated.rs", "libbundled.so"):
+            extracted = (guest_target / path).stat().st_mtime_ns
+            (guest_target / path).write_text("new")
+            os.utime(guest_target / path, ns=(extracted, extracted))
+        (guest_target / "deps/libremoved.rlib").unlink()
+        self.write(guest_target, "deps/libadded.rlib", "added")
+        # Same size and mtime as the guest's files, different content: only a full copy rewrites them.
+        untouched = {"target/release/deps/libsame.rlib": "SAME", "registry/src/dependency/lib.rs": "SOURCE",
+                     "git/db/repository/objects/pack/data": "OBJECT"}
+        for path, value in untouched.items():
+            host = self.cache / path
+            stat = host.stat()
+            host.write_text(value)
+            os.utime(host, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.transfer("save", CACHE_PROFILE="release")
+        for path, value in untouched.items():
+            self.assertEqual((self.cache / path).read_text(), value, path)
+        saved = self.cache / "target/release"
+        self.assertEqual((saved / "deps/libchanged.rlib").read_text(), "new")
+        self.assertEqual((saved / "deps/libsubsecond.rlib").read_text(), "new")
+        self.assertEqual((saved / "build/dependency/out/generated.rs").read_text(), "new")
+        self.assertEqual((saved / "libbundled.so").read_text(), "new")
+        self.assertEqual((saved / "deps/libadded.rlib").read_text(), "added")
+        self.assertFalse((saved / "deps/libremoved.rlib").exists())
+        self.assertFalse((saved / "incremental").exists())
+
     def test_untouched_empty_guest_profile_preserves_host_artifacts(self):
         self.write(self.cache, "target/release/app", "cached-release")
         self.transfer("restore")
@@ -359,10 +403,11 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
     RELEASE_INPUTS_OUTSIDE_THE_KEY = {
         "photocraft-024-draft-id",  # Promotion skips the FreeBSD job altogether.
         "photocraft-024-publish",  # This cannot affect a normal FreeBSD build.
-        "app-title", "web-craft-fonts", "version", "contributors-artifact", "has-web", "has-riscv64",
+        "app-title", "web-craft-fonts", "web-defer-wasm-opt", "version", "contributors-artifact", "has-web", "has-riscv64",
         "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
-        "freebsd-architectures", "has-server", "dry-run", "publish", "macos-runner", "macos-split-build",
-        "save-cargo-cache", "stage-flatpak-oci",
+        "freebsd-architectures", "has-server", "dry-run", "publish", "allow-fewer-assets",
+        "macos-runner", "macos-architectures", "macos-split-build", "macos-cargo-features", "macos-regression-manifest",
+        "macos-regression-runner-class", "macos-regression-baseline", "save-cargo-cache", "stage-flatpak-oci",
     }
 
     def test_release_cache_key_names_every_input_that_changes_the_freebsd_build(self):
@@ -429,8 +474,10 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                 index = lambda name: next(i for i, step in enumerate(steps) if step.get("name") == name)
                 vm = next(step for step in steps if step.get("uses", "").startswith("step-security/freebsd-vm@"))
                 self.assertEqual(vm["with"]["copyback"], "false")
-                self.assertEqual(vm["with"]["disable-cache"],
-                                 "${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}")
+                exclusions = "github.event_name == 'pull_request' || github.event_name == 'pull_request_target'"
+                if filename == "freebsd.yml":
+                    exclusions = "inputs.nightly-app != '' || " + exclusions
+                self.assertEqual(vm["with"]["disable-cache"], "${{ " + exclusions + " }}")
                 for variable in ("CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS"):
                     self.assertIn(variable, vm["with"]["envs"].split())
                 cache_steps = [step for step in steps if "/freebsd-cargo-cache@" in step.get("uses", "")]

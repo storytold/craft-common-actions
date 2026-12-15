@@ -42,6 +42,25 @@ inputs:
     description: "A pull request label that runs every leg and every test; empty: none"
     required: false
     default: "full-ci"
+  inert-workflows:
+    description: >-
+      'true': a changed workflow file (.github/workflows/<name>.yml or .yaml) that runs in no pull
+      request is not build setup: before and after the change its triggers include none of
+      pull_request, pull_request_target, merge_group and workflow_call, and it does not call gate.yml
+      (a release, schedule, workflow_dispatch or workflow_run workflow). It counts as documentation:
+      it selects only the crates that declare a read of it. A workflow that cannot be read that way
+      (not a regular file, over 256 KiB, not valid YAML, no readable triggers) stays build setup.
+      'false' (default): every change under .github/ is build setup
+    required: false
+    default: "false"
+  inert-paths:
+    description: >-
+      Globs, one per line, of more files under .github/ that no build or test reads (a signing
+      policy or key, say; each glob must start with .github/, and `*` also matches /). Like the
+      inert workflows, they count as documentation instead of build setup. A path that matches
+      `paths` stays build setup. Empty (default): none
+    required: false
+    default: ""
   shard-members:
     description: >-
       With select-tests: one line per test shard, in shard order, naming the members whose tests
@@ -80,6 +99,21 @@ outputs:
   shards:
     description: "With shard-members: a JSON array of the shard numbers that run, for example [1,2,6]; empty without it"
     value: ${{ steps.select.outputs.shards }}
+  changed-files:
+    description: >-
+      The pull request's changed files, the diff of the merge commit against its first parent with
+      renames as a removal and an addition: a JSON array of repository paths when
+      changed-files-status is ok, and [] otherwise
+    value: ${{ steps.select.outputs.changed-files }}
+  changed-files-count:
+    description: "How many files changed; empty when changed-files-status is unknown"
+    value: ${{ steps.select.outputs.changed-files-count }}
+  changed-files-status:
+    description: >-
+      'ok'; 'truncated' when the array would be longer than 20,000 characters; 'unknown' for other
+      events, a pull request with the label, and a failed diff. Anything but ok means the list is
+      not there: a job that narrows its work by it runs everything instead
+    value: ${{ steps.select.outputs.changed-files-status }}
 
 runs:
   using: composite
@@ -99,6 +133,9 @@ runs:
         SELECT_TESTS: ${{ inputs.select-tests }}
         LABEL: ${{ inputs.label }}
         SHARD_MEMBERS: ${{ inputs.shard-members }}
+        INERT_WORKFLOWS: ${{ inputs.inert-workflows }}
+        INERT_PATHS: ${{ inputs.inert-paths }}
       run: >-
         python3 "$SCRIPT" --os "$OS" --select-os "$SELECT_OS" --paths "$PATHS" --crates "$CRATES"
         --docs "$DOCS" --select-tests "$SELECT_TESTS" --label "$LABEL" --shard-members "$SHARD_MEMBERS"
+        --inert-workflows "$INERT_WORKFLOWS" --inert-paths "$INERT_PATHS"

@@ -626,10 +626,11 @@ fi
         self.assertEqual(CROSS_STEP["if"], "matrix.arch == 'aarch64'")
         self.assertEqual(CROSS_STEP["shell"], "freebsd {0}")
         script = CROSS_STEP["run"]
-        # Full package versions may differ by PORTREVISION; a notice is enough.
-        # Upstream Rust versions must still match or the step exits 1.
-        self.assertIn('if [ "$host" != "$cross" ]; then', script)
-        self.assertIn('if [ "$(pkg_rust_upstream "$host")" != "$(pkg_rust_upstream "$cross")" ]; then', script)
+        # The standard library comes from rustup, never from FreeBSD's lang/rust package.
+        self.assertNotIn("rquery %v rust", script)
+        self.assertNotIn("fetch -y -q rust", script)
+        # The installed standard library must compile and link a program for the target.
+        self.assertIn('rustc --edition 2021 --target "$target" -C linker="$X/cc"', script)
         self.assertIn("sha256 -q", script)
         self.assertIn("CARGO_BUILD_TARGET=$target", script)
         # After sourcing the env file, require the variable to actually be set.
@@ -651,67 +652,46 @@ fi
         result = subprocess.run(["/bin/sh", "-n", "-c", script], text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result)
 
-    def test_cross_toolchain_compares_upstream_rust_versions(self):
-        # Ignore FreeBSD PORTREVISION (_N) and an optional epoch suffix when the
-        # Rust release matches. rustc itself rejects an incompatible std (E0514).
+    def run_std_install(self, rustup_status):
+        # The section that installs the aarch64 standard library, with stand-ins for the
+        # rustc and rustup that the prepare step puts in $HOME/.cargo/bin.
         script = CROSS_STEP["run"]
-        self.assertIn("E0514", script)
-        self.assertIn('tar -xf "$X/cache/rust-$cross.pkg"', script)
-        start = script.index("pkg_rust_upstream()")
-        end = script.index("pkg $P fetch")
-        body = script[start:end]
+        body = script[script.index('export PATH="$HOME/.cargo/bin:$PATH"'):script.index("base=")]
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            bin_dir = work / "home/.cargo/bin"
+            bin_dir.mkdir(parents=True)
+            shims = {
+                "rustc": '[ "$1 $2" = "--print sysroot" ] && echo "$SYSROOT"',
+                "rustup": f'echo "$@" >> "$LOG/rustup"\nexit {rustup_status}',
+            }
+            for tool, text in shims.items():
+                (bin_dir / tool).write_text("#!/bin/sh\n" + text + "\n")
+                (bin_dir / tool).chmod(0o755)
+            env = {**os.environ, "HOME": str(work / "home"), "LOG": str(work),
+                   "SYSROOT": str(work / "toolchains/1.100.0-x86_64-unknown-freebsd")}
+            wrapper = f"target=aarch64-unknown-freebsd\n{body}\necho installed\n"
+            result = subprocess.run(["/bin/sh", "-eu", "-c", wrapper], env=env, text=True, capture_output=True, timeout=15)
+            rustup = (work / "rustup").read_text() if (work / "rustup").exists() else ""
+            return result, rustup
 
-        def run_guard(host, cross):
-            wrapper = f"host={shlex.quote(host)}\ncross={shlex.quote(cross)}\n{body}"
-            return subprocess.run(["/bin/sh", "-eu", "-c", wrapper],
-                                  text=True, capture_output=True, timeout=10)
+    def test_cross_toolchain_adds_the_target_to_the_selected_toolchain(self):
+        # rustup publishes aarch64-unknown-freebsd's standard library for the x86_64 host
+        # toolchain, so the compiler and the standard library are the same release.
+        result, rustup = self.run_std_install(0)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(rustup.strip(), "target add --toolchain 1.100.0-x86_64-unknown-freebsd aarch64-unknown-freebsd")
+        self.assertIn("installed", result.stdout)
 
-        cases = [
-            # host, cross, ok, notice
-            ("1.98.1", "1.98.1", True, False),
-            ("1.98.1_1", "1.98.1", True, True),
-            ("1.98.1", "1.98.1_1", True, True),
-            ("1.98.1_1", "1.98.1_2", True, True),
-            ("1.98.1_1,1", "1.98.1,1", True, True),
-            ("1.98.1,1", "1.98.1_1,1", True, True),
-            ("1.98.1", "1.99.0", False, True),
-            ("1.98.1_1", "1.99.0", False, True),
-            ("1.98.1,1", "1.99.0,1", False, True),
-        ]
-        for host, cross, ok, notice in cases:
-            with self.subTest(host=host, cross=cross):
-                result = run_guard(host, cross)
-                if ok:
-                    self.assertEqual(result.returncode, 0, result)
-                    self.assertNotIn("error:", result.stderr)
-                else:
-                    self.assertNotEqual(result.returncode, 0, result)
-                    self.assertIn("error: lang/rust is", result.stderr)
-                combined = result.stdout + result.stderr
-                if notice:
-                    self.assertIn("::notice::lang/rust is", combined)
-                else:
-                    self.assertNotIn("::notice::", combined)
-
-        # The helper itself strips a trailing epoch and PORTREVISION and leaves the Rust release.
-        # ${1%,*} contains a '}', so take the function through its closing brace line.
-        match = re.search(r"pkg_rust_upstream\(\) \{.*?\n\}", script, re.S)
-        self.assertIsNotNone(match)
-        strip = match.group(0) + '\npkg_rust_upstream "$1"\n'
-        expected = {
-            "1.98.1": "1.98.1",
-            "1.98.1_1": "1.98.1",
-            "1.98.1_12": "1.98.1",
-            "1.98.1,1": "1.98.1",
-            "1.98.1_1,1": "1.98.1",
-            "1.99.0_3,2": "1.99.0",
-        }
-        for version, upstream in expected.items():
-            with self.subTest(strip=version):
-                result = subprocess.run(["/bin/sh", "-eu", "-c", strip, "pkg_rust_upstream", version],
-                                        text=True, capture_output=True, timeout=10)
-                self.assertEqual(result.returncode, 0, result)
-                self.assertEqual(result.stdout.strip(), upstream, result)
+    def test_cross_toolchain_fails_when_rustup_cannot_add_the_target(self):
+        result, _ = self.run_std_install(1)
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertNotIn("installed", result.stdout)
+        self.assertEqual(
+            result.stderr,
+            "error: rustup could not add aarch64-unknown-freebsd to 1.100.0-x86_64-unknown-freebsd. "
+            "Rust 1.98.0 is the first release to publish this target's standard library.\n",
+        )
 
     def test_release_workflow_freebsd_matrix(self):
         release_path = ROOT / ".github/workflows/release.yml"
@@ -763,11 +743,12 @@ fi
                              if step.get("shell") == "freebsd {0}" and ".cargo/env" in step["run"])
             yield name, vm
 
-    def test_aarch64_installs_rust_from_packages_and_x86_64_uses_rustup(self):
-        # rustup has no aarch64-unknown-freebsd toolchain: the VM must not ask it for one.
+    def test_both_architectures_install_rust_with_rustup(self):
+        # The x86_64 guest compiles both legs; FreeBSD's lang/rust package can be older than
+        # the Rust release a caller requires.
         for name, vm in self.vm_steps():
-            for arch, chosen, other in (("aarch64", "pkg-install -y rust", "sh.rustup.rs"),
-                                        ("x86_64", "sh.rustup.rs", "pkg-install -y rust")):
+            for arch in ("aarch64", "x86_64"):
+                chosen, other = "sh.rustup.rs", "pkg-install -y rust"
                 with self.subTest(workflow=name, arch=arch):
                     # Print the commands instead of installing anything.
                     with tempfile.TemporaryDirectory() as etc:
@@ -780,12 +761,11 @@ fi
                     self.assertEqual(result.returncode, 0, result)
                     self.assertIn(chosen, result.stdout, result)
                     self.assertNotIn(other, result.stdout, result)
-                    # Only the cross-compiling aarch64 leg pins the quarterly package branch.
-                    pinned = arch == "aarch64"
-                    self.assertEqual(repos, ["FreeBSD.conf"] if pinned else [], result)
+                    # Neither leg changes the package branch.
+                    self.assertEqual(repos, [], result)
 
     def test_run_step_works_without_a_rustup_environment(self):
-        # The lang/rust package writes no $HOME/.cargo/env, so sourcing it must be optional.
+        # A guest without $HOME/.cargo/env still reaches the build, so sourcing it must be optional.
         for name, vm in self.vm_steps():
             line = next(line.strip() for line in vm["run"].splitlines()
                         if ".cargo/env" in line and not line.strip().startswith("#"))

@@ -248,6 +248,24 @@ class TrimTests(unittest.TestCase):
         self.assertTrue(lib.is_dir() and script.is_dir())
         self.assertIn('::warning::cache-trim: the kept units hold', out.getvalue())
 
+    def test_named_packages_lose_their_executables_before_the_cap_counts(self):
+        lib = unit(self.target, 'ui', '1111111111111111')
+        (lib / 'out' / 'libui.rlib').write_bytes(b'x' * 5000)
+        harness, harness_message = self.executable('ui', '2222222222222222', 3000, ['lib'])
+        test, test_message = self.executable('ui', '3333333333333333', 2000, ['test'])
+        other, other_message = self.executable('engine', '4444444444444444', 1000, ['test'])
+        self.write({'reason': 'compiler-artifact', 'target': {'kind': ['lib']},
+                    'filenames': [str(lib / 'out' / 'libui.rlib')]},
+                   harness_message, test_message, other_message)
+        left = trim.size(lib) + trim.size(other)
+        # A cap the remaining units fit needs no further removal once the dropped bytes are gone.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            removed = trim.trim(self.target, str(self.record), left, trim.drop_packages('ui, absent'))
+        self.assertEqual(removed, 2)
+        self.assertFalse(harness.exists() or test.exists())
+        self.assertTrue(lib.is_dir() and other.is_dir())
+        self.assertIn('removed 2 executable units', out.getvalue())
+
     def test_under_the_cap_or_without_one_no_executable_is_removed(self):
         test, message = self.executable('engine', '1111111111111111', 1000, ['test'])
         self.write(message)
@@ -292,7 +310,7 @@ class TrimTests(unittest.TestCase):
 
     def test_a_failure_is_a_warning(self):
         # gate.yml runs the step with continue-on-error: whatever was deleted was unused.
-        def broken(target, record, limit):
+        def broken(target, record, limit, packages):
             raise PermissionError('denied')
         original, trim.trim = trim.trim, broken
         self.addCleanup(setattr, trim, 'trim', original)
