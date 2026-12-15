@@ -100,6 +100,10 @@ STRING_LITERAL = re.compile(r'(?<![\w#])(?:[bc]?r(\#*)"[^"]*"\1|[bc]?"[^"]*")')
 # Arrays used for prefix tests, and candidate arrays of literal test-data tuples.
 _DATA_LITERAL = r'(?:[bc]?r\#*"[^"]*"\#*|[bc]?"[^"]*")'
 _LITERAL_LIST = _DATA_LITERAL + r'(?:\s*,\s*' + _DATA_LITERAL + r')*\s*,?'
+# A `const` or `static` item whose whole initializer is an array of string literals.
+CONST_STRING_ARRAY = re.compile(
+    r'\b(?:const|static)\s+(?:mut\s+)?(?:r#)?\w+\s*:\s*(?:[^\[\]=;{}]|\[[^\]]*\])+='
+    r'\s*&?\s*(?P<array>\[\s*' + _LITERAL_LIST + r'\s*\])\s*;')
 PREFIX_TEST_LIST = re.compile(r'\[\s*' + _LITERAL_LIST + r'\s*\]\s*\.\s*iter\s*\(\s*\)'
                               r'\s*\.\s*any\s*\(\s*\|\s*(?P<parameter>\w+)\s*\|\s*'
                               r'\w+\s*\.\s*(?:starts_with|ends_with|strip_prefix|strip_suffix)'
@@ -108,8 +112,33 @@ TUPLE_DATA_LIST = re.compile(r'\[\s*(?:\(\s*' + _DATA_LITERAL + r'\s*,\s*' + _LI
                              + r'\s*\)\s*,?\s*)+\]')
 LOOP_BODY = re.compile(r'\s*\{')
 TUPLE_FOR = re.compile(r'\bfor\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+in\s*\Z')
+# A `let`, `const` or `static` that binds the tuple table after it to a name.
+TABLE_BINDING = re.compile(r'\b(?P<kind>let|const|static)\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;{}]+)?=\s*&?\s*\Z')
 PATH_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize|join|push'
                        r'|(?:Path|WalkDir)\s*::\s*new|PathBuf\s*::\s*from)\Z')
+# Other calls that take a path to the filesystem or to a process.
+FILESYSTEM_CALL = re.compile(r'\b(?:symlink_metadata|read_link|exists|try_exists|is_dir|is_file|is_symlink|create'
+                             r'|create_dir|create_dir_all|remove_file|remove_dir|remove_dir_all|copy|rename|hard_link'
+                             r'|set_permissions|write|current_dir|set_current_dir|arg|args)\Z')
+# These names indicate that a function body may construct or use a path.
+PATH_BODY_NAME = re.compile(r'\b(?:Path|PathBuf|fs|File|OpenOptions|Command|WalkDir)\b')
+# These names indicate that a function body may reach the filesystem or a process.
+FILESYSTEM_BODY_NAME = re.compile(r'\b(?:fs|File|OpenOptions|Command|WalkDir)\b')
+# A call or method in a function body may specify generic arguments with a turbofish.
+BODY_CALL = re.compile(r'\b(?:r#)?(?P<name>\w+)\s*(?:::\s*<[^;{}]*?>\s*)?\(')
+# A function signature ends at the opening brace of its body or at a semicolon.
+FUNCTION_BODY_START = re.compile(r'[^{;]*\{')
+# An inline module declaration ends at the opening brace of its body.
+INLINE_MOD = re.compile(r'\bmod\s+(?:r#)?\w+\s*\Z')
+# These characters can precede the opening parenthesis of a call or macro invocation.
+CALL_PREFIX_END = re.compile(r'[\w!>\]]\Z')
+# The parameter lists of closures, in group 1.
+CLOSURE_PARAMETERS = re.compile(
+    r'(?:[=(,\[{:;>]|\b(?:async|move|return|break|yield)\b|\A)\s*((?:\|[^|]*\|\s*)+)')
+# An argument may start with whitespace and an optional borrow.
+ARGUMENT_PREFIX = re.compile(r'\s*&?\s*')
+# A method called on the result of a call, with any `?` before it.
+CHAINED_METHOD = re.compile(r'\s*\??\s*\.\s*(?:r#)?(?P<name>\w+)\s*(?:::\s*<[^<>]*>\s*)?\(')
 FILESYSTEM_READ_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize'
                                   r'|WalkDir\s*::\s*new)\Z')
 CALL_ARGUMENTS = re.compile(r'\b(?P<call>\w+(?:\s*::\s*\w+)*)\s*(?P<macro>!)?\s*(?P<open>[(\[{])')
@@ -440,8 +469,8 @@ def toml_code(text):
     return TOML_LEXEMES.sub(lambda m: ' ' * len(m[0]) if m[0].startswith('#') else m[0], text)
 
 
-def call_arguments(code):
-    """Call names, macro flags and argument spans in blanked source."""
+def call_arguments(code, with_position=False, track_generics=False):
+    """Yield call names, macro flags and argument spans in blanked source, with call offsets on request."""
     for call in CALL_ARGUMENTS.finditer(code):
         opening = call['open']
         if not call['macro'] and (opening != '(' or call['call'] in RUST_KEYWORDS
@@ -451,15 +480,21 @@ def call_arguments(code):
         end = _closing(code, call.end(), opening, closing)
         if end is None:
             continue
-        start, stack = call.end(), []
+        start, stack, angles = call.end(), [], 0
         for index in range(start, end):
             character = code[index]
             if character in '([{':
                 stack.append(character)
             elif character in ')]}' and stack:
                 stack.pop()
-            elif (character == ',' and not stack) or index == end - 1:
-                yield call['call'], bool(call['macro']), start, index
+            elif track_generics and not stack and character == '<' and (
+                    angles or code[start:index].rstrip().endswith('::')):
+                angles += 1
+            elif not stack and character == '>' and angles and code[index - 1] != '-':
+                angles -= 1
+            elif (character == ',' and not stack and not angles) or index == end - 1:
+                argument = (call['call'], bool(call['macro']), start, index)
+                yield argument + (call.start(),) if with_position else argument
                 start = index + 1
 
 
@@ -582,24 +617,26 @@ def _block_scopes(code, at):
 
 @functools.lru_cache(maxsize=256)
 def _local_function_binds(code, name, position):
-    """Whether a `fn name` that `code` declares is the item an unqualified call of `name` at
-    `position` names: the function is in scope there, in a block nested deeper than every `use`
-    in scope that binds `name`. A function in another module, or beside such an import, is not."""
+    """The matching function declarations at the deepest visible scope for the call.
+    A declaration must be in the same module and deeper than every visible import of `name`."""
     call_scope = _block_scopes(code, position)
 
     def depth_in_scope(at):
         scope = _block_scopes(code, at)
-        if call_scope[:len(scope)] != scope or any(re.search(r'\bmod\s+(?:r#)?\w+\s*\Z', code[:brace])
+        if call_scope[:len(scope)] != scope or any(INLINE_MOD.search(code, 0, brace)
                                                    for brace in call_scope[len(scope):]):
             return None
         return len(scope)
 
-    functions = [depth for function in re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code)
+    functions = [(depth, function) for function in re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code)
                  if (depth := depth_in_scope(function.start())) is not None]
     imports = [depth for use in re.finditer(r'\buse\b([^;]*);', code)
                if (depth := depth_in_scope(use.start())) is not None
                and any(bound == name for _, bound in _use_bindings(use[1]))]
-    return bool(functions) and max(functions) > max(imports, default=-1)
+    deepest_import = max(imports, default=-1)
+    deepest = max((depth for depth, _ in functions), default=-1)
+    return tuple(function for depth, function in functions
+                 if depth == deepest and depth > deepest_import)
 
 
 def _read_dir_aliases(code):
@@ -987,12 +1024,49 @@ def repeat_is_data(code, text, name, after):
     return True
 
 
+def table_loop(code, text, data):
+    """The `for` loop over the tuple table `data` when a `let`, `const` or `static` binds the table
+    to a name inside a function body, the table is the whole initializer, and that loop is the only
+    mention of the name in the rest of the block (for a `let`) or the whole block (for an item): a
+    match whose `names` group holds the loop's names and that ends after the `{` of the loop body,
+    or None. A `const` or `static` outside a function body can be used from other files."""
+    binding = TABLE_BINDING.search(code, max(0, data.start() - 200), data.start())
+    if binding is None or not re.match(r'\s*;', code[data.end():]):
+        return None
+    name = binding['name']
+    blocks = _block_scopes(code, data.start())
+    if not blocks or not any(re.search(r'\bfn\b[^{};]*\Z', code[:brace]) for brace in blocks):
+        return None
+    if re.search(r'\b(?:mod|impl|trait)\b[^{};]*\Z', code[:blocks[-1]]):
+        return None
+    end = _closing(code, blocks[-1] + 1, '{', '}')
+    if end is None:
+        return None
+    # A later `let` of the same name counts as a mention, so a shadowing initializer that reads the
+    # table keeps its literals reads.
+    start = data.end() if binding['kind'] == 'let' else blocks[-1]
+    uses = [use for use in re.finditer(r'(?<![.\w])' + re.escape(name) + r'\b', code[:end])
+            if use.start() >= start and use.start() != binding.start('name')]
+    if len(uses) != 1 or any(captured == name and start <= position < end
+                             for captured, position in format_captures(code, text)):
+        return None
+    loop = re.compile(r'\bfor\s*&?\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+in\s+&?\s*' + re.escape(name)
+                      + r'(?:\s*\.\s*(?:iter|into_iter)\s*\(\s*\))?\s*\{')
+    for match in loop.finditer(code, max(0, uses[0].start() - 200), end):
+        if match.start() < uses[0].start() < match.end():
+            return match
+    return None
+
+
 def tuple_data_literals(code, text):
-    """Literal positions whose tuple-loop names have only recognized data uses."""
+    """Literal positions whose tuple-loop names have only recognized data uses. The loop may iterate
+    the table itself or a name that a `let`, `const` or `static` binds it to."""
     for data in TUPLE_DATA_LIST.finditer(code):
         loop = TUPLE_FOR.search(code, max(0, data.start() - 200), data.start())
         body = LOOP_BODY.match(code, data.end())
         if loop is None or body is None:
+            loop = body = table_loop(code, text, data)
+        if loop is None:
             continue
         start = body.end()
         end = _closing(code, start, '{', '}')
@@ -1001,29 +1075,52 @@ def tuple_data_literals(code, text):
         names = [name.strip() for name in loop.group('names').split(',')]
         body_code = code[start:end - 1]
         safe_uses = set()
-        arguments = list(call_arguments(body_code))
-        data_spans = [(first, last) for call, macro, first, last in arguments
+        arguments = _call_argument_spans(body_code, track_generics=True)
+        data_spans = [(first, last) for call, macro, first, last, _ in arguments
                       if macro and call.split('::')[-1].strip() in DATA_MACROS]
-        # Argument spans of path calls: a capture inside one is a read even within a data macro.
-        path_spans = [(first, last) for call, macro, first, last in arguments
-                      if not macro and (PATH_CALL.search(call) or is_path_reader(code, call, start + first))]
+        # The argument scanner does not include calls with explicit generic arguments.
+        unsafe_spans = {(first, last) for first, last in data_spans if re.search(r'::\s*<', body_code[first:last])}
+        # A path call or a path method on its result can read even inside a data macro.
+        unsafe_spans.update((first, last) for call, macro, first, last, _ in arguments
+                            if not macro and (_is_path_call(call) or is_path_reader(code, call, start + first)
+                                              or _chained_path_call(body_code, first)))
+        helper_reads = {}
+
+        def reads_through_helper(call, position):
+            # Whether `call` names a function of the file whose body may reach the filesystem.
+            if code[:start + position].rstrip().endswith('.'):
+                return False
+            if (call, position) not in helper_reads:
+                if '::' in call:
+                    functions = _function_declarations(code, call.split('::')[-1].strip())
+                else:
+                    functions = (_local_function_binds(code, call, start + position)
+                                 or _parent_function_binds(code, call, start + position))
+                helper_reads[(call, position)] = any(
+                    _function_body_reads_path(code, function, set(), filesystem_only=True) for function in functions)
+            return helper_reads[(call, position)]
+
         captures = list(format_captures(body_code, text[start:end - 1]))
-        for call, macro, first, last in arguments:
+        for call, macro, first, last, _ in arguments:
             if macro and call.split('::')[-1].strip() not in DATA_MACROS:
                 continue
             # A function's own argument is data only inside a data macro's argument, since an
             # unknown function (an alias or a helper) may read the path.
-            if not macro and (PATH_CALL.search(call) or is_path_reader(code, call, start + first)
+            if not macro and ((first, last) in unsafe_spans
                               or not any(low <= first and last <= high for low, high in data_spans)):
                 continue
             argument = re.fullmatch(r'\s*&?\s*(?:mut\s+)?(?P<name>\w+)\s*', body_code[first:last])
-            if argument:
-                safe_uses.add(first + argument.start('name'))
+            if argument and argument['name'] in names:
+                position = first + argument.start('name')
+                if not any(low <= position < high for low, high in unsafe_spans) and not any(
+                        reads_through_helper(around, offset) for around, around_macro, low, high, offset
+                        in arguments if not around_macro and low <= position < high):
+                    safe_uses.add(position)
         data_names = {name for name in names
                       if all(use.start() in safe_uses
                              for use in re.finditer(r'\b' + re.escape(name) + r'\b', body_code))
                       and all(any(low <= position < high for low, high in data_spans)
-                              and not any(low <= position < high for low, high in path_spans)
+                              and not any(low <= position < high for low, high in unsafe_spans)
                               for captured, position in captures if captured == name)}
         array = code[data.start():data.end()]
         rows = [list(STRING_LITERAL.finditer(array, row.start(), row.end()))
@@ -1037,6 +1134,205 @@ def tuple_data_literals(code, text):
                     yield data.start() + literal.start()
 
 
+@functools.lru_cache(maxsize=64)
+def _call_argument_spans(code, track_generics=False):
+    return tuple(call_arguments(code, with_position=True, track_generics=track_generics))
+
+
+def _is_path_call(name):
+    """Whether `name` matches a known path, filesystem, or process call."""
+    return PATH_CALL.search(name) is not None or FILESYSTEM_CALL.search(name) is not None
+
+
+def _chained_path_call(code, first):
+    """Whether a method chained onto the call with an argument at `first` may use a path."""
+    end = _closing(code, first, '(', ')')
+    while end is not None:
+        chained = CHAINED_METHOD.match(code, end)
+        if chained is None:
+            break
+        if _is_path_call(chained['name']) or FILESYSTEM_READ_CALL.search(chained['name']):
+            return True
+        end = _closing(code, chained.end(), '(', ')')
+    return False
+
+
+def _parent_function_binds(code, name, position):
+    """The declarations directly in the parent scope of an inline module that imports `name`
+    from its parent."""
+    call_scope = _block_scopes(code, position)
+    for brace in reversed(call_scope):
+        module = INLINE_MOD.search(code, 0, brace)
+        if module is None:
+            continue
+        end = _closing(code, brace + 1, '{', '}') or len(code)
+        imported = False
+        for use in re.finditer(r'\buse\b([^;]*);', code[brace + 1:end]):
+            scope = _block_scopes(code, brace + 1 + use.start())
+            if call_scope[:len(scope)] != scope:
+                continue
+            for path, bound in _use_bindings(use[1]):
+                path = re.sub(r'\s+', '', path)
+                if bound == name and path != 'super::' + name:
+                    return ()
+                if bound in ('*', name) and path == 'super::' + bound:
+                    imported = True
+        if imported:
+            parent_scope = _block_scopes(code, module.start())
+            return tuple(function for function in re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code)
+                         if _block_scopes(code, function.start()) == parent_scope)
+        break
+    return ()
+
+
+def _function_body_reads_path(code, function, visited, filesystem_only=False):
+    """Whether the declared function's body may construct or use a path. With `filesystem_only`,
+    whether it may reach the filesystem or a process: building a path string does not count."""
+    if function.start() in visited:
+        return False
+    visited.add(function.start())
+    body = FUNCTION_BODY_START.match(code, function.end())
+    if body is None:
+        return True
+    end = _closing(code, body.end(), '{', '}')
+    if end is None:
+        return True
+    inner = code[body.end():end - 1]
+    if (FILESYSTEM_BODY_NAME if filesystem_only else PATH_BODY_NAME).search(inner):
+        return True
+    if any(call['macro'] and call['call'].split('::')[-1].strip() not in DATA_MACROS | {
+            'assert', 'debug_assert', 'format', 'format_args', 'write', 'writeln', 'vec',
+            'matches', 'panic', 'concat', 'stringify', 'unreachable', 'todo', 'unimplemented'}
+           for call in CALL_ARGUMENTS.finditer(inner)):
+        return True
+    for call in BODY_CALL.finditer(inner):
+        name = call['name']
+        before = inner[:call.start()].rstrip()
+        if FILESYSTEM_CALL.search(name) or FILESYSTEM_READ_CALL.search(name):
+            return True
+        if not filesystem_only and _is_path_call(name):
+            return True
+        if before.endswith('.') or name in RUST_KEYWORDS or name in ('for', 'loop', 'fn'):
+            continue
+        # With `filesystem_only`, unresolved functions are treated as data.
+        if before.endswith('::'):
+            if not filesystem_only:
+                return True
+            functions = _function_declarations(code, name)
+        else:
+            position = body.end() + call.start()
+            functions = _local_function_binds(code, name, position) or _parent_function_binds(code, name, position)
+        if not functions and not filesystem_only:
+            return True
+        if any(_function_body_reads_path(code, declared, visited, filesystem_only) for declared in functions):
+            return True
+    return False
+
+
+def _function_declarations(code, name):
+    """The function declarations with `name` anywhere in the file."""
+    return tuple(re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code))
+
+
+def _known_non_reading_call(code, call, first, position):
+    """Whether the call at `position` and its method chain can be treated as data.
+    An unqualified function needs a visible body without path operations, or a built-in
+    constructor name. Chained methods must take no arguments and have no known path calls."""
+    before = code[:position].rstrip()
+    prefix = before.rstrip(' \t\r\n\v\f&')
+    if prefix.endswith('(') and not CALL_PREFIX_END.search(prefix[:-1].rstrip()):
+        return False
+    name = call.strip()
+    if '::' in name or _is_path_call(name):
+        return False
+    if before.endswith('.'):
+        functions = _function_declarations(code, name)
+    else:
+        identifier = r'\b' + re.escape(name) + r'\b'
+        if (any(re.search(identifier, binding[1]) for binding in re.finditer(r'\blet\s+([^=;]+)=', before))
+                or re.search(identifier + r'\s*:(?!:)', code)
+                or any(re.search(identifier, parameters[1]) for parameters in CLOSURE_PARAMETERS.finditer(code))
+                or is_path_reader(code, name, position)):
+            return False
+        functions = _local_function_binds(code, name, position) or _parent_function_binds(code, name, position)
+        if not functions and name not in ('Some', 'Ok', 'Err'):
+            return False
+    if any(_function_body_reads_path(code, function, set()) for function in functions):
+        return False
+    end = _closing(code, first, '(', ')')
+    while end is not None:
+        chained = CHAINED_METHOD.match(code, end)
+        if chained is None:
+            break
+        end = _closing(code, chained.end(), '(', ')')
+        if (end is None or code[chained.end():end - 1].strip()
+                or _is_path_call(chained['name'])
+                or any(_function_body_reads_path(code, function, set())
+                       for function in _function_declarations(code, chained['name']))):
+            return False
+    return True
+
+
+def is_macro_append(code, start):
+    """Whether the literal follows a macro's format string or first concat! argument."""
+    arguments = _call_argument_spans(code)
+    around = [(last - first, call, macro, first, position) for call, macro, first, last, position in arguments
+              if first <= start < last]
+    if not around:
+        return False
+    _, call, macro, first, position = min(around)
+    if not macro or code[first - 1] != ',':
+        return False
+    name = call.split('::')[-1].strip()
+    if name in ('write', 'writeln'):
+        return any(offset == position and earlier < first and code[earlier - 1] == ','
+                   for _, _, earlier, _, offset in arguments)
+    return name in ('concat', 'format', 'format_args')
+
+
+def is_appended(code, start, end):
+    """Whether a macro, `+`, a push or insertion call, or an array operation appends the literal."""
+    if re.search(r'\.\s*(?:concat\s*\(\s*\)|join\s*\()', code):
+        brackets = []
+        for bracket in re.finditer(r'[\[\]]', code[:start]):
+            if bracket[0] == '[':
+                brackets.append(bracket.end())
+            elif brackets:
+                brackets.pop()
+        for opening in reversed(brackets):
+            previous = re.search(r'(\w+|[)\]"#!])\s*\Z', code[:opening - 1])
+            if previous and previous[1] not in RUST_KEYWORDS:
+                continue
+            if (closing := _closing(code, opening, '[', ']')) is not None and end < closing:
+                return True
+    return (code[:start].rstrip().endswith('+') or is_macro_append(code, start)
+            or any(not macro and call.split('::')[-1].strip() in ('push_str', 'insert_str', 'push')
+                   and first <= start and end <= last
+                   and ARGUMENT_PREFIX.match(code, first, last).end() == start and not code[end:last].strip()
+                   for call, macro, first, last, _ in _call_argument_spans(code)))
+
+
+def is_call_data(code, start, end):
+    """Whether the literal is a whole call argument inside an assert or print macro.
+    Every enclosing call must qualify as data, and the macro argument must contain no block
+    or closure or call with explicit generic arguments."""
+    around = sorted(((last - first, call, macro, first, last, position) for call, macro, first, last, position
+                     in _call_argument_spans(code) if first <= start and end <= last), key=lambda a: a[0])
+    if not around or around[0][2]:
+        return False
+    _, _, _, first, last, _ = around[0]
+    if ARGUMENT_PREFIX.match(code, first, last).end() != start or code[end:last].strip():
+        return False
+    for _, call, macro, first, last, position in around:
+        if macro:
+            argument = code[first:last]
+            return (call.split('::')[-1].strip() in DATA_MACROS | {'assert', 'debug_assert'}
+                    and '{' not in argument and '|' not in argument and not re.search(r'::\s*<', argument))
+        if not _known_non_reading_call(code, call, first, position):
+            return False
+    return False
+
+
 def relative_paths(path, text, directory, code=None, cwd_relative=False):
     """The repository paths that the `../` literals in `text` (the file at `path`, in the member at
     `directory`) name, normalized; paths that leave the repository are left out. An include_str! or
@@ -1047,7 +1343,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     parsers. Literals are decoded first, so escapes count."""
     if not may_climb(text):
         return
-    manifest_relative = cwd_relative or 'CARGO_MANIFEST_DIR' in text
+    uses_manifest_dir = 'CARGO_MANIFEST_DIR' in text
+    manifest_relative = cwd_relative or uses_manifest_dir
     if code is None:
         code = blank_literals(text)
     # The literals of include_str!/include_bytes! calls and of `#[path]` attributes, found in the
@@ -1061,6 +1358,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
     data_literals.update(tuple_data_literals(code, text))
+    const_array_literals = {literal.start() for data in CONST_STRING_ARRAY.finditer(code)
+                            for literal in STRING_LITERAL.finditer(code, *data.span('array'))}
     joined_literals = set()
     for match in STRING_LITERAL.finditer(code):
         if match.start() in joined_literals:
@@ -1071,6 +1370,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
         literal = path_literal(token)
         if literal is None or not RELATIVE.match(literal):
             continue
+        named = NAMED_SEGMENT.search(literal) is not None
         if match.start() in attributes:
             continue
         repeated = NOT_A_READ_AFTER.match(code, match.end()) is not None
@@ -1082,18 +1382,25 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
             if literal.startswith('/'):
                 continue
             base = posixpath.dirname(path)
-        elif not NAMED_SEGMENT.search(literal) and (
+        elif not named and (
                 PREFIX_TEST_BEFORE.search(code, max(0, match.start() - 100), match.start())
                 or repeated
-                or match.start() in data_literals):
+                or match.start() in data_literals
+                or is_call_data(code, match.start(), match.end())):
             continue
         elif literal.startswith('/'):
-            base, literal = directory, literal[1:]
+            # Parent steps alone with a leading slash, listed in a `const` or `static` table of
+            # strings and never appended, are an absolute path.
+            if (not uses_manifest_dir and not named and match.start() in const_array_literals
+                    and not is_appended(code, match.start(), match.end())):
+                continue
+            base = directory
+            literal = literal[1:]
         elif manifest_relative:
             base = directory
         else:
             continue
-        if match.start() not in includes and not NAMED_SEGMENT.search(literal):
+        if match.start() not in includes and not named:
             end, parent, unresolved = match.end(), literal, False
             while (join := JOIN_AFTER.match(code, end)) is not None:
                 argument = STRING_LITERAL.match(code, join.end())
