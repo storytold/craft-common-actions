@@ -714,13 +714,34 @@ class DefinitionTests(unittest.TestCase):
         # A post step is listed as `Post <step name>`; gate.yml's saving legs set up in `Setup`.
         action = yaml.load((ROOT / 'actions/cache-prune/action.yml').read_text(), Loader=yaml.BaseLoader)
         gate = yaml.load((ROOT / '.github/workflows/gate.yml').read_text(), Loader=yaml.BaseLoader)
-        for name in ('build', 'gate'):
+        archive_shard = "matrix.part == 'shard' && inputs.archive-command != ''"
+        expected_archive_only = {
+            'build': set(),
+            'gate': {'Download the test archive', 'Download the test archive again'},
+        }
+        for name, expected in expected_archive_only.items():
             with self.subTest(name):
-                setup = [s for s in gate['jobs'][name]['steps'] if 'actions/gate-setup@' in s.get('uses', '')]
+                steps = gate['jobs'][name]['steps']
+                setup = [s for s in steps if 'actions/gate-setup@' in s.get('uses', '')]
                 self.assertEqual([f"Post {s['name']}" for s in setup], [action['inputs']['save-step']['default']])
                 # The README's example lists these as the leg's tolerated-steps.
-                tolerated = {s['name'] for s in gate['jobs'][name]['steps'] if s.get('continue-on-error') == 'true'}
+                tolerated = set()
+                archive_only = set()
+                for step in steps:
+                    if step.get('continue-on-error') != 'true':
+                        continue
+                    condition = step.get('if', '')
+                    if condition == archive_shard or (
+                        condition.startswith(f'{archive_shard} && ') and '||' not in condition
+                    ):
+                        archive_only.add(step['name'])
+                    else:
+                        tolerated.add(step['name'])
                 self.assertEqual(tolerated, {'Trim the cache entry to this build'})
+                self.assertEqual(archive_only, expected)
+                # The downloads can continue on error because archive shards never save the cache.
+                if archive_only:
+                    self.assertEqual(setup[0]['with']['rust-cache'], f'${{{{ !({archive_shard}) }}}}')
 
 
 if __name__ == '__main__':
