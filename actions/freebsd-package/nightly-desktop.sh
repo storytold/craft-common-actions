@@ -28,12 +28,27 @@ awk -v app="$APP" -v id="$id" '
   /^\[/ { main = ($0 == "[Desktop Entry]") }
   /^\[Desktop Entry\]$/ { print; print "StartupWMClass=" id; next }
   /^(MimeType|StartupWMClass)=/ { next }
+  # The command is the first word, or a double-quoted string. When it is the app, by name or by
+  # any path, it becomes the nightly launcher the package installs on PATH (/usr/local/bin), and
+  # its arguments stay as they are.
   /^(Exec|TryExec)=/ {
     at = index($0, "=")
     rest = substr($0, at + 1)
-    cmd = rest; sub(/[ \t].*/, "", cmd)
-    base = cmd; sub(/.*\//, "", base)
-    if (base == app) { print substr($0, 1, at) substr(cmd, 1, length(cmd) - length(base)) app "-nightly" substr(rest, length(cmd) + 1); next }
+    if (substr(rest, 1, 1) == "\"") {
+      end = 0
+      for (i = 2; i <= length(rest); i++) {
+        ch = substr(rest, i, 1)
+        if (ch == "\\") { i++; continue }
+        if (ch == "\"") { end = i; break }
+      }
+      cmd = end ? substr(rest, 1, end) : rest
+      name = end ? substr(rest, 2, end - 2) : ""
+    } else {
+      cmd = rest; sub(/[ \t].*/, "", cmd)
+      name = cmd
+    }
+    sub(/.*\//, "", name)
+    if (name == app) { print substr($0, 1, at) app "-nightly" substr(rest, length(cmd) + 1); next }
   }
   main && /^Name(\[[^]]*\])?=/ && $0 !~ / Nightly$/ { print $0 " Nightly"; next }
   /^Icon=/ { print "Icon=" id; next }
@@ -45,25 +60,51 @@ if [ -f "$metainfo" ]; then
   # The release date is the nightly's build date: <x.y.z>-nightly.<YYYYMMDD>.<run>...
   date=$(printf '%s\n' "$VERSION" | sed -n 's/.*-nightly\.\([0-9][0-9][0-9][0-9]\)\([0-9][0-9]\)\([0-9][0-9]\)\..*/\1-\2-\3/p')
   mkdir -p "$prefix/share/metainfo"
+  # The whole document at once, so the rewrite doesn't depend on how the XML is laid out: every
+  # <name> outside <developer> (the app's name and its translations) gets " Nightly".
   awk -v stable="$stable" -v id="$id" -v app="$APP" -v version="$VERSION" -v date="$date" '
-    function swap(s, from, to,    at) {
-      at = index(s, from)
-      return at ? substr(s, 1, at - 1) to substr(s, at + length(from)) : s
+    function swap(s, from, to,    at, out) {
+      out = ""
+      while ((at = index(s, from)) > 0) {
+        out = out substr(s, 1, at - 1) to
+        s = substr(s, at + length(from))
+      }
+      return out s
     }
-    {
-      line = $0
-      while (index(line, "@VERSION@")) line = swap(line, "@VERSION@", version)
-      while (index(line, "@DATE@")) line = swap(line, "@DATE@", date)
-      line = swap(line, "<id>" stable "</id>", "<id>" id "</id>")
-      line = swap(line, ">" stable ".desktop</launchable>", ">" id ".desktop</launchable>")
-      line = swap(line, ">" stable "</icon>", ">" id "</icon>")
-      line = swap(line, "<binary>" app "</binary>", "<binary>" app "-nightly</binary>")
-      if (line ~ /<developer[ >]/) developer = 1
-      if (!developer && line ~ /<name[ >]/ && line !~ / Nightly<\/name>/) sub(/<\/name>/, " Nightly</name>", line)
-      if (line ~ /<\/developer>/) developer = 0
-      print line
+    { doc = doc $0 "\n" }
+    END {
+      doc = swap(doc, "@VERSION@", version)
+      doc = swap(doc, "@DATE@", date)
+      doc = swap(doc, "<id>" stable "</id>", "<id>" id "</id>")
+      doc = swap(doc, ">" stable ".desktop</launchable>", ">" id ".desktop</launchable>")
+      doc = swap(doc, ">" stable "</icon>", ">" id "</icon>")
+      doc = swap(doc, "<binary>" app "</binary>", "<binary>" app "-nightly</binary>")
+      out = ""; developer = 0
+      while (match(doc, /<\/?(developer|name)[ \t\n\/>]/)) {
+        out = out substr(doc, 1, RSTART - 1)
+        doc = substr(doc, RSTART)
+        close_at = index(doc, ">")
+        if (!close_at) break
+        tag = substr(doc, 1, close_at)
+        doc = substr(doc, close_at + 1)
+        out = out tag
+        if (tag ~ /^<developer/) { if (tag !~ /\/>$/) developer = 1 }
+        else if (tag ~ /^<\/developer/) developer = 0
+        else if (tag ~ /^<name/ && tag !~ /\/>$/ && !developer) {
+          end = index(doc, "</name>")
+          if (end) {
+            text = substr(doc, 1, end - 1)
+            match(text, /[ \t\n]*$/)
+            body = substr(text, 1, RSTART - 1); space = substr(text, RSTART)
+            if (body !~ / Nightly$/) body = body " Nightly"
+            out = out body space
+            doc = substr(doc, end)
+          }
+        }
+      }
+      printf "%s", out doc
     }
-  ' "$metainfo" > "$prefix/share/metainfo/$id.metainfo.xml"
+' "$metainfo" > "$prefix/share/metainfo/$id.metainfo.xml"
 fi
 
 icon="assets/app-icon/$APP-nightly.png"

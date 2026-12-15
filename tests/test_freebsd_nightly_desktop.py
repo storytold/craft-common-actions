@@ -77,6 +77,35 @@ class NightlyDesktopTests(unittest.TestCase):
         self.assertTrue((self.prefix / f'share/applications/{IDENTITY}.desktop').is_file())
         self.assertTrue((self.prefix / f'share/icons/hicolor/512x512/apps/{IDENTITY}.png').is_file())
 
+    def test_quoted_and_absolute_commands_run_the_installed_nightly_launcher(self):
+        (self.app / 'packaging/linux/ai.storyteller.studio.desktop').write_text(
+            '[Desktop Entry]\nType=Application\nName=Studio\nExec="studio" %F\nTryExec=/usr/bin/studio\n'
+            'Icon=ai.storyteller.studio\n\n[Desktop Action new]\nName=New window\nExec="/usr/bin/studio" --new "%f"\n'
+            '\n[Desktop Action other]\nName=Other\nExec=studio-helper --x\n')
+        self.run_script('...ai.storyteller.studio.nightly-v1...')
+        entry = (self.prefix / 'share/applications/ai.storyteller.studio.nightly-v1.desktop').read_text()
+        self.assertIn('Exec=studio-nightly %F\n', entry)
+        self.assertIn('TryExec=studio-nightly\n', entry)
+        self.assertIn('Exec=studio-nightly --new "%f"\n', entry)
+        self.assertIn('Exec=studio-helper --x\n', entry, 'another command is left alone')
+        self.assertNotIn('/usr/bin/', entry)
+
+    def test_developer_names_are_kept_whatever_the_xml_layout(self):
+        (self.app / 'packaging/linux/ai.storyteller.studio.metainfo.xml.in').write_text(
+            '<component type="desktop-application"><id>ai.storyteller.studio</id><name>Studio</name>'
+            '<developer id="ai.storyteller"><name>Maker</name></developer>\n'
+            '  <name xml:lang="fr">\n    Atelier\n  </name>\n'
+            '  <developer\n      id="ai.storyteller.other">\n    <name>Other Maker</name>\n  </developer>\n'
+            '  <developer_name>Legacy Maker</developer_name>\n</component>\n')
+        self.run_script('...ai.storyteller.studio.nightly-v1...')
+        info = (self.prefix / 'share/metainfo/ai.storyteller.studio.nightly-v1.metainfo.xml').read_text()
+        self.assertIn('<name>Studio Nightly</name><developer', info)
+        self.assertIn('<name xml:lang="fr">\n    Atelier Nightly\n  </name>', info)
+        self.assertIn('<name>Maker</name>', info)
+        self.assertIn('<name>Other Maker</name>', info)
+        self.assertIn('<developer_name>Legacy Maker</developer_name>', info)
+        self.assertEqual(info.count('Nightly'), 2)
+
     def test_an_app_without_a_desktop_entry_gets_none(self):
         (self.app / 'packaging/linux/ai.storyteller.studio.desktop').unlink()
         self.run_script('')
