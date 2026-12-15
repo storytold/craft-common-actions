@@ -1025,11 +1025,27 @@ jobs:
           setup-command: ${{ inputs.setup-command }}
 
       - name: Download the test archive
+        id: archive-download
         if: matrix.part == 'shard' && inputs.archive-command != ''
+        timeout-minutes: 15
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
+        with: &gate-archive-download
           name: gate-archive-${{ matrix.os }}${{ inputs.shard-archives && format('-{0}', matrix.shard) || '' }}
           path: ${{ runner.temp }}/gate-archive
+
+      - name: Clear the failed download
+        if: matrix.part == 'shard' && inputs.archive-command != '' && steps.archive-download.outcome == 'failure'
+        shell: bash
+        env:
+          DIR: ${{ runner.temp }}/gate-archive
+        run: rm -rf -- "$DIR"
+
+      - name: Retry the test archive download
+        if: matrix.part == 'shard' && inputs.archive-command != '' && steps.archive-download.outcome == 'failure'
+        timeout-minutes: 15
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: *gate-archive-download
 
       - name: Archive path
         if: matrix.part == 'shard' && inputs.archive-command != ''

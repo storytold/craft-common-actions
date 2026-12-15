@@ -3745,6 +3745,37 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(ran(steps, 'Archive path')[1], {'FILE': '/runner/temp/gate-archive/nextest-archive.tar.zst'})
         self.assertEqual(ran(steps, 'Gate')[0]['command'], SHARDED['shard_command'])
 
+    def test_archive_retry_is_bounded_and_only_the_first_failure_is_tolerated(self):
+        first = step('Download the test archive')
+        clear = step('Clear the failed download')
+        retry = step('Retry the test archive download')
+        self.assertEqual(first['id'], 'archive-download')
+        self.assertEqual(first['continue-on-error'], 'true')
+        self.assertNotIn('continue-on-error', retry)
+        self.assertEqual(first['timeout-minutes'], '15')
+        self.assertEqual(retry['timeout-minutes'], '15')
+        self.assertEqual(first['uses'], retry['uses'])
+        self.assertEqual(first['with'], retry['with'])
+        self.assertEqual(retry['if'], first['if'] + " && steps.archive-download.outcome == 'failure'")
+        self.assertEqual(clear['if'], retry['if'])
+        for outcome, part, archive, expected in (
+            ('success', 'shard', 'archive', False),
+            ('failure', 'shard', 'archive', True),
+            ('cancelled', 'shard', 'archive', False),
+            ('failure', 'full', 'archive', False),
+            ('failure', 'shard', '', False),
+        ):
+            expression = Expression({'steps': {'archive-download': {'outcome': outcome}},
+                                     'matrix': {'part': part}, 'inputs': {'archive-command': archive}})
+            self.assertEqual(Expression.truthy(expression.evaluate(retry['if'])), expected)
+        with tempfile.TemporaryDirectory() as temp:
+            partial = Path(temp, 'gate-archive')
+            partial.mkdir()
+            (partial / 'partial.tar.zst').write_bytes(b'partial')
+            status, out, _, _ = run_script(clear['run'], {'DIR': str(partial)})
+            self.assertEqual(status, 0, out)
+            self.assertFalse(partial.exists())
+
     def test_only_the_shards_wait_for_the_build(self):
         self.assertEqual(waits_for('lint'), ['select'])
         self.assertEqual(waits_for('gate'), ['select', 'build'])

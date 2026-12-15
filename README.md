@@ -882,6 +882,8 @@ With `archive-command` as well, each runner builds its tests once instead of onc
   `shard-command` runs the tests from `$NEXTEST_ARCHIVE_FILE`
   (`cargo nextest run --archive-file "$NEXTEST_ARCHIVE_FILE" ...`). The lint legs never wait for
   the build job.
+- Archive downloads time out after 15 minutes. A failed attempt is cleared and retried once;
+  a failed retry fails the shard. The job timeout still applies.
 - `after-archive-command` runs in the build job after the upload, for checks that need the build
   directory, such as doctests. The shards wait for the whole build job, its cache save included,
   so this command's time adds to the gate's wall time. `gate (<os>)` passes only when the build
