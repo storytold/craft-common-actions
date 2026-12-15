@@ -96,6 +96,11 @@ on:
         type: string
         required: false
         default: "nextest-archive.tar.zst"
+      archive-download-timeout-minutes:
+        description: "When archive-command is set, this input limits each download attempt to a whole number of minutes from 1 to 360. The shard leg retries once and fails if both attempts fail. The download limit must be less than half of timeout-minutes. Set timeout-minutes high enough to cover setup, both attempts at the full limit, and the tests."
+        type: number
+        required: false
+        default: 15
       shard-archives:
         description: "With archive-command: the build job writes one archive per shard instead of one for all, and each shard downloads only its own, so it fetches only the test binaries it runs. archive-command then writes shard k's archive to $NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME for every k from 1 to $GATE_SHARDS ($NEXTEST_ARCHIVE_FILE is not set), and records in the archives which tests each shard runs; the shard legs get $NEXTEST_ARCHIVE_FILE as before. At most 8 shards: the build job uploads each archive in a step of its own. false (default): one archive for every shard"
         type: boolean
@@ -423,8 +428,18 @@ jobs:
           SELECTED: ${{ steps.select.outputs.shards }}
           WARM_SPLIT: ${{ inputs.warm-split }}
           WARM: ${{ inputs.warm-command }}
+          DOWNLOAD_MINUTES: ${{ inputs.archive-download-timeout-minutes }}
+          LEG_MINUTES: ${{ inputs.timeout-minutes }}
         run: |
           set -euo pipefail
+          if [ -n "$ARCHIVE" ] && ! { [[ "$DOWNLOAD_MINUTES" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$DOWNLOAD_MINUTES" -le 360 ]; }; then
+            echo "::error::archive-download-timeout-minutes must be a whole number from 1 to 360, the range a step's timeout-minutes allows"
+            exit 1
+          fi
+          if [ -n "$ARCHIVE" ] && ! { [[ "$LEG_MINUTES" =~ ^[0-9]+$ ]] && [ "$((2 * DOWNLOAD_MINUTES))" -lt "$LEG_MINUTES" ]; }; then
+            echo "::error::archive-download-timeout-minutes must be less than half of timeout-minutes: the leg needs time for both downloads and the tests"
+            exit 1
+          fi
           if [ "${WARM_SPLIT:-false}" = true ] && { [ "$SHARDS" = 0 ] || [ -z "${WARM:-}" ] || [ -n "$ARCHIVE" ]; }; then
             echo "::error::warm-split needs test-shards and warm-command, and no archive-command: it splits the warm leg by shard"
             exit 1
@@ -1024,8 +1039,30 @@ jobs:
           cache-key-files: ${{ inputs.cache-key-files }}
           setup-command: ${{ inputs.setup-command }}
 
+      # Each attempt stops after archive-download-timeout-minutes. When the first does not succeed,
+      # the second starts from an empty directory, and the leg fails when it does not succeed either.
       - name: Download the test archive
+        id: archive-download
         if: matrix.part == 'shard' && inputs.archive-command != ''
+        timeout-minutes: ${{ inputs.archive-download-timeout-minutes }}
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gate-archive-${{ matrix.os }}${{ inputs.shard-archives && format('-{0}', matrix.shard) || '' }}
+          path: ${{ runner.temp }}/gate-archive
+
+      - name: Clear the failed download
+        if: matrix.part == 'shard' && inputs.archive-command != '' && steps.archive-download.outcome != 'success'
+        shell: bash
+        env:
+          DIR: ${{ runner.temp }}/gate-archive
+        run: rm -rf "$DIR"
+
+      - name: Download the test archive again
+        id: archive-download-retry
+        if: matrix.part == 'shard' && inputs.archive-command != '' && steps.archive-download.outcome != 'success'
+        timeout-minutes: ${{ inputs.archive-download-timeout-minutes }}
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: gate-archive-${{ matrix.os }}${{ inputs.shard-archives && format('-{0}', matrix.shard) || '' }}
@@ -1036,7 +1073,16 @@ jobs:
         shell: bash
         env:
           FILE: ${{ runner.temp }}/gate-archive/${{ inputs.archive-file }}
-        run: echo "NEXTEST_ARCHIVE_FILE=$FILE" >> "$GITHUB_ENV"
+          NAME: gate-archive-${{ matrix.os }}${{ inputs.shard-archives && format('-{0}', matrix.shard) || '' }}
+          FIRST: ${{ steps.archive-download.outcome }}
+          SECOND: ${{ steps.archive-download-retry.outcome }}
+          MINUTES: ${{ inputs.archive-download-timeout-minutes }}
+        run: |
+          if [ "$FIRST" != success ] && [ "$SECOND" != success ]; then
+            echo "::error::the test archive $NAME did not download in two attempts of at most $MINUTES minutes each"
+            exit 1
+          fi
+          echo "NEXTEST_ARCHIVE_FILE=$FILE" >> "$GITHUB_ENV"
 
       - *test-selection
 

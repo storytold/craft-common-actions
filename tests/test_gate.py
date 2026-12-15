@@ -270,10 +270,11 @@ def composite(action, given, context):
 
 
 def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, select_outputs=None, turn=None,
-          turn_result=None, **call):
+          turn_result=None, failed_steps=(), **call):
     """The legs a call runs, as GitHub would expand them: (job, name, matrix, steps that run with
     their evaluated `with` and `env`, the shared setup's steps in its place). Every leg and step is
-    assumed to pass. `selection` holds the outputs of the select job's select-platforms step, and
+    assumed to pass, except that a step whose id is in `failed_steps` has the outcome failure in
+    each leg that runs it. `selection` holds the outputs of the select job's select-platforms step, and
     `select_outputs` sets outputs of the select job's other steps, and `turn` the main CI turn's
     outputs and `turn_result` its result (by default it did not run)."""
     jobs = workflow['jobs']
@@ -353,6 +354,8 @@ def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_fai
                 if s.get('id') == 'unpack':
                     # The merge unpacked every leg; a replaced base would report skip=true.
                     context['steps']['unpack'] = {'outputs': {'skip': 'false'}}
+                if s.get('id'):
+                    context['steps'].setdefault(s['id'], {})['outcome'] = 'failure' if s['id'] in failed_steps else 'success'
             legs.append((job_id, expression(job['name']), combo, steps))
     return legs
 
@@ -2602,7 +2605,7 @@ class WarmSplitTests(unittest.TestCase):
         self.assertIn('|| inputs.warm-split', JOBS['select']['if'])
         self.assertIn('|| inputs.warm-split', STEP['if'])
         base = {'SHARDS': '3', 'SHARD': 's', 'ARCHIVE': '', 'SHARD_ARCHIVES': 'false', 'WARM_SPLIT': 'true', 'WARM': 'w',
-                'SHARD_MEMBERS': '', 'SELECT_TESTS': 'false', 'SELECTED': ''}
+                'SHARD_MEMBERS': '', 'SELECT_TESTS': 'false', 'SELECTED': '', 'DOWNLOAD_MINUTES': '15', 'LEG_MINUTES': '150'}
         self.assertEqual(run_script(STEP['run'], base)[0], 0)
         for change in ({'SHARDS': '0'}, {'WARM': ''}, {'ARCHIVE': 'a'}):
             with self.subTest(change=change):
@@ -2850,12 +2853,35 @@ class ShardInputTests(unittest.TestCase):
     STEP = next(s for s in JOBS['select']['steps'] if s.get('id') == 'shards')
 
     def run_step(self, shards='3', shard='s', archive='', shard_archives='false', members='', select_tests='false',
-                 selected=''):
+                 selected='', download_minutes='15', leg_minutes='150'):
         status, out, outputs, _ = run_script(self.STEP['run'], {'SHARDS': shards, 'SHARD': shard, 'ARCHIVE': archive,
                                                                 'SHARD_ARCHIVES': shard_archives,
                                                                 'SHARD_MEMBERS': members, 'SELECT_TESTS': select_tests,
-                                                                'SELECTED': selected})
+                                                                'SELECTED': selected, 'DOWNLOAD_MINUTES': download_minutes,
+                                                                'LEG_MINUTES': leg_minutes})
         return status, out, outputs
+
+    def test_an_archive_needs_a_download_time_limit_a_step_can_apply(self):
+        self.assertEqual(self.STEP['env']['DOWNLOAD_MINUTES'], '${{ inputs.archive-download-timeout-minutes }}')
+        self.assertEqual(self.STEP['env']['LEG_MINUTES'], '${{ inputs.timeout-minutes }}')
+        for minutes in ('0', '-1', '', '0.5', '1.5', '07', '361', '100000'):
+            with self.subTest(minutes=minutes):
+                status, out, outputs = self.run_step(archive='a', download_minutes=minutes)
+                self.assertEqual((status, outputs), (1, []))
+                self.assertIn('archive-download-timeout-minutes must be a whole number from 1 to 360', out)
+        for minutes in ('15', '1', '74'):
+            with self.subTest(minutes=minutes):
+                status, out, outputs = self.run_step(archive='a', download_minutes=minutes)
+                self.assertEqual((status, outputs), (0, ['shards=[1,2,3]']), out)
+        for download_minutes, leg_minutes in (('75', '150'), ('360', '360'), ('15', '150.5')):
+            with self.subTest(download_minutes=download_minutes, leg_minutes=leg_minutes):
+                status, out, outputs = self.run_step(archive='a', download_minutes=download_minutes, leg_minutes=leg_minutes)
+                self.assertEqual((status, outputs), (1, []))
+                self.assertIn('::error::archive-download-timeout-minutes must be less than half of timeout-minutes: '
+                              'the leg needs time for both downloads and the tests', out)
+        # Without an archive the limit is unused.
+        self.assertEqual(self.run_step(download_minutes='0')[0], 0)
+        self.assertEqual(self.run_step(download_minutes='75')[0], 0)
 
     def test_shard_members_give_the_selected_shards(self):
         self.assertIn("inputs.shard-members != ''", JOBS['select']['if'])
@@ -3742,8 +3768,65 @@ class ArchiveTests(unittest.TestCase):
         steps = leg(graph(**ARCHIVED), 'test 2/3 (ubuntu-24.04)')
         self.assertIsNone(ran(steps, CACHE))
         self.assertEqual(ran(steps, 'Download the test archive')[0]['name'], 'gate-archive-ubuntu-24.04')
-        self.assertEqual(ran(steps, 'Archive path')[1], {'FILE': '/runner/temp/gate-archive/nextest-archive.tar.zst'})
+        self.assertEqual(ran(steps, 'Archive path')[1]['FILE'], '/runner/temp/gate-archive/nextest-archive.tar.zst')
         self.assertEqual(ran(steps, 'Gate')[0]['command'], SHARDED['shard_command'])
+
+    def test_a_shard_downloads_the_archive_once_when_the_first_download_succeeds(self):
+        steps = leg(graph(**ARCHIVED), 'test 2/3 (ubuntu-24.04)')
+        self.assertIsNone(ran(steps, 'Clear the failed download'))
+        self.assertIsNone(ran(steps, 'Download the test archive again'))
+        status, out, _, github_env = run_script(self.archive_path()['run'], self.archive_env(steps))
+        self.assertEqual(status, 0, out)
+        self.assertEqual(github_env, ['NEXTEST_ARCHIVE_FILE=/runner/temp/gate-archive/nextest-archive.tar.zst'])
+
+    def test_a_failed_download_is_cleared_and_downloaded_again(self):
+        for shard_archives, name in ((False, 'gate-archive-ubuntu-24.04'), (True, 'gate-archive-ubuntu-24.04-2')):
+            with self.subTest(shard_archives=shard_archives):
+                steps = leg(graph(failed_steps=('archive-download',), **dict(ARCHIVED, shard_archives=shard_archives)),
+                            'test 2/3 (ubuntu-24.04)')
+                names = [n for n, _, _ in steps]
+                self.assertLess(names.index('Download the test archive'), names.index('Clear the failed download'))
+                self.assertLess(names.index('Clear the failed download'), names.index('Download the test archive again'))
+                self.assertEqual(ran(steps, 'Clear the failed download')[1], {'DIR': '/runner/temp/gate-archive'})
+                with tempfile.TemporaryDirectory() as temp:
+                    partial = Path(temp, 'gate-archive', 'nextest-archive.tar.zst')
+                    partial.parent.mkdir()
+                    partial.write_bytes(b'partial')
+                    clear = next(s for s in STEPS if s.get('name') == 'Clear the failed download')
+                    status, out, _, _ = run_script(clear['run'], {'DIR': str(partial.parent)})
+                    self.assertEqual(status, 0, out)
+                    self.assertFalse(partial.parent.exists())
+                self.assertEqual(ran(steps, 'Download the test archive again')[0], ran(steps, 'Download the test archive')[0])
+                self.assertEqual(ran(steps, 'Download the test archive again')[0]['name'], name)
+                status, out, _, github_env = run_script(self.archive_path()['run'], self.archive_env(steps))
+                self.assertEqual(status, 0, out)
+                self.assertEqual(github_env, ['NEXTEST_ARCHIVE_FILE=/runner/temp/gate-archive/nextest-archive.tar.zst'])
+
+    def test_the_leg_fails_naming_the_archive_when_both_downloads_fail(self):
+        steps = leg(graph(failed_steps=('archive-download', 'archive-download-retry'), **dict(ARCHIVED, shard_archives=True)),
+                    'test 3/3 (ubuntu-24.04)')
+        status, out, _, github_env = run_script(self.archive_path()['run'], self.archive_env(steps))
+        self.assertEqual(status, 1, out)
+        self.assertIn('::error::the test archive gate-archive-ubuntu-24.04-3 did not download in two attempts of at most 15 minutes each',
+                      out)
+        self.assertEqual(github_env, [])
+
+    def test_each_download_attempt_has_a_time_limit_and_does_not_fail_the_leg_by_itself(self):
+        self.assertEqual((INPUTS['archive-download-timeout-minutes']['type'], INPUTS['archive-download-timeout-minutes']['default']),
+                         ('number', '15'))
+        for name in ('Download the test archive', 'Download the test archive again'):
+            with self.subTest(step=name):
+                download = step(name)
+                self.assertEqual(download['timeout-minutes'], '${{ inputs.archive-download-timeout-minutes }}')
+                self.assertEqual(download.get('continue-on-error'), 'true')
+
+    @staticmethod
+    def archive_path():
+        return next(s for s in STEPS if s.get('name') == 'Archive path')
+
+    @staticmethod
+    def archive_env(steps):
+        return {k: Expression.string(v) for k, v in ran(steps, 'Archive path')[1].items()}
 
     def test_only_the_shards_wait_for_the_build(self):
         self.assertEqual(waits_for('lint'), ['select'])
@@ -3790,7 +3873,7 @@ class ShardArchiveTests(unittest.TestCase):
         for k in (1, 2, 3):
             steps = leg(legs, f'test {k}/3 (windows-latest)')
             self.assertEqual(ran(steps, 'Download the test archive')[0]['name'], f'gate-archive-windows-latest-{k}')
-            self.assertEqual(ran(steps, 'Archive path')[1], {'FILE': '/runner/temp/gate-archive/nextest-archive.tar.zst'})
+            self.assertEqual(ran(steps, 'Archive path')[1]['FILE'], '/runner/temp/gate-archive/nextest-archive.tar.zst')
 
     def test_one_upload_per_shard_up_to_the_eight_the_select_job_allows(self):
         for n in range(1, 9):
