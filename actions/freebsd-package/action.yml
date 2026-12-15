@@ -45,9 +45,9 @@ runs:
           [[ "$display" =~ ^[a-zA-Z0-9\ -]+$ ]]
           printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' IDENTITY='%s' SOURCE_COMMIT='%s'\n" \
             "$APP" "$ARCH" "$VERSION" "$display" "$identity" "$GITHUB_SHA" >> .craft-nightly/env
+          cp "$GITHUB_ACTION_PATH/nightly-desktop.sh" .craft-nightly/desktop.sh
           sed -e "s|@BINARY@|../libexec/$APP-nightly/gui|" -e "s|@APP_ID@|$identity|" \
             "$tools/nightly-launcher.sh.in" > .craft-nightly/launcher
-          cp "$GITHUB_ACTION_PATH/nightly-desktop.sh" .craft-nightly/desktop.sh
           scp -rq .craft-nightly "freebsd:$GITHUB_WORKSPACE/"
           ssh freebsd "cd '$GITHUB_WORKSPACE' && sh -s" < "$GITHUB_ACTION_PATH/nightly.sh"
         fi
