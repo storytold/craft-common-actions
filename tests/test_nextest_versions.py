@@ -203,6 +203,12 @@ class NextestVersionTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         self.assert_fixed_installers(changed)
 
+    def test_freebsd_guest_installs_the_pinned_release(self):
+        # The FreeBSD guest downloads the release archive itself, outside install-action.
+        steps = self.documents['.github/workflows/freebsd.yml']['jobs']['freebsd']['steps']
+        install = next(step for step in steps if step.get('name') == 'Install cargo-nextest in the guest')
+        self.assertIn('version=' + PIN.split('@', 1)[1] + '\n', install['run'])
+
     def test_rejects_an_additional_vulnerable_installer(self):
         # One control per name: the alias installs the same tool, so an extra alias installer must
         # be counted instead of passing the inventory unnoticed.

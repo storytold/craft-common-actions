@@ -1,0 +1,66 @@
+name: Test shared regression runner
+
+on:
+  pull_request:
+    paths: &regression_paths
+      - .github/workflows/*regression*.yml
+      - .github/workflows/release.yml
+      - actions/draft-release/action.yml
+      - scripts/craft-regression*.py
+      - scripts/craft_regression/**
+      - tests/test_craft_regression.py
+      - tests/test_freebsd_cache.py
+      - tests/test_release_macos_arch.py
+      - tests/test_release_publish.py
+      - tests/test_release_dry_run.py
+  push:
+    branches: [main]
+    paths: *regression_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.9.25'
+            workflow_fixtures: false
+          - python: '3.13'
+            workflow_fixtures: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test the runner with local package fixtures
+        run: python -B -m unittest tests/test_craft_regression.py
+      - name: Install the workflow test's YAML parser
+        if: matrix.workflow_fixtures
+        run: >-
+          python -m pip install --disable-pip-version-check
+          --only-binary=:all: PyYAML==6.0.4
+      - name: Test the staged release and draft handoff
+        if: matrix.workflow_fixtures
+        run: >-
+          python -B -m unittest tests/test_release_macos_arch.py tests/test_release_publish.py
+          tests/test_release_dry_run.py
+          tests.test_freebsd_cache.WorkflowCacheIntegrationTests.test_release_cache_key_names_every_input_that_changes_the_freebsd_build
+  macos-disk-image:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check a mounted disk image against its build revision
+        run: >-
+          python3 -B -m unittest
+          tests.test_craft_regression.RegressionCLI.test_macos_adapter_checks_bundle_revision_and_ejects_the_image

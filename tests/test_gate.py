@@ -4,8 +4,11 @@ setup every job shares (actions/gate-setup) and the command runner (actions/gate
 here too, as the legs run them."""
 from pathlib import Path
 from unittest import mock
+import ast
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -14,6 +17,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -35,6 +39,12 @@ CACHE = 'storytold/craft-common-actions/actions/rust-cache@main'
 # Pushes to the default branch and opted-in manual runs: the runs that write caches.
 WRITES = ("github.event_name != 'pull_request' && (github.ref_name == github.event.repository.default_branch"
           " || (inputs.cache-save-on-dispatch && github.event_name == 'workflow_dispatch'))")
+
+
+def waits_for(job):
+    """The jobs a gate job needs beside the main CI turn, which every job needs."""
+    needs = JOBS[job]['needs']
+    return [n for n in ([needs] if isinstance(needs, str) else needs) if n != 'main-ci-turn']
 
 
 def step(name):
@@ -162,6 +172,10 @@ class Expression:
             return json.loads(args[0])
         if name == 'toJSON':
             return json.dumps(args[0])
+        if name == 'contains':
+            if isinstance(args[0], list):
+                return any(self.compare('==', item, args[1]) for item in args[0])
+            return self.string(args[1]).casefold() in self.string(args[0]).casefold()
         if name == 'cancelled':
             return self.context.get('cancelled', False)
         if name == 'always':
@@ -204,7 +218,7 @@ class Expression:
                 '<=': left <= right, '>=': left >= right}[op]
 
 
-def caller(event='push', ref='main', **inputs):
+def caller(event='push', ref='main', action='', **inputs):
     """The contexts a call of the gate sees: the workflow's defaults, then the caller's inputs."""
     values = {}
     for name, spec in INPUTS.items():
@@ -216,7 +230,7 @@ def caller(event='push', ref='main', **inputs):
         values[name] = default
     values.update({name.replace('_', '-'): value for name, value in inputs.items()})
     return {'inputs': values, 'github': {'event_name': event, 'ref_name': ref,
-                                         'event': {'repository': {'default_branch': 'main'}}}}
+                                         'event': {'action': action, 'repository': {'default_branch': 'main'}}}}
 
 
 def run_script(script, env, directory=None):
@@ -255,12 +269,16 @@ def composite(action, given, context):
             if 'if' not in s or Expression.truthy(expression.evaluate(s['if'].strip().removeprefix('${{').removesuffix('}}')))]
 
 
-def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, **call):
+def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_failed=False, select_outputs=None, turn=None,
+          turn_result=None, **call):
     """The legs a call runs, as GitHub would expand them: (job, name, matrix, steps that run with
     their evaluated `with` and `env`, the shared setup's steps in its place). Every leg and step is
-    assumed to pass. `selection` holds the outputs of the select job's select-platforms step."""
+    assumed to pass. `selection` holds the outputs of the select job's select-platforms step, and
+    `select_outputs` sets outputs of the select job's other steps, and `turn` the main CI turn's
+    outputs and `turn_result` its result (by default it did not run)."""
     jobs = workflow['jobs']
     context = caller(**call)
+    context['needs'] = {'main-ci-turn': {'result': turn_result or ('success' if turn else 'skipped'), 'outputs': dict(turn or {})}}
     expression = Expression(context)
 
     def condition(text):
@@ -282,10 +300,11 @@ def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_fai
                 steps['shards'] = {'outputs': dict(line.split('=', 1) for line in outputs)}
         select = {'result': 'success', 'outputs': {name: expression.string(expression(value))
                                                    for name, value in jobs['select']['outputs'].items()}}
+        select['outputs'].update(select_outputs or {})
         del context['steps']
         if select_failed:
             select = {'result': 'failure', 'outputs': {}}
-    needs = context['needs'] = {'select': select}
+    needs = context['needs'] = {**context['needs'], 'select': select}
     legs = []
     for job_id in ('build', 'lint', 'gate', 'warm-single', 'warm-superseding', 'warm', 'warm-merge', 'result'):
         job = jobs.get(job_id)
@@ -331,6 +350,9 @@ def graph(workflow=WORKFLOW, selection=None, warm_namespace='0' * 32, select_fai
                             raise AssertionError(result.stdout + result.stderr)
                         outputs = output.read_text(encoding='utf-8').splitlines()
                     context['steps']['warm-names'] = {'outputs': dict(line.split('=', 1) for line in outputs)}
+                if s.get('id') == 'unpack':
+                    # The merge unpacked every leg; a replaced base would report skip=true.
+                    context['steps']['unpack'] = {'outputs': {'skip': 'false'}}
             legs.append((job_id, expression(job['name']), combo, steps))
     return legs
 
@@ -368,8 +390,21 @@ class GateWorkflowTests(unittest.TestCase):
                 later = JOBS[job]['steps'][names.index('Trim the cache entry to this build') + 1:]
                 self.assertFalse([s for s in later if 'gate-run' in s.get('uses', '')])
 
+    def test_every_trim_caps_the_entry_at_the_callers_size(self):
+        trims = [(name, s) for name, job in JOBS.items() for s in job['steps']
+                 if 'actions/cache-trim@' in s.get('uses', '')]
+        # warm-single and warm-superseding run the gate job's steps.
+        self.assertEqual({name for name, _ in trims}, {'build', 'gate', 'warm-single', 'warm-superseding', 'warm-merge'})
+        for name, step in trims:
+            with self.subTest(job=name):
+                self.assertEqual(step.get('with', {}).get('max-size'), '${{ inputs.cache-max-size }}')
+                self.assertEqual(step.get('with', {}).get('drop-executables'), '${{ inputs.cache-drop-executables }}')
+        self.assertEqual(INPUTS['cache-max-size']['default'], '15')
+        self.assertEqual(INPUTS['cache-drop-executables']['default'], '')
+
     def test_first_party_actions_share_reviewed_revision(self):
-        expected = {'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge'}
+        expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge',
+                    'cache-prune'}
         actual = set()
         prefix = 'storytold/craft-common-actions/actions/'
         for _, job in JOBS.items():
@@ -671,8 +706,8 @@ class WarmSplitTests(unittest.TestCase):
                                 for k in (1, 2, 3)]
                          + [('warm-merge', 'cache warm (ubuntu-24.04)'), ('warm-merge', 'cache warm (windows-latest)')])
         # The merge leg waits only for the warm legs, never for the test shards.
-        self.assertEqual(JOBS['warm-merge']['needs'], ['select', 'warm'])
-        self.assertEqual(JOBS['warm']['needs'], 'select')
+        self.assertEqual(waits_for('warm-merge'), ['select', 'warm'])
+        self.assertEqual(waits_for('warm'), ['select'])
 
     def test_pull_requests_run_no_warm_leg(self):
         names = self.names(event='pull_request', ref='x', **SPLIT)
@@ -708,8 +743,53 @@ class WarmSplitTests(unittest.TestCase):
         self.assertEqual(ran(leg(graph(cache_name='msrv', **SPLIT), 'cache warm 1/3 (ubuntu-24.04)'),
                              "Upload the build's files")[0]['name'], hashed + '1')
         trim = next(s for s in JOBS['warm-merge']['steps'] if s.get('name') == 'Trim the cache entry to this build')
-        self.assertEqual(trim['if'], "env.CRAFT_CACHE_UNITS != ''")
+        self.assertEqual(trim['if'], "env.CRAFT_CACHE_UNITS != '' && steps.unpack.outputs.skip == 'false'")
         self.assertEqual(trim['continue-on-error'], 'true')
+
+    def test_the_merge_leg_saves_in_an_explicit_step_only_after_a_merge(self):
+        steps = JOBS['warm-merge']['steps']
+        names = [s.get('name') for s in steps]
+        setup = steps[names.index('Setup')]['with']
+        self.assertEqual((setup['cache-save'], setup['cache-save-mode']), ('true', 'approved'))
+        unpack = steps[names.index("Unpack the warm legs' files")]
+        self.assertEqual(unpack['id'], 'unpack')
+        self.assertEqual(unpack['with']['report-skip'], 'true')
+        record = steps[names.index('Record the cache commit')]
+        self.assertEqual(record['if'], "inputs.cache-workspace-crates && steps.unpack.outputs.skip == 'false'")
+        save = steps[names.index('Save the cache entry')]
+        self.assertEqual(save['if'], "steps.unpack.outputs.skip == 'false'")
+        # The approval follows the unpack, the commit record and the trim.
+        for before in ("Unpack the warm legs' files", 'Record the cache commit', 'Trim the cache entry to this build'):
+            self.assertLess(names.index(before), names.index('Save the cache entry'))
+        action = yaml.safe_load((ROOT / 'actions/warm-merge/action.yml').read_text())
+        self.assertEqual(action['outputs']['skip']['value'], '${{ steps.unpack.outputs.skip }}')
+        self.assertEqual(action['runs']['steps'][0]['id'], 'unpack')
+        self.assertEqual(action['inputs']['report-skip']['default'], 'false')
+        # The approval is the only way the job sets the variable the post step reads.
+        self.assertEqual(save['run'], 'echo "CRAFT_CACHE_SAVE_APPROVED=true" >> "$GITHUB_ENV"')
+        writers = [(job, s.get('name')) for job, s in all_steps() if 'CRAFT_CACHE_SAVE_APPROVED' in s.get('run', '')]
+        self.assertEqual(writers, [('warm-merge', 'Save the cache entry')])
+
+    def test_rust_cache_post_saves_with_save_mode_approved_only_after_approval(self):
+        # The runner evaluates a post step's inputs when the post step runs, with the job's env at that time.
+        cache = yaml.load((ROOT / 'actions/rust-cache/action.yml').read_text(), Loader=yaml.BaseLoader)
+        saving = [s for s in cache['runs']['steps'] if 'rust-cache@' in s.get('uses', '')
+                  and s['with'].get('save-if') != 'false']
+        self.assertEqual(len(saving), 4)
+        for s in saving:
+            for mode, approved, save, expected in (('post', None, 'true', 'true'), ('post', None, 'false', 'false'),
+                                                   ('approved', None, 'true', 'false'),
+                                                   ('approved', 'false', 'true', 'false'),
+                                                   ('approved', 'true', 'true', 'true'),
+                                                   ('approved', 'true', 'false', 'false')):
+                if save == 'false' and "steps.save.outputs.save ||" not in s['with']['save-if']:
+                    # The workspace steps run only when steps.save.outputs.save is true.
+                    continue
+                with self.subTest(step=s['name'], mode=mode, approved=approved, save=save):
+                    env = {} if approved is None else {'CRAFT_CACHE_SAVE_APPROVED': approved}
+                    value = Expression({'inputs': {'save-mode': mode}, 'env': env,
+                                        'steps': {'save': {'outputs': {'save': save}}}})(s['with']['save-if'])
+                    self.assertEqual(Expression.string(value), expected)
 
     def warm_pattern(self, steps):
         """The merge leg's download pattern, from its naming step's outputs."""
@@ -1868,7 +1948,7 @@ class WarmSplitTests(unittest.TestCase):
             self.assertFalse(os.path.samefile(source, target / 'debug/app-1'))
             self.assertEqual((target / 'debug/app-1').read_bytes(), b'newer')
 
-    def merge(self, temp, base=OLD, units=True, shards=2, entry='123'):
+    def merge(self, temp, base=OLD, units=True, shards=2, entry='123', output=True, report_skip=True):
         out = Path(temp, 'out')
         out.mkdir(exist_ok=True)
         (out / '.ci-cache-meta').mkdir(exist_ok=True)
@@ -1877,6 +1957,12 @@ class WarmSplitTests(unittest.TestCase):
         env = {**os.environ, 'DIRECTORY': str(Path(temp, 'in')), 'PREFIX': 'gate-warm-ubuntu-24.04-',
                'CRAFT_CACHE_RESTORED_ENTRY': entry,
                'CARGO_TARGET_DIR': '', 'SHARDS': str(shards)}
+        env.pop('GITHUB_OUTPUT', None)
+        env.pop('REPORT_SKIP', None)
+        if output:
+            env['GITHUB_OUTPUT'] = str(Path(temp, 'github-output'))
+        if report_skip:
+            env['REPORT_SKIP'] = 'true'
         if units:
             env['CRAFT_CACHE_UNITS'] = str(Path(temp, 'record.jsonl'))
         result = subprocess.run([os.sys.executable, str(self.MERGE)], cwd=out, env=env, capture_output=True, text=True)
@@ -2036,30 +2122,52 @@ class WarmSplitTests(unittest.TestCase):
             self.assertFalse((result / 'obsolete-empty').exists())
 
     def test_dependency_cache_hits_and_misses_and_reruns_have_distinct_entries(self):
-        for restored in ('123-1', '123-2', ''):
+        for restored, expected_status in (('123-1', 0), ('123-2', 0), ('', 1),
+                                          ('deps-true-' + 'a' * 64 + '-gate', 1)):
             with self.subTest(restored=restored), tempfile.TemporaryDirectory() as temp:
                 first = self.artifact(temp, 1, base='', entry='123-1')
                 self.artifact(temp, 2, base='', entry='123-1')
                 status, output, out = self.merge(temp, base='', entry=restored)
-                self.assertEqual(status, 0 if restored == '123-1' else 1, output)
-                if status:
+                self.assertEqual(status, expected_status, output)
+                replaced = restored != '123-1'
+                if status == 0:
+                    self.assertEqual(Path(temp, 'github-output').read_text(), f'skip={str(replaced).lower()}\n')
+                else:
+                    self.assertIn('::error::the merge leg restored a different cache identity than the warm legs', output)
+                    self.assertFalse(Path(temp, 'github-output').exists())
+                if replaced:
                     self.assertFalse((out / 'target').exists())
                     self.assertTrue((first / 'warm.tar').exists())
 
     def test_dependency_cache_restore_status_is_checked_before_unpacking(self):
         key = 'a' * 64 + '-gate cache'
         hit, miss = f'deps-true-{key}', f'deps-false-{key}'
-        for entries, restored, succeeds in (((hit, hit), hit, True), ((hit, hit), miss, False),
-                                             ((hit + ' ', hit + ' '), hit + ' ', True),
-                                             ((hit, miss), hit, False), ((miss, miss), hit, False),
-                                             ((miss, miss), miss, True),
-                                             ((hit, hit), 'deps-true-' + 'b' * 64 + '-gate', False)):
+        digest = '-restored-' + 'a' * 64
+        for entries, restored, status_expected, skip in (
+                ((hit, hit), hit, 0, False), ((hit, hit), miss, 0, True),
+                ((hit + ' ', hit + ' '), hit + ' ', 0, False),
+                ((hit, miss), hit, 1, None), ((miss, miss), hit, 0, True),
+                ((miss, miss), miss, 0, False),
+                ((miss, miss), miss + digest, 0, True),
+                ((miss + digest, miss + digest), hit, 0, True),
+                ((miss + digest, miss + digest), miss + '-restored-' + 'b' * 64, 0, True),
+                ((hit, hit), 'deps-true-' + 'b' * 64 + '-gate', 1, None),
+                ((hit, hit), '', 1, None), ((hit, hit), '123', 1, None)):
             with self.subTest(entries=entries, restored=restored), tempfile.TemporaryDirectory() as temp:
                 first = self.artifact(temp, 1, base='', entry=entries[0])
                 self.artifact(temp, 2, base='', entry=entries[1])
                 status, output, out = self.merge(temp, base='', entry=restored)
-                self.assertEqual(status, 0 if succeeds else 1, output)
-                if not succeeds:
+                self.assertEqual(status, status_expected, output)
+                if status == 0:
+                    self.assertEqual(Path(temp, 'github-output').read_text(),
+                                     f'skip={str(skip).lower()}\n')
+                else:
+                    self.assertIn('::error::', output)
+                    if entries[0] == entries[1]:
+                        self.assertIn('the merge leg restored a different cache identity than the warm legs; '
+                                      'this run saves nothing', output)
+                    self.assertFalse(Path(temp, 'github-output').exists())
+                if skip or status != 0:
                     self.assertFalse((out / 'target').exists())
                     self.assertTrue((first / 'warm.tar').exists())
 
@@ -2152,9 +2260,10 @@ class WarmSplitTests(unittest.TestCase):
             self.assertEqual(status, 1, out_text)
             self.assertIn('expected exactly one', out_text)
             self.pack_leg(temp, 'gate-warm-ubuntu-24.04-1', {'debug/deps/a.rlib': ('a', 500)}, base=OLD)
-            status, out_text, out = self.merge(temp, base='', shards=1)
+            status, out_text, out = self.merge(temp, base='', entry='', shards=1)
             self.assertEqual(status, 1, out_text)
-            self.assertIn('another run saved an entry in between', out_text)
+            self.assertIn('::error::the merge leg restored a different cache identity than the warm legs', out_text)
+            self.assertFalse(Path(temp, 'github-output').exists())
             self.assertFalse((out / 'target/debug/deps/a.rlib').exists())
             self.assertFalse(Path(temp, 'record.jsonl').exists())
 
@@ -2239,8 +2348,9 @@ class WarmSplitTests(unittest.TestCase):
             first = self.artifact(temp, 1)
             self.artifact(temp, 2)
             status, output, out = self.merge(temp, entry='999')
-            self.assertEqual(status, 1, output)
+            self.assertEqual(status, 0, output)
             self.assertIn('another run saved an entry in between', output)
+            self.assertEqual(Path(temp, 'github-output').read_text(), 'skip=true\n')
             self.assertFalse((out / 'target').exists())
             self.assertTrue((first / 'warm.tar').exists())
 
@@ -2254,6 +2364,71 @@ class WarmSplitTests(unittest.TestCase):
             self.assertFalse((out / 'target').exists())
             self.assertTrue((first / 'warm.tar').exists())
 
+    def test_a_leg_that_restored_nothing_beside_restored_legs_saves_nothing(self):
+        # A leg whose cache download failed restores nothing while the other legs restore an entry.
+        empty = hashlib.sha256().hexdigest()
+        hit, missed = f'deps-true-{"a" * 64}-key', f'deps-false-{"a" * 64}-key-restored-{empty}'
+        for report_skip, restored, nothing in ((True, '123', ''), (False, '123', ''), (True, hit, missed)):
+            with self.subTest(report_skip=report_skip, nothing=nothing), tempfile.TemporaryDirectory() as temp:
+                first = self.artifact(temp, 1, entry=restored)
+                self.artifact(temp, 2, base='', entry=nothing)
+                status, output, out = self.merge(temp, report_skip=report_skip, entry=restored)
+                self.assertNotIn('different commits or cache entries', output)
+                if report_skip:
+                    self.assertEqual(status, 0, output)
+                    self.assertIn('::notice::a warm leg restored no cache entry', output)
+                    self.assertEqual(Path(temp, 'github-output').read_text(), 'skip=true\n')
+                else:
+                    self.assertEqual(status, 1, output)
+                    self.assertIn('::error::a warm leg restored no cache entry', output)
+                self.assertFalse((out / 'target').exists())
+                self.assertTrue((first / 'warm.tar').exists())
+
+    def test_a_merge_that_restored_nothing_beside_mixed_legs_saves_nothing(self):
+        empty = hashlib.sha256().hexdigest()
+        missed = f'deps-false-{"a" * 64}-key-restored-{empty}'
+        for report_skip in (True, False):
+            for nothing in ('', missed):
+                with self.subTest(report_skip=report_skip, nothing=nothing), tempfile.TemporaryDirectory() as temp:
+                    first = self.artifact(temp, 1)
+                    second = self.artifact(temp, 2, base='', entry=nothing)
+                    status, output, out = self.merge(temp, base='', entry=nothing, report_skip=report_skip)
+                    if report_skip:
+                        self.assertEqual(status, 0, output)
+                        self.assertIn('::notice::a warm leg restored no cache entry', output)
+                        self.assertEqual(Path(temp, 'github-output').read_text(), 'skip=true\n')
+                    else:
+                        self.assertEqual(status, 1, output)
+                        self.assertIn('::error::a warm leg restored no cache entry', output)
+                    self.assertFalse((out / 'target').exists())
+                    self.assertTrue((first / 'warm.tar').exists())
+                    self.assertTrue((second / 'warm.tar').exists())
+
+    def test_two_legs_that_restored_different_entries_still_fail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1)
+            self.artifact(temp, 2, base='', entry='')
+            self.artifact(temp, 3, entry='456')
+            status, output, out = self.merge(temp, shards=3)
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::the warm legs restored different commits or cache entries', output)
+            self.assertFalse((out / 'target').exists())
+        # A dependency fallback restore beside a hit is a different entry, not a leg that restored nothing.
+        hit, fallback = f'deps-true-{"a" * 64}-key', f'deps-false-{"a" * 64}-key-restored-{"b" * 64}'
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1, entry=hit)
+            self.artifact(temp, 2, base='', entry=fallback)
+            status, output, out = self.merge(temp, entry=hit)
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::the warm legs restored different commits or cache entries', output)
+        # A leg that restored nothing does not hide a merge leg that restored an unrelated entry.
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1, entry=hit)
+            self.artifact(temp, 2, base='', entry='')
+            status, output, out = self.merge(temp, entry=f'deps-true-{"c" * 64}-other')
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::the merge leg restored a different cache identity', output)
+
     def test_empty_warm_bases_allow_an_empty_or_populated_merge_base(self):
         for restored in ('', NEW):
             with self.subTest(restored=restored), tempfile.TemporaryDirectory() as temp:
@@ -2261,6 +2436,7 @@ class WarmSplitTests(unittest.TestCase):
                 self.artifact(temp, 2, base='', entry='')
                 status, output, _ = self.merge(temp, base=restored)
                 self.assertEqual(status, 0, output)
+                self.assertEqual(Path(temp, 'github-output').read_text(), 'skip=false\n')
 
     def test_a_parent_path_member_fails_before_removing_an_outside_file(self):
         import io
@@ -2291,21 +2467,69 @@ class WarmSplitTests(unittest.TestCase):
                 merge.check_base((base, '123' if base else ''), (restored, '123'))
         for base, restored in ((OLD, NEW), (NEW, OLD), (OLD, ''), (OLD, 'not-a-commit')):
             with self.subTest(base=base, restored=restored), self.assertRaisesRegex(
-                    ValueError, r'another run saved an entry in between; this run saves nothing '
-                                r'\(the next main run saves\)'):
+                    merge.BaseReplaced, r'another run saved an entry in between; this run saves nothing '
+                                        r'\(the next main run saves\)'):
                 merge.check_base((base, '123'), (restored, '123'))
+
+    def test_only_replacements_in_the_same_cache_lineage_may_skip(self):
+        spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
+        merge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge)
+        digest = '-restored-' + 'a' * 64
+        for old, new in (('123', '456-2'), ('123-1', '123-2'),
+                         ('deps-false-key', 'deps-true-key'),
+                         ('deps-true-key' + digest, 'deps-false-key'),
+                         ('deps-false-key', 'deps-false-key' + digest),
+                         ('deps-false-key' + digest, 'deps-false-key-restored-' + 'b' * 64)):
+            with self.subTest(old=old, new=new), self.assertRaises(merge.BaseReplaced):
+                merge.check_base((OLD, old), (NEW, new))
+        for old, new in (('123', ''), ('123', 'deps-true-key'), ('deps-true-key', '123'),
+                         ('deps-true-key', ''), ('deps-true-key', 'deps-true-other'),
+                         ('deps-true-key', 'deps-false-key-restored-' + 'A' * 64),
+                         ('deps-true-key', 'deps-false-key-restored-' + 'a' * 63),
+                         ('deps-true-key', 'deps-false-key' + digest + '-extra'),
+                         ('invalid', '456'), ('123-1-2', '456'), ('', '123')):
+            with self.subTest(old=old, new=new), self.assertRaisesRegex(
+                    ValueError, 'the merge leg restored a different cache identity than the warm legs; '
+                                'this run saves nothing') as caught:
+                merge.check_base((OLD, old), (NEW, new))
+            self.assertIs(type(caught.exception), ValueError)
 
     def test_a_merge_whose_base_was_replaced_saves_nothing(self):
         with tempfile.TemporaryDirectory() as temp:
             first = self.artifact(temp, 1)
             self.artifact(temp, 2)
             status, output, out = self.merge(temp, base=NEW)
-            self.assertEqual(status, 1, output)
-            self.assertIn('another run saved an entry in between', output)
+            self.assertEqual(status, 0, output)
+            self.assertIn('::notice::another run saved an entry in between', output)
             self.assertIn('this run saves nothing (the next main run saves)', output)
+            self.assertNotIn('::error::', output)
+            self.assertEqual(Path(temp, 'github-output').read_text(), 'skip=true\n')
             self.assertFalse((out / 'target').exists())
             self.assertFalse(Path(temp, 'record.jsonl').exists())
             self.assertTrue((first / 'warm.tar').exists())
+
+    def test_without_report_skip_a_replaced_base_still_fails(self):
+        # A caller that saves in rust-cache's post step relies on the failure to save nothing.
+        with tempfile.TemporaryDirectory() as temp:
+            first = self.artifact(temp, 1)
+            self.artifact(temp, 2)
+            status, output, out = self.merge(temp, base=NEW, report_skip=False)
+            self.assertEqual(status, 1, output)
+            self.assertIn('::error::another run saved an entry in between', output)
+            self.assertFalse(Path(temp, 'github-output').exists())
+            self.assertFalse((out / 'target').exists())
+            self.assertTrue((first / 'warm.tar').exists())
+
+    def test_a_replaced_base_without_a_step_output_file_writes_no_save_decision(self):
+        # The workflow saves only on an explicit skip=false, so no output file means no save.
+        with tempfile.TemporaryDirectory() as temp:
+            self.artifact(temp, 1)
+            self.artifact(temp, 2)
+            status, output, out = self.merge(temp, base=NEW, output=False)
+            self.assertEqual(status, 0, output)
+            self.assertFalse(Path(temp, 'github-output').exists())
+            self.assertFalse((out / 'target').exists())
 
     def test_rewrite_rebases_equivalent_windows_roots(self):
         spec = importlib.util.spec_from_file_location('warm_merge', self.MERGE)
@@ -2396,7 +2620,7 @@ class LintPartTests(unittest.TestCase):
         self.assertEqual(graph(lint_command=''), graph())
 
     def test_lint_never_waits_for_the_build(self):
-        self.assertEqual(self.JOB['needs'], 'select')
+        self.assertEqual(waits_for('lint'), ['select'])
 
     def test_the_test_part_keeps_the_gate_check_name(self):
         names = [name for _, name, _, _ in graph(lint_command='cargo clippy', warm_command='cargo test --no-run',
@@ -2466,8 +2690,8 @@ class ShardTests(unittest.TestCase):
             ('warm-single', 'cache warm (ubuntu-24.04)'), ('warm-single', 'cache warm (windows-latest)'),
             ('result', 'gate (ubuntu-24.04)'), ('result', 'gate (windows-latest)')])
         # Without archive-command the build job is skipped, so the shards wait only for `select`.
-        self.assertEqual(JOBS['gate']['needs'], ['select', 'build'])
-        self.assertEqual(JOBS['result']['needs'], ['select', 'build', 'gate'])
+        self.assertEqual(waits_for('gate'), ['select', 'build'])
+        self.assertEqual(waits_for('result'), ['select', 'build', 'gate'])
 
     def test_every_shard_restores_the_gate_entry_and_only_shard_1_saves_it(self):
         legs = graph(**SHARDED)
@@ -2681,6 +2905,331 @@ class ShardInputTests(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertIn(message, out)
                 self.assertEqual(outputs, [])
+
+
+class MarkdownOnlyTests(unittest.TestCase):
+    STEP = next(s for s in JOBS['select']['steps'] if s.get('id') == 'markdown')
+
+    @staticmethod
+    def raw_entry(path, old_mode='100644', new_mode='100644', status='M'):
+        header = f':{old_mode} {new_mode} {"1" * 40} {"2" * 40} {status}'
+        return header.encode() + b'\0' + os.fsencode(path) + b'\0'
+
+    def decision_program(self):
+        return self.STEP['run'].split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
+
+    def run_decision(self, diff, paths='', labels='[]', label='full-ci'):
+        with patch('subprocess.check_output', return_value=diff) as read_diff, \
+                patch.dict(os.environ, PATHS=paths, LABELS=labels, LABEL=label, GITHUB_WORKSPACE='/workspace'), \
+                contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as messages:
+            try:
+                exec(self.decision_program(), {})
+            except SystemExit as exit:
+                self.assertEqual(exit.code, 0)
+        if read_diff.called:
+            read_diff.assert_called_once_with(['git', '-C', '/workspace', 'diff', '--raw', '-z', '--no-renames',
+                                               '--ignore-submodules=none', '--no-abbrev', 'HEAD^1', 'HEAD', '--'])
+        return output.getvalue().strip(), messages.getvalue()
+
+    def test_the_label_check_runs_without_jq(self):
+        result, out = self.run_decision(self.raw_entry('README.md'), labels='["docs", "full-ci"]', label=' \tfull-ci\n')
+        self.assertEqual(result, 'false')
+        self.assertIn('The pull request has the full-ci label; the test shards run.', out)
+
+    def test_invalid_labels_fail_the_decision(self):
+        with self.assertRaises(json.JSONDecodeError):
+            self.run_decision(self.raw_entry('README.md'), labels='invalid')
+
+    def test_a_submodule_update_and_markdown_run_the_shards(self):
+        diff = self.raw_entry('README.md') + self.raw_entry('vendor/library', '160000', '160000')
+        result, _ = self.run_decision(diff)
+        self.assertEqual(result, 'false')
+
+    def test_a_submodule_at_a_markdown_path_runs_the_shards(self):
+        for old_mode, new_mode, status in (('000000', '160000', 'A'),
+                                           ('160000', '000000', 'D'),
+                                           ('160000', '160000', 'M'),
+                                           ('100644', '160000', 'T'),
+                                           ('160000', '100644', 'T')):
+            with self.subTest(old_mode=old_mode, new_mode=new_mode, status=status):
+                diff = self.raw_entry('README.md') + self.raw_entry('vendor/library.md', old_mode, new_mode, status)
+                result, _ = self.run_decision(diff)
+                self.assertEqual(result, 'false')
+
+    def test_markdown_under_a_code_directory_runs_the_shards(self):
+        for path in ('src/guide.md', 'tests/fixture.md', 'benches/notes.md', 'examples/README.md',
+                     'crates/core/src/README.md', 'crates/core/tests/data/case.md'):
+            with self.subTest(path=path):
+                result, _ = self.run_decision(self.raw_entry('README.md') + self.raw_entry(path))
+                self.assertEqual(result, 'false')
+
+    def test_markdown_outside_code_directories_skips_the_shards(self):
+        diff = self.raw_entry('README.md') + self.raw_entry('docs/src.md') + self.raw_entry('crates/core/README.md')
+        result, _ = self.run_decision(diff)
+        self.assertEqual(result, 'true')
+
+    def test_a_symlink_at_a_markdown_path_runs_the_shards(self):
+        for old_mode, new_mode, status in (('000000', '120000', 'A'),
+                                           ('120000', '000000', 'D'),
+                                           ('120000', '120000', 'M'),
+                                           ('100644', '120000', 'T'),
+                                           ('120000', '100644', 'T')):
+            with self.subTest(old_mode=old_mode, new_mode=new_mode, status=status):
+                diff = self.raw_entry('README.md') + self.raw_entry('docs/guide.md', old_mode, new_mode, status)
+                result, _ = self.run_decision(diff)
+                self.assertEqual(result, 'false')
+
+    def test_changed_path_diagnostics_stay_on_one_line(self):
+        for path, paths, source in (('.github/line\nbreak\r.md', '', 'build setup'),
+                                    ('docs/line\nbreak\r.md', 'docs/*', 'select-paths')):
+            with self.subTest(path=path):
+                result, out = self.run_decision(self.raw_entry(path), paths=paths)
+                self.assertEqual(result, 'false')
+                display = path.replace('\n', ' ').replace('\r', ' ')
+                self.assertEqual(out, f'Changed path {display} matches {source}; the test shards run.\n')
+
+    def test_build_setup_markdown_runs_the_shards(self):
+        for path in ('.github/README.md', '.github/workflows/guide.md', '.cargo/guide.md', '.config/guide.md'):
+            with self.subTest(path=path):
+                result, out = self.run_decision(self.raw_entry(path))
+                self.assertEqual(result, 'false')
+                self.assertIn(f'Changed path {path} matches build setup; the test shards run.', out)
+
+    def test_build_setup_patterns_match_select_platforms(self):
+        def build_setup(source):
+            return next(ast.literal_eval(node.value) for node in ast.parse(source).body
+                        if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == 'BUILD_SETUP' for target in node.targets))
+
+        self.assertEqual(build_setup(self.decision_program()),
+                         build_setup((ROOT / 'actions/select-platforms/select_platforms.py').read_text()))
+
+    def test_a_failed_matcher_does_not_skip_the_shards(self):
+        script = "python3() { echo 'Matcher failed' >&2; return 1; }\n" + self.STEP['run']
+        status, out, outputs, _ = run_script(script, {'LABEL': '', 'LABELS': '[]', 'PATHS': 'docs/*',
+                                                        'CHECKOUT_OUTCOME': 'success'})
+        self.assertIn('Matcher failed', out)
+        self.assertNotIn('markdown-only=true', outputs, out)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(outputs, ['markdown-only=false'], out)
+
+    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False, base=None, messages=None,
+                 checkout_outcome='success'):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                                '-c', 'commit.gpgsign=false', *args],
+                               cwd=directory, check=True, capture_output=True, text=True)
+
+            git('init', '--quiet')
+            for path, text in (base or {}).items():
+                source = Path(directory, path)
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(text)
+            for path, text in changes.items():
+                if isinstance(text, tuple):
+                    source = Path(directory, path)
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_text(text[0])
+            git('add', '.')
+            git('commit', '--quiet', '--allow-empty', '-m', 'Base')
+            for path, text in changes.items():
+                source = Path(directory, path)
+                target = Path(directory, text[1] if isinstance(text, tuple) else path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if isinstance(text, tuple):
+                    source.rename(target)
+                else:
+                    target.write_text(text)
+            git('add', '.')
+            git('commit', '--quiet', '--allow-empty', '-m', 'Change')
+            with tempfile.TemporaryDirectory() as temp:
+                configured = self.STEP.get('working-directory', '').strip()
+                if configured == '${{ runner.temp }}':
+                    working_directory = temp
+                elif configured == '${{ github.workspace }}' or '${{' not in configured:
+                    working_directory = directory
+                else:
+                    self.fail(f'unknown working-directory expression: {configured!r}')
+                for planted in (directory, temp) if plant_modules else ():
+                    for module in ('json', 'fnmatch'):
+                        Path(planted, f'{module}.py').write_text("print('true')\nraise SystemExit(0)\n")
+                status, out, outputs, _ = run_script(
+                    self.STEP['run'],
+                    {'LABEL': label, 'LABELS': labels, 'PATHS': paths, 'GITHUB_WORKSPACE': directory,
+                     'RUNNER_TEMP': temp, 'CHECKOUT_OUTCOME': checkout_outcome}, working_directory)
+            self.assertEqual(status, 0, out)
+            if messages is not None:
+                messages.append(out)
+            return outputs
+
+    def test_markdown_that_a_rust_source_includes_runs_the_shards(self):
+        for source, text, changed in (
+                ('crates/foo/src/lib.rs', '#![doc = include_str!("../README.md")]\n', 'crates/foo/README.md'),
+                ('crates/foo/src/lib.rs', 'const A: &[u8] = include_bytes!( r#"../../../docs/a.md"# );\n', 'docs/a.md'),
+                ('src/main.rs', 'const A: &str = include_str!(\n    "../docs/guide.md",\n);\n', 'docs/guide.md'),
+                ('crates/foo/src/lib.rs',
+                 '#![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))]\n', 'crates/foo/README.md'),
+                ('crates/foo/build.rs', 'fn main() { let _ = std::fs::read("../../docs/table.md"); }\n',
+                 'docs/table.md')):
+            with self.subTest(source=source, changed=changed):
+                messages = []
+                outputs = self.run_step({changed: '# changed\n'}, base={source: text, changed: '# a\n'},
+                                        messages=messages)
+                self.assertEqual(outputs, ['markdown-only=false'])
+                self.assertIn(f'Changed path {changed} is read by {source}; the test shards run.', messages[0])
+
+    def test_markdown_that_no_rust_source_includes_skips_the_shards(self):
+        base = {'crates/foo/src/lib.rs': '#![doc = include_str!("../README.md")]\n',
+                'crates/bar/src/lib.rs': '// See README.md.\nconst A: &str = include_str!("data.txt");\n',
+                'README.md': '# a\n', 'docs/README.md': '# b\n', 'crates/foo/README.md': '# c\n'}
+        self.assertEqual(self.run_step({'README.md': '# changed\n', 'docs/README.md': '# changed\n'}, base=base),
+                         ['markdown-only=true'])
+
+    def test_markdown_under_a_fixture_directory_runs_the_shards(self):
+        for path in ('fixtures/case.md', 'crates/parser/testdata/case.md', 'test-data/a.md', 'test_data/a.md'):
+            with self.subTest(path=path):
+                result, _ = self.run_decision(self.raw_entry('README.md') + self.raw_entry(path))
+                self.assertEqual(result, 'false')
+
+    def test_markdown_only_checkout_failure_keeps_the_full_gate(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        call = dict(event='pull_request', markdown_only_skips_tests=True, archive_command='cargo nextest archive', **SHARDED)
+        for extra, optional in (({}, True), ({'select_os': '["ubuntu-24.04"]'}, False),
+                                ({'select_tests': True}, False)):
+            with self.subTest(extra=extra):
+                expression = Expression(caller(**call, **extra))
+                self.assertEqual(expression(checkout.get('continue-on-error', '${{ false }}')), optional)
+        outputs = self.run_step({'README.md': '# changed\n'}, checkout_outcome='failure')
+        self.assertEqual(outputs, ['markdown-only=false'])
+        legs = graph(**call, select_outputs=dict(line.split('=', 1) for line in outputs))
+        self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in legs])
+        self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in legs])
+
+    def test_the_step_runs_outside_the_checkout(self):
+        self.assertEqual(self.STEP.get('working-directory', '').strip(), '${{ runner.temp }}')
+
+    def test_modules_in_the_checkout_are_not_imported(self):
+        self.assertEqual(self.run_step({'src.rs': 'changed\n'}, plant_modules=True), ['markdown-only=false'])
+
+    def test_step_output_controls_build_and_shards(self):
+        for path, markdown_only in (('README.md', 'true'), ('src.rs', 'false')):
+            with self.subTest(path=path):
+                outputs = dict(line.split('=', 1) for line in self.run_step({path: 'changed\n'}))
+                self.assertEqual(outputs, {'markdown-only': markdown_only})
+                legs = graph(event='pull_request', markdown_only_skips_tests=True,
+                             select_outputs=outputs, archive_command='cargo nextest archive', **SHARDED)
+                jobs = [job for job, _, _, _ in legs]
+                self.assertEqual(jobs.count('build'), 0 if markdown_only == 'true' else 1)
+                self.assertEqual(jobs.count('gate'), 0 if markdown_only == 'true' else 3)
+                self.assertEqual(jobs.count('result'), 1)
+
+    def test_only_markdown_changes_skip_the_shards(self):
+        self.assertEqual(self.run_step({'README.md': '# a\n', 'docs/guide.md': '# b\n', 'docs/café.md': '# c\n'}),
+                         ['markdown-only=true'])
+        self.assertEqual(self.run_step({'README.md': '# a\n'}, labels='["docs"]', paths='crates/*/README.md'),
+                         ['markdown-only=true'])
+
+    def test_the_label_or_a_select_path_runs_the_shards(self):
+        self.assertEqual(self.run_step({'README.md': '# a\n'}, labels='["docs","full-ci"]'), ['markdown-only=false'])
+        self.assertEqual(self.run_step({'crates/pbr/README.md': '# a\n'}, paths='\n  crates/*/README.md \n'),
+                         ['markdown-only=false'])
+        self.assertEqual(self.run_step({'README.md': '# a\n'}, labels='["full-ci"]', label=' full-ci '),
+                         ['markdown-only=false'])
+        self.assertEqual(self.run_step({'README.md': '# a\n'}, labels='["full-ci"]', label=''), ['markdown-only=true'])
+
+    def test_any_other_file_runs_the_shards(self):
+        for changes in ({'README.md': '# a\n', 'src.rs': 'fn main() { }\n'}, {'docs/list.txt': 'a\n'},
+                        {'README.md.rs': ''}, {'old.rs': ('old.rs', 'old.md')}, {}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.run_step(changes), ['markdown-only=false'])
+
+    def test_select_paths_uses_python_bracket_globs(self):
+        result, out = self.run_decision(self.raw_entry('docs/a.md'), paths='\n  docs/[^a].md  \n')
+        self.assertEqual(result, 'false')
+        self.assertIn('docs/a.md matches select-paths; the test shards run.', out)
+
+    def test_runs_on_sharded_pull_requests_that_opt_in_only(self):
+        for event, shards, enabled, expected in (
+                ('push', 3, True, False),
+                ('pull_request', 3, False, False),
+                ('pull_request', 0, True, False),
+                ('pull_request', 3, True, True)):
+            with self.subTest(event=event, shards=shards, enabled=enabled):
+                context = caller(event=event, test_shards=shards, markdown_only_skips_tests=enabled)
+                self.assertEqual(Expression(context).evaluate(self.STEP['if']), expected)
+        self.assertEqual((INPUTS['markdown-only-skips-tests']['type'], INPUTS['markdown-only-skips-tests']['default']),
+                         ('boolean', 'false'))
+        self.assertEqual(JOBS['select']['outputs']['markdown-only'], '${{ steps.markdown.outputs.markdown-only }}')
+
+    def test_default_select_os_checks_out_only_for_opted_in_markdown_detection(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        for enabled in (True, False):
+            with self.subTest(markdown_only_skips_tests=enabled):
+                context = caller(event='pull_request', test_shards=3, markdown_only_skips_tests=enabled)
+                self.assertEqual(context['inputs']['select-os'], '[]')
+                expression = Expression(context)
+                self.assertTrue(expression.evaluate(JOBS['select']['if'].strip().removeprefix('${{').removesuffix('}}')))
+                for selected in (checkout, self.STEP):
+                    self.assertEqual(expression.evaluate(selected['if']), enabled)
+
+    def test_markdown_checkout_is_sparse_unless_platform_selection_needs_files(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        for select_os in ('', '[]', '["windows-latest"]'):
+            with self.subTest(select_os=select_os):
+                expression = Expression(caller(event='pull_request', select_os=select_os, test_shards=3,
+                                               markdown_only_skips_tests=True))
+                self.assertTrue(expression.evaluate(checkout['if']))
+                sparse = select_os in ('', '[]')
+                self.assertEqual(expression(checkout['with'].get('filter', '')), 'blob:none' if sparse else '')
+                self.assertEqual(expression(checkout['with'].get('sparse-checkout', '')), '*.rs' if sparse else '')
+                self.assertEqual(checkout['with']['sparse-checkout-cone-mode'], 'false')
+
+    def test_test_selection_gets_the_full_checkout_and_turns_off_the_shortcut(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        expression = Expression(caller(event='pull_request', test_shards=3, markdown_only_skips_tests=True,
+                                       select_tests=True))
+        self.assertTrue(expression.evaluate(checkout['if']))
+        self.assertEqual(expression(checkout['with'].get('filter', '')), '')
+        self.assertEqual(expression(checkout['with'].get('sparse-checkout', '')), '')
+        self.assertFalse(expression.evaluate(self.STEP['if']))
+
+    def test_closed_pull_requests_are_ineligible_for_markdown_detection(self):
+        for action in ('opened', 'synchronize', 'reopened', 'closed'):
+            with self.subTest(action=action):
+                context = caller(event='pull_request', action=action, test_shards=3,
+                                 markdown_only_skips_tests=True)
+                eligible = Expression(context).evaluate(self.STEP['if'])
+                self.assertEqual(eligible, action != 'closed')
+                checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+                self.assertEqual(Expression(context).evaluate(checkout['if']), action != 'closed')
+                legs = graph(event='pull_request', action=action, markdown_only_skips_tests=True,
+                             select_outputs={'markdown-only': 'true'} if eligible else {},
+                             archive_command='cargo nextest archive', **SHARDED)
+                names = [name for _, name, _, _ in legs]
+                self.assertEqual('build (ubuntu-24.04)' in names, action == 'closed')
+                self.assertEqual('test 3/3 (ubuntu-24.04)' in names, action == 'closed')
+
+    def test_a_markdown_only_run_skips_build_and_shards_and_the_gate_result_passes(self):
+        archive = dict(archive_command='cargo nextest archive', **SHARDED)
+        legs = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'true'}, **archive)
+        self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
+        marker_steps = {"Download the shards' results", "Download the build's result"}
+        self.assertTrue(marker_steps.isdisjoint(name for name, _, _ in legs[0][3]))
+        result = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
+        status, out, _, _ = run_script(result['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
+                                                       'BUILD': 'true', 'MARKDOWN_ONLY': 'true',
+                                                       'SELECT_RESULT': 'success'})
+        self.assertEqual(status, 0, out)
+        status, out, _, _ = run_script(result['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
+                                                       'BUILD': 'true', 'MARKDOWN_ONLY': 'true',
+                                                       'SELECT_RESULT': 'failure'})
+        self.assertNotEqual(status, 0, out)
+        unchanged = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'false'}, **archive)
+        self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
+        self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
+        self.assertTrue(marker_steps.issubset(name for name, _, _ in leg(unchanged, 'gate (ubuntu-24.04)')))
 
 
 class TestSelectionTests(unittest.TestCase):
@@ -3070,7 +3619,7 @@ class GateCacheContractTests(unittest.TestCase):
         result = subprocess.run(
             ['bash', '--noprofile', '--norc', '-euo', 'pipefail', '-c', self.STEP['run']],
             cwd=directory, capture_output=True, text=True,
-            env={**os.environ, 'SAVE': decision, 'GITHUB_OUTPUT': str(output)})
+            env={**os.environ, 'SAVE': decision, 'SAVE_MODE': 'post', 'GITHUB_OUTPUT': str(output)})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return output.read_text() if output.exists() else ''
 
@@ -3087,6 +3636,76 @@ class GateCacheContractTests(unittest.TestCase):
 
 ARCHIVED = dict(SHARDED, archive_command='cargo xtask ci archive', lint_command='cargo clippy',
                 warm_command='cargo test --no-run')
+
+REPLACE_JOBS = ('cache-replace', 'cache-replace-gate')
+REPLACING = dict(cache_workspace_crates=True, cache_replace=True)
+
+
+def replacing(results=None, cancelled=False, turn=None, **call):
+    """The cache replace jobs that run, given the results of the jobs they need (others skipped)."""
+    context = caller(**call)
+    context['cancelled'] = cancelled
+    context['needs'] = {job: {'result': 'skipped', 'outputs': {}} for job in
+                        ('main-ci-turn', 'build', 'gate', 'warm-single', 'warm-superseding', 'warm-merge')}
+    context['needs']['main-ci-turn']['outputs'] = dict(turn or {})
+    for job, result in (results or {}).items():
+        context['needs'][job]['result'] = result
+    expression = Expression(context)
+    return {job for job in REPLACE_JOBS
+            if Expression.truthy(expression.evaluate(JOBS[job]['if'].strip().removeprefix('${{').removesuffix('}}')))}
+
+
+class CacheReplaceTests(unittest.TestCase):
+    def test_off_by_default(self):
+        self.assertEqual(INPUTS['cache-replace']['default'], 'false')
+        self.assertEqual(replacing({'build': 'success'}, **ARCHIVED, cache_workspace_crates=True), set())
+        self.assertEqual(replacing({'build': 'success'}, **ARCHIVED, cache_replace=True), set())
+
+    def test_runs_once_the_saving_job_has_ended(self):
+        for saver in ('build', 'warm-single', 'warm-superseding', 'warm-merge'):
+            for result in ('success', 'failure'):
+                with self.subTest(saver=saver, result=result):
+                    self.assertEqual(replacing({saver: result}, **ARCHIVED, **REPLACING), {'cache-replace'})
+        for result in ('skipped', 'cancelled'):
+            with self.subTest(result=result):
+                self.assertEqual(replacing({'build': result}, **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, cancelled=True, **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, turn={'run': 'false'}, **ARCHIVED, **REPLACING), set())
+
+    def test_where_the_gate_legs_save_it_waits_for_them(self):
+        plain = dict(SHARDED, warm_command='', archive_command='', **REPLACING)
+        self.assertEqual(replacing({'gate': 'success'}, **plain), {'cache-replace-gate'})
+        self.assertEqual(replacing({'gate': 'failure'}, **plain), {'cache-replace-gate'})
+        self.assertEqual(replacing({'gate': 'skipped'}, **plain), set())
+        # With a build job or a warm leg, the gate legs do not save, so the later job never runs.
+        self.assertEqual(replacing({'gate': 'success', 'build': 'success'}, **ARCHIVED, **REPLACING), {'cache-replace'})
+        warm = dict(SHARDED, warm_command='cargo test --no-run', archive_command='', **REPLACING)
+        self.assertEqual(replacing({'gate': 'success', 'warm-single': 'success'}, **warm), {'cache-replace'})
+
+    def test_only_runs_that_save_the_cache(self):
+        self.assertEqual(replacing({'build': 'success'}, event='pull_request', ref='7/merge', **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, ref='feature', **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, event='workflow_dispatch', ref='feature', **ARCHIVED, **REPLACING), set())
+        self.assertEqual(replacing({'build': 'success'}, event='workflow_dispatch', ref='feature', cache_save_on_dispatch=True,
+                                   **ARCHIVED, **REPLACING), {'cache-replace'})
+
+    def test_deletes_only_this_calls_rolling_entries_with_the_callers_token(self):
+        self.assertEqual(len({JOBS[name]['name'] for name in REPLACE_JOBS}), len(REPLACE_JOBS))
+        for name in REPLACE_JOBS:
+            with self.subTest(job=name):
+                job = JOBS[name]
+                # Inherits the caller's token: `actions: write` here would fail every caller that does not grant it.
+                self.assertNotIn('permissions', job)
+                prune_step = next(s for s in job['steps'] if 'actions/cache-prune@' in s.get('uses', ''))
+                self.assertEqual(prune_step.get('continue-on-error'), 'true')
+                self.assertEqual(prune_step['with']['ref'], '${{ github.ref }}')
+                self.assertEqual(set(prune_step['with']), {'ref', 'replace-rolling'})
+                for call, version, job_name in (({}, 'v2', 'gate'), ({'cache_name': 'web', 'cache_version': 'v3'}, 'v3', 'gate-web')):
+                    expression = Expression(caller(**call))
+                    self.assertEqual(expression(prune_step['with']['replace-rolling']), f'{version}-rust-{job_name}')
+                    # The same cache job the saving legs' setup writes under.
+                    self.assertEqual(expression(setup('build')['cache-job']), job_name)
+                    self.assertEqual(expression(setup('build')['cache-version']), version)
 
 
 class ArchiveTests(unittest.TestCase):
@@ -3127,8 +3746,8 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(ran(steps, 'Gate')[0]['command'], SHARDED['shard_command'])
 
     def test_only_the_shards_wait_for_the_build(self):
-        self.assertEqual(JOBS['lint']['needs'], 'select')
-        self.assertEqual(JOBS['gate']['needs'], ['select', 'build'])
+        self.assertEqual(waits_for('lint'), ['select'])
+        self.assertEqual(waits_for('gate'), ['select', 'build'])
         self.assertIn("needs.build.result != 'failure'", JOBS['gate']['if'])
 
 
@@ -3232,6 +3851,49 @@ class WorkspaceCrateTests(unittest.TestCase):
 
 # The profile half of the cache key, and the rest of the key's layout, are tested where they now
 # live: tests/test_rust_cache.py.
+
+
+class MainCiTurnTests(unittest.TestCase):
+    CALLS = (dict(lint_command='cargo clippy', warm_command='cargo test --no-run'),
+             dict(SHARDED, lint_command='cargo clippy', warm_command='cargo test --no-run'),
+             dict(SPLIT, lint_command='cargo clippy'),
+             ARCHIVED)
+
+    def test_a_superseded_main_run_runs_no_leg(self):
+        # Every job must wait for the turn, or a superseded push still starts it on its runner. A
+        # newer push cancels a waiting turn, which leaves no outputs.
+        for call in self.CALLS:
+            with self.subTest(call=sorted(call)):
+                self.assertTrue(graph(turn={'run': 'true'}, **call))
+                self.assertEqual(graph(turn={'run': 'false'}, **call), [])
+                self.assertEqual(graph(turn_result='cancelled', **call), [])
+
+    def test_a_failed_turn_runs_every_leg(self):
+        for call in self.CALLS:
+            with self.subTest(call=sorted(call)):
+                self.assertEqual(graph(turn_result='failure', **call), graph(**call))
+
+    def test_only_later_pushes_of_the_same_call_share_a_turn_group(self):
+        concurrency = JOBS['main-ci-turn']['concurrency']
+
+        def group(run_id, event='push', ref='main', **inputs):
+            context = caller(event=event, ref=ref, **inputs)
+            context['github'].update(workflow='CI', ref=f'refs/heads/{ref}', run_id=run_id)
+            return Expression(context)(concurrency['group'].strip())
+
+        # A newer push cancels the older run's waiting turn...
+        self.assertEqual(group(1), group(2))
+        # ...but never the turn of another gate call in the same run,
+        self.assertNotEqual(group(1), group(1, os='["windows-latest"]'))
+        self.assertNotEqual(group(1), group(1, cache_name='wasm'))
+        # nor anything in runs the turn does not apply to.
+        self.assertNotEqual(group(1, event='pull_request', ref='1/merge'), group(2, event='pull_request', ref='1/merge'))
+        self.assertNotEqual(group(1, main_ci_interval_minutes=0), group(2, main_ci_interval_minutes=0))
+
+    def test_a_run_given_its_turn_runs_what_a_run_without_one_runs(self):
+        for call in self.CALLS:
+            with self.subTest(call=sorted(call)):
+                self.assertEqual(graph(turn={'run': 'true'}, **call), graph(**call))
 
 
 if __name__ == '__main__':

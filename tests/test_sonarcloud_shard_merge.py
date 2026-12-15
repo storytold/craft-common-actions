@@ -184,6 +184,39 @@ pathlib.Path(args[args.index('-o') + 1]).write_text('merged')
                       'profraw/shard-3-two.profraw: ', result.stdout)
         self.assertFalse((workspace / 'profdata').exists())
 
+    @unittest.skipUnless(llvm_release(), 'requires clang and llvm-profdata from /usr/lib/llvm-*')
+    def test_test_processes_of_one_binary_share_raw_profiles(self):
+        # nextest starts one process per test, so a raw profile per process grows with the test count.
+        clang, profdata = llvm_release()
+        tests = next(step for step in self.shard_steps if step.get('name') == "Run this shard's tests")
+        runs = 12
+        with tempfile.TemporaryDirectory(prefix='sonar pool ') as temp:
+            root = Path(temp)
+            source = root / 'main.c'
+            source.write_text('int twice(int x) { return 2 * x; }\n'
+                              'int main(int argc, char **argv) { (void)argv; return twice(argc) - 2; }\n')
+            binary = root / 'main'
+            built = subprocess.run([str(clang), '-fprofile-instr-generate', '-fcoverage-mapping',
+                                    str(source), '-o', str(binary)], capture_output=True, text=True)
+            if built.returncode != 0:
+                self.skipTest(f'{clang} cannot build an instrumented binary: {built.stderr}')
+            pattern = (tests['env']['LLVM_PROFILE_FILE']
+                       .replace('${{ github.workspace }}', str(root))
+                       .replace('${{ matrix.shard }}', '3'))
+            for _ in range(runs):
+                subprocess.run([str(binary)], check=True, env={**os.environ, 'LLVM_PROFILE_FILE': pattern})
+            written = sorted((root / 'profraw').iterdir())
+            self.assertLess(len(written), runs, [path.name for path in written])
+            profiles = {path.name: path.read_bytes() for path in written}
+
+        result, workspace = self.run_merge(profiles, profdata)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        shown = subprocess.run([str(profdata), 'show', '--function=twice', '--counts',
+                                str(workspace / 'profdata/shard-3.profdata')],
+                               check=True, capture_output=True, text=True)
+        # Every process's call is counted once in the shared files.
+        self.assertIn(f'Function count: {runs}', shown.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

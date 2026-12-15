@@ -1,0 +1,86 @@
+name: Craft regression matrix
+
+on:
+  workflow_call:
+    inputs:
+      manifest: { type: string, required: true }
+      profile: { type: string, required: true }
+      runners:
+        description: JSON mapping of catalog targets to runner labels and optional runner classes
+        type: string
+        required: true
+      source_ref: { type: string }
+      base: { type: string }
+      scenario: { type: string }
+      candidate_artifact_id: { type: string }
+      candidate_run_id: { type: string }
+      max_parallel: { type: number, default: 1 }
+    outputs:
+      report_artifact_prefix:
+        description: Scope used to collect this matrix's evidence from the current run
+        value: ${{ jobs.plan.outputs.report_artifact_prefix }}
+      source_ref:
+        description: Full source commit used by every worker
+        value: ${{ jobs.plan.outputs.source_ref }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      has_scenarios: ${{ steps.plan.outputs.has_scenarios }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      report_artifact_prefix: ${{ steps.plan.outputs.report_artifact_prefix }}
+      source_ref: ${{ steps.plan.outputs.source_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          ref: ${{ inputs.source_ref || github.sha }}
+          fetch-depth: ${{ inputs.base != '' && '0' || '1' }}
+          filter: ${{ inputs.base != '' && 'blob:none' || '' }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: regression-tooling
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Plan the regression matrix
+        id: plan
+        env:
+          CRAFT_MANIFEST: ${{ inputs.manifest }}
+          CRAFT_PROFILE: ${{ inputs.profile }}
+          CRAFT_SCENARIO: ${{ inputs.scenario }}
+          CRAFT_BASE: ${{ inputs.base }}
+          CRAFT_RUNNERS: ${{ inputs.runners }}
+        run: python -B regression-tooling/scripts/craft-regression-workflow.py plan-matrix
+
+  regression:
+    needs: plan
+    if: needs.plan.outputs.has_scenarios == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max_parallel }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: ./.github/workflows/regression.yml
+    with:
+      manifest: ${{ inputs.manifest }}
+      profile: ${{ inputs.profile }}
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      runner_class: ${{ matrix.runner_class }}
+      desktop_input: ${{ matrix.desktop_input }}
+      source_ref: ${{ needs.plan.outputs.source_ref }}
+      selected_scenarios: ${{ matrix.selected_scenarios }}
+      candidate_artifact_id: ${{ inputs.candidate_artifact_id }}
+      candidate_run_id: ${{ inputs.candidate_run_id }}
+      report_artifact_name: ${{ format('{0}-{1}-{2}', needs.plan.outputs.report_artifact_prefix, matrix.target, github.run_attempt) }}
+      report_artifact_prefix: ${{ inputs.profile == 'release' && needs.plan.outputs.report_artifact_prefix || '' }}
