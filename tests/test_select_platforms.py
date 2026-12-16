@@ -1790,6 +1790,8 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[cfg(test)] mod tests { use super::*; #[test] fn t() { assert!(has_traversal("../")); } }',
             'fn label(p: &str) -> String { p.to_owned() } #[test] fn t() { assert_eq!(label(Some("../").unwrap()), "x"); }',
             'const TOKENS: &[&str] = &["/../", "//"]; #[test] fn t() { fuzz(TOKENS); }',
+            # A concat of another array does not append the table's entries.
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = ["a", "b"].concat(); fuzz(STEPS); }',
         )
         for text in cases:
             with self.subTest(text=text):
@@ -1878,6 +1880,23 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(check(p), true); } }',
             'fn scan(p: &str) -> bool { p.is_empty() } fn main() { '
             'let (scan, _) = (|p: &str| std::fs::read_dir(p).is_ok(), 0); assert!(scan("../")); }',
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(check(p), l); } '
+            'let range = ..rows; std::fs::read_dir(range.end[0].0).unwrap(); }',
+            'struct Scanner; impl Scanner { fn scan(&self, p: &str) -> bool { std::fs::symlink_metadata(p).is_ok() } } '
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(Scanner.scan(p), true); } }',
+            'use std::fs::symlink_metadata as probe; '
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(probe(p).is_ok(), true); } }',
+            'use std::fs::symlink_metadata as probe; fn check(p: &str) -> bool { probe(p).is_ok() } '
+            'fn main() { assert!(check("../")); }',
+            'use std::fs::symlink_metadata as probe; fn main() { assert!(probe("../").is_ok()); }',
+            'use std::fs::symlink_metadata as probe; fn check(p: &str) -> bool { probe(p).is_ok() } '
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(check(p), true); } }',
+            'const STEPS: [&str; 2] = ["/../", "b/data"]; fn main() { std::fs::read_dir(STEPS.concat()).unwrap(); }',
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).unwrap(); }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { let p = format!(".{}", STEPS[0]); std::fs::read_dir(p).unwrap(); }',
+            'static STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { let p = String::from(".") + STEPS.first().unwrap(); std::fs::read_dir(p).unwrap(); }',
         )
         for text in reads:
             with self.subTest(text=text):

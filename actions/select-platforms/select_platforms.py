@@ -102,7 +102,7 @@ _DATA_LITERAL = r'(?:[bc]?r\#*"[^"]*"\#*|[bc]?"[^"]*")'
 _LITERAL_LIST = _DATA_LITERAL + r'(?:\s*,\s*' + _DATA_LITERAL + r')*\s*,?'
 # A `const` or `static` item whose whole initializer is an array of string literals.
 CONST_STRING_ARRAY = re.compile(
-    r'\b(?:const|static)\s+(?:mut\s+)?(?:r#)?\w+\s*:\s*(?:[^\[\]=;{}]|\[[^\]]*\])+='
+    r'\b(?:const|static)\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*:\s*(?:[^\[\]=;{}]|\[[^\]]*\])+='
     r'\s*&?\s*(?P<array>\[\s*' + _LITERAL_LIST + r'\s*\])\s*;')
 PREFIX_TEST_LIST = re.compile(r'\[\s*' + _LITERAL_LIST + r'\s*\]\s*\.\s*iter\s*\(\s*\)'
                               r'\s*\.\s*any\s*\(\s*\|\s*(?P<parameter>\w+)\s*\|\s*'
@@ -112,6 +112,14 @@ TUPLE_DATA_LIST = re.compile(r'\[\s*(?:\(\s*' + _DATA_LITERAL + r'\s*,\s*' + _LI
                              + r'\s*\)\s*,?\s*)+\]')
 LOOP_BODY = re.compile(r'\s*\{')
 TUPLE_FOR = re.compile(r'\bfor\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+in\s*\Z')
+# A name is used unless a member access precedes it; a range operator (`..name`) is a use.
+NAME_USE = r'(?:(?<![.\w])|(?<=\.\.))'
+# A `concat` or `join` call on an array, and a `let`, `const` or `static` that binds the array after it.
+ARRAY_JOIN = re.compile(r'\s*\.\s*(?:concat\s*\(\s*\)|join\s*\()')
+ARRAY_BINDING = re.compile(r'\b(?:let|const|static)\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*'
+                           r'(?::(?:[^\[\]=;{}]|\[[^\]]*\])+)?=\s*&?\s*\Z')
+# A reference to one entry of a table: an index, or an `iter`, `get`, `first` or `last` call.
+TABLE_ENTRY = r'\s*(?:\[|\.\s*(?:iter|get|first|last)\s*\()'
 # A `let`, `const` or `static` that binds the tuple table after it to a name.
 TABLE_BINDING = re.compile(r'\b(?P<kind>let|const|static)\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;{}]+)?=\s*&?\s*\Z')
 PATH_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize|join|push'
@@ -924,13 +932,21 @@ def _readers_at(code, position):
 
 
 @functools.lru_cache(maxsize=64)
+def _filesystem_aliases(code):
+    """The names that `use ... as` declarations in `code` give to a filesystem or process call."""
+    return frozenset(alias[2] for use in re.finditer(r'\buse\b[^;]*;', code)
+                     for alias in re.finditer(r'\b(\w+(?:\s*::\s*\w+)*)\s+as\s+(\w+)', use[0])
+                     if FILESYSTEM_CALL.search(alias[1]) or FILESYSTEM_READ_CALL.search(alias[1]))
+
+
+@functools.lru_cache(maxsize=64)
 def _file_readers(code):
     """The file-wide reader names and `let` bindings of `code` as (name, start, end, scope end,
     body start). Non-closure bindings have no body start."""
     aliases = {alias[2] for use in re.finditer(r'\buse\b[^;]*;', code)
                for alias in re.finditer(r'\b(\w+(?:\s*::\s*\w+)*)\s+as\s+(\w+)', use[0])
                if PATH_CALL.search(alias[1])}
-    path_names = set(aliases)
+    path_names = set(aliases) | _filesystem_aliases(code)
     helpers = {}
     for function in re.finditer(r'\bfn\s+(\w+)\b[^{;]*\{', code):
         end = _closing(code, function.end(), '{', '}')
@@ -1000,7 +1016,7 @@ def repeat_is_data(code, text, name, after):
         return (visible.get(call, False) and not is_path_reader(code, call, first)
                 and not any(not macro and low < first <= high for _, macro, low, high in arguments))
 
-    for use in re.finditer(r'(?<![.\w])' + re.escape(name) + r'\b', code[after:]):
+    for use in re.finditer(NAME_USE + re.escape(name) + r'\b', code[after:]):
         position = after + use.start()
         if re.match(r'\s*\.\s*(?:len|is_empty)\s*\(\s*\)', code[position + len(name):]):
             continue
@@ -1045,7 +1061,7 @@ def table_loop(code, text, data):
     # A later `let` of the same name counts as a mention, so a shadowing initializer that reads the
     # table keeps its literals reads.
     start = data.end() if binding['kind'] == 'let' else blocks[-1]
-    uses = [use for use in re.finditer(r'(?<![.\w])' + re.escape(name) + r'\b', code[:end])
+    uses = [use for use in re.finditer(NAME_USE + re.escape(name) + r'\b', code[:end])
             if use.start() >= start and use.start() != binding.start('name')]
     if len(uses) != 1 or any(captured == name and start <= position < end
                              for captured, position in format_captures(code, text)):
@@ -1086,12 +1102,11 @@ def tuple_data_literals(code, text):
                                               or _chained_path_call(body_code, first)))
         helper_reads = {}
 
-        def reads_through_helper(call, position):
-            # Whether `call` names a function of the file whose body may reach the filesystem.
-            if code[:start + position].rstrip().endswith('.'):
-                return False
+        def reads_through_helper(call, position, start=start, helper_reads=helper_reads):
+            # Whether `call` names a function or method of the file whose body may reach the
+            # filesystem. A method the file does not declare is data.
             if (call, position) not in helper_reads:
-                if '::' in call:
+                if '::' in call or code[:start + position].rstrip().endswith('.'):
                     functions = _function_declarations(code, call.split('::')[-1].strip())
                 else:
                     functions = (_local_function_binds(code, call, start + position)
@@ -1210,6 +1225,8 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
         before = inner[:call.start()].rstrip()
         if FILESYSTEM_CALL.search(name) or FILESYSTEM_READ_CALL.search(name):
             return True
+        if not before.endswith('.') and name in _filesystem_aliases(code):
+            return True
         if not filesystem_only and _is_path_call(name):
             return True
         if before.endswith('.') or name in RUST_KEYWORDS or name in ('for', 'loop', 'fn'):
@@ -1291,25 +1308,45 @@ def is_macro_append(code, start):
 
 
 def is_appended(code, start, end):
-    """Whether a macro, `+`, a push or insertion call, or an array operation appends the literal."""
-    if re.search(r'\.\s*(?:concat\s*\(\s*\)|join\s*\()', code):
-        brackets = []
-        for bracket in re.finditer(r'[\[\]]', code[:start]):
-            if bracket[0] == '[':
-                brackets.append(bracket.end())
-            elif brackets:
-                brackets.pop()
-        for opening in reversed(brackets):
-            previous = re.search(r'(\w+|[)\]"#!])\s*\Z', code[:opening - 1])
-            if previous and previous[1] not in RUST_KEYWORDS:
-                continue
-            if (closing := _closing(code, opening, '[', ']')) is not None and end < closing:
-                return True
+    """Whether a macro, `+`, a push or insertion call, or an array operation appends the literal. An
+    array operation is a `concat` or `join` call on the array that holds the literal, or on a name that
+    a `let`, `const` or `static` binds that array to."""
+    brackets = []
+    for bracket in re.finditer(r'[\[\]]', code[:start]):
+        if bracket[0] == '[':
+            brackets.append(bracket.end())
+        elif brackets:
+            brackets.pop()
+    for opening in reversed(brackets):
+        previous = re.search(r'(\w+|[)\]"#!])\s*\Z', code[:opening - 1])
+        if previous and previous[1] not in RUST_KEYWORDS:
+            continue
+        if (closing := _closing(code, opening, '[', ']')) is None or end >= closing:
+            continue
+        if ARRAY_JOIN.match(code, closing):
+            return True
+        binding = ARRAY_BINDING.search(code, max(0, opening - 201), opening - 1)
+        if binding and re.search(NAME_USE + re.escape(binding['name']) + r'\b' + ARRAY_JOIN.pattern, code):
+            return True
     return (code[:start].rstrip().endswith('+') or is_macro_append(code, start)
             or any(not macro and call.split('::')[-1].strip() in ('push_str', 'insert_str', 'push')
                    and first <= start and end <= last
                    and ARGUMENT_PREFIX.match(code, first, last).end() == start and not code[end:last].strip()
                    for call, macro, first, last, _ in _call_argument_spans(code)))
+
+
+def is_entry_appended(code, name):
+    """Whether a macro, `+`, a push or insertion call, or a `join` call appends an entry of the table
+    `name`, referenced by an index or by an `iter`, `get`, `first` or `last` call."""
+    for use in re.finditer(NAME_USE + r'(?:r#)?' + re.escape(name) + r'\b(?=' + TABLE_ENTRY + ')', code):
+        position = use.start()
+        if code[:position].rstrip().endswith('+') or is_macro_append(code, position):
+            return True
+        if any(not macro and call.split('::')[-1].strip() in ('push_str', 'insert_str', 'push', 'join')
+               and ARGUMENT_PREFIX.match(code, first, last).end() == position
+               for call, macro, first, last, _ in _call_argument_spans(code)):
+            return True
+    return False
 
 
 def is_call_data(code, start, end):
@@ -1358,7 +1395,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
     data_literals.update(tuple_data_literals(code, text))
-    const_array_literals = {literal.start() for data in CONST_STRING_ARRAY.finditer(code)
+    const_array_literals = {literal.start(): data['name'] for data in CONST_STRING_ARRAY.finditer(code)
                             for literal in STRING_LITERAL.finditer(code, *data.span('array'))}
     joined_literals = set()
     for match in STRING_LITERAL.finditer(code):
@@ -1390,9 +1427,10 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
             continue
         elif literal.startswith('/'):
             # Parent steps alone with a leading slash, listed in a `const` or `static` table of
-            # strings and never appended, are an absolute path.
+            # strings and never appended, directly or through an entry of the table, are an absolute path.
             if (not uses_manifest_dir and not named and match.start() in const_array_literals
-                    and not is_appended(code, match.start(), match.end())):
+                    and not is_appended(code, match.start(), match.end())
+                    and not is_entry_appended(code, const_array_literals[match.start()])):
                 continue
             base = directory
             literal = literal[1:]
@@ -1460,7 +1498,7 @@ def let_join_segments(code, text, start, end):
                      or any(low <= position < high for low, high in called))):
             return None
     segments = []
-    for use in re.finditer(r'(?<![.\w])' + re.escape(name) + r'\b', code[after:]):
+    for use in re.finditer(NAME_USE + re.escape(name) + r'\b', code[after:]):
         position = after + use.start()
         rest = code[position + len(name):]
         if ((re.match(r'\s*\.\s*display\s*\(\s*\)\s*[,)]', rest)
