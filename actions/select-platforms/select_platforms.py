@@ -116,7 +116,7 @@ TUPLE_FOR = re.compile(r'\bfor\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+
 NAME_USE = r'(?:(?<![.\w])|(?<=\.\.))'
 # A `concat` or `join` call on an array, and a `let`, `const` or `static` that binds the array after it.
 ARRAY_JOIN = re.compile(r'\s*\.\s*(?:concat\s*\(\s*\)|join\s*\()')
-ARRAY_BINDING = re.compile(r'\b(?:let|const|static)\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*'
+ARRAY_BINDING = re.compile(r'\b(?P<kind>let|const|static)\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*'
                            r'(?::(?:[^\[\]=;{}]|\[[^\]]*\])+)?=\s*&?\s*\Z')
 # A reference to one entry of a table: an index, or an `iter`, `get`, `first` or `last` call.
 TABLE_ENTRY = r'\s*(?:\[|\.\s*(?:iter|get|first|last)\s*\()'
@@ -1229,10 +1229,14 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
             return True
         if not filesystem_only and _is_path_call(name):
             return True
-        if before.endswith('.') or name in RUST_KEYWORDS or name in ('for', 'loop', 'fn'):
+        if name in RUST_KEYWORDS or name in ('for', 'loop', 'fn'):
             continue
         # With `filesystem_only`, unresolved functions are treated as data.
-        if before.endswith('::'):
+        if before.endswith('.'):
+            functions = _function_declarations(code, name)
+            if not functions:
+                continue
+        elif before.endswith('::'):
             if not filesystem_only:
                 return True
             functions = _function_declarations(code, name)
@@ -1307,6 +1311,56 @@ def is_macro_append(code, start):
     return name in ('concat', 'format', 'format_args')
 
 
+def _table_shadow_bindings(code, name):
+    """Yield the start, end, and enclosing blocks of each let statement that binds `name`."""
+    pattern_end = {'(': ')', '[': ']', '{': '}'}
+    simple_name = re.compile(r'\s+(?:ref\s+)?(?:mut\s+)?' + name + r'\s*(?=[:=;])')
+    pattern_start = re.compile(r'\s*(?:&\s*)?(?:(?:ref|mut)\s+)*'
+                               r'(?:(?:r#)?\w+(?:\s*::\s*(?:r#)?\w+)*\s*)?([([{])')
+    pattern_name = re.compile(r'(?<![\w#])(?<!::)' + name + r'(?!\w|\s*[:({])')
+    delimiters = re.compile(r'[()\[\]{};]|(?<!#)\belse\b')
+    for binding in re.finditer(r'\blet\b', code):
+        simple = simple_name.match(code, binding.end())
+        if simple:
+            end = simple.end()
+        else:
+            pattern = pattern_start.match(code, binding.end())
+            if pattern is None:
+                continue
+            end = _closing(code, pattern.end(), pattern[1], pattern_end[pattern[1]])
+            if end is None or not pattern_name.search(code, pattern.end(), end):
+                continue
+        if re.search(r'(?:\b(?:if|while)|&&)\s*\Z', code[:binding.start()]):
+            continue
+        depth = 0
+        for delimiter in delimiters.finditer(code, end):
+            depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(delimiter[0], 0)
+            if depth < 0 or (depth == 0 and delimiter[0] == 'else'):
+                break
+            if depth == 0 and delimiter[0] == ';':
+                yield binding.start(), delimiter.end(), _block_scopes(code, binding.start())
+                break
+
+
+def _table_uses(code, name, declaration, suffix, local=False):
+    """Yield references to the array bound at `declaration` that match `suffix`. A bare reference
+    after a `let` of the same name in an enclosing block names that binding, not the array. A path
+    reference (`data::STEPS`) and an imported name are kept."""
+    bindings = tuple(_table_shadow_bindings(code, re.escape(name)))
+    for use in re.finditer(NAME_USE + r'(?:r#)?' + re.escape(name) + r'\b' + suffix, code):
+        position = use.start()
+        if local and position <= declaration:
+            continue
+        if not code[:position].rstrip().endswith('::'):
+            use_scope = _block_scopes(code, position)
+            if any(start != declaration and (not local or start > declaration) and end <= position
+                   and blocks == use_scope[:len(blocks)]
+                   and not any(re.search(r'\bfn\b[^{};]*\Z', code[:brace]) for brace in use_scope[len(blocks):])
+                   for start, end, blocks in bindings):
+                continue
+        yield use
+
+
 def is_appended(code, start, end):
     """Whether a macro, `+`, a push or insertion call, or an array operation appends the literal. An
     array operation is a `concat` or `join` call on the array that holds the literal, or on a name that
@@ -1326,7 +1380,8 @@ def is_appended(code, start, end):
         if ARRAY_JOIN.match(code, closing):
             return True
         binding = ARRAY_BINDING.search(code, max(0, opening - 201), opening - 1)
-        if binding and re.search(NAME_USE + re.escape(binding['name']) + r'\b' + ARRAY_JOIN.pattern, code):
+        if binding and next(_table_uses(code, binding['name'], binding.start(), ARRAY_JOIN.pattern,
+                                       local=binding['kind'] == 'let'), None):
             return True
     return (code[:start].rstrip().endswith('+') or is_macro_append(code, start)
             or any(not macro and call.split('::')[-1].strip() in ('push_str', 'insert_str', 'push')
@@ -1335,10 +1390,10 @@ def is_appended(code, start, end):
                    for call, macro, first, last, _ in _call_argument_spans(code)))
 
 
-def is_entry_appended(code, name):
+def is_entry_appended(code, table):
     """Whether a macro, `+`, a push or insertion call, or a `join` call appends an entry of the table
-    `name`, referenced by an index or by an `iter`, `get`, `first` or `last` call."""
-    for use in re.finditer(NAME_USE + r'(?:r#)?' + re.escape(name) + r'\b(?=' + TABLE_ENTRY + ')', code):
+    referenced by an index or by an `iter`, `get`, `first` or `last` call."""
+    for use in _table_uses(code, table['name'], table.start(), '(?=' + TABLE_ENTRY + ')'):
         position = use.start()
         if code[:position].rstrip().endswith('+') or is_macro_append(code, position):
             return True
@@ -1395,7 +1450,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
     data_literals.update(tuple_data_literals(code, text))
-    const_array_literals = {literal.start(): data['name'] for data in CONST_STRING_ARRAY.finditer(code)
+    const_array_literals = {literal.start(): data for data in CONST_STRING_ARRAY.finditer(code)
                             for literal in STRING_LITERAL.finditer(code, *data.span('array'))}
     joined_literals = set()
     for match in STRING_LITERAL.finditer(code):

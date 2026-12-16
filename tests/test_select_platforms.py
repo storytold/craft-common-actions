@@ -1792,6 +1792,11 @@ class RunFromMemberReadTests(unittest.TestCase):
             'const TOKENS: &[&str] = &["/../", "//"]; #[test] fn t() { fuzz(TOKENS); }',
             # A concat of another array does not append the table's entries.
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = ["a", "b"].concat(); fuzz(STEPS); }',
+            # A local array that shadows the table's name does not append the table's entries.
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); s.push_str(STEPS[0]); }',
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            '#[test] fn t() { let STEPS = ["a", "b"]; let _ = STEPS.concat(); }',
         )
         for text in cases:
             with self.subTest(text=text):
@@ -1866,6 +1871,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn main() { std::fs::read_dir([".", "/../"].into_iter().collect::<String>()).ok(); }',
             'struct Scanner; impl Scanner { fn scan(&self, p: &str) -> bool { std::fs::read_dir(p).is_ok() } } '
             'fn main() { assert!(Scanner.scan("../")); }',
+            # A declared method that calls another declared method that reads.
+            'struct Scanner; impl Scanner { fn probe(&self, p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+            'fn scan(&self, p: &str) -> bool { self.probe(p) } } fn main() { assert!(Scanner.scan("../")); }',
             'fn scan(p: &str) -> bool { p.is_empty() } fn run(scan: fn(&str) -> bool) { assert!(scan("../")); } '
             'fn main() { run(|p| std::fs::read_dir(p).is_ok()); }',
             'mod helper { pub fn scan(p: &str) -> bool { std::fs::symlink_metadata(p).is_ok() } } '
@@ -1897,6 +1905,16 @@ class RunFromMemberReadTests(unittest.TestCase):
             'const STEPS: [&str; 1] = ["/../"]; fn main() { let p = format!(".{}", STEPS[0]); std::fs::read_dir(p).unwrap(); }',
             'static STEPS: [&str; 1] = ["/../"]; '
             'fn main() { let p = String::from(".") + STEPS.first().unwrap(); std::fs::read_dir(p).unwrap(); }',
+            # An imported table still appends its entries.
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } use data::STEPS; '
+            'fn main() { let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).unwrap(); }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { let (STEPS_BACKUP, _) = (1, 2); '
+            'let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).unwrap(); }',
+            'const STEPS: [&str; 1] = ["/../"]; fn scan(tokens: [&str; 1]) { let STEPS = tokens else { return; }; '
+            'let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).unwrap(); }',
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } fn main() { let STEPS = ["safe"]; '
+            'fn inner() { use data::STEPS; let mut p = String::from("."); p.push_str(STEPS[0]); '
+            'std::fs::read_dir(p).unwrap(); } }',
         )
         for text in reads:
             with self.subTest(text=text):
