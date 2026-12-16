@@ -1106,7 +1106,9 @@ def tuple_data_literals(code, text):
             # Whether `call` names a function or method of the file whose body may reach the
             # filesystem. A method the file does not declare is data.
             if (call, position) not in helper_reads:
-                if '::' in call or code[:start + position].rstrip().endswith('.'):
+                if code[:start + position].rstrip().endswith('.'):
+                    functions = _method_declarations(code, call.split('::')[-1].strip())
+                elif '::' in call:
                     functions = _function_declarations(code, call.split('::')[-1].strip())
                 else:
                     functions = (_local_function_binds(code, call, start + position)
@@ -1233,7 +1235,7 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
             continue
         # With `filesystem_only`, unresolved functions are treated as data.
         if before.endswith('.'):
-            functions = _function_declarations(code, name)
+            functions = _method_declarations(code, name)
             if not functions:
                 continue
         elif before.endswith('::'):
@@ -1255,6 +1257,14 @@ def _function_declarations(code, name):
     return tuple(re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code))
 
 
+def _method_declarations(code, name):
+    """The function declarations with `name` directly inside an `impl` or `trait` block: a method
+    call (`value.name(...)`) cannot call a free function."""
+    return tuple(function for function in _function_declarations(code, name)
+                 if (blocks := _block_scopes(code, function.start()))
+                 and re.search(r'\b(?:impl|trait)\b[^{};]*\Z', code[:blocks[-1]]))
+
+
 def _known_non_reading_call(code, call, first, position):
     """Whether the call at `position` and its method chain can be treated as data.
     An unqualified function needs a visible body without path operations, or a built-in
@@ -1267,7 +1277,7 @@ def _known_non_reading_call(code, call, first, position):
     if '::' in name or _is_path_call(name):
         return False
     if before.endswith('.'):
-        functions = _function_declarations(code, name)
+        functions = _method_declarations(code, name)
     else:
         identifier = r'\b' + re.escape(name) + r'\b'
         if (any(re.search(identifier, binding[1]) for binding in re.finditer(r'\blet\s+([^=;]+)=', before))
@@ -1289,7 +1299,7 @@ def _known_non_reading_call(code, call, first, position):
         if (end is None or code[chained.end():end - 1].strip()
                 or _is_path_call(chained['name'])
                 or any(_function_body_reads_path(code, function, set())
-                       for function in _function_declarations(code, chained['name']))):
+                       for function in _method_declarations(code, chained['name']))):
             return False
     return True
 
@@ -1317,9 +1327,19 @@ def _table_shadow_bindings(code, name):
     simple_name = re.compile(r'\s+(?:ref\s+)?(?:mut\s+)?' + name + r'\s*(?=[:=;])')
     pattern_start = re.compile(r'\s*(?:&\s*)?(?:(?:ref|mut)\s+)*'
                                r'(?:(?:r#)?\w+(?:\s*::\s*(?:r#)?\w+)*\s*)?([([{])')
-    pattern_name = re.compile(r'(?<![\w#])(?<!::)' + name + r'(?!\w|\s*[:({])')
+    pattern_name = re.compile(r'(?<![\w#])' + name + r'(?!\w|\s*[:({])')
     delimiters = re.compile(r'[()\[\]{};]|(?<!#)\belse\b')
+    # A `let` inside a macro's arguments may not bind anything (`stringify!(let STEPS = ...)`).
+    macro_spans = [(first, last) for _, macro, first, last, _ in _call_argument_spans(code) if macro]
+
+    def binds_name(start, end):
+        # The last segment of a path (`limits :: STEPS`) names a constant, not a new binding.
+        return any(not code[:found.start()].rstrip().endswith('::')
+                   for found in pattern_name.finditer(code, start, end))
+
     for binding in re.finditer(r'\blet\b', code):
+        if any(first <= binding.start() < last for first, last in macro_spans):
+            continue
         simple = simple_name.match(code, binding.end())
         if simple:
             end = simple.end()
@@ -1328,14 +1348,17 @@ def _table_shadow_bindings(code, name):
             if pattern is None:
                 continue
             end = _closing(code, pattern.end(), pattern[1], pattern_end[pattern[1]])
-            if end is None or not pattern_name.search(code, pattern.end(), end):
+            if end is None or not binds_name(pattern.end(), end):
                 continue
         if re.search(r'(?:\b(?:if|while)|&&)\s*\Z', code[:binding.start()]):
             continue
         depth = 0
         for delimiter in delimiters.finditer(code, end):
             depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(delimiter[0], 0)
-            if depth < 0 or (depth == 0 and delimiter[0] == 'else'):
+            # A `let ... else` initializer cannot end with `}`, so an `else` after one belongs to an
+            # `if` expression in the initializer.
+            if depth < 0 or (depth == 0 and delimiter[0] == 'else'
+                             and not code[:delimiter.start()].rstrip().endswith('}')):
                 break
             if depth == 0 and delimiter[0] == ';':
                 yield binding.start(), delimiter.end(), _block_scopes(code, binding.start())

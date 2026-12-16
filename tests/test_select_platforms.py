@@ -1797,6 +1797,16 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); s.push_str(STEPS[0]); }',
             'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { let STEPS = ["a", "b"]; let _ = STEPS.concat(); }',
+            # An `if` initializer with an `else` still binds the local name.
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            '#[test] fn t() { let STEPS = if true { ["safe"] } else { ["other"] }; '
+            'let mut s = String::new(); s.push_str(STEPS[0]); }',
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            '#[test] fn t() { let STEPS = if true { ["a", "b"] } else { ["c", "d"] }; let _ = STEPS.concat(); }',
+            # A method call does not call a free function of the same name.
+            'struct Scanner; impl Scanner { fn scan(&self, p: &str) -> bool { p.is_empty() } } '
+            'fn is_empty(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+            '#[test] fn t() { assert!(Scanner.scan("../")); }',
         )
         for text in cases:
             with self.subTest(text=text):
@@ -1915,6 +1925,18 @@ class RunFromMemberReadTests(unittest.TestCase):
             'mod data { pub const STEPS: [&str; 1] = ["/../"]; } fn main() { let STEPS = ["safe"]; '
             'fn inner() { use data::STEPS; let mut p = String::from("."); p.push_str(STEPS[0]); '
             'std::fs::read_dir(p).unwrap(); } }',
+            # A path in a pattern, spaced or not, names a constant and binds nothing.
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { let (limits :: STEPS, ignored) = ((), 0); '
+            'let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).unwrap(); }',
+            # A `let` inside a macro's arguments does not shadow the table.
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { let _ = stringify!(let STEPS = ["safe"];); '
+            'let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).unwrap(); }',
+            'const STEPS: [&str; 2] = ["/../", "x"]; fn main() { let _ = stringify!(let STEPS = ["safe"];); '
+            'std::fs::read_dir(STEPS.concat()).unwrap(); }',
+            # A method that calls a declared method that reads still reads.
+            'struct Scanner; impl Scanner { fn probe(&self, p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+            'fn scan(&self, p: &str) -> bool { p.is_empty() || self.probe(p) } } '
+            'fn is_empty(p: &str) -> bool { p.len() == 0 } fn main() { assert!(Scanner.scan("../")); }',
         )
         for text in reads:
             with self.subTest(text=text):
