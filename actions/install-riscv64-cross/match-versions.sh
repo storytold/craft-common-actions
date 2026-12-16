@@ -40,7 +40,8 @@ trap 'rm -f -- "$apt_stderr"' EXIT
 
 # "<package> <architecture> <version>" for every version apt knows, installed ones included.
 # apt-cache exits non-zero when one name has no package for an architecture; the others still print.
-versions=$({ apt-cache show "${args[@]}" 2> "$apt_stderr" || true; } \
+# Use the same source options as the update and install steps.
+versions=$({ apt-cache show "$@" "${args[@]}" 2> "$apt_stderr" || true; } \
   | awk '/^Package: /{p=$2} /^Architecture: /{a=$2} /^Version: /{v=$2}
          /^$/{if (p != "" && a != "" && v != "") print p, a, v; p = a = v = ""}
          END{if (p != "" && a != "" && v != "") print p, a, v}' \
