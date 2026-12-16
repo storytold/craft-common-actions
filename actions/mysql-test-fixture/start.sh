@@ -15,7 +15,9 @@ if [[ -z "$mysqld" ]] || ! command -v mysql >/dev/null; then
   echo "::error::The selected hosted Ubuntu runner does not provide MySQL server and client"
   exit 1
 fi
-root="$(mktemp -d "${RUNNER_TEMP:?}/mysql-fixture.XXXXXXXX")"
+# Keep the data under /tmp: Ubuntu's mysqld AppArmor profile allows writes there, but not
+# under the runner's work tree (RUNNER_TEMP), where it fails with EACCES (errno 13).
+root="$(mktemp -d /tmp/mysql-fixture.XXXXXXXX)"
 # mysqld initializes and creates its own data directory.
 log="$root/mysqld.log"
 if ! timeout 60s "$mysqld" --no-defaults --initialize-insecure --datadir="$root/data" \
