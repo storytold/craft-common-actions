@@ -272,6 +272,20 @@ class UnixProducerTests(unittest.TestCase):
         self.assertFalse(result['signature_verified']); self.assertFalse(result['runtime_qualified']); self.assertFalse(result['feed_admitted'])
         self.assertEqual(result['entrypoint'],'PhotoCraft Nightly.app/Contents/MacOS/PhotoCraft')
 
+    def test_intel_archive_requires_the_thin_intel_executable(self):
+        intel = struct.pack('<8I', 0xfeedfacf, 0x01000007, 0, 2, 0, 0, 0, 0)
+        for payload, expected in ((intel, True), (self.macho, False)):
+            built = self.mac(payload=payload)
+            archive = built.rename(built.with_name(built.name.replace('macos-aarch64', 'macos-x86_64')))
+            if expected:
+                result = u.verify_archive(None, 'macos-x86_64', archive, self.version, self.root/'intel-smoke')
+                self.assertEqual(result['entrypoint'], 'PhotoCraft Nightly.app/Contents/MacOS/PhotoCraft')
+            else:
+                with self.assertRaises(n.InvalidNightly):
+                    u.verify_archive(None, 'macos-x86_64', archive, self.version)
+        with self.assertRaises(n.InvalidNightly):
+            u.verify_archive(None, 'macos-aarch64', self.mac(payload=intel), self.version)
+
     def test_mac_never_falls_back_to_numeric_or_truncated_full_version(self):
         for version in ['', '1.2.3', 'v'+self.version,self.version[:-1]]:
             with self.subTest(version=version),self.assertRaises(n.InvalidNightly): u.verify_archive(self.pending,'macos-aarch64',self.mac({'PhotoCraftVersion':version}),self.version)

@@ -3,6 +3,14 @@ name: "Release"
 on:
   workflow_call:
     inputs:
+      photocraft-024-draft-id:
+        description: "Nonempty only for frozen PhotoCraft 0.24.0 Flatpak promotion."
+        type: string
+        default: ""
+      photocraft-024-publish:
+        description: "Explicitly publish the frozen PhotoCraft Flatpak images after verification."
+        type: boolean
+        default: false
       app-name:
         description: "Application repository name (e.g. photocraft, cadcraft)"
         type: string
@@ -12,15 +20,37 @@ on:
         type: string
         required: true
       macos-runner:
-        description: "Runner for the macOS universal build. The default needs a paid plan's larger runners; a public repository in a free organisation can pass macos-15."
+        description: "Runner for the macOS release builds. The default needs a paid plan's larger runners; a public repository in a free organisation can pass macos-15."
         type: string
         required: false
         default: "macos-15-xlarge"
+      macos-architectures:
+        description: 'JSON array of macOS release architectures (aarch64, x86_64, universal); packaging/macos/package.sh and verify.sh must accept --arch for each listed architecture'
+        type: string
+        required: false
+        default: '["universal"]'
       macos-split-build:
-        description: "Compile each macOS architecture on a separate runner before universal packaging; requires package.sh --skip-build and app/app-cli Cargo packages"
+        description: "Compile each macOS architecture on a separate runner before packaging/signing; requires package.sh --skip-build and app/app-cli Cargo packages"
         type: boolean
         required: false
         default: false
+      macos-regression-manifest:
+        description: "Optional app catalog for release checks on the staged universal DMG (macos-arm64 target, macos-universal-dmg artifact)."
+        type: string
+        default: ""
+      macos-regression-runner-class:
+        description: "Stable label for comparable macOS regression workers."
+        type: string
+        default: ""
+      macos-regression-baseline:
+        description: "Optional trusted report from a known-good release, relative to the app checkout."
+        type: string
+        default: ""
+      macos-cargo-features:
+        description: "Cargo features for the macos-split-build compile jobs, comma-separated (e.g. heif). Pass the features the app's package.sh builds with, or the split binaries lack them"
+        type: string
+        required: false
+        default: ""
       craft-fonts-ref:
         # The suite's craft-fonts pin. Bump it here, in freebsd.yml and in gate.yml together.
         description: "Git ref for storytold/craft-fonts embedded font assets. Defaults to the suite's pin; override it only for an app that needs another commit. Desktop builds run with CRAFT_FONTS_DIR and CRAFT_FONTS_REQUIRED=1 either way"
@@ -32,6 +62,17 @@ on:
         type: boolean
         required: false
         default: false
+      web-defer-wasm-opt:
+        description: >-
+          Run the web build's wasm-opt in a separate web-optimize job: the web job compiles and
+          uploads dist/ with the unoptimized wasm, and web-optimize runs Trunk's recorded wasm-opt
+          calls with the same Binaryen release and packages the site. The web job keeps wasm-opt
+          when the app does not build with Trunk, when its wasm-opt version is not known, or when
+          a post_build hook renames or rewrites the wasm (see actions/defer-wasm-opt). false keeps
+          wasm-opt in the web job
+        type: boolean
+        required: false
+        default: true
       version:
         description: "Version override for a test run (empty: read from Cargo.toml)"
         type: string
@@ -103,6 +144,20 @@ on:
         type: boolean
         required: false
         default: false
+      allow-fewer-assets:
+        description: >-
+          Allow auto-publishing a non-empty draft that has fewer assets than the last published
+          release (for intentional asset drops, such as removing macOS universal builds).
+        type: boolean
+        required: false
+        default: false
+      stage-flatpak-oci:
+        description: >-
+          Build the Flatpak OCI layout and stage it with its signable manifest without pushing
+          tags to any registry; publish-flatpak-oci.yml pushes it once the release is published.
+          Requires a non-publishing run.
+        type: boolean
+        default: false
       dry-run:
         description: >-
           Build and check without releasing: no signing, no `release` environment, no macOS (its
@@ -121,6 +176,17 @@ on:
         type: boolean
         required: false
         default: false
+      codegen-units:
+        description: >-
+          Codegen units for every release compile (macOS, Windows, Linux, riscv64, FreeBSD, web and
+          server), set as CARGO_PROFILE_RELEASE_CODEGEN_UNITS. It overrides [profile.release] for
+          every crate unless the app sets a per-package release override, and keeps the app's LTO
+          setting. Empty keeps the app's own setting, except on FreeBSD, which builds with 16 unless
+          this is set; a value here replaces that 16. Anything other than a whole number from 1 to
+          4294967295 fails the build jobs.
+        type: string
+        required: false
+        default: ""
 
     secrets:
       APPLE_CERTIFICATE:
@@ -196,7 +262,7 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -245,12 +311,17 @@ jobs:
       prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # The `release` environment holds the signing keys and also trusts refs/heads/nightly-signer (the
       # nightly signer's branch). A stable build binds it only on refs/heads/release (see each job's
       # `environment:`), and a real (non-dry) stable run anywhere else stops here, before any build.
+      - name: Refuse publication or frozen promotion in staging mode
+        if: inputs.stage-flatpak-oci && (inputs.publish || inputs.photocraft-024-draft-id != '' || inputs.photocraft-024-publish)
+        run: |
+          echo "::error::staging the OCI layout is incompatible with automatic publication or the frozen PhotoCraft release path"
+          exit 1
       - name: Stable releases run only on refs/heads/release
         # Expression `==` ignores case, so the exact ref check is done in the shell, for every real run.
         if: ${{ !inputs.dry-run }}
@@ -264,6 +335,78 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Validate frozen PhotoCraft promotion before protected jobs
+        if: inputs.photocraft-024-draft-id != ''
+        env:
+          DRAFT_ID: ${{ inputs.photocraft-024-draft-id }}
+          REQUEST_REPOSITORY: ${{ github.repository }}
+          REQUEST_REF: ${{ github.ref }}
+          REQUEST_EVENT: ${{ github.event_name }}
+          REQUEST_WORKFLOW: ${{ github.workflow_ref }}
+          REQUEST_ACTOR: ${{ github.actor }}
+          REQUEST_TRIGGER: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          [[ "$DRAFT_ID" =~ ^[1-9][0-9]{0,15}$ ]]
+          [[ "$REQUEST_REPOSITORY" == 'storytold/photocraft' ]]
+          [[ "$REQUEST_REF" == 'refs/heads/release' ]]
+          [[ "$REQUEST_EVENT" == 'workflow_dispatch' ]]
+          [[ "$REQUEST_WORKFLOW" == 'storytold/photocraft/.github/workflows/release.yml@refs/heads/release' ]]
+          [[ "$REQUEST_ACTOR" == 'FredApps' && "$REQUEST_TRIGGER" == 'FredApps' ]]
+      - name: Validate macos-architectures
+        env:
+          MACOS_ARCHITECTURES: ${{ inputs.macos-architectures }}
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          raw = os.environ["MACOS_ARCHITECTURES"]
+          try:
+              arches = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              print(f"::error::macos-architectures must be a JSON array ({exc})")
+              sys.exit(1)
+          allowed = {"universal", "aarch64", "x86_64"}
+          if not isinstance(arches, list) or not arches or not all(isinstance(a, str) for a in arches):
+              print("::error::macos-architectures must be a non-empty JSON array of architecture strings")
+              sys.exit(1)
+          bad = [a for a in arches if a not in allowed]
+          if bad:
+              print(f"::error::unsupported macOS architecture(s) in macos-architectures: {', '.join(bad)}; use aarch64, x86_64, or universal")
+              sys.exit(1)
+          if len(set(arches)) != len(arches):
+              print(f"::error::duplicate entries in macos-architectures: {arches}")
+              sys.exit(1)
+          if os.environ.get("REGRESSION_MANIFEST") and "universal" not in arches:
+              print("::error::macos-regression-manifest requires a universal macOS package")
+              sys.exit(1)
+          if (os.environ.get("REGRESSION_BASELINE") or os.environ.get("REGRESSION_RUNNER_CLASS")) and not os.environ.get("REGRESSION_MANIFEST"):
+              print("::error::macOS regression baseline and runner class inputs require a catalog")
+              sys.exit(1)
+          PY
+      - name: Check out release regression preflight
+        if: inputs.macos-regression-manifest != '' && inputs.photocraft-024-draft-id == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-regression-tooling
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Validate macOS regression catalog
+        if: inputs.macos-regression-manifest != '' && inputs.photocraft-024-draft-id == ''
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
+        run: |
+          python3 -B release-regression-tooling/scripts/craft-regression.py preflight-release \
+            --manifest "$REGRESSION_MANIFEST" --app "$APP_NAME" \
+            --target macos-arm64 --host macos arm64 --artifact-id macos-universal-dmg \
+            --checkout-baseline="${REGRESSION_BASELINE:-}" --runner-class="${REGRESSION_RUNNER_CLASS:-}"
       - id: v
         name: Resolve version
         uses: storytold/craft-common-actions/actions/resolve-version@main
@@ -273,7 +416,7 @@ jobs:
 
   macos-build:
     name: macOS compile (${{ matrix.target }})
-    if: ${{ !inputs.dry-run && inputs.macos-split-build }}
+    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && inputs.macos-split-build) }}
     needs: [version]
     runs-on: ${{ inputs.macos-runner }}
     timeout-minutes: 300
@@ -288,7 +431,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -323,6 +466,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-macos-${{ matrix.target }}
@@ -336,7 +482,8 @@ jobs:
           BUILD_TARGET: ${{ matrix.target }}
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME" -p "$APP_NAME-cli"
+          FEATURES: ${{ inputs.macos-cargo-features }}
+        run: cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME" -p "$APP_NAME-cli" ${FEATURES:+--features "$FEATURES"}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-binaries-${{ matrix.target }}
@@ -346,13 +493,20 @@ jobs:
           if-no-files-found: error
 
   macos:
-    # Universal builds compile both architectures on standard runners before notarization.
+    # Builds each architecture listed in macos-architectures (default: ["universal"]) before notarization.
     timeout-minutes: 300
-    name: macOS universal
-    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') }}
+    name: macOS ${{ matrix.arch }}
+    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && inputs.photocraft-024-draft-id == '' }}
     needs: [version, macos-build]
     runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
+    outputs:
+      # Only the universal packaging leg can set an approved candidate.
+      approved-regression-candidate: ${{ steps.macos-regression.outputs.approved-candidate }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.macos-architectures) }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -363,9 +517,20 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+      - name: Check the macOS architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            universal | aarch64 | x86_64) ;;
+            *)
+              echo "::error::unsupported macOS architecture '$ARCH' in macos-architectures; use aarch64, x86_64, or universal"
+              exit 1
+              ;;
+          esac
       # A signed job reads only the secrets the caller lists in its `secrets:` block; values come
       # from the repo's `release` environment. An unlisted name is empty, and the app's packaging
       # would then warn and ship unsigned, so on the release branch fail here instead.
@@ -416,15 +581,18 @@ jobs:
       - id: rust
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          targets: ${{ matrix.arch == 'aarch64' && 'aarch64-apple-darwin' || (matrix.arch == 'x86_64' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin, x86_64-apple-darwin') }}
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-macos-universal
+          key: release-macos-${{ matrix.arch }}
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
           save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
@@ -443,13 +611,13 @@ jobs:
           certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           keychain-password: ${{ secrets.KEYCHAIN_PASSWORD }}
       - name: Download Apple Silicon binaries
-        if: inputs.macos-split-build
+        if: inputs.macos-split-build && (matrix.arch == 'universal' || matrix.arch == 'aarch64')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-binaries-aarch64-apple-darwin
           path: target/aarch64-apple-darwin/release
       - name: Download Intel binaries
-        if: inputs.macos-split-build
+        if: inputs.macos-split-build && (matrix.arch == 'universal' || matrix.arch == 'x86_64')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-binaries-x86_64-apple-darwin
@@ -458,11 +626,17 @@ jobs:
         if: inputs.macos-split-build
         env:
           APP_NAME: ${{ inputs.app-name }}
+          MACOS_ARCH: ${{ matrix.arch }}
         run: |
           for binary in "$APP_NAME" "$APP_NAME-cli"; do
-            lipo "target/aarch64-apple-darwin/release/$binary" -verify_arch arm64
-            lipo "target/x86_64-apple-darwin/release/$binary" -verify_arch x86_64
-            chmod +x "target/aarch64-apple-darwin/release/$binary" "target/x86_64-apple-darwin/release/$binary"
+            if [ "$MACOS_ARCH" = universal ] || [ "$MACOS_ARCH" = aarch64 ]; then
+              lipo "target/aarch64-apple-darwin/release/$binary" -verify_arch arm64
+              chmod +x "target/aarch64-apple-darwin/release/$binary"
+            fi
+            if [ "$MACOS_ARCH" = universal ] || [ "$MACOS_ARCH" = x86_64 ]; then
+              lipo "target/x86_64-apple-darwin/release/$binary" -verify_arch x86_64
+              chmod +x "target/x86_64-apple-darwin/release/$binary"
+            fi
           done
       - name: Build, sign, notarize
         env:
@@ -471,9 +645,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
+          MACOS_ARCH: ${{ matrix.arch }}
           SPLIT_BUILD: ${{ inputs.macos-split-build }}
         run: |
-          args=(--arch universal)
+          args=(--arch "$MACOS_ARCH")
           if [ "$SPLIT_BUILD" = true ]; then args+=(--skip-build); fi
           packaging/macos/package.sh "${args[@]}"
       - name: Verify signatures and notarization
@@ -482,9 +657,10 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_ARCH: ${{ matrix.arch }}
         run: |
           for attempt in 1 2 3 4; do
-            if packaging/macos/verify.sh --arch universal; then
+            if packaging/macos/verify.sh --arch "$MACOS_ARCH"; then
               exit 0
             fi
             if [ "$attempt" -eq 4 ]; then
@@ -496,17 +672,74 @@ jobs:
       - name: Note missing macOS verification
         if: github.ref == 'refs/heads/release' && hashFiles('packaging/macos/verify.sh') == ''
         run: echo "::warning::packaging/macos/verify.sh is missing, so this release was not checked for a signature or notarization ticket."
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-macos
-          path: dist/release/*
-          if-no-files-found: error
+      - name: Check packaged macOS filenames
+        env:
+          MACOS_ARCH: ${{ matrix.arch }}
+        run: |
+          shopt -s nullglob
+          files=(dist/release/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::dist/release is empty after macOS $MACOS_ARCH packaging"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            base="$(basename "$f")"
+            case "$base" in
+              *-macos-"$MACOS_ARCH".*) ;;
+              *)
+                echo "::error::macOS $MACOS_ARCH leg produced '$base', which does not contain '-macos-$MACOS_ARCH.'"
+                exit 1
+                ;;
+            esac
+          done
       - name: Remove temporary keychain
         if: always()
         run: |
           if [ -n "${MACOS_KEYCHAIN:-}" ]; then security delete-keychain "$MACOS_KEYCHAIN" || true; fi
+      - name: Check out release regression tooling
+        if: matrix.arch == 'universal' && inputs.macos-regression-manifest != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-regression-tooling
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Check the staged macOS release
+        if: matrix.arch == 'universal' && inputs.macos-regression-manifest != ''
+        id: macos-regression
+        shell: bash
+        env:
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
+        run: |
+          work="$(mktemp -d "$RUNNER_TEMP/macos-regression.XXXXXX")"
+          results="$work/results"
+          printf 'evidence-path=%s\n' "$results" >> "$GITHUB_OUTPUT"
+          exec python3 -B release-regression-tooling/scripts/craft-regression.py check-release \
+            --manifest "$REGRESSION_MANIFEST" --target macos-arm64 \
+            --artifacts-dir dist/release --artifact-glob macos-universal-dmg '*.dmg' \
+            --checkout-baseline="${REGRESSION_BASELINE:-}" --runner-class="${REGRESSION_RUNNER_CLASS:-}" \
+            --output "$results" --github-output
+      - name: Upload macOS regression evidence
+        if: always() && steps.macos-regression.outputs.evidence-path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-regression-results-${{ github.run_attempt }}
+          path: ${{ steps.macos-regression.outputs.evidence-path }}
+          if-no-files-found: warn
+      - name: Upload macOS release package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/release/*
+          if-no-files-found: error
+          # Replace a prior upload only after a retry approves the new package.
+          overwrite: ${{ github.run_attempt > 1 && matrix.arch == 'universal' && steps.macos-regression.outputs.approved-candidate != '' }}
 
   windows:
+    if: inputs.photocraft-024-draft-id == ''
     # VectorCraft 0.25.1 took 81 minutes; 0.25.2 hit the previous 90-minute cap twice.
     timeout-minutes: 180
     name: Windows ${{ matrix.arch }}
@@ -531,7 +764,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # See the macOS job: unlisted secrets are empty, and the build would ship unsigned.
@@ -592,6 +825,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-windows-${{ matrix.arch }}
@@ -626,6 +862,10 @@ jobs:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
         run: ./packaging/windows/package.ps1 -Arch ${{ matrix.arch }}
+      - name: Check the MSI for script hosts
+        # standards/processes.md: no custom action may start PowerShell or another script host
+        # (PdfCraft 0.23.0's did, and Defender blocked it).
+        uses: $/actions/msi-lint
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-${{ matrix.arch }}
@@ -633,6 +873,7 @@ jobs:
           if-no-files-found: error
 
   linux:
+    if: inputs.photocraft-024-draft-id == ''
     timeout-minutes: 90
     name: Linux ${{ matrix.arch }}
     needs: [version]
@@ -656,7 +897,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -695,6 +936,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-linux-${{ matrix.arch }}
@@ -737,21 +981,20 @@ jobs:
           if-no-files-found: error
 
   flatpak:
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.linux.result == 'success' || (inputs.photocraft-024-draft-id != '' && needs.linux.result == 'skipped')) }}
     timeout-minutes: 90
     name: Flatpak ${{ matrix.arch }}
     needs: [version, linux]
     runs-on: ${{ matrix.runner }}
     # LINUX_SIGNING_KEY comes from the repo's release environment, as the macOS secrets do.
-    environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
+    environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && (inputs.photocraft-024-draft-id == '' || inputs.photocraft-024-publish) && 'release' || '' }}
     permissions:
       contents: read
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: ubuntu-24.04 }
-          - { arch: aarch64, runner: ubuntu-24.04-arm }
+      matrix: >-
+        ${{ fromJSON(inputs.photocraft-024-draft-id != '' && '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04"}]}' || '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04"},{"arch":"aarch64","runner":"ubuntu-24.04-arm"}]}') }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -762,13 +1005,14 @@ jobs:
       BUILD_SHA: ${{ github.sha }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Export the app's build variables
+        if: inputs.photocraft-024-draft-id == ''
         id: app-env
         # <PREFIX>_VERSION, _BUILD_DATE and _BUILD_SHA, with the prefix the app's packaging/env.sh
         # reads, so this workflow lists no apps and a new app needs no change here.
@@ -777,13 +1021,34 @@ jobs:
           app-name: ${{ inputs.app-name }}
           version: ${{ needs.version.outputs.version }}
           date: ${{ needs.version.outputs.date }}
+      - name: Load frozen OCI inputs staged in this run
+        if: inputs.photocraft-024-draft-id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: photocraft-024-frozen-oci-input
+          path: frozen-oci
+      - name: Install tools for frozen OCI promotion
+        if: inputs.photocraft-024-draft-id != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo gnupg
+      - name: Verify the signed draft and exact producer, then promote verified layouts
+        if: inputs.photocraft-024-draft-id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.photocraft-024-draft-id }}
+          PUBLISH: ${{ !inputs.dry-run && inputs.photocraft-024-publish }}
+        run: python3 packaging/linux/promote-024-oci.py
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.photocraft-024-draft-id == ''
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/linux
       - name: Configure apt mirrors
+        if: inputs.photocraft-024-draft-id == ''
         uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
       - name: Install flatpak-builder
+        if: inputs.photocraft-024-draft-id == ''
         run: |
           sudo apt-get update
           # elfutils is only a Recommends of flatpak-builder, but flatpak-builder runs its eu-strip
@@ -791,12 +1056,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils librsvg2-common skopeo
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Import the Linux signing key
-        if: github.ref == 'refs/heads/release'
+        if: ${{ inputs.photocraft-024-draft-id == '' && (github.ref == 'refs/heads/release') }}
         # flatpak-bundle.sh signs the commit and embeds the public key when SIGNING_FPR is set.
         uses: storytold/craft-common-actions/actions/import-signing-key@main
         with:
           key: ${{ secrets.LINUX_SIGNING_KEY }}
       - name: Build the Flatpak bundle
+        if: inputs.photocraft-024-draft-id == ''
         id: flatpak_bundle
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
@@ -817,8 +1083,34 @@ jobs:
           tarball="${tarballs[0]}"
           packaging/linux/flatpak-bundle.sh "$tarball"
           printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
+      - name: Stage Flatpak OCI layout without registry access
+        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci) }}
+        env:
+          TARBALL: ${{ steps.flatpak_bundle.outputs.tarball }}
+        run: |
+          base="$(basename "$TARBALL" .tar.gz)"
+          layout="dist/release/$base-oci"
+          # No --push, registry credentials or registry operations in staging mode.
+          packaging/linux/flatpak-oci.sh "$TARBALL"
+          if [ ! -f "$layout/index.json" ]; then
+            echo "::error::packaging/linux/flatpak-oci.sh did not write the OCI layout $layout"
+            exit 1
+          fi
+          skopeo inspect --raw "oci:$layout" >"dist/release/$base.oci-manifest.json"
+          test -s "dist/release/$base.oci-manifest.json"
+          tar -C dist/release -cf "dist/release/$base.oci-layout.tar" "$base-oci"
+      - name: Upload staged Flatpak OCI layout
+        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci) }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Keep the layout out of the release-* collection; the manifest is signed below.
+          # Named by version, so publish-flatpak-oci.yml takes the build of the version it publishes.
+          name: staged-flatpak-oci-${{ needs.version.outputs.version }}-${{ matrix.arch }}
+          compression-level: 0
+          path: dist/release/*.oci-layout.tar
+          if-no-files-found: error
       - name: Publish Flatpak OCI layout to GHCR and Docker Hub
-        if: github.event_name != 'pull_request' && !inputs.dry-run
+        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && !inputs.stage-flatpak-oci) }}
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
           ARCH: ${{ matrix.arch }}
@@ -878,6 +1170,7 @@ jobs:
             fi
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.photocraft-024-draft-id == ''
         with:
           name: release-flatpak-${{ matrix.arch }}
           path: |
@@ -887,7 +1180,7 @@ jobs:
 
   arch:
     name: Arch Linux ${{ matrix.arch }}
-    if: inputs.has-arch
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-arch) }}
     needs: [version, linux]
     runs-on: ubuntu-24.04
     strategy:
@@ -896,7 +1189,7 @@ jobs:
         arch: [x86_64, aarch64]
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -938,7 +1231,7 @@ jobs:
 
   freebsd:
     name: FreeBSD ${{ matrix.arch }}
-    if: inputs.has-freebsd
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-freebsd) }}
     needs: [version]
     runs-on: ubuntu-latest
     timeout-minutes: 300
@@ -955,8 +1248,9 @@ jobs:
       # FreeBSD only: the 12 GB guest OOM-kills the final ThinLTO link of large apps at the
       # apps' codegen-units=1 (photocraft: ARC 0.4 GB, "failed to reclaim memory"). 16 codegen
       # units keeps LTO thin and cuts peak link memory; it overrides [profile.release] for
-      # every crate unless an app sets a per-package release override.
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      # every crate unless an app sets a per-package release override. The codegen-units input,
+      # when set, replaces the 16; the "Release codegen units" step checks it before the VM starts.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ inputs.codegen-units || 16 }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
@@ -966,7 +1260,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Check the FreeBSD architecture
@@ -982,6 +1276,9 @@ jobs:
               exit 1
               ;;
           esac
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1079,32 +1376,20 @@ jobs:
               swapctl -l || true
               sysctl -n hw.physmem || true
             fi
-            if [ "${{ matrix.arch }}" = aarch64 ]; then
-              # The host compiler and the aarch64 standard library come from the amd64 and
-              # aarch64 lang/rust packages, which must be the same build. "latest" can build
-              # them days apart; the quarterly branch keeps them in step.
-              mkdir -p /usr/local/etc/pkg/repos
-              printf 'FreeBSD-ports: { url: "https://pkg.FreeBSD.org/${ABI}/quarterly" }\n' > /usr/local/etc/pkg/repos/FreeBSD.conf
-              pkg update -f -q
-            fi
             pkg install -y bash git curl pkgconf cmake-core python3 libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib
-            # aarch64-unknown-freebsd is a tier-3 Rust target: rustup publishes no toolchain
-            # or standard library for it ("installer for platform not found"), so use
-            # FreeBSD's lang/rust package.
-            if [ "${{ matrix.arch }}" = aarch64 ]; then
-              pkg install -y rust
-            else
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-            fi
+            # Both legs compile on the x86_64 guest with a rustup toolchain: the Rust release that
+            # the caller's rust-toolchain.toml names, or stable when it names none.
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
       # Keep this step identical to the one in freebsd.yml; tests/test_freebsd.py checks it.
       - name: Set up the aarch64 cross toolchain
         if: matrix.arch == 'aarch64'
         shell: freebsd {0}
         run: |
           set -eu
-          # Stable Rust, no -Zbuild-std: the aarch64 standard library is copied from FreeBSD's
-          # aarch64 lang/rust package, and C code links with base clang and lld against an
-          # arm64 sysroot (base.txz plus the libraries the prepare step installs).
+          # The workspace builds with the rustup toolchain on the x86_64 guest, and rustup
+          # installs that release's aarch64-unknown-freebsd standard library. C code links with
+          # base clang and lld against an arm64 sysroot (base.txz plus the libraries the
+          # prepare step installs).
           target=aarch64-unknown-freebsd
           X=/var/tmp/craft-cross
           S=$X/sysroot
@@ -1112,42 +1397,41 @@ jobs:
           release=$(freebsd-version -u | sed 's/-p[0-9]*$//')
           P="-o ABI=FreeBSD:${release%%.*}:aarch64 -o OSVERSION=$(uname -U) -o PKG_DBDIR=$X/db -o PKG_CACHEDIR=$X/cache -o IGNORE_OSVERSION=yes"
           pkg $P update -q
-          host=$(pkg query %v rust)
-          cross=$(pkg $P rquery %v rust)
-          # FreeBSD pkg versions are upstream[_PORTREVISION][,epoch]. The amd64
-          # and aarch64 lang/rust packages can land days apart with only a
-          # rebuild suffix different (for example 1.98.1_1 vs 1.98.1). rustc
-          # itself rejects an incompatible std (E0514), so a same-release
-          # rebuild is safe.
-          pkg_rust_upstream() {
-            v=${1%,*}
-            printf '%s\n' "$v" | sed 's/_[0-9][0-9]*$//'
-          }
-          if [ "$host" != "$cross" ]; then
-            echo "::notice::lang/rust is $host for amd64 but $cross for aarch64"
-          fi
-          if [ "$(pkg_rust_upstream "$host")" != "$(pkg_rust_upstream "$cross")" ]; then
-            echo "error: lang/rust is $host for amd64 but $cross for aarch64; the standard library must match the compiler" >&2
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # In the checkout, rustc resolves to the toolchain rust-toolchain.toml names, and
+          # rustup installs it on first use.
+          sysroot=$(rustc --print sysroot)
+          # rustup publishes this target's standard library from Rust 1.98.0 on.
+          if ! rustup target add --toolchain "${sysroot##*/}" "$target"; then
+            echo "error: rustup could not add $target to ${sysroot##*/}. Rust 1.98.0 is the first release to publish this target's standard library." >&2
             exit 1
           fi
-          pkg $P fetch -y -q rust
-          # pkg links each name-version.pkg to its hashed file.
-          tar -xf "$X/cache/rust-$cross.pkg" -C "$X" --include "*usr/local/lib/rustlib/$target/*"
-          cp -R "$X/usr/local/lib/rustlib/$target" /usr/local/lib/rustlib/
           base=https://download.freebsd.org/releases/arm64/aarch64/$release
           # Bound transient network retries; never extract an unverified partial file.
           # 15.1-RELEASE base.txz is ~148 MB. A 180s cap is shorter than a typical
           # download from the FreeBSD guest, and deleting the partial on each retry
           # starts the 148 MB transfer over. Resume the .part file and allow 600s.
+          # MANIFEST requests allow 60s per attempt.
           fetch_release_file() {
             url=$1
             destination=$2
+            case "$url" in
+              */MANIFEST) max_time=60 ;;
+              *) max_time=600 ;;
+            esac
             attempt=1
             while [ "$attempt" -le 3 ]; do
-              if curl -fL --proto =https --proto-redir =https --connect-timeout 20 --max-time 600 \
-                -C - -o "$destination.part" "$url"; then
-                mv "$destination.part" "$destination"
+              if http_code=$(curl -fL --proto =https --proto-redir =https --connect-timeout 20 --max-time "$max_time" \
+                -C - -w '%{http_code}' -o "$destination.part" "$url"); then
+                mv "$destination.part" "$destination" || return 1
                 return 0
+              else
+                curl_status=$?
+              fi
+              # Return 4 for HTTP 404 only when the caller passes archived-on-404.
+              if [ "${3-}" = archived-on-404 ] && [ "$curl_status" -eq 22 ] && [ "$http_code" = 404 ]; then
+                rm -f "$destination.part"
+                return 4
               fi
               if [ "$attempt" -eq 3 ]; then
                 echo "error: could not fetch $url after $attempt attempts" >&2
@@ -1158,8 +1442,23 @@ jobs:
               attempt=$((attempt + 1))
             done
           }
-          fetch_release_file "$base/MANIFEST" "$X/MANIFEST"
-          fetch_release_file "$base/base.txz" "$X/base.txz"
+          if fetch_release_file "$base/MANIFEST" "$X/MANIFEST" archived-on-404; then
+            fetch_release_file "$base/base.txz" "$X/base.txz"
+          else
+            fetch_status=$?
+            if [ "$fetch_status" -ne 4 ]; then exit "$fetch_status"; fi
+            # download.freebsd.org drops older releases; archived releases are at
+            # https://archive.freebsd.org/old-releases/arm64/aarch64/. Use the same source
+            # for MANIFEST and base.txz. If either archive fetch fails, retry both from the mirror.
+            archive=https://archive.freebsd.org/old-releases/arm64/aarch64/$release
+            if fetch_release_file "$archive/MANIFEST" "$X/MANIFEST" archived-on-404 &&
+              fetch_release_file "$archive/base.txz" "$X/base.txz"; then
+              :
+            else
+              fetch_release_file "$base/MANIFEST" "$X/MANIFEST"
+              fetch_release_file "$base/base.txz" "$X/base.txz"
+            fi
+          fi
           if [ "$(awk '$1 == "base.txz" { print $2 }' "$X/MANIFEST")" != "$(sha256 -q "$X/base.txz")" ]; then
             echo "error: arm64 base.txz does not match its MANIFEST" >&2
             exit 1
@@ -1208,6 +1507,9 @@ jobs:
             exit 1
           fi
           rustc --print target-libdir --target "$target"
+          # Compile and link a program against the installed standard library.
+          printf 'fn main() {}\n' > "$X/std-check.rs"
+          rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
       - name: Restore FreeBSD release Cargo cache
         id: cargo-cache
         continue-on-error: true
@@ -1218,7 +1520,7 @@ jobs:
           # Only what changes the FreeBSD build. Not toJSON(inputs): contributors-artifact names
           # this run (contributor-snapshot-<run id>-<attempt>), so no later run could restore the
           # entry, and dry-run must share it, so that a dry run restores the release's cache (it saves none).
-          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release)) }}
+          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3},"codegen-units":{4}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release), toJSON(inputs.codegen-units)) }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
       # Ends 40 minutes before the job's 300, which leaves time to stop the guest build and
@@ -1231,7 +1533,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -eu
-          # Only rustup writes this; the lang/rust package installs into /usr/local/bin.
+          # rustup writes this file; it puts cargo and rustc on PATH.
           [ ! -f "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
           # A failed restore may leave partial files. Rebuild from an empty cache.
           if [ "${{ steps.cargo-cache.outcome }}" = failure ]; then
@@ -1295,6 +1597,10 @@ jobs:
             echo "error: no FreeBSD $ARCH archive was produced" >&2
             exit 1
           fi
+      - name: Create FreeBSD 15.1 native packages
+        uses: $/actions/freebsd-package
+        with:
+          arch: ${{ matrix.arch }}
       - name: Copy release archives from the VM
         run: |
           mkdir -p dist/release
@@ -1343,7 +1649,7 @@ jobs:
           # Only what changes the FreeBSD build. Not toJSON(inputs): contributors-artifact names
           # this run (contributor-snapshot-<run id>-<attempt>), so no later run could restore the
           # entry, and dry-run must share it, so that a dry run restores the release's cache (it saves none).
-          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release)) }}
+          configuration: ${{ format('{{"app-name":{0},"arch":{1},"craft-fonts-ref":{2},"freebsd-release":{3},"codegen-units":{4}}}', toJSON(inputs.app-name), toJSON(matrix.arch), toJSON(inputs.craft-fonts-ref), toJSON(inputs.freebsd-release), toJSON(inputs.codegen-units)) }}
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/release.yml') }}
           key: ${{ steps.cargo-cache.outputs.key }}
@@ -1379,9 +1685,12 @@ jobs:
   web:
     timeout-minutes: 90
     name: Web (wasm)
-    if: inputs.has-web
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-web) }}
     needs: [version]
     runs-on: ubuntu-latest
+    outputs:
+      deferred: ${{ steps.defer.outputs.deferred }}
+      craft-fonts-commit: ${{ steps.craft-fonts-commit.outputs.commit }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -1392,7 +1701,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1422,13 +1731,16 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-web
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
           save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
-      - uses: storytold/craft-common-actions/actions/install-trunk@main
+      - uses: $/actions/install-trunk
         with:
           trunk-version: ${{ inputs.trunk-version }}
       - name: Check out craft-fonts
@@ -1436,20 +1748,143 @@ jobs:
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
           ref: ${{ inputs.craft-fonts-ref }}
+      # web-optimize packages the font licences from the same craft-fonts commit.
+      - name: Record the craft-fonts commit
+        id: craft-fonts-commit
+        if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
+        run: echo "commit=$(git -C craft-fonts rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Check out craft-i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - name: Apply version override
         if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
+      - name: Defer wasm-opt to the web-optimize job
+        uses: $/actions/defer-wasm-opt
+        with:
+          mode: prepare
+          trunk-version: ${{ inputs.trunk-version }}
+          enabled: ${{ inputs.web-defer-wasm-opt }}
+      # The runner has about 16 GB of memory and 2 GB of swap. Linking the wasm, and wasm-opt when
+      # it runs here, can use more, so add a swap file as the FreeBSD jobs do: up to 16 GiB,
+      # leaving 20 GiB of the free space on / for the build.
+      - name: Add swap for the wasm build
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /
+          size=$(( $(df --output=avail -B1G / | tail -n 1 | tr -dc '0-9') - 20 ))
+          if [ "$size" -gt 16 ]; then size=16; fi
+          if [ "$size" -lt 2 ]; then
+            echo "::warning::too little free space on / for a swap file; building without one"
+            exit 0
+          fi
+          sudo fallocate -l "${size}G" /craft-web-swap
+          sudo chmod 600 /craft-web-swap
+          sudo mkswap /craft-web-swap >/dev/null
+          sudo swapon /craft-web-swap
+          swapon --show
+          free -b
       - name: Build and zip
         if: ${{ !(inputs.web-craft-fonts && inputs.craft-fonts-ref != '') }}
-        run: packaging/web/package.sh
+        run: '"$DEFER_WASM_OPT_BUILD" packaging/web/package.sh'
       - name: Build and zip (with craft-fonts)
         if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: packaging/web/package.sh
+        run: '"$DEFER_WASM_OPT_BUILD" packaging/web/package.sh'
+      - name: Hand the site to the web-optimize job
+        id: defer
+        uses: $/actions/defer-wasm-opt
+        with:
+          mode: finish
+      - name: Upload the site with the unoptimized wasm
+        if: steps.defer.outputs.deferred == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-site-unoptimized
+          path: ${{ steps.defer.outputs.path }}
+          include-hidden-files: true
+          if-no-files-found: error
+      - if: steps.defer.outputs.deferred != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-web
+          path: dist/release/*
+          if-no-files-found: error
+
+  web-optimize:
+    # VectorCraft: 14 minutes, 13 of them wasm-opt.
+    timeout-minutes: 45
+    name: Web (wasm) optimize
+    if: ${{ inputs.photocraft-024-draft-id == '' && needs.web.outputs.deferred == 'true' }}
+    needs: [version, web]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_DATE: ${{ needs.version.outputs.date }}
+      BUILD_SHA: ${{ github.sha }}
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Export the app's build variables
+        id: app-env
+        uses: storytold/craft-common-actions/actions/export-app-build-env@main
+        with:
+          app-name: ${{ inputs.app-name }}
+          version: ${{ needs.version.outputs.version }}
+          date: ${{ needs.version.outputs.date }}
+      - name: Check out craft-fonts
+        if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ needs.web.outputs.craft-fonts-commit }}
+      # wasm-opt -Oz on a large app's wasm needs more than the runner's 16 GB of memory: up to
+      # 16 GiB of swap, leaving 20 GiB of the free space on / for the site and the zip.
+      - name: Add swap for wasm-opt
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h /
+          size=$(( $(df --output=avail -B1G / | tail -n 1 | tr -dc '0-9') - 20 ))
+          if [ "$size" -gt 16 ]; then size=16; fi
+          if [ "$size" -lt 2 ]; then
+            echo "::warning::too little free space on / for a swap file; optimizing without one"
+            exit 0
+          fi
+          sudo fallocate -l "${size}G" /craft-web-swap
+          sudo chmod 600 /craft-web-swap
+          sudo mkswap /craft-web-swap >/dev/null
+          sudo swapon /craft-web-swap
+          swapon --show
+          free -b
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-site-unoptimized
+          path: ${{ runner.temp }}/defer-wasm-opt-site
+      - uses: $/actions/defer-wasm-opt
+        with:
+          mode: replay
+      - name: Zip
+        if: ${{ !(inputs.web-craft-fonts && inputs.craft-fonts-ref != '') }}
+        run: packaging/web/package.sh --skip-build
+      - name: Zip (with craft-fonts)
+        if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: packaging/web/package.sh --skip-build
+      - uses: $/actions/defer-wasm-opt
+        with:
+          mode: check-names
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-web
@@ -1459,7 +1894,7 @@ jobs:
   linux-riscv64:
     timeout-minutes: 90
     name: Linux riscv64
-    if: inputs.has-riscv64
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-riscv64) }}
     needs: [version]
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     # Not 22.04 like the other Linux jobs: Ubuntu never built jammy's ncurses security update for
@@ -1478,7 +1913,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1515,6 +1950,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-linux-riscv64
@@ -1568,7 +2006,7 @@ jobs:
   server:
     timeout-minutes: 90
     name: Server Linux ${{ matrix.arch }}
-    if: inputs.has-server
+    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-server) }}
     needs: [version]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -1586,7 +2024,7 @@ jobs:
       BUILD_SHA: ${{ github.sha }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1616,6 +2054,9 @@ jobs:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-server-${{ matrix.arch }}
@@ -1642,24 +2083,34 @@ jobs:
   release:
     timeout-minutes: 10
     name: Draft GitHub Release
-    if: "!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')"
-    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, server]
+    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}
+    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, web-optimize, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     permissions:
       contents: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: storytold/craft-common-actions/actions/draft-release@main
+      - name: Require approved regression evidence
+        if: inputs.macos-regression-manifest != ''
+        env:
+          APPROVED_CANDIDATE: ${{ needs.macos.outputs.approved-regression-candidate }}
+        run: |
+          if [ -z "$APPROVED_CANDIDATE" ]; then
+            echo "::error::The macOS release check produced no approved candidate." >&2
+            exit 1
+          fi
+      - uses: $/actions/draft-release
         with:
           version: ${{ needs.version.outputs.version }}
           app-title: ${{ inputs.app-title }}
           prerelease: ${{ needs.version.outputs.prerelease }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           signing-key: ${{ github.ref == 'refs/heads/release' && secrets.LINUX_SIGNING_KEY || '' }}
+          tested-candidate: ${{ needs.macos.outputs.approved-regression-candidate }}
       - name: Publish the release
         if: inputs.publish && !inputs.dry-run && github.ref == 'refs/heads/release'
         env:
@@ -1667,6 +2118,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: v${{ needs.version.outputs.version }}
           CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+          ALLOW_FEWER_ASSETS: ${{ inputs.allow-fewer-assets }}
         run: |
           set -euo pipefail
           refuse() {
@@ -1678,11 +2130,14 @@ jobs:
             refuse "a build job was cancelled: $TAG stays a draft"
           fi
           now="$(gh release view "$TAG" --json assets --jq '.assets | length')"
+          if [ "$now" -eq 0 ]; then
+            refuse "$TAG has no assets: it stays a draft"
+          fi
           # The most recently published release; gh lists by creation, not publication.
           last="$(gh release list --exclude-drafts --exclude-pre-releases --limit 50 --json tagName,publishedAt --jq 'sort_by(.publishedAt) | last | .tagName // ""')"
           if [ -n "$last" ] && [ "$last" != "$TAG" ]; then
             before="$(gh release view "$last" --json assets --jq '.assets | length')"
-            if [ "$now" -lt "$before" ]; then
+            if [ "$now" -lt "$before" ] && [ "${ALLOW_FEWER_ASSETS:-false}" != true ]; then
               refuse "$TAG has $now assets where $last had $before: it stays a draft"
             fi
           fi

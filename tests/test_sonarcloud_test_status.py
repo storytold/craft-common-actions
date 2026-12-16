@@ -49,6 +49,7 @@ class ShardStatusTests(unittest.TestCase):
                 result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', shard_step['run']],
                                         cwd=tmp, env={**os.environ, 'SHARD': '1', 'TOTAL_SHARDS': '2',
                                                      'FAKE_EXIT': str(status), 'PATH': f"{tmp}:{os.environ['PATH']}",
+                                                     'NEXTEST_EXTRACT_DIR': str(root / 'nextest-archive'),
                                                      'GITHUB_STEP_SUMMARY': str(summary)},
                                         capture_output=True, text=True)
                 if status in (0, 100):
@@ -65,8 +66,11 @@ class ShardStatusTests(unittest.TestCase):
     def test_scan_precedes_failure_and_status_survives_profile_cleanup(self):
         scan = next(s for s in self.steps if s.get('name') == 'SonarCloud Scan')
         self.assertLess(self.steps.index(scan), self.steps.index(self.check))
-        self.assertIn("steps.token.outputs.available == 'true'", self.check['if'])
-        self.assertIn('inputs.shards > 1', self.check['if'])
+        download = next(s for s in self.steps if s.get('id') == 'shard-profiles')
+        self.assertLess(self.steps.index(download), self.steps.index(scan))
+        self.assertIn("steps.token.outputs.available == 'true'", download['if'])
+        self.assertIn('inputs.shards > 1', download['if'])
+        self.assertEqual(self.check['if'], "${{ !cancelled() && steps.shard-profiles.outcome == 'success' }}")
         combine = next(s for s in self.steps if s.get('name') == 'Combine shard coverage')
         self.assertIn('rm -f profdata/*.profdata', combine['run'])
         shard = next(s for s in self.workflow['jobs']['coverage']['steps']

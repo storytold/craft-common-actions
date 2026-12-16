@@ -6,6 +6,11 @@ if ! id -u builder &>/dev/null; then
   useradd -m -s /bin/bash builder
 fi
 
+# The image has no sync databases and makepkg runs with --nodeps, so the container's pacman.conf
+# keeps only [options]. The `pacman -Qi` that makepkg runs for .BUILDINFO then does not warn about
+# missing core and extra database files.
+bash /action/offline-pacman-conf.sh /etc/pacman.conf
+
 out_dir="${OUTPUT_DIR:-dist/release}"
 mkdir -p "$out_dir"
 chmod 777 "$out_dir"

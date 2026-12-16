@@ -521,6 +521,7 @@ def resolve_completed_publication():
     repo = env["GITHUB_REPOSITORY"]
     policy = n.bounded_json(".release-source/.github/nightly-signing-policy.json")
     proof = n.bounded_json(".publisher-proof/proof.json")
+    policy = request_tools.recorded_nightly_policy(policy, proof["ownership"]["policy_sha256"])
     api = ReadOnlyGitHub(repo)
     ownership, release, request, support, checksums = completed_publication(
         api, policy, proof, signer_id=int(env["SIGNER_ID"]),

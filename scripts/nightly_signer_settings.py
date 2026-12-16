@@ -30,7 +30,9 @@ SECRETS = {"linux": {"LINUX_SIGNING_KEY"},
            "windows": {"AZURE_CERT_PROFILE", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_SIGNING_ACCOUNT",
                        "AZURE_SIGNING_ENDPOINT", "AZURE_TENANT_ID"}}
 SIGNING_NAMES = set().union(*SECRETS.values())
-SIGNING_JOBS = {"sign-windows", "sign-macos", "sign-linux"}
+REQUIRED_SIGNING_JOBS = {"sign-windows", "sign-macos", "sign-linux"}
+# Older pinned workflows predate Intel. When present, its job must meet the same environment checks.
+SIGNING_JOBS = REQUIRED_SIGNING_JOBS | {"sign-macos-intel"}
 GUARD = "${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}"
 SHA40 = re.compile(r"[0-9a-f]{40}")
 # The only reusable workflows an app may call: craft-common-actions' own, at a plain ref (local ./ calls are
@@ -237,7 +239,7 @@ def callee_problems(callee, ref, seen, depth=1, nightly=False, signer=False):
     problems = []
     jobs = parse_workflow(text_at(CCA, f".github/workflows/{callee}", ref), where)
     if signer:
-        missing = sorted(SIGNING_JOBS - set(jobs))
+        missing = sorted(REQUIRED_SIGNING_JOBS - set(jobs))
         if missing:
             problems.append(f"{where}: missing native signing jobs {missing}")
     for name, job in jobs.items():

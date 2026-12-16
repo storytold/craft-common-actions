@@ -283,8 +283,11 @@ def _require_unique_evidence_jobs(jobs, required):
     """Refuse an inventory that cannot be matched by name for required evidence.
 
     GitHub reports skipped, unexpanded matrix jobs under the same template name
-    (for example "gate / cache warm (${{ matrix.os }})"). Those are not evidence.
-    A required job name, or any non-skipped job, must still appear only once.
+    (for example "gate / cache warm (${{ matrix.os }})"), and mutually exclusive
+    non-required helper jobs (such as "gate / cache replace") can have one executed
+    job and one skipped sibling sharing a name. Those are not evidence.
+    A required job name must appear only once, and any non-required job name may
+    have at most one non-skipped job.
     """
     names = [j.get('name') for j in jobs]
     n.require(all(isinstance(name, str) for name in names), 'ambiguous job inventory')
@@ -294,7 +297,10 @@ def _require_unique_evidence_jobs(jobs, required):
     for name, rows in by_name.items():
         if len(rows) == 1:
             continue
-        n.require(name not in required and all(j.get('conclusion') == 'skipped' for j in rows), 'ambiguous job inventory')
+        n.require(
+            name not in required and sum(j.get('conclusion') != 'skipped' for j in rows) <= 1,
+            'ambiguous job inventory',
+        )
 
 
 def _workflows(reads, policy, producer, now):

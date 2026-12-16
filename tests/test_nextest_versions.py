@@ -26,6 +26,7 @@ MIRROR_V2_87_32 = 'step-security/taiki-e-install-action@76747d22a7567cc4438546a8
 NEWEST_NEXTEST = {
     MIRROR_V2_87_32: '0.9.149',
     'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83': '0.9.152',
+    'taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6': '0.9.152',
 }
 
 
@@ -202,6 +203,12 @@ class NextestVersionTests(unittest.TestCase):
                     replace_value(changed[filename], path, value.replace(PIN, bad))
                     with self.assertRaises(AssertionError):
                         self.assert_fixed_installers(changed)
+
+    def test_freebsd_guest_installs_the_pinned_release(self):
+        # The FreeBSD guest downloads the release archive itself, outside install-action.
+        steps = self.documents['.github/workflows/freebsd.yml']['jobs']['freebsd']['steps']
+        install = next(step for step in steps if step.get('name') == 'Install cargo-nextest in the guest')
+        self.assertIn('version=' + PIN.split('@', 1)[1] + '\n', install['run'])
 
     def test_rejects_an_additional_vulnerable_installer(self):
         # One control per name: the alias installs the same tool, so an extra alias installer must
