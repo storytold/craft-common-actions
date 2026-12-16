@@ -152,6 +152,10 @@ FILESYSTEM_READ_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metad
 CALL_ARGUMENTS = re.compile(r'\b(?P<call>\w+(?:\s*::\s*\w+)*)\s*(?P<macro>!)?\s*(?P<open>[(\[{])')
 DATA_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_assert_ne',
                          'print', 'println', 'eprint', 'eprintln'))
+# Standard macros whose arguments are expressions that run, so a block among them is code.
+EXPRESSION_MACROS = DATA_MACROS | frozenset(('assert', 'debug_assert', 'dbg', 'format', 'format_args', 'panic',
+                                             'unreachable', 'todo', 'unimplemented', 'vec', 'write', 'writeln',
+                                             'matches'))
 # An escape that can spell `.` or `/`, or a line continuation after a dot.
 PATH_ESCAPE = re.compile(r'\\(?:x2[eEfF]|u\{(?:0[0_]*)?2_*[eEfF]_*\})|\.\\\r?\n')
 # TOML strings and comments, for toml_code. A multi-line string may end with one or two quotes of
@@ -1051,9 +1055,9 @@ def table_loop(code, text, data):
         return None
     name = binding['name']
     blocks = _block_scopes(code, data.start())
-    if not blocks or not any(re.search(r'\bfn\b[^{};]*\Z', code[:brace]) for brace in blocks):
+    if not blocks or not any(_block_is(code, brace, 'fn') for brace in blocks):
         return None
-    if re.search(r'\b(?:mod|impl|trait)\b[^{};]*\Z', code[:blocks[-1]]):
+    if _block_is(code, blocks[-1], 'mod|impl|trait'):
         return None
     end = _closing(code, blocks[-1] + 1, '{', '}')
     if end is None:
@@ -1257,12 +1261,38 @@ def _function_declarations(code, name):
     return tuple(re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code))
 
 
+def _block_header(code, brace):
+    """The header of the block that opens at `brace`: the text back to the previous `{`, `}` or `;`
+    outside parentheses and brackets, without the text inside them (`impl Scanner<[u8; 1]>` keeps
+    `impl Scanner<>`, and `fn f(x: impl Read)` keeps `fn f()`)."""
+    depth = 0
+    kept = []
+    for index in range(brace - 1, -1, -1):
+        char = code[index]
+        if char in ')]':
+            depth += 1
+        elif char in '([' and depth:
+            depth -= 1
+        elif depth == 0 and char in '{};':
+            break
+        elif depth == 0:
+            kept.append(char)
+    return ''.join(reversed(kept))
+
+
+def _block_is(code, brace, keywords):
+    """Whether the block that opens at `brace` belongs to an item that starts with one of `keywords`.
+    `fn` needs a name after it, since `fn(u8)` is a function pointer type."""
+    keywords = keywords.replace('fn', r'fn\s+(?:r#)?\w+')
+    return re.search(r'\b(?:' + keywords + r')\b', _block_header(code, brace)) is not None
+
+
 def _method_declarations(code, name):
     """The function declarations with `name` directly inside an `impl` or `trait` block: a method
     call (`value.name(...)`) cannot call a free function."""
     return tuple(function for function in _function_declarations(code, name)
                  if (blocks := _block_scopes(code, function.start()))
-                 and re.search(r'\b(?:impl|trait)\b[^{};]*\Z', code[:blocks[-1]]))
+                 and _block_is(code, blocks[-1], 'impl|trait'))
 
 
 def _known_non_reading_call(code, call, first, position):
@@ -1329,8 +1359,23 @@ def _table_shadow_bindings(code, name):
                                r'(?:(?:r#)?\w+(?:\s*::\s*(?:r#)?\w+)*\s*)?([([{])')
     pattern_name = re.compile(r'(?<![\w#])' + name + r'(?!\w|\s*[:({])')
     delimiters = re.compile(r'[()\[\]{};]|(?<!#)\belse\b')
-    # A `let` inside a macro's arguments may not bind anything (`stringify!(let STEPS = ...)`).
-    macro_spans = [(first, last) for _, macro, first, last, _ in _call_argument_spans(code) if macro]
+    # A `let` inside the arguments of a macro that may treat them as tokens binds nothing
+    # (`stringify!(let STEPS = ...)`). A block inside a standard expression macro
+    # (`assert!({ let ... })`) runs, so a `let` in that block binds. A macro the file defines itself
+    # may discard its tokens.
+    expression_macros = EXPRESSION_MACROS - set(re.findall(r'\bmacro_rules\s*!\s*(?:r#)?(\w+)', code))
+    macro_spans = []
+    block_spans = []
+    for call, macro, first, last, _ in _call_argument_spans(code):
+        if macro:
+            (block_spans if call.split('::')[-1].strip() in expression_macros else macro_spans).append((first, last))
+
+    def in_token_macro(position):
+        if any(first <= position < last for first, last in macro_spans):
+            return True
+        blocks = _block_scopes(code, position)
+        return any(first <= position < last and not (blocks and first <= blocks[-1])
+                   for first, last in block_spans)
 
     def binds_name(start, end):
         # The last segment of a path (`limits :: STEPS`) names a constant, not a new binding.
@@ -1338,7 +1383,10 @@ def _table_shadow_bindings(code, name):
                    for found in pattern_name.finditer(code, start, end))
 
     for binding in re.finditer(r'\blet\b', code):
-        if any(first <= binding.start() < last for first, last in macro_spans):
+        if in_token_macro(binding.start()):
+            continue
+        # A `let` under `#[cfg(...)]` may be compiled out, so it does not hide the table.
+        if re.search(r'#\s*\[\s*cfg\b[^\]]*\]\s*\Z', code[max(0, binding.start() - 1000):binding.start()]):
             continue
         simple = simple_name.match(code, binding.end())
         if simple:
@@ -1378,7 +1426,7 @@ def _table_uses(code, name, declaration, suffix, local=False):
             use_scope = _block_scopes(code, position)
             if any(start != declaration and (not local or start > declaration) and end <= position
                    and blocks == use_scope[:len(blocks)]
-                   and not any(re.search(r'\bfn\b[^{};]*\Z', code[:brace]) for brace in use_scope[len(blocks):])
+                   and not any(_block_is(code, brace, 'fn') for brace in use_scope[len(blocks):])
                    for start, end, blocks in bindings):
                 continue
         yield use

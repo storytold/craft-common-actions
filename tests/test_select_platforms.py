@@ -1807,6 +1807,16 @@ class RunFromMemberReadTests(unittest.TestCase):
             'struct Scanner; impl Scanner { fn scan(&self, p: &str) -> bool { p.is_empty() } } '
             'fn is_empty(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
             '#[test] fn t() { assert!(Scanner.scan("../")); }',
+            # A `let` in a block inside an expression macro still binds the local name.
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            '#[test] fn t() { assert!({ let STEPS = ["safe"]; let mut s = String::new(); '
+            's.push_str(STEPS[0]); true }); }',
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            '#[test] fn t() { assert!({ let STEPS = ["a", "b"]; let _ = STEPS.concat(); true }); }',
+            # A function pointer type in a header does not make the block a function body.
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); '
+            'if std::mem::size_of::<fn([u8; 1])>() > 0 { s.push_str(STEPS[0]); } }',
         )
         for text in cases:
             with self.subTest(text=text):
@@ -1937,6 +1947,22 @@ class RunFromMemberReadTests(unittest.TestCase):
             'struct Scanner; impl Scanner { fn probe(&self, p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
             'fn scan(&self, p: &str) -> bool { p.is_empty() || self.probe(p) } } '
             'fn is_empty(p: &str) -> bool { p.len() == 0 } fn main() { assert!(Scanner.scan("../")); }',
+            # An `impl` header with an array type still declares methods.
+            'struct Scanner<T>(T); impl Scanner<[u8; 1]> { fn scan(&self, p: &str) -> bool { '
+            'std::fs::read_dir(p).is_ok() } } fn main() { let s = Scanner([0u8]); assert!(s.scan("../")); }',
+            # A `let` inside a token-only macro nested in an expression macro does not shadow the table.
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { assert!(!stringify!(let STEPS = ["safe"];).is_empty()); '
+            'let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).unwrap(); }',
+            # A `let` under `#[cfg]` may be compiled out, so it does not hide the table.
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { assert!({ #[cfg(windows)] let STEPS = ["safe"]; '
+            'let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).is_ok() }); }',
+            # A file's own `assert` macro may discard its tokens.
+            'macro_rules! assert { ($($t:tt)*) => { true }; } const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { assert!({ let STEPS = ["safe"]; let mut p = String::from("."); p.push_str(STEPS[0]); '
+            'std::fs::read_dir(p).is_ok() }); }',
+            # A `let` directly in an expression macro's arguments is not a statement.
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { assert!(let STEPS = ["safe"];); '
+            'let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).unwrap(); }',
         )
         for text in reads:
             with self.subTest(text=text):
