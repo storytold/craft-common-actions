@@ -16,18 +16,28 @@ if [[ -z "$mysqld" ]] || ! command -v mysql >/dev/null; then
   exit 1
 fi
 root="$(mktemp -d "${RUNNER_TEMP:?}/mysql-fixture.XXXXXXXX")"
-# mysqld initializes and creates its own data directory.
-log="$root/mysqld.log"
-if ! timeout 60s "$mysqld" --no-defaults --initialize-insecure --datadir="$root/data" \
+data="$root/data"
+# Keep the fixture private to the runner while allowing mysql to traverse its
+# root and own only the data directory.
+chmod 0711 "$root"
+sudo install -d -o mysql -g mysql -m 0700 "$data"
+log="$(mktemp "${RUNNER_TEMP:?}/mysql-fixture.XXXXXXXX.log")"
+sudo chown mysql:mysql "$log"
+if ! sudo -u mysql timeout 60s "$mysqld" --no-defaults --initialize-insecure --datadir="$data" \
     --log-error="$log"; then
+  sudo chmod 0644 "$log"
   [[ ! -f "$log" ]] || tail -n 40 "$log"
   exit 1
 fi
-if ! timeout 60s "$mysqld" --no-defaults --daemonize --datadir="$root/data" \
-    --socket="$socket" --pid-file="$root/mysqld.pid" --log-error="$log" \
+if ! sudo -u mysql timeout 60s "$mysqld" --no-defaults --daemonize --datadir="$data" \
+    --socket="$socket" --pid-file="$data/mysqld.pid" --log-error="$log" \
     --skip-networking --mysqlx=OFF; then
+  sudo chmod 0644 "$log"
   [[ ! -f "$log" ]] || tail -n 40 "$log"
   exit 1
 fi
+sudo chmod 0644 "$log"
+sudo chown "mysql:$(id -gn)" "$socket"
+sudo chmod 0660 "$socket"
 timeout 15s mysql --no-defaults --protocol=SOCKET --socket="$socket" -uroot --batch \
   --skip-column-names -e 'SELECT 1' | grep -Fxq 1
