@@ -2447,6 +2447,10 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(t: &str) -> bool { t.is_empty() } const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in STEPS { parse(t); open!(0, "{{{t}}}"); } }',
             '#[cfg::rewrite] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            # A table declared as a type other than an array or slice of `&str`.
+            'const STEPS: &dyn Inspect = &["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }',
+            # A qualified macro path that a glob import may resolve to another module.
+            'use imports::*; const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { alloc::assert_eq!(s, "x"); } }',
             # A standard-looking macro import through a module that another `use` binds to `std`.
             'use support::std; use std::assert_eq; '
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { assert_eq!(s, "x"); } }',

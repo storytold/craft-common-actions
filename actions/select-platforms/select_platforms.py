@@ -1346,13 +1346,14 @@ def _shadows_standard_crate(code, crate):
 def _standard_path(code, qualifier, call_start=None):
     """Whether the `STANDARD_PATH` match `qualifier` names the standard crate: an absolute path
     (`::std::`, also when the scanner left the leading `::` before `call_start`) unless an
-    `extern crate` takes the name, and any other path unless the file declares or imports the name."""
+    `extern crate` takes the name, and any other path unless the file declares or imports the name
+    or glob-imports another module, which may bring in a module of that name."""
     crate = qualifier['crate']
     absolute = qualifier['absolute'] is not None or (
         call_start is not None and re.search(r'(?<![\w:])::\s*\Z', _compact_before(code, call_start)) is not None)
     if absolute:
         return re.search(r'\bextern\s+crate\s+(?:r#)?\w+\s+as\s+(?:r#)?' + crate + r'\b', code) is None
-    return not _shadows_standard_crate(code, crate)
+    return not _shadows_standard_crate(code, crate) and '*' not in _imports(code)
 
 
 def _compact_before(code, position, limit=100):
@@ -2297,7 +2298,12 @@ def table_has_only_data_uses(code, text, table):
     name = table['name']
     # A byte or C string entry is not a `str`, so a trait of the file or of another one can give
     # it its own `len` or `as_bytes`; only a `str` has those methods inherently.
-    if _is_pub(code, table.start()) or re.search(r'(?<![\w#])[bc]r?#*"', table['array']):
+    # The declared type must be an array or a slice of `&str`; a type such as `&dyn Inspect` has
+    # methods of another file.
+    declared = re.search(r':(.*)=\s*&?\s*\Z', code[table.start():table.start('array')], re.S)
+    if (_is_pub(code, table.start()) or re.search(r'(?<![\w#])[bc]r?#*"', table['array']) or declared is None
+            or not re.fullmatch(r"\s*(?:&\s*(?:'static\s*)?)?\[\s*&\s*(?:'static\s*)?str\s*(?:;\s*\d[\w]*\s*)?\]\s*",
+                                declared[1])):
         return False
     scopes = _block_scopes(code, table.start())
     if (re.search(r'\binclude\s*!', code) or _inside_other_macro(code, table.start())
