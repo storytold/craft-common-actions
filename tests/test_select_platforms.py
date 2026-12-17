@@ -1814,6 +1814,15 @@ class RunFromMemberReadTests(unittest.TestCase):
             'mod other { use crate::scanner::scan as drop; } fn check(p: &str) -> bool { drop(p); true } '
             '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(check(p), true); } }',
             '#[test] fn t() -> impl Sized { const STEPS: [&str; 1] = ["/../"]; assert_eq!(STEPS[0].len(), 4); }',
+            'fn is_valid(p: &str) -> bool { !p.is_empty() } '
+            '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(is_valid(p) || is_valid(l), true); } }',
+            'fn wrap(p: &str) -> (&str,) { (p,) } #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(wrap(p).0, l); } }',
+            'fn id(p: &str) -> &str { p } #[test] fn t() { for (p, l) in [("../", "x")] { '
+            'assert_eq!(id(p)[..].len(), 3); assert_eq!({ id(p) }, l); } }',
+            'fn parse(p: &str) { let _ = p.len(); } mod tests { use super::parse; const STEPS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { for s in STEPS { parse(s); } } }',
+            'fn parse(p: &str) { let _ = p.len(); } fn check(p: &str) { let f = parse; f(p); } '
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { check(s); } }',
             "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } fn make(p: &str) -> bool { p.is_empty() } "
             "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!((data)(make(p)).run(), l); } }",
             "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } fn make(p: &str) -> bool { p.is_empty() } "
@@ -2143,6 +2152,32 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A renaming import from a module file does not resolve to a local function of that name.
             'fn scan(p: &str) -> bool { p.is_empty() } use reader::scan as walk; fn check(p: &str) -> bool { walk(p) } '
             'fn main() { assert!(check("../")); }',
+            # A plain import, a helper's `let` alias, an index in a tuple chain, and a block in an
+            # assertion may each hide a read.
+            'mod io { pub fn scan(p: &str) { std::fs::copy(p, "x").ok(); } } use io::scan; '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { scan(s); } }',
+            'fn scan(p: &str) { std::fs::read_dir(p).ok(); } fn check(p: &str) { let f = scan; f(p); } '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { check(s); } }',
+            'trait Probe { fn probe(&self) -> bool; } impl Probe for str { fn probe(&self) -> bool { '
+            'std::fs::read_dir(self).is_ok() } } fn id(p: &str) -> &str { p } '
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(id(p)[..].probe(), true); } }',
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { '
+            'assert_eq!({ let q = format!("{p}"); std::fs::read_dir(q).is_ok() }, true); } }',
+            # A `let` alias in an inner block does not rename a later call, and a longer module path
+            # is not resolved to a module of the file with the same last name.
+            'fn parse(p: &str) { let _ = p; } fn verify(p: &str) { std::fs::read_dir(p).ok(); } '
+            'fn check(p: &str) { { let verify = parse; } verify(p); } '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { check(s); } }',
+            'mod io { pub fn scan(p: &str) { let _ = p; } } use a::io::scan as check; '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { check(s); } }',
+            'fn parse(p: &str) { let _ = p; } fn scan(p: &str) { std::fs::read_dir(p).ok(); } use self::scan as verify; '
+            'fn check(p: &str) { #[cfg(windows)] let verify = parse; verify(p); } '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { check(s); } }',
+            'mod io { pub use reader::scan; fn other() { fn scan(p: &str) { let _ = p; } } } use io::scan as walk; '
+            'fn check(p: &str) { walk(p); } const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { check(s); } }',
+            # A renaming import still supplies the function where a `cfg` may compile out a local one.
+            'fn scan(p: &str) { std::fs::read_dir(p).ok(); } use self::scan as probe; '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { #[cfg(windows)] fn probe(p: &str) {} for s in STEPS { probe(s); } }',
             # A `write!` format string after the destination captures the entry.
             'const STEPS: [&str; 1] = ["/../"]; fn main() { for t in STEPS { assert_ne!(t, ""); '
             'let mut p = String::new(); write!(&mut p, "{t}").ok(); std::fs::read_dir(p).ok(); } }',

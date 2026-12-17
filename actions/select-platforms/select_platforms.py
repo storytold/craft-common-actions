@@ -1153,7 +1153,10 @@ def tuple_data_literals(code, text):
                       if macro and (_is_data_macro(code, call, call_start=start + offset) if bound
                                     else _is_data_macro(code, call, position=start + first))]
         # The argument scanner does not include calls with explicit generic arguments.
-        unsafe_spans = {(first, last) for first, last in data_spans if re.search(r'::\s*<', body_code[first:last])}
+        # Nor does it follow values through statements or a closure inside an assertion
+        # (`assert_eq!({ let q = format!("{p}"); read(q) }, true)`).
+        unsafe_spans = {(first, last) for first, last in data_spans
+                        if re.search(r'::\s*<|;|\blet\b|(?:\A|[(,=]|\bmove)\s*\|', body_code[first:last])}
         # A path call or a path method on its result can read even inside a data macro.
         unsafe_spans.update((first, last) for call, macro, first, last, _ in arguments
                             if not macro and (_is_path_call(call) or is_path_reader(code, call, start + first)
@@ -1586,15 +1589,56 @@ def _plain_function_reaches_filesystem(code, call, scopes):
     so they run at the position just inside the innermost block."""
     position = scopes[-1] + 1 if scopes else 0
     functions = _local_function_binds(code, call, position) or _parent_function_binds(code, call, position)
-    # A renaming import (`use self::scan as probe;`) calls the item it names: a function the file
-    # declares is checked, and anything else is unknown.
-    for _, renamed, path in _imports(code).get(call, ()):
-        if renamed:
-            original = _function_declarations(code, path.split('::')[-1])
-            if not original:
-                return True
-            functions += original
+    # A visible import of the name may supply the function, also beside a local one that a `cfg`
+    # may compile out.
+    if _import_reads(code, call, position):
+        return True
     return any(_function_body_reads_path(code, function, set(), filesystem_only=True) for function in functions)
+
+
+def _import_reads(code, name, position, renamed_only=False, visited=None):
+    """Whether a `use` visible at `position` that binds `name` (`use io::scan;`, `use self::scan as
+    probe;`, or a glob; with `renamed_only`, only a renaming one) may bring in a function that
+    reaches the filesystem: one that the file declares with such a body, or one the step cannot
+    find in the file. `visited` holds the functions already being checked, which an import cycle
+    reaches again."""
+    visited = set() if visited is None else visited
+    at = _block_scopes(code, position)
+    imports = _imports(code)
+    candidates = list(imports.get(name, ())) + list(imports.get('*', ()))
+    for start, renamed, path in candidates:
+        if renamed_only and not renamed:
+            continue
+        scopes = _block_scopes(code, start)
+        if at[:len(scopes)] != scopes or not all(
+                not _block_is(code, brace, 'mod') or _module_globs_parent(code, brace) for brace in at[len(scopes):]):
+            continue
+        functions = _path_declarations(code, path, start) if not path.endswith('*') else ()
+        if not functions or any(_function_body_reads_path(code, function, visited, filesystem_only=True)
+                                for function in functions):
+            return True
+    return False
+
+
+def _path_declarations(code, path, start):
+    """The function declarations of the file that the imported `path` at `start` names: a bare name
+    or `self::name` in the import's scope, `super::name` in the scope around the import's inline
+    module, or `module::name` inside an inline module of that name; otherwise none."""
+    segments = [segment.strip().removeprefix('r#') for segment in path.split('::')]
+    if len(segments) == 1 or segments[:-1] == ['self']:
+        return _local_function_binds(code, segments[-1], start) or _parent_function_binds(code, segments[-1], start)
+    if segments[:-1] == ['super']:
+        modules = [brace for brace in _block_scopes(code, start) if _block_is(code, brace, 'mod')]
+        return (_local_function_binds(code, segments[-1], modules[-1]) or _parent_function_binds(
+            code, segments[-1], modules[-1])) if modules else ()
+    if len(segments) != 2 or segments[0] in ('self', 'super', 'crate') or not re.search(
+            r'\bmod\s+(?:r#)?' + re.escape(segments[0]) + r'\s*\{', code):
+        return ()
+    # Only a function directly in the module; a re-export or a nested function stays unresolved.
+    return tuple(function for function in _function_declarations(code, segments[-1])
+                 if (scopes := _block_scopes(code, function.start()))
+                 and INLINE_MOD.search(code, 0, scopes[-1]) is not None
+                 and re.search(r'\bmod\s+(?:r#)?' + re.escape(segments[0]) + r'\s*\Z', code[:scopes[-1]]))
 
 
 def _only_passed_to_plain_calls(code, text, name, start, end, loop_body=False):
@@ -1641,7 +1685,15 @@ def _chained_path_call(code, first):
             end, begin = closing.end(), opening
         chained = CHAINED_METHOD.match(code, end)
         if chained is None:
-            break
+            # An index, `?` or field after the call does not end the chain (`id(p)[..].probe()`); a
+            # field at the end of the chain (`wrap(p).0`) calls nothing.
+            postfix = re.compile(r'(?:\s*(?:\[[^\[\]]*\]|\?|\.\s*\w+\b(?!\s*[(:])))+(?=\s*\.\s*(?:r#)?\w+\s*(?:::\s*<[^;{}]*?>\s*)?\()'
+                                 ).match(code, end, end + 300)
+            if postfix is None:
+                break
+            chained = CHAINED_METHOD.match(code, postfix.end())
+            if chained is None:
+                return True
         if (_is_path_call(chained['name']) or FILESYSTEM_READ_CALL.search(chained['name'])
                 or any(_function_body_reads_path(code, function, set(), filesystem_only=True)
                        for function in _method_declarations(code, chained['name']))):
@@ -1757,9 +1809,19 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
         else:
             position = body + call.start()
             functions = _local_function_binds(code, name, position) or _parent_function_binds(code, name, position)
-            # A call through a renaming import (`use self::scan as walk;`) may run any function, so
-            # the body may reach the filesystem.
-            if not functions and _import_visible(code, name, position, False):
+            # A `let` alias of a path (`let f = scan;`) may call what the path names, and a visible
+            # import of the name (`use self::scan as walk;`) may supply the function; every such
+            # target is checked, since a `cfg` or a reassignment decides which one runs, and one the
+            # step cannot resolve may reach the filesystem.
+            at = _block_scopes(code, position)
+            for alias in re.finditer(r'\blet\s+(?:mut\s+)?(?:r#)?' + re.escape(name)
+                                     + r'\s*(?::[^=;]+)?=\s*(?:r#)?(\w+(?:\s*::\s*(?:r#)?\w+)*)\s*;', inner[:call.start()]):
+                if at[:len(scopes := _block_scopes(code, body + alias.start()))] == scopes:
+                    targets = _path_declarations(code, alias[1], body + alias.start())
+                    if not targets:
+                        return True
+                    functions = tuple(functions) + tuple(targets)
+            if _import_reads(code, name, position, renamed_only=True, visited=visited):
                 return True
         if not functions and not filesystem_only:
             return True
