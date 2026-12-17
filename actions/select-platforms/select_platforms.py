@@ -1349,17 +1349,20 @@ def _shadows_standard_crate(code, crate):
     return _declares_name(code, crate) or crate in _imports(code)
 
 
-def _standard_path(code, qualifier, call_start=None):
+def _standard_path(code, qualifier, call_start=None, strict=False):
     """Whether the `STANDARD_PATH` match `qualifier` names the standard crate: an absolute path
     (`::std::`, also when the scanner left the leading `::` before `call_start`) unless an
     `extern crate` takes the name, and any other path unless the file declares or imports the name
-    or glob-imports another module, which may bring in a module of that name."""
+    or glob-imports another module, which may bring in a module of that name. With `strict`, an
+    absolute path needs the same, since in a Rust 2015 crate `::std` starts at the crate root, whose
+    module of that name the file may declare."""
     crate = qualifier['crate']
     absolute = qualifier['absolute'] is not None or (
         call_start is not None and re.search(r'(?<![\w:])::\s*\Z', _compact_before(code, call_start)) is not None)
-    if absolute:
+    if absolute and not strict:
         return re.search(r'\bextern\s+crate\s+(?:r#)?\w+\s+as\s+(?:r#)?' + crate + r'\b', code) is None
-    return not _shadows_standard_crate(code, crate) and '*' not in _imports(code)
+    return (not _shadows_standard_crate(code, crate) and '*' not in _imports(code)
+            and re.search(r'\bextern\s+crate\s+(?:r#)?\w+\s+as\s+(?:r#)?' + crate + r'\b', code) is None)
 
 
 def _compact_before(code, position, limit=100):
@@ -1457,9 +1460,10 @@ def _macro_rules_bodies(code):
 @functools.lru_cache(maxsize=64)
 def _macro_use_elsewhere(code):
     """Whether the file takes macros with `#[macro_use]` from a module file or an external crate,
-    which the step does not read."""
+    which the step does not read, or has an inner `#![macro_use]`, which brings an inline module's
+    macros into the scope around it."""
     return re.search(MACRO_USE + r'\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?'
-                     r'(?:mod\s+(?:r#)?\w+\s*;|extern\s+crate\b)', code) is not None
+                     r'(?:mod\s+(?:r#)?\w+\s*;|extern\s+crate\b)|#\s*!\s*\[\s*macro_use\b', code) is not None
 
 
 def _import_visible(code, name, position, strict):
@@ -1599,7 +1603,7 @@ def _strict_data_macro_in(code, call, extra, call_start, enclosing, child_module
     if (before.rstrip().endswith('#') or (segment is not None and segment[1] not in RUST_KEYWORDS)
             or (enclosing and _inside_other_macro(code, call_start))):
         return False
-    if qualifier is not None and _standard_path(code, qualifier, call_start):
+    if qualifier is not None and _standard_path(code, qualifier, call_start, strict=True):
         return True
     if (child_module or '::' in call or qualifier is not None or _macro_use_elsewhere(code)
             or _import_visible(code, name, call_start, True)):

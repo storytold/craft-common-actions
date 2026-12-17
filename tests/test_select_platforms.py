@@ -1813,7 +1813,6 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { r#assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::r#assert!(parse("../")); }',
-            'mod std {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } fn t() { return ::std::assert!(parse("../")); }',
             'fn check(p: &str) -> String { format!("{}", stringify!(p)) } #[test] fn t() { assert_eq!(check("../"), "p"); }',
             'mod other { use crate::scanner::scan as drop; } fn check(p: &str) -> bool { drop(p); true } '
@@ -2473,6 +2472,11 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn check(p: &str) -> bool { p.is_empty() } #[tokio::test] async fn t() { assert!(check("../")); }',
             # A long chain of comparisons is not a plain value.
             'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(id("../"), true == true == true); }',
+            # An absolute path through a crate name that the file declares as a module, which a Rust
+            # 2015 crate resolves from its root, and macros that an inner `#![macro_use]` brings in.
+            'mod std {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
+            'mod checks { #![macro_use] macro_rules! assert { ($p:expr) => { std::fs::read_dir($p).is_ok() }; } } '
+            'fn id(p: &str) -> &str { p } #[test] fn t() { assert!(id("../")); }',
             # A standard-looking macro import through a module that another `use` binds to `std`.
             'use support::std; use std::assert_eq; '
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { assert_eq!(s, "x"); } }',
