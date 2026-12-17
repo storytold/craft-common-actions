@@ -5,9 +5,9 @@ integration branch.
 The pins are read from the checked-out tree:
   - every Cargo.lock: `source = "git+<url>[?query]#<sha>"` (https or ssh GitHub URLs) in
     [[package]] and [[patch.unused]];
-  - every Cargo.toml: each dependency with a `git` URL and a `rev` in [dependencies],
-    [dev-dependencies], [build-dependencies], their [target.<cfg>.*] forms,
-    [workspace.dependencies], [patch.<source>] and [replace];
+  - every Cargo.toml: each dependency with a `git` URL in [dependencies], [dev-dependencies],
+    [build-dependencies], their [target.<cfg>.*] forms, [workspace.dependencies],
+    [patch.<source>] and [replace];
   - the Rust string constants named by --extra-rev-files, one `path:CONSTANT=owner/repo` per line,
     for a commit a source file holds with no URL beside it: constants typed `&str` or
     `&'static str`, `str` also written as a `core::primitive` or `std::primitive` path, the type or
@@ -16,6 +16,11 @@ The pins are read from the checked-out tree:
     declaration. Declarations inside comments and string literals, declarations with no value,
     declarations in a `macro_rules!` rule's matcher or with a metavariable (`$rev`) as the value in
     its template, and constants of other types are skipped.
+
+Every pin must be a full commit hash: 40 lowercase hexadecimal digits. Anything else fails without
+being looked up: a manifest `rev` that is a branch, a tag, an abbreviated hash or any other text, a
+git dependency in a manifest with no `rev` (a `branch`, a `tag` or the default branch), a lockfile
+source whose commit is not a full hash, and a constant whose value is not one.
 
 For each distinct repository and commit, the branch's tip is read and the GitHub compare API is
 asked for `<tip>...<commit>`: `identical` or `behind` means the branch contains the commit, and
@@ -91,7 +96,12 @@ GITHUB_URL = re.compile(
     r'^(?:https://(?:[^@/?#\\]*@)?github\.com(?::443)?|ssh://git@github\.com(?::22)?|ssh://git@ssh\.github\.com:443)'
     r'/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$',
     re.IGNORECASE)
-LOCK_SOURCE = re.compile(r'^git\+([^?#]+)(?:\?[^#]*)?#(.*)$')
+# A lockfile's git source: the URL, an optional query and the commit, with no line break in the URL
+# or the query (matched against the whole value).
+LOCK_SOURCE = re.compile(r'git\+([^?#\r\n]+)(?:\?[^#\r\n]*)?#(.*)', re.S)
+# A full commit hash, the only form of pin the check accepts.
+FULL_SHA = re.compile(r'[0-9a-f]{40}')
+NOT_FULL_SHA = 'not a full commit hash (40 lowercase hexadecimal digits)'
 # A bracket or a brace, a TOML comment, or a string of any of the four kinds (multiline basic,
 # basic, multiline literal, literal), each to its closing delimiter; a multiline string's value may
 # end in one or two quotes before it.
@@ -104,10 +114,8 @@ ML_LITERAL_LEAD = re.compile(r'(?:\r?\n)?')
 # array.
 SOURCE_PATHS = {('package', None, 'source'), ('patch', 'unused', None, 'source')}
 CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|.)|[^\\'\n])'")
-# A ref name (a rev, a branch): no whitespace, control characters or the characters git refuses in
-# a ref name (`~ ^ : ? * [ \`). A branch in integration-branches also has no comma or `=`, which
-# separate the input's items.
-REV_TEXT = re.compile(r'^[^\s\x00-\x1f\x7f~^:?*\[\\]{1,255}$')
+# A branch in integration-branches: no whitespace, control characters or the characters git refuses
+# in a ref name (`~ ^ : ? * [ \`), and no comma or `=`, which separate the input's items.
 BRANCH_NAME = re.compile(r'^[^\s\x00-\x1f\x7f~^:?*\[\\,=]{1,255}$')
 REPO_NAME = re.compile(r'^[\w.-]+/[\w.-]+$')
 SKIP_DIRS = {'target', 'node_modules'}
@@ -135,9 +143,8 @@ def repo_of(url):
 
 
 def shown_rev(rev):
-    """rev for a message: a commit hash (7 to 40 hexadecimal digits) cut to 10 characters, any other
-    rev (a tag) whole."""
-    return rev[:10] if re.fullmatch(r'[0-9a-fA-F]{7,40}', rev) else rev
+    """A pin's full commit hash for a message, cut to 10 characters."""
+    return rev[:10]
 
 
 def tracked(root, name):
@@ -463,13 +470,16 @@ def lock_pins(path, text):
     sources = [source for source in sources if isinstance(source, str) and source.startswith('git+')]
     lines = source_lines(text, set(sources)) if sources else {}
     for source in sources:
-        match = LOCK_SOURCE.match(source)
+        match = LOCK_SOURCE.fullmatch(source)
         line = lines.get(source)
         repo = repo_of(match[1]) if match else None
-        if repo and re.fullmatch(r'[0-9a-f]{7,40}', match[2]):
-            pins.append(Pin(path, line, repo, match[2]))
-        else:
+        if not repo:
             problems.append((path, line, f'{path}: cannot tell which GitHub commit {shown(source)} is'))
+        elif not FULL_SHA.fullmatch(match[2]):
+            # The fragment is not printed: like the rest of a URL, it may hold credentials.
+            problems.append((path, line, f'{path}: {shown(match[1])} is locked to a commit that is {NOT_FULL_SHA}'))
+        else:
+            pins.append(Pin(path, line, repo, match[2]))
     return pins, problems
 
 
@@ -486,8 +496,8 @@ def manifest_pins(path, text):
         if isinstance(dependencies, dict):
             for name, dependency in dependencies.items():
                 git = dependency.get('git') if isinstance(dependency, dict) else None
-                if isinstance(git, str) and 'rev' in dependency:
-                    entries.append(((*where, name), git, dependency['rev']))
+                if git is not None:
+                    entries.append(((*where, name), git, dependency.get('rev')))
 
     def sections(where, owner):
         """The dependency tables of a manifest or of one of its target tables; where is the key
@@ -512,12 +522,19 @@ def manifest_pins(path, text):
 
     locator = Locator(text)
     for key, git, rev in entries:
-        where, repo = '.'.join(key), repo_of(git)
+        where = '.'.join(key)
+        repo = repo_of(git) if isinstance(git, str) else None
         line = locator.line(key, rev) if isinstance(rev, str) else None
-        if not isinstance(rev, str) or not REV_TEXT.fullmatch(rev):
-            problems.append((path, line, f'{path}: {where} has a rev that is not a commit: {rev!r}'))
+        if rev is None:
+            # A branch, a tag or the default branch: the commit is chosen when Cargo resolves it.
+            problems.append((path, None, f'{path}: {where} is a git dependency with no rev; pin it with rev = '
+                                         'a full commit hash'))
+        elif not isinstance(rev, str) or not FULL_SHA.fullmatch(rev):
+            problems.append((path, line, f'{path}: {where} has a rev that is {NOT_FULL_SHA}: {rev!r}'))
         elif not repo:
-            problems.append((path, line, f'{path}: {where} pins {shown_rev(rev)} from {shown(git)}, which is not a GitHub repository'))
+            # A value that is not a string is not quoted: it may hold a URL with credentials.
+            url = shown(git) if isinstance(git, str) else 'a git value that is not a URL string'
+            problems.append((path, line, f'{path}: {where} pins {shown_rev(rev)} from {url}, which is not a GitHub repository'))
         else:
             pins.append(Pin(path, line, repo, rev))
     return pins, problems
@@ -755,9 +772,13 @@ def read_file(root, path):
     if not stat.S_ISREG(os.stat(file).st_mode):
         raise OSError(f'{path} is not a regular file')
     # The path is opened as given, so a path the system does not follow (through a regular file,
-    # say) still fails; the file opened must be the one checked above.
-    with open(root / path, 'rb') as handle:
+    # say) still fails; the file opened must be the one checked above. The open does not block (a
+    # named pipe put in the file's place opens at once), and what it opened is checked again.
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+    with open(os.open(root / path, flags), 'rb') as handle:
         opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError(f'{path} is not a regular file')
         if not os.path.samestat(opened, os.stat(file)):
             raise OutsideCheckout()
         if opened.st_size > MAX_FILE_BYTES:
@@ -814,8 +835,8 @@ def collect(root, extra):
         for line, value in found:
             if value is None:
                 problems.append((path, line, f'{path}: {constant} is not a string literal to check'))
-            elif not REV_TEXT.fullmatch(value):
-                problems.append((path, line, f'{path}: {constant} is not a commit: {value!r}'))
+            elif not FULL_SHA.fullmatch(value):
+                problems.append((path, line, f'{path}: {constant} is {NOT_FULL_SHA}: {value!r}'))
             else:
                 pins.append(Pin(path, line, repo, value))
     return pins, problems
@@ -939,9 +960,11 @@ def rate_limit_pauses(error, kind, quota, now):
 class GitHub:
     """GET requests to the REST API, each tried ATTEMPTS times; answers are cached for the run."""
 
-    def __init__(self, token=None, url=None, opener=None, sleep=time.sleep, clock=time.time):
+    # The only API the requests (and the token) go to.
+    URL = 'https://api.github.com'
+
+    def __init__(self, token=None, opener=None, sleep=time.sleep, clock=time.time):
         self.token = token
-        self.url = (url or os.environ.get('GITHUB_API_URL') or 'https://api.github.com').rstrip('/')
         self.opener = opener or self._open
         self.sleep = sleep
         self.clock = clock
@@ -953,7 +976,7 @@ class GitHub:
         headers = {'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'}
         if self.token:
             headers['Authorization'] = f'Bearer {self.token}'
-        request = urllib.request.Request(f'{self.url}{path}', headers=headers)
+        request = urllib.request.Request(f'{self.URL}{path}', headers=headers)
         with urllib.request.urlopen(request, timeout=60) as response:
             return json.loads(response.read() or b'null')
 
@@ -1061,7 +1084,7 @@ def verdict(repo, rev, api, branches):
         # GitHub answers for a renamed branch with the branch under its new name.
         if found.get('name') != branch or not isinstance(tip, str) or not re.fullmatch(r'[0-9a-f]{40}', tip):
             return f'{repo}@{shown_rev(rev)} cannot be checked: {repo} has no branch {branch} (set it in integration-branches)', None
-        compare = api.get(f'/repos/{repo}/compare/{tip}...{quoted(rev, safe="")}?per_page=1')
+        compare = api.get(f'/repos/{repo}/compare/{tip}...{rev}?per_page=1')
     except ApiError as error:
         return f'{repo}@{shown_rev(rev)} cannot be checked against its branch: {error}', None
     if compare and compare.get('status') in ('identical', 'behind'):
@@ -1083,10 +1106,8 @@ def hint(repo, rev, api, branch):
 
 
 def open_pull_request(repo, rev, api, branch):
-    """(number, base branch) of an open pull request in repo whose head is rev, or None. A rev that
-    is not a full commit hash (a tag or an abbreviated hash) is resolved to its commit first, to
-    compare with each head; a tag is searched for by that commit and a hash as written. The search
-    also finds pull requests that only mention the commit or hold it below their head, so each
+    """(number, base branch) of an open pull request in repo whose head is rev (a full commit hash),
+    or None. The search also finds pull requests that only mention the commit or hold it below their head, so each
     candidate's head is read and compared. Pull requests into branch are searched for first, then
     any; a failed search moves on to the next. The first pull request found into another branch is
     named only when the rest of its search page holds none into branch, and, when the search for
@@ -1097,25 +1118,10 @@ def open_pull_request(repo, rev, api, branch):
     # branch_searched: the search for pull requests into branch ran to its last page.
     failed, fallback, found_on_page, branch_searched = set(), None, False, True
     try:
-        # A commit hash, full or abbreviated, is searched for as written.
-        term = rev if re.fullmatch(r'[0-9a-f]{7,40}', rev) else None
-        if not re.fullmatch(r'[0-9a-f]{40}', rev):
-            try:
-                sha = (api.get(f'/repos/{repo}/commits/{urllib.parse.quote(rev, safe="")}', optional=True) or {}).get('sha')
-            except ApiError as error:
-                if error.rate_limited:
-                    return None
-                sha = None
-            if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha):
-                # A tag made of hex digits is not a prefix of its commit.
-                term = term if term and sha.startswith(term) else None
-                rev = sha
-            elif not term:
-                return None
         for qualifier in (f' base:{branch}', ''):
             # The search API returns at most 1,000 results, in pages of up to 100.
             for page in range(1, 11):
-                query = urllib.parse.urlencode({'q': f'{term or rev} repo:{repo} is:pr is:open{qualifier}',
+                query = urllib.parse.urlencode({'q': f'{rev} repo:{repo} is:pr is:open{qualifier}',
                                                 'per_page': '100', 'page': str(page)})
                 try:
                     result = api.get(f'/search/issues?{query}', optional=True)
@@ -1147,7 +1153,7 @@ def open_pull_request(repo, rev, api, branch):
                         continue
                     head = (pull.get('head') or {}).get('sha')
                     base = (pull.get('base') or {}).get('ref')
-                    if pull.get('state') != 'open' or not isinstance(head, str) or not head.startswith(rev):
+                    if pull.get('state') != 'open' or not isinstance(head, str) or head != rev:
                         continue
                     if base == branch:
                         return number, base
@@ -1261,8 +1267,7 @@ def main(argv=None, api=None):
     if refused:
         print('error: check-pins reads pins of github.com repositories and needs GITHUB_API_URL to be '
               'https://api.github.com')
-    # The requests go to the canonical URL of the API that GITHUB_API_URL names.
-    api = api or GitHub(token=os.environ.get('GITHUB_TOKEN') or None, url='https://api.github.com')
+    api = api or GitHub(token=os.environ.get('GITHUB_TOKEN') or None)
     # (file, line, message, the pin's repository and rev, or None for a problem).
     failures = [(*problem, None) for problem in problems]
     failures += [(pin.file, pin.line, message, (pin.repo, pin.rev))

@@ -2,7 +2,9 @@ name: Check pinned commits
 description: >-
   Fail when a git dependency commit the checkout pins (in Cargo.lock, in a Cargo.toml `rev`, or in a
   Rust constant named in extra-rev-files) is not merged into that dependency's integration branch.
-  A commit that is the head of an open pull request is named with that pull request. Run it after a
+  Every pin must be a full 40-character commit hash: a branch, a tag, an abbreviated hash, or a git
+  dependency in a Cargo.toml with no rev, fails the step without being looked up. A commit that is
+  the head of an open pull request is named with that pull request. Run it after a
   full actions/checkout, on a runner whose python3 is 3.11 or newer (ubuntu-24.04 has 3.12).
 
 inputs:

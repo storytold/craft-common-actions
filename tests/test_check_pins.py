@@ -180,11 +180,77 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
 
-    def test_a_manifest_rev_that_is_a_tag_is_compared(self):
-        self.write('Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "v1.0.0+patch" }\n')
-        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1.0.0%2Bpatch', 'behind')}
-        code, output, _ = self.run_check(answers)
+    def test_a_manifest_rev_that_is_not_a_full_hash_fails_without_a_request(self):
+        for rev in ('v1.0.0+patch', 'next', 'refs/heads/main', MERGED[:12], MERGED.upper(), 'HEAD~1', f'{MERGED}^{{commit}}'):
+            with self.subTest(rev=rev):
+                self.write('Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "{rev}" }}\n')
+                # GitHub would say the rev is on main; it is not asked.
+                answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', urllib.parse.quote(rev, safe=''), 'behind')}
+                code, output, calls = self.run_check(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(f'Cargo.toml: dependencies.x has a rev that is not a full commit hash '
+                              f'(40 lowercase hexadecimal digits): {rev!r}', output)
+                self.assertEqual(calls, [])
+
+    def test_a_git_dependency_with_no_rev_fails_without_a_request(self):
+        for spec in ('branch = "next"', 'tag = "v1.0"', ''):
+            with self.subTest(spec=spec):
+                self.write('Cargo.toml', f'[patch.crates-io]\nx = {{ git = "https://github.com/storytold/x", {spec} }}\n'.replace(',  }', ' }'))
+                code, output, calls = self.run_check(default_branch('storytold/x'))
+                self.assertEqual(code, 1, output)
+                self.assertIn('Cargo.toml: patch.crates-io.x is a git dependency with no rev; pin it with rev = a full commit hash',
+                              output)
+                self.assertEqual(calls, [])
+
+    def test_a_git_value_that_is_not_a_string_is_not_quoted(self):
+        self.write('Cargo.toml', f'[dependencies]\nx = {{ git = ["https://user:secret@github.com/storytold/x"], rev = "{MERGED}" }}\n')
+        code, output, calls = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn('from a git value that is not a URL string, which is not a GitHub repository', output)
+        self.assertNotIn('secret', output)
+        self.assertEqual(calls, [])
+
+    def test_a_full_hash_rev_is_still_compared(self):
+        self.write('Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "{MERGED}" }}\n')
+        code, output, calls = self.run_check({**default_branch('storytold/x'), **compare('storytold/x', 'main', MERGED, 'behind')})
         self.assertEqual(code, 0, output)
+        self.assertEqual(len([c for c in calls if '/compare/' in c]), 1, calls)
+
+    def test_a_constant_that_is_not_a_full_hash_fails_without_a_request(self):
+        for value in ('next', 'v1.0', MERGED[:12], MERGED.upper()):
+            with self.subTest(value=value):
+                self.write('src/fork.rs', f'pub const REV: &str = "{value}";\n')
+                code, output, calls = self.run_check(compare('storytold/egui', 'next', urllib.parse.quote(value, safe=''), 'behind'),
+                                                     '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+                self.assertEqual(code, 1, output)
+                self.assertIn(f'src/fork.rs: REV is not a full commit hash (40 lowercase hexadecimal digits): {value!r}', output)
+                self.assertEqual(calls, [])
+
+    def test_a_lockfile_commit_that_is_not_a_full_hash_fails_without_a_request(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?branch=next#{OPEN_HEAD[:12]}'))
+        code, output, calls = self.run_check(compare('storytold/egui', 'next', OPEN_HEAD[:12], 'behind'))
+        self.assertEqual(code, 1, output)
+        self.assertIn('Cargo.lock: https://github.com/storytold/egui.git is locked to a commit that is not a full commit hash '
+                      '(40 lowercase hexadecimal digits)', output)
+        self.assertEqual(calls, [])
+        # The fragment is not printed.
+        self.write('Cargo.lock', lock('git+https://github.com/storytold/egui.git#user:secret'))
+        code, output, calls = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn('is locked to a commit that is not a full commit hash', output)
+        self.assertNotIn('secret', output)
+
+    def test_a_lockfile_source_with_a_line_break_is_not_a_pin(self):
+        for source in (f'git+https://github.com/storytold/egui.git#{MERGED}\n',
+                       f'git+https://github.com/storytold/egui.git\n#{MERGED}',
+                       f'git+https://github.com/storytold/egui.git?rev=x\n#{MERGED}'):
+            with self.subTest(source=source):
+                escaped = source.replace('\n', '\\n')
+                self.write('Cargo.lock', lock(escaped))
+                code, output, calls = self.run_check(compare('storytold/egui', 'next', MERGED, 'behind'))
+                self.assertEqual(code, 1, output)
+                self.assertRegex(output, r'Cargo\.lock: (cannot tell which GitHub commit|.* is locked to a commit that is not a full)')
+                self.assertEqual(calls, [])
 
     def test_require_git_fails_outside_a_checkout(self):
         self.write('Cargo.toml', '[package]\nname = "app"\n')
@@ -289,7 +355,7 @@ class CheckPinsTests(unittest.TestCase):
     def test_a_rev_that_is_not_a_string_is_reported_with_annotations_on(self):
         code, output, _ = self.parses('[dependencies]\nx = { git = "https://github.com/storytold/x", rev = ["a"] }\n', {})
         self.assertEqual(code, 1, output)
-        self.assertIn("::error file=Cargo.toml::Cargo.toml: dependencies.x has a rev that is not a commit: ['a']", output)
+        self.assertIn("::error file=Cargo.toml::Cargo.toml: dependencies.x has a rev that is not a full commit hash (40 lowercase hexadecimal digits): ['a']", output)
 
     def test_failing_pins_of_one_manifest_share_its_parse_budget(self):
         metadata = ''.join(f'm{n} = "1.0.0"\n' for n in range(200))
@@ -421,11 +487,12 @@ class CheckPinsTests(unittest.TestCase):
                    **compare('storytold/x', 'main', 'refs%2Ftags%2Fv2', 'ahead'), '/search/issues': {'items': []}}
         for annotate in ('true', 'false'):
             with self.subTest(annotate=annotate), patch.dict(os.environ, {'GITHUB_ACTIONS': annotate}):
-                code, output, _ = self.run_check(answers)
+                code, output, calls = self.run_check(answers)
                 self.assertEqual(code, 1, output)
-                # A tag is shown whole; only a commit hash is cut to 10 characters.
-                self.assertIn('storytold/x@refs/tags/v1 is not on main', output)
-                self.assertIn('storytold/x@refs/tags/v2 is not on main', output)
+                # A tag is not a full commit hash, so neither is looked up; each is shown whole.
+                self.assertIn("dependencies.a has a rev that is not a full commit hash (40 lowercase hexadecimal digits): 'refs/tags/v1'", output)
+                self.assertIn("dependencies.b has a rev that is not a full commit hash (40 lowercase hexadecimal digits): 'refs/tags/v2'", output)
+                self.assertEqual(calls, [])
 
     def test_two_failing_hashes_with_one_shown_start_are_both_reported(self):
         first, second = 'abcdef0123' + '1' * 30, 'abcdef0123' + '2' * 30
@@ -439,11 +506,8 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertEqual(output.count('storytold/x@abcdef0123 is not on main'), 2, output)
 
-    def test_a_hash_is_shown_cut_to_ten_characters_and_a_tag_whole(self):
-        self.assertEqual(check_pins.shown_rev('abcdef012345'), 'abcdef0123')
+    def test_a_hash_is_shown_cut_to_ten_characters(self):
         self.assertEqual(check_pins.shown_rev(MERGED), MERGED[:10])
-        self.assertEqual(check_pins.shown_rev(MERGED.upper()), MERGED.upper()[:10])
-        self.assertEqual(check_pins.shown_rev('v1.2.3-beta'), 'v1.2.3-beta')
 
     def test_a_branch_lookup_rate_limited_on_every_attempt_is_not_asked_again_for_another_pin(self):
         self.write('Cargo.lock', lock(*(f'git+https://github.com/storytold/egui.git?rev={sha}#{sha}' for sha in (MERGED, OTHER, OPEN_HEAD))))
@@ -841,7 +905,7 @@ class CheckPinsTests(unittest.TestCase):
         filler = ''.join(f'dep{n} = "1.{n}"\n' for n in range(2000))
         code, output, parses = self.parses(f'[dependencies]\n{filler}x = {{ git = "https://github.com/storytold/x", rev = "" }}\n', {})
         self.assertEqual(code, 1, output)
-        self.assertIn("Cargo.toml: dependencies.x has a rev that is not a commit: ''", output)
+        self.assertIn("Cargo.toml: dependencies.x has a rev that is not a full commit hash (40 lowercase hexadecimal digits): ''", output)
         self.assertLess(parses, 10)
         answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', '1.0.0', 'ahead'),
                    '/repos/storytold/x/commits/1.0.0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
@@ -853,7 +917,8 @@ class CheckPinsTests(unittest.TestCase):
             code, output, _ = self.parses(f'[package.metadata]\n{metadata}\n{pin}', answers)
             self.assertEqual(code, 1, output)
             self.assertLessEqual(self.located_characters, 100_000)
-            self.assertIn('::error file=Cargo.toml::Cargo.toml: storytold/x@1.0.0 is not on main', output)
+            self.assertIn("::error file=Cargo.toml::Cargo.toml: dependencies.x has a rev that is not a full commit hash "
+                          "(40 lowercase hexadecimal digits): '1.0.0'", output)
             # Lines holding the text inside a long string: no start of text parses in their lookahead.
             inside = ''.join('1.0.0\n' for _ in range(500))
             code, output, _ = self.parses(f'[package]\ndescription = """\n{inside}"""\n\n{pin}', answers)
@@ -894,7 +959,8 @@ class CheckPinsTests(unittest.TestCase):
         code, output, _ = self.parses('[dependencies]\na = { git = "https://github.com/storytold/x", rev = "v1" }\n'
                                       'b = { git = "https://github.com/storytold/x", rev = \'v1"\' }\n', answers)
         self.assertEqual(code, 1, output)
-        self.assertIn('::error file=Cargo.toml,line=2::Cargo.toml: storytold/x@v1 is not on main', output)
+        self.assertIn("::error file=Cargo.toml,line=2::Cargo.toml: dependencies.a has a rev that is not a full commit hash", output)
+        self.assertIn("::error file=Cargo.toml,line=3::Cargo.toml: dependencies.b has a rev that is not a full commit hash", output)
 
     def test_an_ambiguous_429_with_the_quota_spent_pauses_both_apis(self):
         def opener(path):
@@ -922,7 +988,7 @@ class CheckPinsTests(unittest.TestCase):
         with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
             code, output, _ = self.run_check({})
         self.assertEqual(code, 1, output)
-        self.assertIn("::error file=Cargo.toml,line=2::Cargo.toml: dependencies.x has a rev that is not a commit", output)
+        self.assertIn("::error file=Cargo.toml,line=2::Cargo.toml: dependencies.x has a rev that is not a full commit hash", output)
 
     def test_an_empty_rev_is_not_annotated_on_another_line(self):
         self.write('Cargo.toml', 'dependencies.x.git = "https://github.com/storytold/x"\ndependencies.x."r\\u0065v" = ""\n'
@@ -930,7 +996,7 @@ class CheckPinsTests(unittest.TestCase):
         with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
             code, output, _ = self.run_check({})
         self.assertEqual(code, 1, output)
-        self.assertIn("::error file=Cargo.toml::Cargo.toml: dependencies.x has a rev that is not a commit", output)
+        self.assertIn("::error file=Cargo.toml::Cargo.toml: dependencies.x has a rev that is not a full commit hash", output)
 
     def test_a_rev_written_with_escapes_is_not_annotated_on_another_pins_line(self):
         self.write('Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "\\u0061bcdef0" }\n'
@@ -941,7 +1007,9 @@ class CheckPinsTests(unittest.TestCase):
         with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
             code, output, _ = self.run_check(answers)
         self.assertEqual(code, 1, output)
-        self.assertIn('::error file=Cargo.toml,line=2::Cargo.toml: storytold/x@abcdef0 is not on main', output)
+        self.assertIn("::error file=Cargo.toml,line=2::Cargo.toml: dependencies.x has a rev that is not a full commit hash "
+                      "(40 lowercase hexadecimal digits): 'abcdef0'", output)
+        self.assertNotIn('line=3', output)
 
     def test_an_escaped_rev_whose_text_is_nowhere_else_is_annotated_on_its_line(self):
         answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v.1', 'ahead'),
@@ -985,12 +1053,11 @@ class CheckPinsTests(unittest.TestCase):
 
     def test_a_manifest_with_a_byte_order_mark_and_a_url_with_a_user_is_checked(self):
         (self.root / 'Cargo.toml').write_bytes(
-            b'\xef\xbb\xbf[dependencies]\nx = { git = "https://git@github.com/storytold/x.git", rev = "v1" }\n')
-        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
-                   '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+            f'\ufeff[dependencies]\nx = {{ git = "https://git@github.com/storytold/x.git", rev = "{OPEN_HEAD}" }}\n'.encode())
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', OPEN_HEAD, 'ahead'), '/search/issues': {'items': []}}
         code, output, _ = self.run_check(answers)
         self.assertEqual(code, 1, output)
-        self.assertIn('Cargo.toml: storytold/x@v1 is not on main', output)
+        self.assertIn(f'Cargo.toml: storytold/x@{OPEN_HEAD[:10]} is not on main', output)
         self.assertNotIn('git@', output)
         # A URL parser reads a backslash in an https authority as a path separator.
         self.assertIsNone(check_pins.repo_of('https://evil.example\\@github.com/storytold/x'))
@@ -1031,6 +1098,44 @@ class CheckPinsTests(unittest.TestCase):
             code, output, _ = self.run_check({}, '--extra-rev-files', 'fork.rs:REV=storytold/egui')
         self.assertEqual(code, 1, output)
         self.assertIn('fork.rs: cannot read it for REV (fork.rs is not a regular file)', output)
+
+    def test_a_file_replaced_by_a_named_pipe_after_the_check_is_opened_without_blocking_and_refused(self):
+        self.write('fork.rs', f'pub const REV: &str = "{MERGED}";\n')
+        real_open, real_fstat, flags = os.open, os.fstat, []
+
+        def recorded_open(path, flag, *args, **kwargs):
+            flags.append(flag)
+            return real_open(path, flag, *args, **kwargs)
+
+        def pipe_fstat(fd):
+            # What fstat reports when a named pipe took the file's place between the check and the open.
+            result = list(real_fstat(fd))
+            result[0] = 0o010644
+            return os.stat_result(result)
+        with patch.object(check_pins.os, 'open', recorded_open), patch.object(check_pins.os, 'fstat', pipe_fstat):
+            code, output, calls = self.run_check({}, '--extra-rev-files', 'fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn('fork.rs: cannot read it for REV (fork.rs is not a regular file)', output)
+        self.assertEqual(calls, [])
+        self.assertTrue(flags and all(flag & getattr(os, 'O_NONBLOCK', 0) == getattr(os, 'O_NONBLOCK', 0) for flag in flags), flags)
+
+    def test_requests_and_the_token_go_only_to_github_coms_api(self):
+        sent = []
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def urlopen(request, timeout):
+            sent.append((request.full_url, request.get_header('Authorization')))
+            return Response(b'{}')
+        with patch.dict(os.environ, {'GITHUB_API_URL': 'http://ghes.example/api/v3'}), \
+                patch.object(check_pins.urllib.request, 'urlopen', urlopen):
+            GitHub(token='secret').get('/repos/storytold/egui')
+        self.assertEqual(sent, [('https://api.github.com/repos/storytold/egui', 'Bearer secret')])
 
     def test_many_rev_constants_are_numbered_in_order(self):
         self.write('src/fork.rs', ''.join(f'#[cfg(feature = "f{n}")]\nconst REV: &str = "{MERGED}";\n' for n in range(3))
@@ -1219,8 +1324,9 @@ class CheckPinsTests(unittest.TestCase):
         self.write('Cargo.toml', f'[dependencies]\negui = {{ git = "https://github.com/storytold/egui", rev = "{OTHER}\\n" }}\n')
         code, output, calls = self.run_check({}, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
         self.assertEqual(code, 1, output)
-        self.assertIn(f"src/fork.rs: REV is not a commit: '{OTHER}\\n'", output)
-        self.assertIn(f"Cargo.toml: dependencies.egui has a rev that is not a commit: '{OTHER}\\n'", output)
+        self.assertIn(f"src/fork.rs: REV is not a full commit hash (40 lowercase hexadecimal digits): '{OTHER}\\n'", output)
+        self.assertIn(f"Cargo.toml: dependencies.egui has a rev that is not a full commit hash (40 lowercase hexadecimal digits): "
+                      f"'{OTHER}\\n'", output)
         self.assertEqual(calls, [])
 
     def test_a_rev_constant_typed_by_the_str_path_is_checked(self):
@@ -1273,9 +1379,8 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(output.count('src/fork.rs: REV is not a string literal to check'), 2, output)
 
     def test_a_checkout_other_than_the_workspace_is_reported_without_file_annotations(self):
-        self.write('app/Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "v1" }\n')
-        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
-                   '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        self.write('app/Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "{OPEN_HEAD}" }}\n')
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', OPEN_HEAD, 'ahead'), '/search/issues': {'items': []}}
         output = io.StringIO()
         subprocess.run(['git', 'init', '-q'], cwd=self.root / 'app', check=True)
         subprocess.run(['git', 'add', 'Cargo.toml'], cwd=self.root / 'app', check=True)
@@ -1285,7 +1390,7 @@ class CheckPinsTests(unittest.TestCase):
             code = main(['--require-git', '--checkout-path', ' missing/../app\n'],
                         api=GitHub(opener=FakeApi(answers), sleep=self.sleeps.append))
         self.assertEqual(code, 1, output.getvalue())
-        self.assertIn('::error::Cargo.toml: storytold/x@v1 is not on main', output.getvalue())
+        self.assertIn(f'::error::Cargo.toml: storytold/x@{OPEN_HEAD[:10]} is not on main', output.getvalue())
         self.assertNotIn('::error file', output.getvalue())
 
     def test_a_directory_outside_the_workspace_is_rejected_in_a_workflow(self):
@@ -1453,54 +1558,22 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
 
-    def test_a_tag_rev_is_resolved_before_its_pull_request_is_looked_up(self):
-        self.write('Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "v1.0" }\n')
-        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1.0', 'ahead'),
-                   '/repos/storytold/x/commits/v1.0': {'sha': OPEN_HEAD}, **open_pull('storytold/x', 5, OPEN_HEAD, 'main')}
-        code, output, calls = self.run_check(answers)
-        self.assertEqual(code, 1, output)
-        self.assertIn('storytold/x@v1.0 is not on main (head of open x#5: merge it first, then pin its merge commit)', output)
-        self.assertTrue(all(OPEN_HEAD in c for c in calls if c.startswith('/search/')), calls)
-
-    def test_a_tag_of_hex_digits_is_resolved_before_its_pull_request_is_looked_up(self):
-        self.write('Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "20261217" }\n')
-        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', '20261217', 'ahead'),
-                   '/repos/storytold/x/commits/20261217': {'sha': OPEN_HEAD}, **open_pull('storytold/x', 5, OPEN_HEAD, 'main')}
-        code, output, calls = self.run_check(answers)
-        self.assertEqual(code, 1, output)
-        self.assertIn('(head of open x#5: merge it first, then pin its merge commit)', output)
-        self.assertTrue(all(OPEN_HEAD in c for c in calls if c.startswith('/search/')), calls)
-
-    def test_an_abbreviated_hash_github_does_not_resolve_is_searched_for_as_it_is(self):
-        # A 403 without GitHub's rate-limit headers is a refusal, not a rate limit.
-        for refusal in (503, 403, 'truncated-403', 'truncated'):
-            with self.subTest(refusal=refusal):
-                self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD[:12]}#{OPEN_HEAD[:12]}'))
-                answers = {**compare('storytold/egui', 'next', OPEN_HEAD[:12], 'ahead'),
-                           f'/repos/storytold/egui/commits/{OPEN_HEAD[:12]}': refusal, **open_pull('storytold/egui', 9, OPEN_HEAD)}
-                code, output, _ = self.run_check(answers)
-                self.assertEqual(code, 1, output)
-                self.assertIn('(head of open egui#9: merge it first, then pin its merge commit)', output)
-
-    def test_an_abbreviated_hash_is_searched_for_as_written(self):
-        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD[:12]}#{OPEN_HEAD[:12]}'))
-        answers = {**compare('storytold/egui', 'next', OPEN_HEAD[:12], 'ahead'),
-                   f'/repos/storytold/egui/commits/{OPEN_HEAD[:12]}': {'sha': OPEN_HEAD}, **open_pull('storytold/egui', 9, OPEN_HEAD)}
+    def test_the_pull_request_search_is_for_the_full_hash_and_resolves_nothing(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
+        answers = {**compare('storytold/egui', 'next', OPEN_HEAD, 'ahead'), **open_pull('storytold/egui', 9, OPEN_HEAD)}
         code, output, calls = self.run_check(answers)
         self.assertEqual(code, 1, output)
         self.assertIn('(head of open egui#9: merge it first, then pin its merge commit)', output)
+        self.assertEqual([c for c in calls if '/commits/' in c], [])
         searches = [urllib.parse.parse_qs(c.partition('?')[2])['q'][0] for c in calls if c.startswith('/search/')]
-        self.assertTrue(searches and all(q.startswith(f'{OPEN_HEAD[:12]} ') for q in searches), searches)
+        self.assertTrue(searches and all(q.startswith(f'{OPEN_HEAD} ') for q in searches), searches)
 
-    def test_a_rate_limited_search_or_tag_lookup_is_not_retried(self):
-        self.write('Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "v1.0" }\n'
-                   f'y = {{ git = "https://github.com/storytold/y", rev = "{OPEN_HEAD}" }}\n')
-        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1.0', 'ahead'),
-                   **default_branch('storytold/y'), **compare('storytold/y', 'main', OPEN_HEAD, 'ahead'),
-                   '/repos/storytold/x/commits/v1.0': 'rate-limited', '/search/issues': 'rate-limited'}
+    def test_a_rate_limited_search_is_not_retried(self):
+        self.write('Cargo.toml', f'[dependencies]\ny = {{ git = "https://github.com/storytold/y", rev = "{OPEN_HEAD}" }}\n')
+        answers = {**default_branch('storytold/y'), **compare('storytold/y', 'main', OPEN_HEAD, 'ahead'),
+                   '/search/issues': 'rate-limited'}
         code, output, calls = self.run_check(answers)
         self.assertEqual(code, 1, output)
-        self.assertEqual(len([c for c in calls if '/commits/' in c]), 1, calls)
         self.assertEqual(len([c for c in calls if c.startswith('/search/')]), 1, calls)
 
     def test_a_failed_pull_request_lookup_does_not_end_the_search(self):
