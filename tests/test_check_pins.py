@@ -1,0 +1,357 @@
+"""The pinned-commit check, run on small checkouts with a stand-in GitHub API."""
+from contextlib import redirect_stdout
+from pathlib import Path
+import hashlib
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.error
+import urllib.parse
+
+ROOT = Path(__file__).resolve().parents[1]
+ACTION_DIR = ROOT / 'actions/check-pins'
+
+sys.path.insert(0, str(ACTION_DIR))
+from check_pins import GitHub, main  # noqa: E402
+
+MERGED = 'a' * 40
+OPEN_HEAD = '2d57eb587d2aca5d58b965ff48a5a59e435f08cf'
+OTHER = 'c' * 40
+
+
+def lock(*sources):
+    packages = ''.join(f'\n[[package]]\nname = "dep{i}"\nversion = "1.0.0"\nsource = "{source}"\n'
+                       for i, source in enumerate(sources))
+    return f'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n{packages}'
+
+
+class FakeApi:
+    """Answers GET paths from a table: a dict or list is the JSON answer, an int is an HTTP error
+    with that status, and a path not in the table is a 404. A key matches its path without the query,
+    or, ending in `/`, every path under it. Records every path asked for."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+
+    def __call__(self, path):
+        self.calls.append(path)
+        for key, answer in self.answers.items():
+            if path.split('?')[0] == key or (key.endswith('/') and path.startswith(key)):
+                if isinstance(answer, int):
+                    raise urllib.error.HTTPError(path, answer, 'error', {}, None)
+                if key == '/search/issues':
+                    # The search sends one page of per_page items (GitHub's default is 30).
+                    query = urllib.parse.parse_qs(path.partition('?')[2])
+                    size = int(query.get('per_page', ['30'])[0])
+                    page = int(query.get('page', ['1'])[0])
+                    return {'items': answer['items'][(page - 1) * size:page * size]}
+                return answer
+        raise urllib.error.HTTPError(path, 404, 'Not Found', {}, None)
+
+
+def tip(repo, branch):
+    return hashlib.sha1(f'{repo}:{branch}'.encode()).hexdigest()
+
+
+def branch_answer(repo, branch):
+    return {f'/repos/{repo}/branches/{urllib.parse.quote(branch, safe="")}': {'commit': {'sha': tip(repo, branch)}}}
+
+
+def compare(repo, branch, sha, status):
+    """The branch's tip, and GitHub's compare status of the tip and sha (None: a 404)."""
+    answers = branch_answer(repo, branch)
+    if status:
+        answers[f'/repos/{repo}/compare/{tip(repo, branch)}...{sha}'] = {'status': status}
+    return answers
+
+
+def open_pull(repo, number, head):
+    return {'/search/issues': {'items': [{'number': number, 'pull_request': {}}]},
+            f'/repos/{repo}/pulls/{number}': {'state': 'open', 'head': {'sha': head}}}
+
+
+def default_branch(repo, branch='main'):
+    return {f'/repos/{repo}': {'default_branch': branch}}
+
+
+class CheckPinsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.sleeps = []
+        environment = {key: value for key, value in os.environ.items() if key != 'GITHUB_ACTIONS'}
+        self.env = patch.dict(os.environ, environment, clear=True)
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.temp.cleanup()
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def run_check(self, answers, *args):
+        fake = FakeApi(answers)
+        api = GitHub(opener=fake, sleep=self.sleeps.append)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(['--directory', str(self.root), *args], api=api)
+        return code, output.getvalue(), fake.calls
+
+    def test_commits_on_their_branches_pass_and_each_is_asked_about_once(self):
+        source = f'git+https://github.com/storytold/craft-libs?rev={MERGED}#{MERGED}'
+        self.write('Cargo.lock', lock(source, source, source))
+        self.write('Cargo.toml', f'[workspace.dependencies]\ncraft-pdf = {{ git = "https://github.com/storytold/craft-libs", rev = "{MERGED}" }}\n')
+        self.write('apps/web/Cargo.toml', f'[dependencies]\ncraft-web = {{ git = "https://github.com/storytold/craft-libs", rev = "{MERGED}" }}\n')
+        answers = {**default_branch('storytold/craft-libs'), **compare('storytold/craft-libs', 'main', MERGED, 'behind')}
+        code, output, calls = self.run_check(answers)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len([c for c in calls if '/compare/' in c]), 1, calls)
+        self.assertIn('is merged into its integration branch', output)
+
+    def test_an_open_pull_requests_head_fails_and_names_the_pull_request(self):
+        source = f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'
+        self.write('Cargo.lock', lock(source, source))
+        answers = {**compare('storytold/egui', 'next', OPEN_HEAD, 'ahead'), **open_pull('storytold/egui', 127, OPEN_HEAD)}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count('Cargo.lock:'), 1, output)
+        self.assertIn(f'Cargo.lock: storytold/egui@{OPEN_HEAD[:10]} is not on next', output)
+        self.assertIn('(head of open egui#127: merge it first, then pin its merge commit)', output)
+
+    def test_a_pull_request_that_only_mentions_the_commit_is_not_named(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
+        answers = {**compare('storytold/egui', 'next', OPEN_HEAD, 'ahead'), **open_pull('storytold/egui', 130, OTHER)}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'storytold/egui@{OPEN_HEAD[:10]} is not on next', output)
+        self.assertNotIn('head of open', output)
+
+    def test_the_matching_pull_request_is_found_after_others_that_mention_the_commit(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
+        others = {f'/repos/storytold/egui/pulls/{n}': {'state': 'open', 'head': {'sha': OTHER}} for n in range(1, 141)}
+        answers = {**compare('storytold/egui', 'next', OPEN_HEAD, 'ahead'), **others,
+                   '/search/issues': {'items': [{'number': n, 'pull_request': {}} for n in range(1, 142)]},
+                   '/repos/storytold/egui/pulls/141': {'state': 'open', 'head': {'sha': OPEN_HEAD}}}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('(head of open egui#141: merge it first', output)
+
+    def test_every_declaration_of_a_constant_is_checked_and_raw_strings_are_read(self):
+        self.write('src/fork.rs', '#[cfg(windows)]\npub const REV: &str = r"' + MERGED + '";\n'
+                   '#[cfg(not(windows))]\npub const REV: &str = r#"' + OTHER + '"#;\n')
+        answers = {**compare('storytold/egui', 'next', MERGED, 'behind'),
+                   **compare('storytold/egui', 'next', OTHER, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+        self.assertNotIn(MERGED[:10], output)
+        self.assertNotIn('no string constant', output)
+
+    def test_a_declaration_after_an_attribute_on_the_same_line_is_checked(self):
+        self.write('src/fork.rs', 'pub const REV: &str = "' + MERGED + '";\n'
+                   '#[cfg(windows)] pub const REV: &str = "' + OTHER + '";\n')
+        answers = {**compare('storytold/egui', 'next', MERGED, 'behind'),
+                   **compare('storytold/egui', 'next', OTHER, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+
+    def test_a_request_that_keeps_failing_is_not_tried_again_for_another_file(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={MERGED}#{MERGED}'))
+        self.write('Cargo.toml', f'[dependencies]\negui = {{ git = "https://github.com/storytold/egui.git", rev = "{MERGED}" }}\n')
+        code, output, calls = self.run_check({**branch_answer('storytold/egui', 'next'), '/repos/storytold/egui/compare/': 503})
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count('failed 3 times (HTTP 503)'), 2, output)
+        self.assertEqual(len([c for c in calls if '/compare/' in c]), 3, calls)
+
+    def test_a_branch_name_git_allows_is_accepted(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={MERGED}#{MERGED}'))
+        answers = compare('storytold/egui', 'release/v1+patch', MERGED, 'behind')
+        code, output, _ = self.run_check(answers, '--integration-branches', 'storytold/egui=release/v1+patch')
+        self.assertEqual(code, 0, output)
+
+    def test_annotations_escape_the_file_and_the_message(self):
+        self.write('a,b%c/Cargo.toml', f'[dependencies]\nx = {{ git = "https://gitlab.com/someone/x", rev = "{MERGED}" }}\n')
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            code, output, _ = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=a%2Cb%25c/Cargo.toml,line=2::a,b%25c/Cargo.toml: dependencies.x pins', output)
+
+    def commit_all(self):
+        git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'init.defaultBranch=main',
+               '-c', 'core.quotepath=false']
+        subprocess.run([*git, 'init', '-q', str(self.root)], check=True)
+        subprocess.run([*git, '-C', str(self.root), 'add', '.'], check=True)
+        subprocess.run([*git, '-C', str(self.root), 'commit', '-q', '-m', 'x'], check=True)
+
+    def test_a_tracked_manifest_missing_from_the_checkout_fails(self):
+        self.write('Cargo.toml', '[package]\nname = "app"\n')
+        self.write('crates/x/Cargo.toml', '[package]\nname = "x"\n')
+        self.commit_all()
+        (self.root / 'crates/x/Cargo.toml').unlink()
+        code, output, _ = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn('crates/x/Cargo.toml: cannot read it', output)
+
+    def test_a_tracked_manifest_under_a_non_ascii_directory_is_read(self):
+        self.write('crates/café/Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com:443/storytold/x", rev = "{MERGED}" }}\n')
+        self.commit_all()
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', MERGED, 'identical')}
+        code, output, calls = self.run_check(answers)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len([c for c in calls if '/compare/' in c]), 1, calls)
+
+    def test_a_git_checkout_git_cannot_list_fails(self):
+        self.write('.git', 'gitdir: does-not-exist\n')
+        self.write('Cargo.toml', '[package]\nname = "app"\n')
+        code, output, _ = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn('cannot list the tracked Cargo.toml files: git ls-files failed', output)
+
+    def test_a_rejected_url_is_shown_without_credentials(self):
+        self.write('Cargo.toml', '[dependencies]\n'
+                   f'x = {{ git = "https://user:s3cret@gitlab.com/someone/x?token=t0k", rev = "{MERGED}" }}\n')
+        code, output, _ = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn('from https://gitlab.com/someone/x, which is not a GitHub repository', output)
+        self.assertNotIn('s3cret', output)
+        self.assertNotIn('t0k', output)
+
+    def test_a_raw_c_string_with_quotes_inside_is_skipped(self):
+        self.write('src/fork.rs', 'const C: &core::ffi::CStr = cr#"one " pub const REV: &str = "' + MERGED + '";"#;\n'
+                   'pub const REV: &str = "' + OTHER + '";\n')
+        answers = {**compare('storytold/egui', 'next', MERGED, 'behind'),
+                   **compare('storytold/egui', 'next', OTHER, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+
+    def test_a_directory_that_does_not_exist_fails(self):
+        with redirect_stdout(io.StringIO()), patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit) as stop:
+            main(['--directory', str(self.root / 'missing')], api=GitHub(opener=FakeApi({})))
+        self.assertNotEqual(stop.exception.code, 0)
+
+    def test_a_rev_constant_quoted_inside_a_string_is_skipped(self):
+        self.write('src/fork.rs', 'const HELP: &str = r#"\npub const REV: &str = "' + MERGED + '";\n"#;\n'
+                   'pub const REV: &str = "' + OTHER + '";\n')
+        answers = {**compare('storytold/egui', 'next', MERGED, 'behind'),
+                   **compare('storytold/egui', 'next', OTHER, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+
+    def test_git_and_rev_outside_the_dependency_tables_are_not_pins(self):
+        self.write('Cargo.toml', '[package]\nname = "app"\n\n[package.metadata.release]\n'
+                   f'git = "https://gitlab.com/someone/x"\nrev = "{OTHER}"\n\n'
+                   f'[target.\'cfg(windows)\'.dependencies]\nwp = {{ git = "ssh://git@ssh.github.com:443/storytold/winprint.rs.git", rev = "{MERGED}" }}\n')
+        answers = {**default_branch('storytold/winprint.rs'), **compare('storytold/winprint.rs', 'main', MERGED, 'behind')}
+        code, output, calls = self.run_check(answers)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len([c for c in calls if '/compare/' in c]), 1, calls)
+
+    def test_single_quoted_lockfile_sources_are_read(self):
+        self.write('Cargo.lock', 'version = 4\n\n[[package]]\nname = "egui"\nversion = "0.1.0"\n'
+                   f"source = 'git+https://github.com/storytold/egui.git?branch=feature#{OTHER}'\n")
+        answers = {**compare('storytold/egui', 'next', OTHER, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'Cargo.lock: storytold/egui@{OTHER[:10]} is not on next', output)
+
+    def test_a_rev_constant_inside_a_block_comment_is_skipped(self):
+        self.write('src/fork.rs', '/* The old pin:\npub const REV: &str = "' + MERGED + '";\n*/\n'
+                   'pub const REV: &str = "' + OTHER + '";\n')
+        answers = {**compare('storytold/egui', 'next', MERGED, 'behind'),
+                   **compare('storytold/egui', 'next', OTHER, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+
+    def test_a_next_branch_repository_is_compared_with_next_not_its_default_branch(self):
+        self.write('Cargo.toml', f'[patch.crates-io]\negui = {{ git = "https://github.com/storytold/egui.git", rev = "{MERGED}" }}\n'
+                   f'winit = {{ git = "https://github.com/storytold/winit.git", rev = "{OTHER}" }}\n')
+        answers = {**compare('storytold/egui', 'next', MERGED, 'identical'),
+                   **compare('storytold/winit', 'craft/0.30.13', OTHER, 'behind')}
+        code, output, calls = self.run_check(answers)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn('/repos/storytold/egui', calls)
+        self.assertNotIn('/repos/storytold/winit', calls)
+
+    def test_a_named_branch_the_repository_does_not_have_fails(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/winit.git?rev={MERGED}#{MERGED}'))
+        # A tag called next would compare as identical; the branch is looked up first.
+        tag = {f'/repos/storytold/winit/compare/next...{MERGED}': {'status': 'identical'}}
+        code, output, calls = self.run_check(tag, '--integration-branches', 'storytold/winit=next')
+        self.assertEqual(code, 1, output)
+        self.assertIn('storytold/winit has no branch next (set it in integration-branches)', output)
+        self.assertFalse([c for c in calls if '/compare/' in c], calls)
+
+    def test_a_rev_constant_with_its_literal_on_the_next_line_is_checked(self):
+        self.write('src/fork.rs', '// pub const REV: &str = "' + MERGED + '";\n'
+                   'pub const REV: &str =\n    // the egui commit\n    "' + OTHER + '";\n')
+        answers = {**compare('storytold/egui', 'next', OTHER, 'diverged'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+        self.assertNotIn('head of open', output)
+
+    def test_a_named_constant_missing_from_its_file_fails(self):
+        self.write('src/fork.rs', 'pub const GIT: &str = "https://github.com/storytold/egui.git";\n')
+        code, output, _ = self.run_check({}, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn('src/fork.rs: no string constant REV to check', output)
+
+    def test_single_quoted_manifest_values_are_read_and_commented_ones_are_not(self):
+        self.write('Cargo.toml', '[dependencies]\n'
+                   f"# old = {{ git = 'https://github.com/storytold/indd-utils', rev = '{MERGED}' }}\n"
+                   f"indd = {{ git = 'https://github.com/storytold/indd-utils', rev = '{OTHER}' }}\n")
+        answers = {**default_branch('storytold/indd-utils'), **compare('storytold/indd-utils', 'main', OTHER, 'ahead'),
+                   '/search/issues': {'items': []}}
+        code, output, calls = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'Cargo.toml: storytold/indd-utils@{OTHER[:10]} is not on main', output)
+        self.assertFalse([c for c in calls if MERGED in c], calls)
+
+    def test_ssh_sources_name_their_github_repository(self):
+        self.write('Cargo.lock', lock(f'git+ssh://git@github.com/Storytold/Acadrust.git#{MERGED}'))
+        self.write('Cargo.toml', f'[dependencies]\nacad = {{ git = "ssh://git@github.com/storytold/acadrust.git", rev = "{MERGED}" }}\n')
+        answers = {**default_branch('storytold/acadrust'), **compare('storytold/acadrust', 'main', MERGED, 'behind')}
+        code, output, calls = self.run_check(answers)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len([c for c in calls if '/compare/' in c]), 1, calls)
+
+    def test_a_rev_from_a_repository_outside_github_fails(self):
+        self.write('Cargo.toml', f'[dependencies]\nx = {{ git = "https://gitlab.com/someone/x", rev = "{MERGED}" }}\n')
+        self.write('Cargo.lock', lock(f'git+https://gitlab.com/someone/x?rev={MERGED}#{MERGED}'))
+        code, output, calls = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn('which is not a GitHub repository', output)
+        self.assertIn('Cargo.lock: cannot tell which GitHub commit', output)
+        self.assertEqual(calls, [])
+
+    def test_an_api_error_is_tried_three_times_then_fails(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={MERGED}#{MERGED}'))
+        code, output, calls = self.run_check({**branch_answer('storytold/egui', 'next'), '/repos/storytold/egui/compare/': 502})
+        self.assertEqual(code, 1, output)
+        self.assertEqual(len([c for c in calls if '/compare/' in c]), 3, calls)
+        self.assertEqual(len(self.sleeps), 2)
+        self.assertIn('cannot be checked against its branch', output)
+        self.assertIn('failed 3 times (HTTP 502)', output)
+
+    def test_a_commit_github_does_not_know_fails(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={MERGED}#{MERGED}'))
+        code, output, calls = self.run_check({'/search/issues': {'items': []}, **compare('storytold/egui', 'next', MERGED, None)})
+        self.assertEqual(code, 1, output)
+        self.assertIn('GitHub does not find the commit in storytold/egui', output)
+        self.assertEqual(len([c for c in calls if '/compare/' in c]), 1, calls)
+
+
+if __name__ == '__main__':
+    unittest.main()
