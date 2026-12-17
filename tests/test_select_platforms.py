@@ -1789,36 +1789,42 @@ class RunFromMemberReadTests(unittest.TestCase):
             'pub fn has_traversal(p: &str) -> bool { p.contains("..") } '
             '#[cfg(test)] mod tests { use super::*; #[test] fn t() { assert!(has_traversal("../")); } }',
             'fn label(p: &str) -> String { p.to_owned() } #[test] fn t() { assert_eq!(label(Some("../").unwrap()), "x"); }',
-            'const TOKENS: &[&str] = &["/../", "//"]; #[test] fn t() { fuzz(TOKENS); }',
+            # A private table whose uses read only its size or an entry's bytes.
+            'const TOKENS: &[&str] = &["/../", "//"]; '
+            '#[test] fn t() { let token = TOKENS[stir.below(TOKENS.len())].as_bytes(); fuzz(token); }',
+            'static STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(!STEPS.is_empty()); fuzz(STEPS[0].len()); }',
+            # A path through another module names another table.
+            'mod fixture { const TOKENS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { assert_eq!(TOKENS[0].len(), 4); fuzz(other::TOKENS); } }',
             # A concat of another array does not append the table's entries.
-            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = ["a", "b"].concat(); fuzz(STEPS); }',
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = ["a", "b"].concat(); fuzz(STEPS.len()); }',
             # A local array that shadows the table's name does not append the table's entries.
-            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); s.push_str(STEPS[0]); }',
-            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { let STEPS = ["a", "b"]; let _ = STEPS.concat(); }',
             # An `if` initializer with an `else` still binds the local name.
-            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { let STEPS = if true { ["safe"] } else { ["other"] }; '
             'let mut s = String::new(); s.push_str(STEPS[0]); }',
-            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { let STEPS = if true { ["a", "b"] } else { ["c", "d"] }; let _ = STEPS.concat(); }',
             # A method call does not call a free function of the same name.
             'struct Scanner; impl Scanner { fn scan(&self, p: &str) -> bool { p.is_empty() } } '
             'fn is_empty(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
             '#[test] fn t() { assert!(Scanner.scan("../")); }',
             # A `let` in a block inside an expression macro still binds the local name.
-            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { assert!({ let STEPS = ["safe"]; let mut s = String::new(); '
             's.push_str(STEPS[0]); true }); }',
-            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { assert!({ let STEPS = ["a", "b"]; let _ = STEPS.concat(); true }); }',
             # A `cfg_attr` that adds only a lint attribute keeps the binding on every platform.
-            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { #[cfg_attr(unix, allow(non_snake_case))] let STEPS = ["safe"]; '
             'let mut s = String::new(); s.push_str(STEPS[0]); }',
             # A function pointer type in a header does not make the block a function body.
-            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); '
             'if std::mem::size_of::<fn([u8; 1])>() > 0 { s.push_str(STEPS[0]); } }',
         )
@@ -1929,6 +1935,36 @@ class RunFromMemberReadTests(unittest.TestCase):
             'const STEPS: [&str; 1] = ["/../"]; fn main() { let p = format!(".{}", STEPS[0]); std::fs::read_dir(p).unwrap(); }',
             'static STEPS: [&str; 1] = ["/../"]; '
             'fn main() { let p = String::from(".") + STEPS.first().unwrap(); std::fs::read_dir(p).unwrap(); }',
+            # Any use of a table other than its size or an entry's bytes may append an entry.
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { let mut p = String::from("."); p += STEPS[0]; std::fs::read_dir(p).unwrap(); }',
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { let mut p = String::from("."); for s in STEPS { p.push_str(s) } std::fs::read_dir(p).unwrap(); }',
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { let mut p = String::from("."); let s = STEPS[0]; p.push_str(s); std::fs::read_dir(p).unwrap(); }',
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { let mut p = String::from("."); p.extend(STEPS); std::fs::read_dir(p).unwrap(); }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { std::fs::read_dir(&STEPS[0][1..]).unwrap(); }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { fuzz(STEPS); }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { std::fs::read_dir(format!(".{STEPS:?}")).ok(); }',
+            # A loop that does more with an entry than pass it whole to a plain call may append it.
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { parse(s); std::fs::read_dir(format!(".{s}")).ok(); } }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { std::fs::read_dir(crate::dot(s)).ok(); } }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { parse(s); let p = s; std::fs::read_dir(p).ok(); } }',
+            # Entry bytes that a further call turns back into text may append the entry.
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { std::fs::read_dir(format!(".{}", STEPS[0].as_bytes().escape_ascii())).unwrap(); }',
+            # A path through the module that holds the table names the table.
+            'mod data { const STEPS: [&str; 1] = ["/../"]; fn main() { let mut p = String::from("."); '
+            'p.push_str(super::data::STEPS[0]); std::fs::read_dir(p).unwrap(); } }',
+            # A `pub` table can be appended from another file.
+            'pub const STEPS: [&str; 1] = ["/../"]; fn main() { assert!(!STEPS.is_empty()); }',
+            'pub(crate) static STEPS: [&str; 1] = ["/../"]; fn main() { fuzz(STEPS[0].as_bytes()); }',
+            'pub /* a comment longer than forty characters in all */ const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { assert!(!STEPS.is_empty()); }',
+            'pub(in crate::a_long_module_name::another_long_module_name) const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { assert!(!STEPS.is_empty()); }',
             # An imported table still appends its entries.
             'mod data { pub const STEPS: [&str; 1] = ["/../"]; } use data::STEPS; '
             'fn main() { let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).unwrap(); }',

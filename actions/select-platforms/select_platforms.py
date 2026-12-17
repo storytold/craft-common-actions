@@ -118,8 +118,11 @@ NAME_USE = r'(?:(?<![.\w])|(?<=\.\.))'
 ARRAY_JOIN = re.compile(r'\s*\.\s*(?:concat\s*\(\s*\)|join\s*\()')
 ARRAY_BINDING = re.compile(r'\b(?P<kind>let|const|static)\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*'
                            r'(?::(?:[^\[\]=;{}]|\[[^\]]*\])+)?=\s*&?\s*\Z')
-# A reference to one entry of a table: an index, or an `iter`, `get`, `first` or `last` call.
-TABLE_ENTRY = r'\s*(?:\[|\.\s*(?:iter|get|first|last)\s*\()'
+# A use of a string table that reads only its size: a `len` or `is_empty` call on the table.
+TABLE_SIZE = re.compile(r'\s*\.\s*(?:len|is_empty)\s*\(\s*\)')
+# A call after an index of a string table that reads only the entry's bytes or size, and that no
+# further call, field or index uses.
+TABLE_ENTRY_DATA = re.compile(r'\s*\.\s*(?:as_bytes|len|is_empty)\s*\(\s*\)(?!\s*[.\[])')
 # A `let`, `const` or `static` that binds the tuple table after it to a name.
 TABLE_BINDING = re.compile(r'\b(?P<kind>let|const|static)\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;{}]+)?=\s*&?\s*\Z')
 PATH_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize|join|push'
@@ -1466,41 +1469,81 @@ def is_appended(code, start, end):
                    for call, macro, first, last, _ in _call_argument_spans(code)))
 
 
-def is_entry_appended(code, table):
-    """Whether a macro, `+`, a push or insertion call, or a `join` call appends an entry of the table
-    referenced by an index or by an `iter`, `get`, `first` or `last` call."""
-    for use in _table_uses(code, table['name'], table.start(), '(?=' + TABLE_ENTRY + ')'):
+def _is_pub(code, start):
+    """Whether a `pub` visibility, with any restriction, comes right before the item at `start`."""
+    before = code[:start].rstrip()
+    if before.endswith(')'):
+        opening = before.rfind('(')
+        if opening < 0:
+            return False
+        before = before[:opening].rstrip()
+    return re.search(r'(?<!\w)pub\Z', before) is not None
+
+
+def _module_encloses(code, module, position):
+    """Whether the body of a `mod` named `module` holds `position`."""
+    for declaration in re.finditer(r'\bmod\s+(?:r#)?' + re.escape(module) + r'\s*\{', code):
+        closing = _closing(code, declaration.end(), '{', '}')
+        if closing is not None and declaration.end() <= position < closing:
+            return True
+    return False
+
+
+def _loop_passes_entries_to_plain_calls(code, text, use):
+    """Whether the table reference `use` is what a `for` loop iterates, and the loop body uses the
+    loop name only as a whole argument of plain function calls (no method, macro or path) that do
+    not read paths, such as `for t in TOKENS { parse(t); }`."""
+    loop = re.search(r'\bfor\s+(?:&\s*)?(?:mut\s+)?(?P<var>\w+)\s+in\s*&?\s*\Z', code[max(0, use.start() - 200):use.start()])
+    opening = re.compile(r'(?:\s*\.\s*(?:iter|into_iter)\s*\(\s*\))?\s*\{').match(code, use.end())
+    if loop is None or opening is None:
+        return False
+    end = _closing(code, opening.end(), '{', '}')
+    if end is None:
+        return False
+    if any(captured == loop['var'] and opening.end() <= position < end
+           for captured, position in format_captures(code, text)):
+        return False
+    body = code[opening.end():end - 1]
+    spans = [(first, last) for call, macro, first, last, call_start in _call_argument_spans(body)
+             if not macro and '::' not in call and not body[:call_start].rstrip().endswith('.')
+             and not _is_path_call(call) and not is_path_reader(code, call, opening.end() + call_start)
+             and body[first:last].strip().lstrip('&').strip() == loop['var']]
+    return all(any(first <= name.start() < last for first, last in spans)
+               for name in re.finditer(r'(?<![.\w])' + re.escape(loop['var']) + r'\b', body))
+
+
+def table_has_only_data_uses(code, text, table):
+    """Whether the `const` or `static` string table is not `pub` and every reference to it reads only
+    its size (`len`, `is_empty`), the bytes or size of one indexed entry (`as_bytes`, `len`,
+    `is_empty`), or is a `for` loop that passes each entry whole to plain calls that do not read
+    paths. A `pub` table can be used from other files, and any other use (a binding, a slice, a
+    method or macro argument, a format capture) may append an entry to a path."""
+    name = table['name']
+    if _is_pub(code, table.start()):
+        return False
+    if any(captured == name for captured, _ in format_captures(code, text)):
+        return False
+    for use in _table_uses(code, name, table.start(), ''):
         position = use.start()
-        if code[:position].rstrip().endswith('+') or is_macro_append(code, position):
-            return True
-        if any(not macro and call.split('::')[-1].strip() in ('push_str', 'insert_str', 'push', 'join')
-               and ARGUMENT_PREFIX.match(code, first, last).end() == position
-               for call, macro, first, last, _ in _call_argument_spans(code)):
-            return True
-    return False
-
-
-def table_reaches_path(code, table):
-    """Whether an entry of the `const` or `static` table reaches a path or filesystem call: an index,
-    `iter`, `get`, `first` or `last` reference inside a call's arguments, or a `for` loop over the table
-    whose body passes the loop name to such a call."""
-    spans = [(first, last) for call, macro, first, last, _ in _call_argument_spans(code)
-             if not macro and (_is_path_call(call) or is_path_reader(code, call, first))]
-    if any(first <= use.start() < last for use in _table_uses(code, table['name'], table.start(), '(?=' + TABLE_ENTRY + ')')
-           for first, last in spans):
-        return True
-    loops = re.finditer(r'\bfor\s+(?:&\s*)?(?:mut\s+)?(?P<var>\w+)\s+in\s*&?\s*' + re.escape(table['name'])
-                        + r'\b(?:\s*\.\s*(?:iter|into_iter)\s*\(\s*\))?\s*\{', code)
-    for loop in loops:
-        end = _closing(code, loop.end(), '{', '}')
-        if end is None:
-            return True
-        body = code[loop.end():end - 1]
-        for call, macro, first, last, _ in _call_argument_spans(body):
-            if not macro and (_is_path_call(call) or is_path_reader(code, call, loop.end() + first)) \
-                    and re.search(r'\b' + re.escape(loop['var']) + r'\b', body[first:last]):
-                return True
-    return False
+        if position == table.start('name') or re.search(r'\blet\s+(?:ref\s+)?(?:mut\s+)?\Z', code[:position]):
+            continue
+        # A path through a module that does not hold the table (`other::TOKENS`) names another item.
+        segment = re.search(r'(?<!\w)(?:r#)?(\w+)\s*::\s*\Z', code[max(0, position - 200):position])
+        if (segment is not None and segment[1] not in ('self', 'super', 'crate')
+                and not _module_encloses(code, segment[1], table.start())):
+            continue
+        after = use.end()
+        if TABLE_SIZE.match(code, after):
+            continue
+        index = re.match(r'\s*\[', code[after:])
+        if index is not None:
+            closing = _closing(code, after + index.end(), '[', ']')
+            if closing is not None and TABLE_ENTRY_DATA.match(code, closing):
+                continue
+        if _loop_passes_entries_to_plain_calls(code, text, use):
+            continue
+        return False
+    return True
 
 
 def is_call_data(code, start, end):
@@ -1580,12 +1623,12 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                 or is_call_data(code, match.start(), match.end())):
             continue
         elif literal.startswith('/'):
-            # Parent steps alone with a leading slash, listed in a `const` or `static` table of
-            # strings and never appended, directly or through an entry of the table, are an absolute path.
+            # Parent steps alone with a leading slash, listed in a private `const` or `static` table
+            # of strings whose every use reads only its size or an entry's bytes, or passes each entry
+            # to plain calls that do not read paths, are data.
             if (not uses_manifest_dir and not named and match.start() in const_array_literals
                     and not is_appended(code, match.start(), match.end())
-                    and not is_entry_appended(code, const_array_literals[match.start()])
-                    and not table_reaches_path(code, const_array_literals[match.start()])):
+                    and table_has_only_data_uses(code, text, const_array_literals[match.start()])):
                 continue
             base = directory
             literal = literal[1:]
