@@ -5,6 +5,76 @@ message: std::env::args() panics on an argument that isn't valid Unicode
 note: |
   Read std::env::args_os() and let clap parse the OsStrings, so a Latin-1 file name reaches the
   command (or is a usage error) instead of aborting before anything is printed (photocraft#1108).
+utils:
+  # The name `args` brought in from std::env by an import item, in each shape an import can take:
+  # `std::env::{args}`, `std::{env::{args}}`, `std::{env::args}` and the root group `{std::env::args}`.
+  # Each shape matches its own path structurally, so a `crate::local::{args}` group, a grouped
+  # `args as x` (a use_as_clause, not an identifier) or a sibling group never count.
+  bare-group-member:
+    any:
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^std::env$' }
+          - has:
+              field: list
+              has: { kind: identifier, regex: '^args$' }
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^std$' }
+          - has:
+              field: list
+              has:
+                any:
+                  - kind: scoped_use_list
+                    all:
+                      - has: { field: path, regex: '^env$' }
+                      - has:
+                          field: list
+                          has: { kind: identifier, regex: '^args$' }
+                  - kind: scoped_identifier
+                    regex: '^env::args$'
+      - kind: scoped_identifier
+        regex: '^std::env::args$'
+        inside: { kind: use_list, stopBy: neighbor }
+  # The same shapes for `args as $F`, with $F bound by the call.
+  renamed-group-member:
+    any:
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^std::env$' }
+          - has:
+              field: list
+              has:
+                kind: use_as_clause
+                all:
+                  - has: { field: path, regex: '^args$' }
+                  - has: { field: alias, pattern: $F }
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^std$' }
+          - has:
+              field: list
+              has:
+                any:
+                  - kind: scoped_use_list
+                    all:
+                      - has: { field: path, regex: '^env$' }
+                      - has:
+                          field: list
+                          has:
+                            kind: use_as_clause
+                            all:
+                              - has: { field: path, regex: '^args$' }
+                              - has: { field: alias, pattern: $F }
+                  - kind: use_as_clause
+                    all:
+                      - has: { field: path, regex: '^env::args$' }
+                      - has: { field: alias, pattern: $F }
+      - kind: use_as_clause
+        inside: { kind: use_list, stopBy: neighbor }
+        all:
+          - has: { field: path, regex: '^std::env::args$' }
+          - has: { field: alias, pattern: $F }
 rule:
   any:
     - pattern: std::env::args()
@@ -22,15 +92,9 @@ rule:
                   kind: use_declaration
                   any:
                     - regex: std::env::args\s*;
-                    # A group naming args itself; `args_os as args` is a use_as_clause, not a direct item.
-                    - all:
-                        - regex: std::env::\{
-                        - has:
-                            kind: use_list
-                            stopBy: end
-                            has:
-                              kind: identifier
-                              regex: ^args$
+                    - has:
+                        matches: bare-group-member
+                        stopBy: end
             - inside:
                 kind: block
                 stopBy: end
@@ -38,15 +102,9 @@ rule:
                   kind: use_declaration
                   any:
                     - regex: std::env::args\s*;
-                    # A group naming args itself; `args_os as args` is a use_as_clause, not a direct item.
-                    - all:
-                        - regex: std::env::\{
-                        - has:
-                            kind: use_list
-                            stopBy: end
-                            has:
-                              kind: identifier
-                              regex: ^args$
+                    - has:
+                        matches: bare-group-member
+                        stopBy: end
             - inside:
                 kind: declaration_list
                 stopBy: end
@@ -54,15 +112,9 @@ rule:
                   kind: use_declaration
                   any:
                     - regex: std::env::args\s*;
-                    # A group naming args itself; `args_os as args` is a use_as_clause, not a direct item.
-                    - all:
-                        - regex: std::env::\{
-                        - has:
-                            kind: use_list
-                            stopBy: end
-                            has:
-                              kind: identifier
-                              regex: ^args$
+                    - has:
+                        matches: bare-group-member
+                        stopBy: end
     # The renamed import: the call binds $F, then a visible import must bring std::env::args in as
     # $F, alone or in a group.
     - all:
@@ -75,17 +127,9 @@ rule:
                   any:
                     - pattern: use std::env::args as $F;
                     - kind: use_declaration
-                      regex: std::env::\{
                       has:
-                        kind: use_as_clause
+                        matches: renamed-group-member
                         stopBy: end
-                        all:
-                          - has:
-                              field: path
-                              regex: ^args$
-                          - has:
-                              field: alias
-                              pattern: $F
             - inside:
                 kind: block
                 stopBy: end
@@ -93,17 +137,9 @@ rule:
                   any:
                     - pattern: use std::env::args as $F;
                     - kind: use_declaration
-                      regex: std::env::\{
                       has:
-                        kind: use_as_clause
+                        matches: renamed-group-member
                         stopBy: end
-                        all:
-                          - has:
-                              field: path
-                              regex: ^args$
-                          - has:
-                              field: alias
-                              pattern: $F
             - inside:
                 kind: declaration_list
                 stopBy: end
@@ -111,14 +147,6 @@ rule:
                   any:
                     - pattern: use std::env::args as $F;
                     - kind: use_declaration
-                      regex: std::env::\{
                       has:
-                        kind: use_as_clause
+                        matches: renamed-group-member
                         stopBy: end
-                        all:
-                          - has:
-                              field: path
-                              regex: ^args$
-                          - has:
-                              field: alias
-                              pattern: $F

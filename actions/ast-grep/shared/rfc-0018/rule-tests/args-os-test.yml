@@ -28,6 +28,14 @@ valid:
   - |
     use std::env::{var, args_os as args};
     fn main() { let _ = args(); }
+  - |
+    mod local { pub fn args() {} }
+    use {std::env::{var}, crate::local::{args}};
+    fn main() { args(); }
+  - |
+    mod local { pub fn args() {} }
+    use {std::env::{var}, crate::local::{args as cli}};
+    fn main() { cli(); }
 invalid:
   - |
     use std::env::{/* CLI */ args};
@@ -51,3 +59,21 @@ invalid:
         use std::env::args;
         let _ = args();
     }
+  - |
+    use std::{env::args};
+    fn main() { let _ = args(); }
+  - |
+    use std::{env::{args}};
+    fn main() { let _ = args(); }
+  - |
+    use std::{env::{args as cli_args}};
+    fn main() { let _ = cli_args(); }
+  - |
+    use std::{env::args as cli_args};
+    fn main() { let _ = cli_args(); }
+  - |
+    use {std::env::args};
+    fn main() { let _ = args(); }
+  - |
+    use {std::env::args as cli_args};
+    fn main() { let _ = cli_args(); }
