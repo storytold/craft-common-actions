@@ -2443,6 +2443,18 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(text=text):
                 workspace, sources = self.two_members('a/tests/data.rs', text, kind='test')
                 self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/data.rs', '.', 'a')])
+        # In a module file, a parent file's `macro_rules!` may shadow a standard macro named alone,
+        # so only a macro named through `std` counts there.
+        helper = 'fn has_traversal(p: &str) -> bool { p.contains("..") } '
+        self.assertEqual(list(relative_paths('a/src/entry.rs', helper + '#[test] fn t() { assert!(has_traversal("../")); }',
+                                             'a', cwd_relative=True)), ['.'])
+        self.assertEqual(list(relative_paths('a/src/entry.rs', helper + '#[test] fn t() { std::assert!(has_traversal("../")); }',
+                                             'a', cwd_relative=True)), [])
+        # A table or a function with an attribute macro, which may use or replace the item.
+        for text in ('#[scan] const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }',
+                     '#[rustfmt::skip] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }'):
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
         # Deeply nested macros around the literal are checked without deep recursion.
         text = ('fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { '
                 + 'assert!(' * 210 + 'parse("../")' + ')' * 210 + '; }')

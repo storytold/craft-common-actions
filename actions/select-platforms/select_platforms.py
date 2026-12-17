@@ -682,14 +682,20 @@ def _local_function_binds(code, name, position):
     return _local_function_binds_in(code, name, tuple(_block_scopes(code, position)))
 
 
+def _inline_module(code, brace):
+    """Whether the block that opens at `brace` is an inline module (`mod name {`). The search reads
+    the text just before the brace with whitespace and comments shortened, so that a file with many
+    blocks is not rescanned from the start for each one."""
+    return INLINE_MOD.search(_compact_before(code, brace, 200)) is not None
+
+
 @functools.lru_cache(maxsize=4096)
 def _local_function_binds_in(code, name, call_scope):
     """`_local_function_binds` for a call inside the blocks `call_scope`, which alone decide the answer."""
 
     def depth_in_scope(at):
         scope = tuple(_block_scopes(code, at))
-        if call_scope[:len(scope)] != scope or any(INLINE_MOD.search(code, 0, brace)
-                                                   for brace in call_scope[len(scope):]):
+        if call_scope[:len(scope)] != scope or any(_inline_module(code, brace) for brace in call_scope[len(scope):]):
             return None
         return len(scope)
 
@@ -1499,11 +1505,35 @@ def _is_data_macro(code, call, extra=frozenset(), position=None, call_start=None
     return position is not None and not _macro_defined_at(code, name, position)
 
 
-@functools.lru_cache(maxsize=4096)
+# Whether the file that relative_paths is scanning may be a module of another file (it is not a
+# crate root), where a `macro_rules!` of a parent file defined before `mod child;` can shadow a
+# standard macro named alone. relative_paths sets it before each check that uses it.
+_CHILD_MODULE = [False]
+# The paths of crate roots, which no other file of the crate declares as a module.
+CRATE_ROOT = re.compile(r'(?:\A|/)(?:build\.rs|src/(?:lib|main)\.rs|src/bin/[^/]+\.rs|src/bin/[^/]+/main\.rs'
+                        r'|(?:tests|benches|examples)/[^/]+\.rs|(?:tests|benches|examples)/[^/]+/main\.rs)\Z')
+
+
+def _in_module_scope(child_module, check, *arguments):
+    """Run `check` on `arguments` with the macro scope of a file that may (`child_module`) or may
+    not be a module of another file. relative_paths yields between checks, so it sets the scope
+    for each one."""
+    _CHILD_MODULE[0] = child_module
+    return check(*arguments)
+
+
 def _strict_data_macro(code, call, extra, call_start, enclosing=True):
-    """`_is_data_macro` with `call_start`. Each invocation is checked once, since the check of an
-    enclosing macro repeats for every invocation inside it. Without `enclosing`, the macros around
-    the invocation are not checked; the caller checks each of them itself."""
+    """`_is_data_macro` with `call_start`. In a file that may be a module of another file, only a
+    macro named through `std`, `core` or `alloc` counts."""
+    return _strict_data_macro_in(code, call, extra, call_start, enclosing, _CHILD_MODULE[0])
+
+
+@functools.lru_cache(maxsize=4096)
+def _strict_data_macro_in(code, call, extra, call_start, enclosing, child_module):
+    """`_strict_data_macro` for a file that may (`child_module`) or may not be a module of another
+    file. Each invocation is checked once, since the check of an enclosing macro repeats for every
+    invocation inside it. Without `enclosing`, the macros around the invocation are not checked; the
+    caller checks each of them itself."""
     keyword = re.match(r'\s*(\w+)\s*::', call)
     if keyword is not None and keyword[1] in RUST_KEYWORDS:
         call = '::' + call[keyword.end():]
@@ -1529,7 +1559,8 @@ def _strict_data_macro(code, call, extra, call_start, enclosing=True):
         return False
     if qualifier is not None and _standard_path(code, qualifier, call_start):
         return True
-    if '::' in call or qualifier is not None or _macro_use_elsewhere(code) or _import_visible(code, name, call_start, True):
+    if (child_module or '::' in call or qualifier is not None or _macro_use_elsewhere(code)
+            or _import_visible(code, name, call_start, True)):
         return False
     return _is_data_macro(code, call, extra, call_start)
 
@@ -1608,7 +1639,17 @@ def _proven_non_reading_function(code, name, position, visited=None):
         return False
     if not (_local_function_binds(code, name, position) or _parent_function_binds(code, name, position)):
         return False
-    visited = set() if visited is None else visited
+    if visited is None:
+        return _declarations_proven(code, name, _CHILD_MODULE[0])
+    return all(_body_proven_non_reading(code, function, visited) for function in _function_declarations(code, name))
+
+
+@functools.lru_cache(maxsize=4096)
+def _declarations_proven(code, name, child_module):
+    """Whether `_body_proven_non_reading` proves every function named `name` in `code`, starting a
+    new proof, so that each name is proved once per file and per value of `child_module`, which the
+    macro checks in the bodies read."""
+    visited = set()
     return all(_body_proven_non_reading(code, function, visited) for function in _function_declarations(code, name))
 
 
@@ -1620,7 +1661,7 @@ def _name_only_called(code, name):
     Any other mention (a `let`, a parameter, a `for` or `match` pattern, a closure parameter, an
     import from elsewhere or under another name, a value) may bind the name to something else."""
     for mention in re.finditer(r'(?<![\w#])(?:r#)?' + re.escape(name) + r'\b', code):
-        before, after = code[:mention.start()].rstrip(), code[mention.end():]
+        before, after = _compact_before(code, mention.start(), 60), code[mention.end():mention.end() + 200]
         if (re.search(r'\bfn\Z', before) or before.endswith('.')
                 or (re.match(r'\s*(?:\(|::\s*<)', after) and (not before.endswith('::') or re.match(r'\s*\(', after)))
                 or (re.search(r'\buse\s+(?:::\s*)?(?:self|super)\s*::\Z', before) and re.match(r'\s*;', after))):
@@ -1649,6 +1690,17 @@ def _imports_from_other_files(code):
     return False
 
 
+@functools.lru_cache(maxsize=64)
+def _file_keeps_standard_types(code):
+    """The file-wide part of `_standard_types`: `code` declares and imports nothing under a standard
+    type's name, imports nothing that `_imports_from_other_files` flags and uses no `include!`."""
+    return not (re.search(r'\b(?:struct|enum|union|type|trait|mod|crate)\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b'
+                          r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b|\binclude\s*!', code)
+                or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) for use in re.finditer(r'\buse\b([^;]*);', code)
+                       for _, bound in _use_bindings(use[1]))
+                or _imports_from_other_files(code))
+
+
 def _standard_types(code, signature):
     """Whether every parameter and the return type in the function signature `signature` (the text
     from the name to the body) is a string, a byte slice, a number, a `bool` or a `char`, borrowed or
@@ -1657,11 +1709,7 @@ def _standard_types(code, signature):
     `_imports_from_other_files` flags, since an imported trait can add a method of a standard name to a
     standard type (`str` has no `iter`, and an imported trait may supply one), and includes no
     other file (`include!`), whose items the step does not read."""
-    if (re.search(r'\b(?:struct|enum|union|type|trait|mod|crate)\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b'
-                  r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b|\binclude\s*!', code)
-            or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) for use in re.finditer(r'\buse\b([^;]*);', code)
-                   for _, bound in _use_bindings(use[1]))
-            or _imports_from_other_files(code)):
+    if not _file_keeps_standard_types(code):
         return False
     match = re.fullmatch(r'\s*\((?P<parameters>[^()]*)\)\s*(?:->\s*(?P<result>[^{}]+?))?\s*', signature)
     if match is None:
@@ -1672,6 +1720,17 @@ def _standard_types(code, signature):
         types.append(match['result'])
     return all(re.fullmatch(r"\s*(?:&\s*(?:'\w+\s*)?(?:mut\s+)?)?(?:\[\s*u8\s*\]|" + STANDARD_TYPE_NAMES + r")\s*", kind)
                for kind in types)
+
+
+def _only_builtin_attributes(code, start):
+    """Whether the item at `start` (after its attributes, visibility and qualifiers) carries only
+    built-in attributes that do not change it: an attribute macro, also one that `cfg_attr`
+    applies, may replace the item or use its contents in any way."""
+    attributes = re.search(r'((?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?'
+                           r'(?:(?:const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*\Z', code[:start])
+    return all(re.fullmatch(r'#\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test)\b'
+                            r'(?:[^\[\]]|\[[^\[\]]*\])*\]', attribute[0])
+               for attribute in re.finditer(r'#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]', attributes[1]))
 
 
 def _body_proven_non_reading(code, function, visited):
@@ -1692,13 +1751,7 @@ def _body_proven_non_reading(code, function, visited):
     blocks = _block_scopes(code, function.start())
     if blocks and _block_is(code, blocks[-1], 'impl|trait'):
         return False
-    # An attribute macro on the function may replace its body; only built-in attributes that do not
-    # change the body are allowed.
-    attributes = re.search(r'((?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?'
-                           r'(?:(?:const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*\Z', code[:function.start()])
-    if any(not re.fullmatch(r'#\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test)\b(?:[^\[\]]|\[[^\[\]]*\])*\]',
-                            attribute[0])
-           for attribute in re.finditer(r'#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]', attributes[1])):
+    if not _only_builtin_attributes(code, function.start()):
         return False
     body = _function_body_open(code, function.end())
     if body is None:
@@ -1782,8 +1835,7 @@ def _path_declarations(code, path, start):
     # Only a function directly in the module; a re-export or a nested function stays unresolved.
     return tuple(function for function in _function_declarations(code, segments[-1])
                  if (scopes := _block_scopes(code, function.start()))
-                 and INLINE_MOD.search(code, 0, scopes[-1]) is not None
-                 and re.search(r'\bmod\s+(?:r#)?' + re.escape(segments[0]) + r'\s*\Z', code[:scopes[-1]]))
+                 and re.search(r'\bmod\s+(?:r#)?' + re.escape(segments[0]) + r'\s*\Z', _compact_before(code, scopes[-1], 200)))
 
 
 def _hidden_captures(code, text, name, start, end):
@@ -1877,8 +1929,7 @@ def _parent_function_binds(code, name, position):
     from its parent."""
     call_scope = _block_scopes(code, position)
     for brace in reversed(call_scope):
-        module = INLINE_MOD.search(code, 0, brace)
-        if module is None:
+        if not _inline_module(code, brace):
             continue
         end = _closing(code, brace + 1, '{', '}') or len(code)
         imported = False
@@ -1893,7 +1944,7 @@ def _parent_function_binds(code, name, position):
                 if bound in ('*', name) and path == 'super::' + bound:
                     imported = True
         if imported:
-            parent_scope = _block_scopes(code, module.start())
+            parent_scope = _block_scopes(code, brace)
             return tuple(function for function in re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code)
                          if _block_scopes(code, function.start()) == parent_scope)
         break
@@ -2118,8 +2169,8 @@ def _proven_data_call(code, call, first, position):
     that `_proven_non_reading_function` proves, outside grouping parentheses, and only methods of
     DATA_METHODS that the file does not declare follow its result, without arguments. Any other
     method, an index, a `?` or a field after it counts as a possible read."""
-    before = code[:position].rstrip()
-    prefix = before.rstrip(' \t\r\n\v\f&')
+    before = _compact_before(code, position)
+    prefix = before.rstrip(' &')
     if before.endswith(('.', '::', '#')) or (prefix.endswith('(') and not CALL_PREFIX_END.search(prefix[:-1].rstrip())):
         return False
     if not _proven_non_reading_function(code, call, position):
@@ -2225,6 +2276,7 @@ def table_has_only_data_uses(code, text, table):
         return False
     scopes = _block_scopes(code, table.start())
     if (re.search(r'\binclude\s*!', code) or _inside_other_macro(code, table.start())
+            or not _only_builtin_attributes(code, table.start())
             or (not any(_block_is(code, brace, 'fn') for brace in scopes) and re.search(r'\bmod\s+(?:r#)?\w+\s*;', code))):
         return False
     # An associated constant is used through its type (`Paths::STEPS`, `Self::STEPS`).
@@ -2322,6 +2374,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     attributes.update(m.start('literal') for m in source_includes(code))
     data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
+    child_module = CRATE_ROOT.search(path) is None
+    _CHILD_MODULE[0] = child_module
     data_literals.update(tuple_data_literals(code, text))
     const_array_literals = {literal.start(): data for data in CONST_STRING_ARRAY.finditer(code)
                             for literal in STRING_LITERAL.finditer(code, *data.span('array'))}
@@ -2352,7 +2406,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
                 PREFIX_TEST_BEFORE.search(code, max(0, match.start() - 100), match.start())
                 or repeated
                 or match.start() in data_literals
-                or is_call_data(code, match.start(), match.end())):
+                or _in_module_scope(child_module, is_call_data, code, match.start(), match.end())):
             continue
         elif literal.startswith('/'):
             # Parent steps alone with a leading slash, listed in a private `const` or `static` table
@@ -2362,7 +2416,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
             if not uses_manifest_dir and not named and table is not None:
                 # Every entry of one table shares the table's answer.
                 if table.start() not in data_tables:
-                    data_tables[table.start()] = table_has_only_data_uses(code, text, table)
+                    data_tables[table.start()] = _in_module_scope(child_module, table_has_only_data_uses, code, text, table)
                 if data_tables[table.start()]:
                     continue
             base = directory
