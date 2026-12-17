@@ -2442,6 +2442,10 @@ class RunFromMemberReadTests(unittest.TestCase):
             'for &(p, e) in ROWS { assert_ne!(p, e); } }',
             # A compared value whose generic arguments hold a comma.
             'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(make::<u8, u16>(), id("../")); }',
+            'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(<Probe as Factory<u8, u16>>::make(), id("../")); }',
+            # A standard-looking macro import through a module that another `use` binds to `std`.
+            'use support::std; use std::assert_eq; '
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { assert_eq!(s, "x"); } }',
             # A pattern name that names a constant of another type.
             'const policy: Policy = Policy; fn check(p: &str) -> bool { if let policy = policy { policy == *p } else { false } } '
             '#[test] fn t() { assert!(check("../")); }',

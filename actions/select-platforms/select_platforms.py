@@ -528,8 +528,10 @@ def call_arguments(code, with_position=False, track_generics=False):
                 stack.append(character)
             elif character in ')]}' and stack:
                 stack.pop()
+            # Generic arguments follow `::`, and a qualified path (`<T as Trait<A, B>>::f()`) starts
+            # the argument with `<`.
             elif track_generics and not stack and character == '<' and (
-                    angles or code[start:index].rstrip().endswith('::')):
+                    angles or code[start:index].rstrip().endswith('::') or not code[start:index].strip()):
                 angles += 1
             elif not stack and character == '>' and angles and code[index - 1] != '-':
                 angles -= 1
@@ -1373,8 +1375,9 @@ def _compact_before(code, position, limit=100):
 
 
 def _declares_name(code, name):
-    """Whether the file declares a module or crate named `name`, or imports something as `name`."""
-    return re.search(r'\b(?:mod|crate|as)\s+(?:r#)?' + name + r'\b', code) is not None
+    """Whether the file declares a module or crate named `name`, or imports something as `name`,
+    renamed or not (`use support::std;`)."""
+    return re.search(r'\b(?:mod|crate|as)\s+(?:r#)?' + name + r'\b', code) is not None or name in _use_binding_offsets(code)
 
 
 @functools.lru_cache(maxsize=64)
