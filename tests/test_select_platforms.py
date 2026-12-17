@@ -2443,6 +2443,11 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A compared value whose generic arguments hold a comma.
             'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(make::<u8, u16>(), id("../")); }',
             'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(<Probe as Factory<u8, u16>>::make(), id("../")); }',
+            'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(&<Probe as Factory<u8, u16>>::make(), id("../")); }',
+            # A pattern name that names a unit struct, and an enclosing attribute with nested brackets.
+            'struct policy; fn check(p: &str) -> bool { let policy = policy; policy == *p } '
+            '#[test] fn t() { assert!(check("../")); }',
+            'fn check(p: &str) -> bool { p.is_empty() } #[external::rewrite(a[b[c]])] fn t() { assert!(check("../")); }',
             # A capture after an escaped brace in another macro's argument, and a qualified attribute.
             'fn parse(t: &str) -> bool { t.is_empty() } const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in STEPS { parse(t); open!(0, "{{{t}}}"); } }',
@@ -2499,6 +2504,15 @@ class RunFromMemberReadTests(unittest.TestCase):
         # A `macro_rules!` body whose name holds a combining mark.
         text = 'fn id(p: &str) -> &str { p } macro_rules! \u0915\u093e { () => { assert_eq!(id("../"), "") }; }'
         self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
+        text = 'fn id(p: &str) -> &str { p } #[test] fn t() { \u0915\u093e!(assert_eq!(id("../"), "")); }'
+        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
+        text = 'fn id(p: &str) -> &str { p } #[test] fn t() { \u0915\u093eassert_eq!(id("../"), ""); }'
+        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
+        text = 'fn id(p: &str) -> &str { p } #[test] fn t() { let caf\u00e9 = true; assert!(caf\u00e9&&!(false)); assert_eq!(id("../"), ""); }'
+        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), [])
+        # A built-in inner attribute of the module around the test keeps the exemption.
+        text = 'fn id(p: &str) -> &str { p } mod tests { #![allow(unused)] use super::*; #[test] fn t() { assert_eq!(id("../"), ""); } }'
+        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), [])
         # A table outside a function body in a module file, which an including file can see.
         self.assertEqual(list(relative_paths('a/src/tables.rs', 'const STEPS: [&str; 1] = ["/../"]; '
                                              '#[test] fn t() { let _ = STEPS.len(); }', 'a', cwd_relative=True)), ['.'])

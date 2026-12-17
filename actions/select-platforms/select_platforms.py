@@ -529,9 +529,9 @@ def call_arguments(code, with_position=False, track_generics=False):
             elif character in ')]}' and stack:
                 stack.pop()
             # Generic arguments follow `::`, and a qualified path (`<T as Trait<A, B>>::f()`) starts
-            # the argument with `<`.
+            # the argument with `<`, after any borrow, dereference or negation.
             elif track_generics and not stack and character == '<' and (
-                    angles or code[start:index].rstrip().endswith('::') or not code[start:index].strip()):
+                    angles or code[start:index].rstrip().endswith('::') or re.fullmatch(r'[\s&*!-]*', code[start:index])):
                 angles += 1
             elif not stack and character == '>' and angles and code[index - 1] != '-':
                 angles -= 1
@@ -1426,7 +1426,20 @@ def _inside_other_macro(code, position):
     return (any(not _strict_data_macro(code, call, STRICT_DATA_MACROS, start, False)
                 for _, _, call, _, start, _ in _enclosing_arguments(code, position, macros_only=True))
             or any(not _builtin_attributes(code[_item_start(code, brace):brace]) for brace in _block_scopes(code, position))
-            or any(first <= position < last for first, last in _macro_rules_bodies(code)))
+            or any(first <= position < last for first, last in _macro_rules_bodies(code))
+            or _non_ascii_macro(code))
+
+
+@functools.lru_cache(maxsize=64)
+def _non_ascii_macro(code):
+    """Whether `code` invokes a macro whose name holds a character other than ASCII. The argument
+    scanner reads names with `\\w`, so such a macro (one with a combining mark) is missing from its
+    list or read in part."""
+    # Each name (ASCII letters, digits and `_`, and any character other than ASCII or whitespace)
+    # is read once, which keeps the scan linear.
+    invocation = re.compile(r'\s*!\s*[(\[{]')
+    return any(not name[0].isascii() and invocation.match(code, name.end())
+               for name in re.finditer(r'[^\x00-\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7f\s]+', code))
 
 
 @functools.lru_cache(maxsize=64)
@@ -1754,8 +1767,10 @@ def _standard_types(code, signature):
 
 @functools.lru_cache(maxsize=64)
 def _item_names(code):
-    """The names that a `const` or `static` item or a `use` in `code` binds."""
-    names = set(re.findall(r'\b(?:const|static)\s+(?:mut\s+)?(?:r#)?([^\W\d]\w*)', code))
+    """The names that a `const`, `static`, `struct`, `enum` or `union` item or a `use` in `code`
+    binds: a pattern with such a name (`let policy = policy;` with a unit struct `policy`) names
+    the item and binds nothing."""
+    names = set(re.findall(r'\b(?:const|static|struct|enum|union)\s+(?:mut\s+)?(?:r#)?([^\W\d]\w*)', code))
     names.update(bound for use in re.finditer(r'\buse\b([^;]*);', code) for _, bound in _use_bindings(use[1]))
     return frozenset(names)
 
@@ -1774,10 +1789,12 @@ def _only_builtin_attributes(code, start):
 
 
 def _builtin_attributes(text):
-    """Whether every attribute in `text` is a built-in one that does not change its item."""
-    return all(re.fullmatch(r'#\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test)\s*'
-                            r'(?:[(=](?:[^\[\]]|\[[^\[\]]*\])*)?\]', attribute[0])
-               for attribute in re.finditer(r'#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]', text))
+    """Whether every attribute in `text` is a built-in one that does not change its item. An
+    attribute that the pattern cannot read whole (deeper brackets) is not."""
+    attributes = list(re.finditer(r'#\s*!?\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]', text))
+    return len(attributes) == len(re.findall(r'#\s*!?\s*\[', text)) and all(
+        re.fullmatch(r'#\s*!?\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test)\s*'
+                     r'(?:[(=](?:[^\[\]]|\[[^\[\]]*\])*)?\]', attribute[0]) for attribute in attributes)
 
 
 def _body_proven_non_reading(code, function, visited):
