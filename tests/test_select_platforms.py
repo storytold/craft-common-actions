@@ -1868,8 +1868,6 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A renaming import in another module does not change which macro the invocation names.
             'mod other { use std::mem::drop as assert_eq; } fn parse(p: &str) -> bool { p.is_empty() } '
             '#[test] fn t() { assert_eq!(parse("../"), false); }',
-            'use std::mem::drop as assert_eq; fn parse(p: &str) -> bool { p.is_empty() } '
-            '#[test] fn t() { assert_eq!(parse("../"), false); }',
             # Entry bytes compared inside an assert, and a dropped helper that keeps them in memory.
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(STEPS[0].as_bytes() == b"/x/"); '
             'assert!(b"/./" != STEPS[0].as_bytes()); }',
@@ -2477,6 +2475,13 @@ class RunFromMemberReadTests(unittest.TestCase):
             'mod std {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
             'mod checks { #![macro_use] macro_rules! assert { ($p:expr) => { std::fs::read_dir($p).is_ok() }; } } '
             'fn id(p: &str) -> &str { p } #[test] fn t() { assert!(id("../")); }',
+            # A data macro's name given to another standard macro through a deeper path, and an
+            # import of `include` under another name.
+            'use std::prelude::v1::write as println; fn id(p: &str) -> &str { p } '
+            '#[test] fn t() { println!(sink, "{}", id("../")); }',
+            'use std::mem::drop as assert_eq; fn parse(p: &str) -> bool { p.is_empty() } '
+            '#[test] fn t() { assert_eq!(parse("../"), false); }',
+            'use std::include as load; const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = STEPS.len(); load!("scan.rs"); }',
             # A standard-looking macro import through a module that another `use` binds to `std`.
             'use support::std; use std::assert_eq; '
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { assert_eq!(s, "x"); } }',
@@ -2514,6 +2519,9 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
         text = 'fn id(p: &str) -> &str { p } #[test] fn t() { let caf\u00e9 = true; assert!(caf\u00e9&&!(false)); assert_eq!(id("../"), ""); }'
         self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), [])
+        # A table whose name is not ASCII, which another normalization form of the name may reach.
+        text = 'const \u00c9TAPES: [&str; 1] = ["/../"]; #[test] fn t() { let _ = \u00c9TAPES.len(); }'
+        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
         # A built-in inner attribute of the module around the test keeps the exemption.
         text = 'fn id(p: &str) -> &str { p } mod tests { #![allow(unused)] use super::*; #[test] fn t() { assert_eq!(id("../"), ""); } }'
         self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), [])

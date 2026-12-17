@@ -1127,7 +1127,9 @@ def table_loop(code, text, data):
     # A declared type other than an array or slice of `&str` tuples (`&dyn Rows`) may iterate
     # through another file's code.
     declared = re.search(r':(.*)=\s*&?\s*\Z', binding[0], re.S) if binding is not None else None
-    if (binding is None or not re.match(r'\s*;', code[data.end():]) or re.search(r'\binclude\s*!', code)
+    # A name other than ASCII may be spelled in another normalization form elsewhere, which Rust
+    # treats as the same name.
+    if (binding is None or not re.match(r'\s*;', code[data.end():]) or _includes_code(code) or not binding['name'].isascii()
             or not _only_builtin_attributes(code, binding.start())
             or (declared is not None and not re.fullmatch(
                 r"\s*(?:&\s*(?:'static\s*)?)?\[\s*\(\s*&\s*(?:'static\s*)?str(?:\s*,\s*&\s*(?:'static\s*)?str)*\s*,?\s*\)"
@@ -1334,7 +1336,9 @@ def _imports(code):
             standard = re.match(r'(std|core|alloc)::', path)
             # A standard macro is at the root of its crate, so `use std::write as println;` renames
             # a macro and stays an import.
-            renamed_macro = re.fullmatch(r'(?:std|core|alloc)::(?:r#)?\w+', path) and path.split('::')[-1] != bound
+            renamed_macro = path.split('::')[-1] != bound and (
+                re.fullmatch(r'(?:std|core|alloc)::(?:r#)?\w+', path)
+                or bound in DATA_MACROS | STRICT_DATA_MACROS | HELPER_MACROS)
             if (standard and not renamed_macro and not _declares_name(code, standard[1])) or path == 'self::*' or (
                     path == 'super::*' and any(_block_is(code, brace, 'mod') for brace in _block_scopes(code, use.start()))):
                 continue
@@ -1680,7 +1684,8 @@ def _proven_non_reading_function(code, name, position, visited=None):
     method, a path, an alias, an import, a constructor or a function of another file, is a possible
     read. `visited` holds the functions already being proved, which recursion reaches again."""
     name = name.strip()
-    if (not re.fullmatch(r'[^\W\d]\w*', name) or name in RUST_KEYWORDS or _is_path_call(name)
+    # A name other than ASCII may be spelled in another normalization form elsewhere.
+    if (not re.fullmatch(r'[^\W\d]\w*', name) or not name.isascii() or name in RUST_KEYWORDS or _is_path_call(name)
             or FILESYSTEM_READ_CALL.search(name) or not _name_only_called(code, name)):
         return False
     if not (_local_function_binds(code, name, position) or _parent_function_binds(code, name, position)):
@@ -1737,11 +1742,21 @@ def _imports_from_other_files(code):
 
 
 @functools.lru_cache(maxsize=64)
+def _includes_code(code):
+    """Whether `code` includes another file's code: an `include!` invocation, or an import of the
+    `include` macro under any name (`use std::include as load;`)."""
+    return re.search(r'\binclude\s*!', code) is not None or any(
+        re.sub(r'\s+', '', path).split('::')[-1].removeprefix('r#') == 'include'
+        for use in re.finditer(r'\buse\b([^;]*);', code) for path, _ in _use_bindings(use[1]))
+
+
+@functools.lru_cache(maxsize=64)
 def _file_keeps_standard_types(code):
     """The file-wide part of `_standard_types`: `code` declares and imports nothing under a standard
     type's name, imports nothing that `_imports_from_other_files` flags and uses no `include!`."""
     return not (re.search(r'\b(?:struct|enum|union|type|trait|mod|crate)\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b'
-                          r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b|\binclude\s*!', code)
+                          r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b', code)
+                or _includes_code(code)
                 or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) for use in re.finditer(r'\buse\b([^;]*);', code)
                        for _, bound in _use_bindings(use[1]))
                 or _imports_from_other_files(code))
@@ -2386,7 +2401,7 @@ def table_has_only_data_uses(code, text, table):
                                 declared[1])):
         return False
     scopes = _block_scopes(code, table.start())
-    if (re.search(r'\binclude\s*!', code) or _inside_other_macro(code, table.start())
+    if (_includes_code(code) or _inside_other_macro(code, table.start()) or not name.isascii()
             or not _only_builtin_attributes(code, table.start())
             # A table outside a function body is visible to a module in another file (`mod child;`),
             # and to the scope of a file that includes this one, which a module file may be.
