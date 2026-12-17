@@ -1352,8 +1352,9 @@ def _enclosing_arguments(code, position, macros_only=False):
 def _inside_other_macro(code, position):
     """Whether `position` is inside an argument of a macro other than an assert or print macro that
     `_is_data_macro` accepts strictly: such a macro receives the tokens before anything in them runs
-    (`wrapper!(assert_eq!(s, ""))`)."""
-    return any(not _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=start)
+    (`wrapper!(assert_eq!(s, ""))`). Every enclosing macro is in the list, so each one is checked
+    without checking its own enclosing macros again, which deep nesting would turn into deep recursion."""
+    return any(not _strict_data_macro(code, call, STRICT_DATA_MACROS, start, False)
                for _, _, call, _, start, _ in _enclosing_arguments(code, position, macros_only=True))
 
 
@@ -1635,16 +1636,27 @@ def _name_only_called(code, name):
     return True
 
 
+def _foreign_import(code, path):
+    """Whether the `use` path `path` may bring in an item of another file: anything but one item or
+    a glob of the current or parent module (`self::name`, `super::*`), or a path through `std`,
+    `core` or `alloc` when the file declares or imports nothing of that name."""
+    path = re.sub(r'\s+', '', path).removeprefix('::')
+    if re.fullmatch(r'(?:self|super)::(?:r#)?(?:\w+|\*)', path):
+        return False
+    crate = re.match(r'(std|core|alloc)::', path)
+    return crate is None or _shadows_standard_crate(code, crate[1])
+
+
 def _standard_types(code, signature):
     """Whether every parameter and the return type in the function signature `signature` (the text
     from the name to the body) is a string, a byte slice, a number, a `bool` or a `char`, borrowed or
     not, so that no method or operator of another type can run on them, and `code` declares or
-    imports nothing under any of those names (`use probe::Probe as String;`) and glob-imports only
-    the current or parent module (`use super::*;`, whose items are in the file)."""
+    imports nothing under any of those names (`use probe::Probe as String;`) and nothing that
+    `_foreign_import` flags, since an imported trait can add a method of a standard name to a
+    standard type (`str` has no `iter`, and an imported trait may supply one)."""
     if (re.search(r'\b(?:struct|enum|union|type|trait|mod|crate)\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b'
                   r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b', code)
-            or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) or (
-                       bound == '*' and re.sub(r'\s+', '', path) not in ('self::*', 'super::*'))
+            or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) or _foreign_import(code, path)
                    for use in re.finditer(r'\buse\b([^;]*);', code) for path, bound in _use_bindings(use[1]))):
         return False
     match = re.fullmatch(r'\s*\((?P<parameters>[^()]*)\)\s*(?:->\s*(?P<result>[^{}]+?))?\s*', signature)
@@ -2180,16 +2192,17 @@ def table_has_only_data_uses(code, text, table):
     one indexed entry (`as_bytes`) that go only where `_entry_bytes_are_data` allows, or is a `for`
     loop that passes each entry whole to dropped plain calls proven not to read paths. A `pub` table
     can be used from other files, and so can a table outside a function body in a file that declares
-    a module in another file (`mod child;`) or includes another file (`include!`), since a child
-    module sees its parent's private items and included code shares the scope. Any other use (a
+    a module in another file (`mod child;`), since a child module sees its parent's private items,
+    and any table in a file that includes another file (`include!`), since included code shares the
+    scope it is included in, a function body included. Any other use (a
     binding, an import, a slice, a method or macro argument, a format capture, a use after a `let` of
     the same name) may append an entry to a path."""
     name = table['name']
     if _is_pub(code, table.start()):
         return False
     scopes = _block_scopes(code, table.start())
-    if (not any(_block_is(code, brace, 'fn') for brace in scopes)
-            and re.search(r'\bmod\s+(?:r#)?\w+\s*;|\binclude\s*!', code)):
+    if re.search(r'\binclude\s*!', code) or (not any(_block_is(code, brace, 'fn') for brace in scopes)
+                                              and re.search(r'\bmod\s+(?:r#)?\w+\s*;', code)):
         return False
     # An associated constant is used through its type (`Paths::STEPS`, `Self::STEPS`), which the
     # module check below would take for another module.

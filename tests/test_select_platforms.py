@@ -2324,6 +2324,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[test] fn t() { std::assert!(check("../", &probe)); }',
             'mod other { use crate::support::*; } fn parse(p: &str) -> bool { p.is_empty() } '
             '#[test] fn t() { assert!(parse("../")); }',
+            'use helpers::Iterish; fn check(p: &str) -> bool { p.iter() } #[test] fn t() { std::assert!(check("../")); }',
             'mod types; use self::types::*; fn check(p: &str, d: &String) -> bool { d == p } '
             '#[test] fn t() { std::assert!(check("../", &probe)); }',
             'mod std; use std::string::*; '
@@ -2366,6 +2367,8 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A `use` that names the table gives it another name.
             'const STEPS: [&str; 1] = ["/../"]; mod child { #[test] fn t() { let STEPS = ["x"]; '
             'use super::{STEPS as PARTS}; let _ = STEPS.len(); std::fs::read_dir(format!(".{}", PARTS[0])).ok(); } }',
+            # A table that included code in the same function can see.
+            '#[test] fn t() { const STEPS: [&str; 1] = ["/../"]; assert_eq!(STEPS[0].len(), 4); include!("read.rs"); }',
             # A use of the table's name after a `let` of the same name.
             'mod data { const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); s.push_str(STEPS[0]); }',
@@ -2374,6 +2377,10 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(text=text):
                 workspace, sources = self.two_members('a/tests/data.rs', text, kind='test')
                 self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/data.rs', '.', 'a')])
+        # Deeply nested macros around the literal are checked without deep recursion.
+        text = ('fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { '
+                + 'assert!(' * 210 + 'parse("../")' + ')' * 210 + '; }')
+        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), [])
 
     def test_a_const_table_entry_that_a_path_call_reads_is_a_read(self):
         # The same `/../` literal read directly is a read, so a table entry that reaches a path call is one too.
