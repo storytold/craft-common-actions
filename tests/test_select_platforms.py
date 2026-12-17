@@ -1809,6 +1809,15 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::r#assert!(parse("../")); }',
             'mod std {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } fn t() { return ::std::assert!(parse("../")); }',
+            'fn check(p: &str) -> String { std::format!("{}", std::stringify!(p)) } #[test] fn t() { assert_eq!(check("../"), "p"); }',
+            'fn check(p: &str) -> &str { stringify!(checks::assert!(p)) } #[test] fn t() { assert_eq!(check("../"), "x"); }',
+            'mod other { use crate::scanner::scan as drop; } fn check(p: &str) -> bool { drop(p); true } '
+            '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(check(p), true); } }',
+            '#[test] fn t() -> impl Sized { const STEPS: [&str; 1] = ["/../"]; assert_eq!(STEPS[0].len(), 4); }',
+            "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } fn make(p: &str) -> bool { p.is_empty() } "
+            "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!((data)(make(p)).run(), l); } }",
+            "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } fn make(p: &str) -> bool { p.is_empty() } "
+            "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!(format!(\"{:?}\", make(p)).run(), l); } }",
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let bytes = STEPS[0].as_bytes(); assert_eq!(bytes.len(), 4); }',
             '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { '
             'assert_eq!(check(p), l, "{}", format!("input: {p}")); } }',
@@ -2117,6 +2126,23 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn main() { assert_eq!(check("../"), Flag(true)); }',
             'struct W<T, const N: usize>(T, bool); fn check(p: &str) -> W<[u8; 4 >> 1], { 1 }> { '
             'W([0; 2], std::fs::read_dir(p).is_ok()) } fn main() { assert_eq!(check("../"), W([0; 2], true)); }',
+            # An associated constant table is used through its type.
+            'struct Paths; impl Paths { const STEPS: [&str; 1] = ["/../"]; } '
+            'fn main() { let mut p = String::from("."); p.push_str(Paths::STEPS[0]); std::fs::read_dir(p).ok(); }',
+            # A helper body calls through a renaming import, and a helper body's macro named through a path.
+            'fn scan(p: &str) { std::fs::read_dir(p).ok(); } use self::scan as walk; fn check(p: &str) { walk(p); } '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { check(s); } }',
+            'fn check(p: &str) { checks::assert!(p); } fn main() { std::assert_eq!(check("../"), ()); }',
+            # Grouping parentheses do not hide a declared method chained onto a helper's result.
+            "struct W<'a>(&'a str); impl W<'_> { fn run(&self) -> bool { std::fs::read_dir(self.0).is_ok() } } "
+            "fn make(p: &str) -> W { W(p) } fn main() { let rows = [(\"../\", \"x\")]; "
+            "for (p, l) in rows { assert_eq!((make(p)).run(), true); } }",
+            # A renaming import in an inline module names that module's function.
+            'fn scan(p: &str) { let _ = p; } mod m { fn scan(p: &str) { std::fs::read_dir(p).ok(); } use self::scan as walk; '
+            'fn check(p: &str) -> bool { walk(p); true } fn main() { assert!(check("../")); } }',
+            # A renaming import from a module file does not resolve to a local function of that name.
+            'fn scan(p: &str) -> bool { p.is_empty() } use reader::scan as walk; fn check(p: &str) -> bool { walk(p) } '
+            'fn main() { assert!(check("../")); }',
             # A `write!` format string after the destination captures the entry.
             'const STEPS: [&str; 1] = ["/../"]; fn main() { for t in STEPS { assert_ne!(t, ""); '
             'let mut p = String::new(); write!(&mut p, "{t}").ok(); std::fs::read_dir(p).ok(); } }',

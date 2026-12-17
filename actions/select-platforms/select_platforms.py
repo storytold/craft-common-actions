@@ -156,6 +156,9 @@ DATA_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_ass
                          'print', 'println', 'eprint', 'eprintln'))
 # The macros besides DATA_MACROS whose whole arguments are data in the strict check.
 STRICT_DATA_MACROS = frozenset(('assert', 'debug_assert'))
+# Standard macros that a helper body may use without reaching a path.
+HELPER_MACROS = frozenset(('assert', 'debug_assert', 'format', 'format_args', 'write', 'writeln', 'vec', 'matches',
+                           'panic', 'concat', 'stringify', 'unreachable', 'todo', 'unimplemented'))
 # Standard macros that only build a value from their arguments.
 VALUE_MACROS = frozenset(('format', 'format_args', 'vec', 'matches'))
 # A `#[macro_use]` attribute, also one that `cfg_attr` applies on some platforms.
@@ -1424,9 +1427,13 @@ def _is_data_macro(code, call, extra=frozenset(), position=None, call_start=None
 
 
 @functools.lru_cache(maxsize=4096)
-def _strict_data_macro(code, call, extra, call_start):
+def _strict_data_macro(code, call, extra, call_start, enclosing=True):
     """`_is_data_macro` with `call_start`. Each invocation is checked once, since the check of an
-    enclosing macro repeats for every invocation inside it."""
+    enclosing macro repeats for every invocation inside it. Without `enclosing`, the macros around
+    the invocation are not checked; the caller checks each of them itself."""
+    keyword = re.match(r'\s*(\w+)\s*::', call)
+    if keyword is not None and keyword[1] in RUST_KEYWORDS:
+        call = '::' + call[keyword.end():]
     name = call.split('::')[-1].strip()
     if name not in DATA_MACROS | extra:
         return False
@@ -1445,7 +1452,7 @@ def _strict_data_macro(code, call, extra, call_start):
     # A keyword before `::` (`return ::std::assert!`) starts an absolute path, not a segment.
     segment = re.search(r'(?:(?<![\w#])r#)?(\w+)\s*::\s*\Z', before)
     if (before.rstrip().endswith('#') or (segment is not None and segment[1] not in RUST_KEYWORDS)
-            or _inside_other_macro(code, call_start)):
+            or (enclosing and _inside_other_macro(code, call_start))):
         return False
     if qualifier is not None and _standard_path(code, qualifier, call_start):
         return True
@@ -1621,7 +1628,17 @@ def _chained_path_call(code, first):
     method, or a method that the file declares in an `impl` or `trait` with a body that reaches the
     filesystem (`make(p).run()`)."""
     end = _closing(code, first, '(', ')')
+    # The receiver starts at the call's name; grouping parentheses around it (`(make(p)).run()`)
+    # do not end the chain, and the parentheses of an enclosing call or macro do.
+    name = re.search(r'(?:r#)?\w+(?:\s*::\s*(?:r#)?\w+)*\s*\Z', code[max(0, first - 201):first - 1])
+    begin = first - 1 - (len(name[0]) if name else 0)
     while end is not None:
+        while (closing := re.compile(r'\s*\)').match(code, end)) is not None:
+            opening = len(code[:begin].rstrip()) - 1
+            # A `(` after a name, `!`, `>`, `]` or `)` opens a call's arguments, not a group.
+            if opening < 0 or code[opening] != '(' or re.search(r'[\w!>\])]\Z', code[:opening].rstrip()):
+                break
+            end, begin = closing.end(), opening
         chained = CHAINED_METHOD.match(code, end)
         if chained is None:
             break
@@ -1707,10 +1724,14 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
     inner = code[body:end - 1]
     if (FILESYSTEM_BODY_NAME if filesystem_only else PATH_BODY_NAME).search(inner):
         return True
-    if any(call['macro'] and not _is_data_macro(code, call['call'], frozenset((
-            'assert', 'debug_assert', 'format', 'format_args', 'write', 'writeln', 'vec',
-            'matches', 'panic', 'concat', 'stringify', 'unreachable', 'todo', 'unimplemented')),
-            body + call.start())
+    # The strict check of every macro in the body: one that the body names through another path or
+    # imports (`checks::assert!`) may read its arguments. Each macro is checked, so the macros
+    # around one need no second check against a narrower list.
+    # Tokens inside the standard `stringify!` become text and do not run.
+    if any(call['macro'] and not _strict_data_macro(code, call['call'], HELPER_MACROS, body + call.start(), False)
+           and not any(_strict_data_macro(code, around, frozenset(('stringify',)), start, False)
+                       and around.split('::')[-1].strip() == 'stringify'
+                       for _, _, around, _, start, _ in _enclosing_arguments(code, body + call.start(), True))
            for call in CALL_ARGUMENTS.finditer(inner)):
         return True
     for call in BODY_CALL.finditer(inner):
@@ -1736,6 +1757,10 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
         else:
             position = body + call.start()
             functions = _local_function_binds(code, name, position) or _parent_function_binds(code, name, position)
+            # A call through a renaming import (`use self::scan as walk;`) may run any function, so
+            # the body may reach the filesystem.
+            if not functions and _import_visible(code, name, position, False):
+                return True
         if not functions and not filesystem_only:
             return True
         if any(_function_body_reads_path(code, declared, visited, filesystem_only) for declared in functions):
@@ -2052,8 +2077,13 @@ def table_has_only_data_uses(code, text, table):
     name = table['name']
     if _is_pub(code, table.start()):
         return False
-    if (not any(_block_is(code, brace, 'fn') for brace in _block_scopes(code, table.start()))
+    scopes = _block_scopes(code, table.start())
+    if (not any(_block_is(code, brace, 'fn') for brace in scopes)
             and re.search(r'\bmod\s+(?:r#)?\w+\s*;', code)):
+        return False
+    # An associated constant is used through its type (`Paths::STEPS`, `Self::STEPS`), which the
+    # module check below would take for another module.
+    if scopes and not _block_is(code, scopes[-1], 'fn') and _block_is(code, scopes[-1], 'impl|trait'):
         return False
     if any(captured == name for captured, _ in format_captures(code, text)):
         return False
