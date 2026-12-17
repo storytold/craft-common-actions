@@ -1425,7 +1425,20 @@ def _inside_other_macro(code, position):
     counts too, since an attribute macro receives the whole item and may rewrite it."""
     return (any(not _strict_data_macro(code, call, STRICT_DATA_MACROS, start, False)
                 for _, _, call, _, start, _ in _enclosing_arguments(code, position, macros_only=True))
-            or any(not _builtin_attributes(code[_item_start(code, brace):brace]) for brace in _block_scopes(code, position)))
+            or any(not _builtin_attributes(code[_item_start(code, brace):brace]) for brace in _block_scopes(code, position))
+            or any(first <= position < last for first, last in _macro_rules_bodies(code)))
+
+
+@functools.lru_cache(maxsize=64)
+def _macro_rules_bodies(code):
+    """The spans of the bodies of the `macro_rules!` definitions in `code`. Code there expands where
+    the macro is invoked, whose macros and items the step does not resolve."""
+    spans = []
+    # The name may hold characters that `\w` does not match, such as combining marks.
+    for definition in re.finditer(r'\bmacro_rules\s*!\s*[^\s({\[]+\s*([({\[])', code):
+        end = _closing(code, definition.end(), definition[1], {'(': ')', '{': '}', '[': ']'}[definition[1]])
+        spans.append((definition.end(), end if end is not None else len(code)))
+    return tuple(spans)
 
 
 @functools.lru_cache(maxsize=64)
@@ -1734,7 +1747,8 @@ def _standard_types(code, signature):
              if parameter.strip()]
     if match['result']:
         types.append(match['result'])
-    return all(re.fullmatch(r"\s*(?:&\s*(?:'\w+\s*)?(?:mut\s+)?)?(?:\[\s*u8\s*\]|" + STANDARD_TYPE_NAMES + r")\s*", kind)
+    # A `&mut` parameter may carry the argument out of the call (`save("../", &mut path)`).
+    return all(re.fullmatch(r"\s*(?:&\s*(?:'\w+\s*)?)?(?:\[\s*u8\s*\]|" + STANDARD_TYPE_NAMES + r")\s*", kind)
                for kind in types)
 
 
@@ -2308,7 +2322,9 @@ def _entry_bytes_are_data(code, text, start, end):
         if macro and compared and not after.strip():
             return (_plain_value(code, first, first + compared.start())
                     and _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=call_start))
-    binding = re.search(r'\blet\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*(?::[^=;]+)?=\s*&?\s*(?:(?:r#)?\w+\s*::\s*)*\Z',
+    # A declared type other than a byte slice (`&dyn Probe`) may format or use the bytes its own way.
+    binding = re.search(r"\blet\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*(?::\s*&\s*(?:'\w+\s*)?\[\s*u8\s*\]\s*)?"
+                        r'=\s*&?\s*(?:(?:r#)?\w+\s*::\s*)*\Z',
                         code[max(0, start - 200):start])
     statement = re.match(r'\s*;', code[end:])
     blocks = _block_scopes(code, start)

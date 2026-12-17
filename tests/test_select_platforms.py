@@ -2450,6 +2450,12 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[custom] pub const fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
             '#[custom(' + 'x, ' * 800 + ')] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
             '#[custom(a[b[c]])] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            # A `&mut` parameter, a byte binding of another type, and a `macro_rules!` body.
+            'fn save(p: &str, out: &mut String) -> bool { p.is_empty() } '
+            '#[test] fn t() { let mut path = String::new(); assert!(save("../", &mut path)); }',
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let token: &dyn Probe = &STEPS[0].as_bytes(); '
+            'println!("{:?}", token); }',
+            'fn id(p: &str) -> &str { p } macro_rules! check { () => { assert_eq!(id("../"), "") }; }',
             # A helper declared inside a macro, which may emit another function.
             'wrap!(fn check(p: &str) -> bool { p.is_empty() }); #[test] fn t() { assert!(check("../")); }',
             # A table declared as a type other than an array or slice of `&str`.
@@ -2490,6 +2496,9 @@ class RunFromMemberReadTests(unittest.TestCase):
                                              'a', cwd_relative=True)), [])
         self.assertEqual(list(relative_paths('a/src/util/build.rs', helper + '#[test] fn t() { assert!(has_traversal("../")); }',
                                              'a', cwd_relative=True)), ['.'])
+        # A `macro_rules!` body whose name holds a combining mark.
+        text = 'fn id(p: &str) -> &str { p } macro_rules! \u0915\u093e { () => { assert_eq!(id("../"), "") }; }'
+        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
         # A table outside a function body in a module file, which an including file can see.
         self.assertEqual(list(relative_paths('a/src/tables.rs', 'const STEPS: [&str; 1] = ["/../"]; '
                                              '#[test] fn t() { let _ = STEPS.len(); }', 'a', cwd_relative=True)), ['.'])
