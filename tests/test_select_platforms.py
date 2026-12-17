@@ -2419,6 +2419,17 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn f() { let s = crate::child::STEPS[0]; std::fs::read_dir(format!(".{s}")).ok(); } }',
             # A table declaration that a macro other than the standard ones receives as tokens.
             'scan!(const STEPS: [&str; 1] = ["/../"];);',
+            # Format captures with spaces or with escaped letters.
+            'fn parse(t: &str) -> bool { t.is_empty() } const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for t in STEPS { parse(t); std::fs::read_dir(format!(".{t }")).ok(); } }',
+            'fn parse(t: &str) -> bool { t.is_empty() } const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for t in STEPS { parse(t); std::fs::read_dir(format!(".{\\x74}")).ok(); } }',
+            # A loop label with the name of a value of another type.
+            'static probe: Probe = Probe; fn check(p: &str) -> bool { \'probe: loop { break \'probe; } probe == *p } '
+            '#[test] fn t() { assert!(check("../")); }',
+            # An attribute macro that may replace the function's body.
+            '#[scan] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            '#[cfg_attr(unix, scan)] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
             # A path through an alias of the current crate.
             'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',

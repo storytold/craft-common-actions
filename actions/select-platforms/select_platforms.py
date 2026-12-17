@@ -182,8 +182,8 @@ MACRO_USE = r'#\s*\[\s*(?:cfg_attr\s*\((?:[^\[\]]|\[[^\[\]]*\])*\bmacro_use\b(?:
 MACRO_EXPORT = MACRO_USE.replace('macro_use', 'macro_export')
 # A macro path through `std`, `core` or `alloc`, absolute or not.
 STANDARD_PATH = re.compile(r'\s*(?P<absolute>::\s*)?(?P<crate>std|core|alloc)\s*::\s*\w+\s*\Z')
-# An escape that spells `{` or `}`.
-FORMAT_BRACE_ESCAPE = re.compile(r'\\(?:x7[bBdD]|u\{[0_]*7_*[bBdD]_*\})')
+# A hexadecimal or Unicode escape, which can spell a brace or a letter of a format capture.
+FORMAT_ESCAPE = re.compile(r'\\(?:x[0-7][0-9a-fA-F]|u\{)')
 # An escape that can spell `.` or `/`, or a line continuation after a dot.
 PATH_ESCAPE = re.compile(r'\\(?:x2[eEfF]|u\{(?:0[0_]*)?2_*[eEfF]_*\})|\.\\\r?\n')
 # TOML strings and comments, for toml_code. A multi-line string may end with one or two quotes of
@@ -1550,7 +1550,8 @@ def _binding_names(code):
     for binding in re.finditer(r'\blet\s+([^=;]+)=', code):
         for name in re.findall(r'(?<![\w#])(?:r#)?([^\W\d]\w*)', binding[1]):
             lets.setdefault(name, binding.start())
-    parameters = set(re.findall(r'(?<![\w#])(?:r#)?([^\W\d]\w*)\s*:(?!:)', code))
+    # A loop label (`'outer:`) binds no value.
+    parameters = set(re.findall(r'(?<![\w#\'])(?:r#)?([^\W\d]\w*)\s*:(?!:)', code))
     for closure in CLOSURE_PARAMETERS.finditer(code):
         parameters.update(re.findall(r'(?<![\w#])(?:r#)?([^\W\d]\w*)', closure[1]))
     return lets, frozenset(parameters)
@@ -1691,6 +1692,14 @@ def _body_proven_non_reading(code, function, visited):
     blocks = _block_scopes(code, function.start())
     if blocks and _block_is(code, blocks[-1], 'impl|trait'):
         return False
+    # An attribute macro on the function may replace its body; only built-in attributes that do not
+    # change the body are allowed.
+    attributes = re.search(r'((?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?'
+                           r'(?:(?:const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*\Z', code[:function.start()])
+    if any(not re.fullmatch(r'#\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test)\b(?:[^\[\]]|\[[^\[\]]*\])*\]',
+                            attribute[0])
+           for attribute in re.finditer(r'#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]', attributes[1])):
+        return False
     body = _function_body_open(code, function.end())
     if body is None:
         return False
@@ -1779,14 +1788,18 @@ def _path_declarations(code, path, start):
 
 def _hidden_captures(code, text, name, start, end):
     """Whether a string literal between `start` and `end` may capture `name` where format_captures
-    does not look: a literal that is not raw and spells a brace with an escape (`"\\x7bname}"`),
-    whose captures the step does not decode, or a capture of `name` (`{name}`, `{name:?}`) inside
-    the arguments of a macro other than the standard assert, print and value macros, which may pass
-    the literal on to `format!`."""
-    capture = re.compile(r'(?<!\{)\{(?:r#)?' + re.escape(name) + r'[:}]')
+    does not look: a literal that is not raw and spells a character with a hexadecimal or Unicode
+    escape (`"\\x7bname}"`, `"{\\x74}"`), whose captures the step does not decode, a capture of
+    `name` with spaces in it (`{name }`), or a capture of `name` (`{name}`, `{name:?}`) inside the
+    arguments of a macro other than the standard assert, print and value macros, which may pass the
+    literal on to `format!`."""
+    capture = re.compile(r'(?<!\{)\{\s*(?:r#)?' + re.escape(name) + r'\s*[:}]')
+    spaced = re.compile(r'(?<!\{)\{(?:\s+(?:r#)?' + re.escape(name) + r'\b\s*|(?:r#)?' + re.escape(name) + r'\s+)[:}]')
     for literal in STRING_LITERAL.finditer(code, start, end):
-        if not re.match(r'[bc]?r', text[literal.start():literal.end()]) and FORMAT_BRACE_ESCAPE.search(
+        if not re.match(r'[bc]?r', text[literal.start():literal.end()]) and FORMAT_ESCAPE.search(
                 text, literal.start(), literal.end()):
+            return True
+        if spaced.search(text, literal.start(), literal.end()):
             return True
         if capture.search(text, literal.start(), literal.end()) and any(
                 not _is_data_macro(code, call, HELPER_MACROS | STRICT_DATA_MACROS, call_start=position)
