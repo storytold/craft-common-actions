@@ -16,7 +16,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04]
+        include:
+          # Each leg pins the MySQL major.minor its runner image ships.
+          - runner: ubuntu-latest
+            mysql: '8.4'
+          - runner: ubuntu-24.04
+            mysql: '8.0'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
     steps:
@@ -27,7 +32,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Reject a MySQL version the fixture does not expect
+        shell: bash
+        env:
+          EXPECTED_MYSQL_VERSION: '9.9'
+        run: |
+          set +e
+          output="$(bash actions/mysql-test-fixture/start.sh 2>&1)"
+          status=$?
+          set -e
+          echo "$output"
+          [[ $status -ne 0 ]]
+          grep -Fq 'MySQL version mismatch' <<<"$output"
+          test ! -e /tmp/mysql.sock
       - uses: ./actions/mysql-test-fixture
+        with:
+          expected-mysql-version: ${{ matrix.mysql }}
       - name: Exercise the socket with no database network listener
         shell: bash
         run: |

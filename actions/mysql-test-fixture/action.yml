@@ -1,7 +1,14 @@
 name: Start socket-only test MySQL
 description: Use the hosted Ubuntu runner MySQL binary with fresh test data and no TCP listeners
+inputs:
+  expected-mysql-version:
+    description: MySQL major.minor version the runner image must ship (for example 8.4). The fixture fails when mysqld reports a different one.
+    required: false
+    default: '8.4'
 runs:
   using: composite
   steps:
     - shell: bash
+      env:
+        EXPECTED_MYSQL_VERSION: ${{ inputs.expected-mysql-version }}
       run: bash "$GITHUB_ACTION_PATH/start.sh"
