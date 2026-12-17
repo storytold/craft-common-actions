@@ -307,6 +307,40 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn(f'Cargo.lock: storytold/egui@{OTHER[:10]} is not on next', output)
 
+    def test_unused_lockfile_patches_are_checked(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/craft-libs?rev={MERGED}#{MERGED}')
+                   + '\n[[patch.unused]]\nname = "egui"\nversion = "0.33.0"\n'
+                   f'source = "git+https://github.com/storytold/egui.git?branch=feature#{OTHER}"\n')
+        answers = {**default_branch('storytold/craft-libs'), **compare('storytold/craft-libs', 'main', MERGED, 'behind'),
+                   **compare('storytold/egui', 'next', OTHER, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'Cargo.lock: storytold/egui@{OTHER[:10]} is not on next', output)
+
+    def test_a_rev_constant_with_rust_escapes_is_decoded(self):
+        self.write('src/fork.rs', 'pub const REV: &str = "' + OTHER[:20] + '\\\n    ' + OTHER[20:38] + '\\x63\\u{6_3}";\n')
+        answers = {**compare('storytold/egui', 'next', OTHER, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+        self.assertNotIn('is not a string literal', output)
+
+    def test_a_rev_that_ends_in_an_escaped_newline_is_not_a_commit(self):
+        self.write('src/fork.rs', 'pub const REV: &str = "' + OTHER + '\\n";\n')
+        self.write('Cargo.toml', f'[dependencies]\negui = {{ git = "https://github.com/storytold/egui", rev = "{OTHER}\\n" }}\n')
+        code, output, calls = self.run_check({}, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"src/fork.rs: REV is not a commit: '{OTHER}\\n'", output)
+        self.assertIn(f"Cargo.toml: dependencies.egui has a rev that is not a commit: '{OTHER}\\n'", output)
+        self.assertEqual(calls, [])
+
+    def test_a_rev_constant_with_an_escape_rust_rejects_is_not_checked(self):
+        self.write('src/fork.rs', 'pub const REV: &str = "' + OTHER[:39] + '\\q";\n')
+        code, output, calls = self.run_check({}, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn('src/fork.rs: REV is not a string literal to check', output)
+        self.assertEqual(calls, [])
+
     def test_a_rev_constant_inside_a_block_comment_is_skipped(self):
         self.write('src/fork.rs', '/* The old pin:\npub const REV: &str = "' + MERGED + '";\n*/\n'
                    'pub const REV: &str = "' + OTHER + '";\n')

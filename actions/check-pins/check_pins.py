@@ -3,7 +3,8 @@
 integration branch.
 
 The pins are read from the checked-out tree:
-  - every Cargo.lock: `source = "git+<url>[?query]#<sha>"` (https or ssh GitHub URLs);
+  - every Cargo.lock: `source = "git+<url>[?query]#<sha>"` (https or ssh GitHub URLs) in
+    [[package]] and [[patch.unused]];
   - every Cargo.toml: each dependency with a `git` URL and a `rev` in [dependencies],
     [dev-dependencies], [build-dependencies], their [target.<cfg>.*] forms,
     [workspace.dependencies], [patch.<source>] and [replace];
@@ -121,7 +122,10 @@ def lock_pins(path, text):
     except tomllib.TOMLDecodeError as error:
         return [], [(path, None, f'{path} is not valid TOML: {error}')]
     packages = lock.get('package', [])
-    for package in packages if isinstance(packages, list) else []:
+    patch = lock.get('patch')
+    unused = patch.get('unused', []) if isinstance(patch, dict) else []
+    entries = (packages if isinstance(packages, list) else []) + (unused if isinstance(unused, list) else [])
+    for package in entries:
         source = package.get('source') if isinstance(package, dict) else None
         if not isinstance(source, str) or not source.startswith('git+'):
             continue
@@ -149,7 +153,7 @@ def manifest_pins(path, text):
         rev = dependency['rev']
         repo = repo_of(git)
         line = line_of(text, rev) if isinstance(rev, str) else None
-        if not isinstance(rev, str) or not REV_TEXT.match(rev):
+        if not isinstance(rev, str) or not REV_TEXT.fullmatch(rev):
             problems.append((path, line, f'{path}: {where} has a rev that is not a commit: {rev!r}'))
         elif not repo:
             problems.append((path, line, f'{path}: {where} pins {rev[:10]} from {shown(git)}, which is not a GitHub repository'))
@@ -243,14 +247,44 @@ def rev_constants(text, constant):
     literals (one per cfg branch, say), the literal on the same line or a later one, plain or raw;
     literal is None when the initializer is anything but one string literal."""
     declaration = re.compile(rf'(?<![\w$])const\s+(?:r#)?{re.escape(constant)}\s*:\s*&\s*(?:\'static\s+)?str\s*=\s*')
-    literal = re.compile(r'(?:"([^"\\]*)"|r(#*)"(.*?)"\2)(?=\s*;)', re.S)
+    literal = re.compile(r'(?:"((?:[^"\\]|\\.)*)"|r(#*)"(.*?)"\2)(?=\s*;)', re.S)
     code = blank_code(text)
     found = []
     for match in declaration.finditer(blank_code(text, strings=True)):
         value = literal.match(code, match.end())
         number = code.count('\n', 0, value.start() if value else match.start()) + 1
-        found.append((number, None if not value else value[1] if value[1] is not None else value[3]))
+        found.append((number, None if not value else unescape(value[1]) if value[1] is not None else value[3]))
     return found
+
+
+RUST_ESCAPE = re.compile(r'\\(?:([nrt\\0\'"])|x([0-7][0-9A-Fa-f])|u\{([0-9A-Fa-f][0-9A-Fa-f_]*)\}|(\r?\n)[ \t\r\n]*|(.?))', re.S)
+SIMPLE_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t', '\\': '\\', '0': '\0', "'": "'", '"': '"'}
+
+
+def unescape(body):
+    """The value of a Rust string literal's body with its escapes decoded, a backslash before a line
+    end removing the line end and the whitespace after it; None when an escape is not valid Rust."""
+    invalid = False
+
+    def decode(match):
+        nonlocal invalid
+        simple, byte, code, line_end, other = match.groups()
+        if simple:
+            return SIMPLE_ESCAPES[simple]
+        if byte:
+            return chr(int(byte, 16))
+        if code:
+            digits = code.replace('_', '')
+            value = int(digits, 16) if len(digits) <= 6 else -1
+            if 0 <= value <= 0x10FFFF and not 0xD800 <= value <= 0xDFFF:
+                return chr(value)
+        elif line_end:
+            return ''
+        invalid = True
+        return other or ''
+
+    value = RUST_ESCAPE.sub(decode, body)
+    return None if invalid else value
 
 
 def parse_extra(lines):
@@ -276,7 +310,7 @@ def parse_branches(text):
             continue
         repo, _, branch = item.partition('=')
         repo, branch = repo.strip().lower(), branch.strip()
-        if not REPO_NAME.match(repo) or not BRANCH_NAME.match(branch):
+        if not REPO_NAME.fullmatch(repo) or not BRANCH_NAME.fullmatch(branch):
             raise ValueError(f'integration-branches item is not owner/repo=branch: {item}')
         branches[repo] = branch
     return branches
@@ -313,7 +347,7 @@ def collect(root, extra):
         for line, value in found:
             if value is None:
                 problems.append((path, line, f'{path}: {constant} is not a string literal to check'))
-            elif not REV_TEXT.match(value):
+            elif not REV_TEXT.fullmatch(value):
                 problems.append((path, line, f'{path}: {constant} is not a commit: {value!r}'))
             else:
                 pins.append(Pin(path, line, repo, value))
