@@ -32,8 +32,11 @@ branch or compare request to the same GitHub API sleeps until the limit resets w
 the request's 15 seconds and fails without being sent otherwise, and a pull request lookup is
 skipped until the limit resets. Each answer is kept for the rest of the run.
 
-Usage: check_pins.py [--directory DIR] [--integration-branches LIST] [--extra-rev-files LINES] [--require-git]
---require-git (the action passes it) fails when DIR is not a git checkout.
+Usage: check_pins.py [--directory DIR | --checkout-path PATH] [--integration-branches LIST]
+                     [--extra-rev-files LINES] [--require-git]
+--require-git (the action passes it) fails when DIR is not a git checkout, or, in a workflow, not
+inside the workspace. --checkout-path (the action passes it) is read as actions/checkout reads its
+`path`: trimmed and normalized.
 It needs Python 3.11 or newer (tomllib).
 The token is $GITHUB_TOKEN (optional), the API is $GITHUB_API_URL (default https://api.github.com).
 """
@@ -72,6 +75,8 @@ LOCATE_REVS = 100
 # Bytes of a manifest, lockfile or Rust source the check reads at most; a larger file is reported
 # without being read.
 MAX_FILE_BYTES = 16 * 1024 * 1024
+# The characters JavaScript's String.prototype.trim removes: white space and line terminators.
+JS_WHITESPACE = ' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
 # Seconds a request's retries wait in all (5, then 10).
 RETRY_DELAYS = 15
 # Bytes of a 403 answer read to find a secondary rate limit's message, and the seconds the read
@@ -290,7 +295,8 @@ def rev_lines(text, wanted, budget=None):
         budget[0] = 0
         return {}
     budget[0] -= len(text) * len(revs)
-    lines, found = text.splitlines(keepends=True), {}
+    # Lines end at `\n` only, as in TOML (splitlines would also end one at U+2028 and others).
+    lines, found = re.findall(r'[^\n]*\n|[^\n]+\Z', text), {}
     # ends[count]: the characters in the first count lines.
     ends = [0]
     for line in lines:
@@ -1066,10 +1072,13 @@ def open_pull_request(repo, rev, api, branch):
     also finds pull requests that only mention the commit or hold it below their head, so each
     candidate's head is read and compared. Pull requests into branch are searched for first, then
     any; a failed search moves on to the next. The first pull request found into another branch is
-    named only when the rest of its search page holds none into branch. A failed request only
+    named only when the rest of its search page holds none into branch, and, when the search for
+    branch failed, stopped at ten pages or left out a pull request it could not read, only when no
+    later page of the search for any holds one either. A failed request only
     leaves the pull request out. A rate-limited request is not retried and ends the lookup, and so
     do failed lookups of LOOKUP_FAILURES pull requests."""
-    failed, fallback, found_on_page = set(), None, False
+    # branch_searched: the search for pull requests into branch ran to its last page.
+    failed, fallback, found_on_page, branch_searched = set(), None, False, True
     try:
         # A commit hash, full or abbreviated, is searched for as written.
         term = rev if re.fullmatch(r'[0-9a-f]{7,40}', rev) else None
@@ -1092,19 +1101,30 @@ def open_pull_request(repo, rev, api, branch):
                 query = urllib.parse.urlencode({'q': f'{term or rev} repo:{repo} is:pr is:open{qualifier}',
                                                 'per_page': '100', 'page': str(page)})
                 try:
-                    items = (api.get(f'/search/issues?{query}', optional=True) or {}).get('items') or []
+                    result = api.get(f'/search/issues?{query}', optional=True)
+                    # A refused search (None) or a partial one leaves the search for branch incomplete.
+                    if not isinstance(result, dict) or result.get('incomplete_results'):
+                        branch_searched = branch_searched and not qualifier
+                    items = (result if isinstance(result, dict) else {}).get('items') or []
                 except ApiError as error:
                     if error.rate_limited:
                         return fallback
+                    branch_searched = False
                     break
                 for item in items:
                     number = item.get('number')
                     if 'pull_request' not in item or not isinstance(number, int):
                         continue
                     try:
-                        pull = api.get(f'/repos/{repo}/pulls/{number}', optional=True) or {}
+                        pull = api.get(f'/repos/{repo}/pulls/{number}', optional=True)
+                        if not isinstance(pull, dict):
+                            # A pull request GitHub does not answer for (404, 422) is left out too.
+                            branch_searched = branch_searched and not qualifier
+                            pull = {}
                     except ApiError as error:
                         failed.add(number)
+                        # A pull request the search for branch leaves out may be one into branch.
+                        branch_searched = branch_searched and not qualifier
                         if error.rate_limited or len(failed) >= LOOKUP_FAILURES:
                             return fallback
                         continue
@@ -1116,9 +1136,13 @@ def open_pull_request(repo, rev, api, branch):
                         return number, base
                     # The search for branch can list a pull request since moved to another base.
                     fallback = fallback or (number, base)
-                    found_on_page = found_on_page or not qualifier
+                    # After a complete search for branch, no later page holds one into branch.
+                    found_on_page = found_on_page or (not qualifier and branch_searched)
                 if found_on_page or len(items) < 100:
                     break
+            else:
+                # Ten pages did not end the search, so it is not complete.
+                branch_searched = False
     except ApiError:
         return fallback
     return fallback
@@ -1131,9 +1155,28 @@ def escape(text, property_value=False):
     return text.replace(':', '%3A').replace(',', '%2C') if property_value else text
 
 
+def work_tree_root(root):
+    """Whether root holds `.git` and is the top of the work tree git finds there (not a directory of
+    an enclosing repository's work tree). Raises RuntimeError, with git's message, when git cannot
+    tell."""
+    if not (root / '.git').exists():
+        return False
+    # At the top of a work tree, git prints `true` and an empty prefix.
+    try:
+        lines = subprocess.run(['git', 'rev-parse', '--is-inside-work-tree', '--show-prefix'], cwd=root,
+                               capture_output=True, check=True).stdout.split(b'\n')
+    except (OSError, subprocess.CalledProcessError) as error:
+        detail = getattr(error, 'stderr', None) or b''
+        raise RuntimeError(f'git rev-parse failed: {detail.decode(errors="replace").strip() or error}') from error
+    return lines[:2] == [b'true', b'']
+
+
 def main(argv=None, api=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    parser.add_argument('--directory', default='.', help='the checkout to read (default: .)')
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument('--directory', default='.', help='the checkout to read (default: .)')
+    where.add_argument('--checkout-path', help='the checkout to read, as actions/checkout reads its path: '
+                        'trimmed and normalized (link/../app is app); in place of --directory')
     parser.add_argument('--integration-branches', default=DEFAULT_BRANCHES,
                         help=f'owner/repo=branch items, comma- or newline-separated (default: {DEFAULT_BRANCHES})')
     parser.add_argument('--extra-rev-files', default='', help='path:CONSTANT=owner/repo lines')
@@ -1144,12 +1187,40 @@ def main(argv=None, api=None):
         extra = parse_extra(args.extra_rev_files)
     except ValueError as error:
         parser.error(str(error))
-    root = Path(args.directory)
+    if args.checkout_path is not None:
+        # The action's input, read as actions/checkout reads `path`: trimmed as JavaScript trims, an
+        # empty path the workspace, then normalized before the system follows any link.
+        # A relative path starts at the workspace, as it does for actions/checkout.
+        path = args.checkout_path.strip(JS_WHITESPACE) or '.'
+        root = Path(os.path.normpath(os.path.join(os.environ.get('GITHUB_WORKSPACE') or '.', path)))
+    elif not args.directory:
+        parser.error('--directory is empty')
+    else:
+        root = Path(args.directory)
     if not root.is_dir():
-        parser.error(f'--directory is not a directory: {root}')
-    if args.require_git and not (root / '.git').exists():
-        print(f'error: {root.resolve()} is not a git checkout; run actions/checkout before check-pins')
-        return 1
+        # Paths are quoted, so a line break in one is printed as `\n` and starts no workflow command.
+        parser.error(f'--directory is not a directory: {str(root)!r}')
+    workspace = os.environ.get('GITHUB_WORKSPACE')
+    # In a workflow, the checkout read is the workspace or a directory inside it, matched by file
+    # system identity.
+    if args.require_git and workspace:
+        try:
+            top = os.stat(workspace)
+            resolved = root.resolve()
+            inside = any(os.path.samestat(os.stat(each), top) for each in (resolved, *resolved.parents))
+        except OSError:
+            inside = False
+        if not inside:
+            parser.error(f'--directory is not inside the workspace: {str(root)!r}')
+    if args.require_git:
+        try:
+            checkout = work_tree_root(root)
+        except RuntimeError as error:
+            print(f'error: cannot tell whether {str(root.resolve())!r} is a git checkout: {str(error)!r}')
+            return 1
+        if not checkout:
+            print(f'error: {str(root.resolve())!r} is not a git checkout; run actions/checkout before check-pins')
+            return 1
     if tomllib is None:
         print(f'error: check-pins needs Python 3.11 or newer; {sys.executable} is {sys.version.split()[0]}')
         return 1
@@ -1159,7 +1230,14 @@ def main(argv=None, api=None):
     # (file, line, message, the pin's repository and rev, or None for a problem).
     failures = [(*problem, None) for problem in problems]
     failures += [(pin.file, pin.line, message, (pin.repo, pin.rev)) for pin, message in check(pins, api, branches)]
-    annotate = os.environ.get('GITHUB_ACTIONS') == 'true'
+    # Annotations name files of the workflow's repository, so a checkout other than the workspace
+    # (another repository, say) is reported in annotations without a file.
+    try:
+        at_workspace = not workspace or os.path.samefile(root, workspace)
+    except OSError:
+        at_workspace = False
+    in_workflow = os.environ.get('GITHUB_ACTIONS') == 'true'
+    annotate = in_workflow and at_workspace
     # A manifest line is a Line, located only for an annotation, the lines of one manifest together
     # in one pass. Each failure is then kept once by its file, line, message and pin.
     if annotate:
@@ -1172,10 +1250,13 @@ def main(argv=None, api=None):
             return line
         return line() if annotate else None
     failures = list(dict.fromkeys((file, located(line), message, pin) for file, line, message, pin in failures))
+    # An annotation names the file by its path in the repository, wherever the checkout is.
     for file, line, message, _ in sorted(failures, key=lambda f: (f[0], f[1] or 0, f[2], str(f[3]))):
         if annotate:
             where = f'file={escape(file, True)}' + (f',line={line}' if line else '')
             print(f'::error {where}::{escape(message)}')
+        elif in_workflow:
+            print(f'::error::{escape(message)}')
         else:
             print(f'error: {message}')
     distinct = sorted({(pin.repo, pin.rev) for pin in pins})

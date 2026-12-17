@@ -24,6 +24,12 @@ inputs:
       constant that is not in its file fails the step
     required: false
     default: ""
+  directory:
+    description: >-
+      The checkout to read, relative to the workspace: the `path` given to actions/checkout, when
+      there is one
+    required: false
+    default: "."
 
 runs:
   using: composite
@@ -35,6 +41,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         INTEGRATION_BRANCHES: ${{ inputs.integration-branches }}
         EXTRA_REV_FILES: ${{ inputs.extra-rev-files }}
+        CHECKOUT_DIRECTORY: ${{ inputs.directory }}
       run: >-
-        python3 "$SCRIPT" --require-git --integration-branches="$INTEGRATION_BRANCHES"
-        --extra-rev-files="$EXTRA_REV_FILES"
+        python3 "$SCRIPT" --require-git --checkout-path="$CHECKOUT_DIRECTORY"
+        --integration-branches="$INTEGRATION_BRANCHES" --extra-rev-files="$EXTRA_REV_FILES"

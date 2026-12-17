@@ -112,7 +112,7 @@ class CheckPinsTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.sleeps = []
-        environment = {key: value for key, value in os.environ.items() if key != 'GITHUB_ACTIONS'}
+        environment = {key: value for key, value in os.environ.items() if key not in ('GITHUB_ACTIONS', 'GITHUB_WORKSPACE')}
         self.env = patch.dict(os.environ, environment, clear=True)
         self.env.start()
 
@@ -540,19 +540,21 @@ class CheckPinsTests(unittest.TestCase):
         stub = self.root / 'stub.py'
         stub.write_text('import argparse, sys\nparser = argparse.ArgumentParser()\n'
                         'parser.add_argument("--integration-branches")\nparser.add_argument("--extra-rev-files")\n'
-                        'parser.add_argument("--require-git", action="store_true")\n'
+                        'parser.add_argument("--require-git", action="store_true")\nparser.add_argument("--checkout-path")\n'
                         'print(vars(parser.parse_args(sys.argv[1:])))\n')
         bin_dir = self.root / 'bin'
         bin_dir.mkdir()
         (bin_dir / 'python3').write_text(f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n')
         (bin_dir / 'python3').chmod(0o755)
         env = {**os.environ, 'SCRIPT': stub.as_posix(), 'GITHUB_TOKEN': '', 'INTEGRATION_BRANCHES': '-a/b=c',
-               'EXTRA_REV_FILES': '-pins.rs:REV=storytold/egui', 'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'}
+               'EXTRA_REV_FILES': '-pins.rs:REV=storytold/egui', 'CHECKOUT_DIRECTORY': '-app',
+               'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'}
         result = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step['run']],
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("'extra_rev_files': '-pins.rs:REV=storytold/egui'", result.stdout)
         self.assertIn("'integration_branches': '-a/b=c'", result.stdout)
+        self.assertIn("'checkout_path': '-app'", result.stdout)
 
     def test_lockfile_entries_that_share_an_unreadable_source_are_reported_once(self):
         self.write('Cargo.lock', lock(*['git+https://gitlab.com/x/y.git#abcdef0'] * 3))
@@ -947,6 +949,14 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn('::error file=Cargo.toml,line=2::', output)
 
+    def test_a_line_separator_in_a_string_does_not_move_the_annotation(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
+                   '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, _ = self.parses('[package]\ndescription = "a\u2028b"\n\n[dependencies]\n'
+                                      'x = { git = "https://github.com/storytold/x", rev = "v1" }\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=5::', output)
+
     def test_many_rev_constants_are_numbered_in_order(self):
         self.write('src/fork.rs', ''.join(f'#[cfg(feature = "f{n}")]\nconst REV: &str = "{MERGED}";\n' for n in range(3))
                    + 'const REV: &str =\n    "' + OTHER + '";\n')
@@ -1186,6 +1196,87 @@ class CheckPinsTests(unittest.TestCase):
         code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
         self.assertEqual(code, 1, output)
         self.assertEqual(output.count('src/fork.rs: REV is not a string literal to check'), 2, output)
+
+    def test_a_checkout_other_than_the_workspace_is_reported_without_file_annotations(self):
+        self.write('app/Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "v1" }\n')
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
+                   '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        output = io.StringIO()
+        subprocess.run(['git', 'init', '-q'], cwd=self.root / 'app', check=True)
+        subprocess.run(['git', 'add', 'Cargo.toml'], cwd=self.root / 'app', check=True)
+        # The action's path is normalized as actions/checkout normalizes its own, and starts at the
+        # workspace whatever the current directory is.
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true', 'GITHUB_WORKSPACE': str(self.root)}), redirect_stdout(output):
+            code = main(['--require-git', '--checkout-path', ' missing/../app\n'],
+                        api=GitHub(opener=FakeApi(answers), sleep=self.sleeps.append))
+        self.assertEqual(code, 1, output.getvalue())
+        self.assertIn('::error::Cargo.toml: storytold/x@v1 is not on main', output.getvalue())
+        self.assertNotIn('::error file', output.getvalue())
+
+    def test_a_directory_outside_the_workspace_is_rejected_in_a_workflow(self):
+        (self.root / 'workspace').mkdir()
+        (self.root / 'other' / '.git').mkdir(parents=True)
+        error = io.StringIO()
+        with patch.dict(os.environ, {'GITHUB_WORKSPACE': str(self.root / 'workspace')}), patch('sys.stderr', error), \
+                self.assertRaises(SystemExit) as raised:
+            main(['--require-git', '--directory', str(self.root / 'other')], api=GitHub(opener=FakeApi({}), sleep=self.sleeps.append))
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn('--directory is not inside the workspace', error.getvalue())
+
+    def test_the_checkout_path_is_trimmed_as_actions_checkout_trims_it(self):
+        # An empty path is the workspace; a file separator (U+001C), which JavaScript does not trim, stays.
+        self.write('Cargo.toml', '[dependencies]\n')
+        for path, code in (('', 0), (' \u3000', 0), ('\u001c', 2)):
+            with self.subTest(path=path):
+                cwd = os.getcwd()
+                os.chdir(self.root)
+                try:
+                    with patch('sys.stderr', io.StringIO()), redirect_stdout(io.StringIO()):
+                        try:
+                            result = main(['--checkout-path', path], api=GitHub(opener=FakeApi({}), sleep=self.sleeps.append))
+                        except SystemExit as exit_:
+                            result = exit_.code
+                finally:
+                    os.chdir(cwd)
+                self.assertEqual(result, code)
+
+    def test_a_directory_with_a_broken_git_inside_another_work_tree_is_not_a_checkout(self):
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        (self.root / 'app' / '.git').mkdir(parents=True)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(['--require-git', '--directory', str(self.root / 'app')],
+                        api=GitHub(opener=FakeApi({}), sleep=self.sleeps.append))
+        self.assertEqual(code, 1, output.getvalue())
+        self.assertIn('is not a git checkout', output.getvalue())
+
+    def test_a_git_failure_on_the_checkout_is_reported_with_its_message(self):
+        (self.root / '.git').mkdir()
+        failed = subprocess.CalledProcessError(128, ['git'], stderr=b'fatal: detected dubious ownership')
+        output = io.StringIO()
+        with patch('subprocess.run', side_effect=failed), redirect_stdout(output):
+            code = main(['--require-git', '--directory', str(self.root)], api=GitHub(opener=FakeApi({}), sleep=self.sleeps.append))
+        self.assertEqual(code, 1, output.getvalue())
+        self.assertIn('git rev-parse failed: fatal: detected dubious ownership', output.getvalue())
+
+    def test_a_line_break_in_the_checkout_path_is_printed_quoted(self):
+        error = io.StringIO()
+        with patch('sys.stderr', error), self.assertRaises(SystemExit):
+            main(['--directory', 'missing\n::error::injected'], api=GitHub(opener=FakeApi({}), sleep=self.sleeps.append))
+        self.assertNotIn('\n::error::injected', error.getvalue())
+        self.assertIn("'missing\\n::error::injected'", error.getvalue())
+
+    def test_a_directory_and_a_checkout_path_together_are_rejected(self):
+        with patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit) as raised:
+            main(['--directory', str(self.root), '--checkout-path', '.'], api=GitHub(opener=FakeApi({}), sleep=self.sleeps.append))
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_an_empty_directory_is_rejected(self):
+        error = io.StringIO()
+        with patch('sys.stderr', error), self.assertRaises(SystemExit) as raised:
+            main(['--directory='], api=GitHub(opener=FakeApi({}), sleep=self.sleeps.append))
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn('--directory is empty', error.getvalue())
 
     def test_two_branches_for_one_repository_are_rejected(self):
         error = io.StringIO()
@@ -1454,6 +1545,21 @@ class CheckPinsTests(unittest.TestCase):
         code, output, _ = self.run_check(answers)
         self.assertEqual(code, 1, output)
         self.assertIn('(head of open egui#8: merge it first, then pin its merge commit)', output)
+
+    def test_after_a_failed_branch_search_a_pull_request_into_the_branch_on_a_later_page_is_preferred(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
+        items = [{'number': 7, 'pull_request': {}}] + [{'number': 100 + n} for n in range(99)] + [{'number': 8, 'pull_request': {}}]
+        # The stand-in API serves the items 100 to a page.
+        # The last: the search for next lists a pull request GitHub then does not answer for.
+        unread = {'items': [{'number': 9, 'pull_request': {}}]}
+        for failed in ((503, 503, 503), ({'items': [], 'incomplete_results': True},), (422,), (unread,)):
+            with self.subTest(branch_search=failed):
+                answers = {**compare('storytold/egui', 'next', OPEN_HEAD, 'ahead'), '/search/issues': (*failed, {'items': items}),
+                           '/repos/storytold/egui/pulls/7': {'state': 'open', 'head': {'sha': OPEN_HEAD}, 'base': {'ref': 'main'}},
+                           '/repos/storytold/egui/pulls/8': {'state': 'open', 'head': {'sha': OPEN_HEAD}, 'base': {'ref': 'next'}}}
+                code, output, _ = self.run_check(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn('(head of open egui#8: merge it first, then pin its merge commit)', output)
 
     def test_after_an_incomplete_or_refused_branch_search_a_pull_request_into_the_branch_is_still_preferred(self):
         both = {'items': [{'number': 7, 'pull_request': {}}, {'number': 8, 'pull_request': {}}]}
