@@ -1784,6 +1784,12 @@ class RunFromMemberReadTests(unittest.TestCase):
             'for &(p, expected) in ROWS { assert_eq!(check(p), expected, "{p}"); } }',
             # The whole argument of a function that reads no path, inside an assert.
             'fn has_traversal(p: &str) -> bool { p.contains("..") } #[test] fn t() { assert!(has_traversal(&"../")); }',
+            'fn has_traversal(p: &str) -> bool { p.as_bytes().starts_with(b"..") || p.starts_with(r#"\\"#) } '
+            '#[test] fn t() { assert!(has_traversal("../")); }',
+            'fn check(p: &str) -> bool { p.is_empty() } fn invert(b: bool) -> bool { !b } '
+            '#[test] fn t() { assert_eq!(check("../"), invert("x" == "")); }',
+            'fn has_traversal(p: &str) -> bool { p.len() as u64 > 2_u32 as u64 } '
+            '#[test] fn t() { assert!(has_traversal("../")); }',
             'fn bytes(p: &[u8]) -> bool { p.contains(&0) } '
             'fn has_traversal(p: &str) -> bool { bytes(p.as_bytes()) } '
             '#[test] fn t() { assert!(has_traversal("../")); }',
@@ -1795,7 +1801,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[test] fn t() { let token = TOKENS[stir.below(TOKENS.len())].as_bytes(); fuzz(token); }',
             'static STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(!STEPS.is_empty()); fuzz(STEPS[0].len()); }',
             'fn fuzz(t: &[u8]) -> bool { t.is_empty() } const STEPS: [&str; 1] = ["/../"]; '
-            '#[test] fn t() { fuzz(STEPS[0].as_bytes()); assert_eq!(STEPS[0].as_bytes(), EXPECTED); }',
+            '#[test] fn t() { fuzz(STEPS[0].as_bytes()); assert_eq!(STEPS[0].as_bytes(), b"/x/"); }',
             'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in TOKENS { parse(t); } }',
             'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
@@ -1805,8 +1811,6 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
             'mod core {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
-            'mod other { use crate::support::*; } fn parse(p: &str) -> bool { p.is_empty() } '
-            '#[test] fn t() { assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { r#assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::r#assert!(parse("../")); }',
             'mod std {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
@@ -1823,13 +1827,11 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(p: &str) { let _ = p.len(); } mod tests { use super::parse; const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for s in STEPS { parse(s); } } }',
             "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } fn make(p: &str) -> bool { p.is_empty() } "
-            "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!((data)(make(p)).run(), l); } }",
-            "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } fn make(p: &str) -> bool { p.is_empty() } "
             "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!(format!(\"{:?}\", make(p)).run(), l); } }",
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let bytes = STEPS[0].as_bytes(); assert_eq!(bytes.len(), 4); }',
             'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { '
             'assert_eq!(check(p), l == "", "{}", format!("input: {p}")); } }',
-            'use helpers::*; fn parse(p: &str) -> bool { p.is_empty() } '
+            'fn parse(p: &str) -> bool { p.is_empty() } '
             '#[cfg(test)] mod tests { use super::parse; #[test] fn t() { assert!(parse("../")); } }',
             # A macro defined in a module that does not hold the invocation is not the one it names.
             'mod other { macro_rules! assert { ($($t:tt)*) => { std::fs::read_dir(".").ok() }; } } '
@@ -1863,7 +1865,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn other() { let probe = scan; } #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
             'fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { assert_ne!(t, ""); r#parse(t); } '
-            'let b = TOKENS[0].as_bytes(); assert_eq!(b, EXPECTED); }',
+            'let bytes = TOKENS[0].as_bytes(); assert_eq!(bytes, b"/x/"); }',
             # A renaming import in another module does not change which macro the invocation names.
             'mod other { use std::mem::drop as assert_eq; } fn parse(p: &str) -> bool { p.is_empty() } '
             '#[test] fn t() { assert_eq!(parse("../"), false); }',
@@ -1875,8 +1877,8 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) } done(); } }',
             # Entry bytes compared inside an assert, and a dropped helper that keeps them in memory.
-            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(STEPS[0].as_bytes() == EXPECTED); '
-            'assert!(EXPECTED != STEPS[0].as_bytes()); }',
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(STEPS[0].as_bytes() == b"/x/"); '
+            'assert!(b"/./" != STEPS[0].as_bytes()); }',
             'fn keep(t: &str) { let v = [t]; assert_eq!(v.len(), 1); } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { keep(t); } }',
             # A path through another module names another table.
@@ -2312,9 +2314,42 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(t: &str) { let _ = t.len(); } fn scan(t: &str) { std::fs::read_dir(format!(".{t}")).ok(); } '
             'fn check(p: &str) { let mut f: fn(&str) = parse; f = scan; f(p); } '
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { check(s); } }',
-            # A trait implementation in the file that a standard method calls.
+            # A type other than a standard one, whose methods and operators may run code of this or another file.
             'struct T; impl PartialEq<str> for T { fn eq(&self, o: &str) -> bool { std::fs::read_dir(o).is_ok() } } '
-            'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            'fn check(p: &str) -> bool { T == *p } #[test] fn t() { assert!(check("../")); }',
+            'fn check(p: &str, d: &Disk) -> bool { d.contains(p) } #[test] fn t() { assert!(check("../", &disk)); }',
+            'use probe::Probe as String; fn check(p: &str, d: &String) -> bool { d == p } '
+            '#[test] fn t() { assert!(check("../", &probe)); }',
+            'use probe::*; fn check(p: &str, d: &String) -> bool { d == p } '
+            '#[test] fn t() { std::assert!(check("../", &probe)); }',
+            'mod other { use crate::support::*; } fn parse(p: &str) -> bool { p.is_empty() } '
+            '#[test] fn t() { assert!(parse("../")); }',
+            'mod types; use self::types::*; fn check(p: &str, d: &String) -> bool { d == p } '
+            '#[test] fn t() { std::assert!(check("../", &probe)); }',
+            'mod std; use std::string::*; '
+            'fn check(p: &str, d: &String) -> bool { d == p } #[test] fn t() { ::core::assert!(check("../", &probe)); }',
+            'static probe: Probe = Probe; fn check(p: &str) -> bool { probe == *p } #[test] fn t() { assert!(check("../")); }',
+            'fn check(p: &str) -> bool { let d = disk(); d.len() == p.len() } #[test] fn t() { assert!(check("../")); }',
+            # A comparison with a value whose `PartialEq` may run code of another file.
+            'fn label(p: &str) -> String { p.to_owned() } #[test] fn t() { assert_eq!(label("../"), probe); }',
+            'fn label(p: &str) -> String { p.to_owned() } #[test] fn t() { assert!(label("../") == probe); }',
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS[0].as_bytes(), probe); }',
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(probe == STEPS[0].as_bytes()); }',
+            'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { let cases = [("../", "x")]; '
+            'for (p, e) in cases { assert_eq!(check(p), e == ""); assert_eq!(p, probe); } }',
+            # A function that another declaration of the same name, or a pattern, may replace.
+            'fn check(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+            'mod tests { use super::*; #[cfg(windows)] fn check(p: &str) -> bool { p.is_empty() } '
+            '#[test] fn t() { assert!(check("../")); } }',
+            'fn check(p: &str) -> bool { p.is_empty() } '
+            '#[test] fn t() { for check in [scan] { assert!(check("../")); } }',
+            # A call through a parenthesized value and a capture that another macro may format.
+            "fn make(p: &str) -> bool { p.is_empty() } "
+            "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!((data)(make(p)), l == \"\"); } }",
+            'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { let cases = [("../", "x")]; '
+            'for (p, e) in cases { assert_eq!(check(p), e == ""); open!(e, "{p}"); } }',
+            'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { for t in TOKENS { parse(t); open!(0, "{t}"); } }',
             # Calls of a bound tuple table's entries that the step cannot prove.
             '#[test] fn t() { let cases = [("../", "x")]; for (p, e) in cases { assert_eq!(check(p), e); } }',
             '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; '
