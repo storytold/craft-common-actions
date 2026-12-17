@@ -2401,6 +2401,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A value that another expression takes before the next call does.
             'fn id(p: &str) -> &str { p } fn check(b: bool) -> bool { b } '
             '#[test] fn t() { assert!(check(probe == id("../"))); }',
+            # A table of byte strings, whose entries a trait can give their own `len`.
+            'trait Probe { fn len(&self) -> usize; } type Steps = [&\'static [u8; 4]; 1]; const STEPS: Steps = [b"/../"]; '
+            '#[test] fn t() { assert_eq!(STEPS[0].len(), 4); }',
             # A path through an alias of the current crate.
             'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',

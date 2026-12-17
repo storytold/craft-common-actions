@@ -2231,7 +2231,9 @@ def table_has_only_data_uses(code, text, table):
     binding, an import, a slice, a method or macro argument, a format capture, a use after a `let` of
     the same name) may append an entry to a path."""
     name = table['name']
-    if _is_pub(code, table.start()):
+    # A byte or C string entry is not a `str`, so a trait of the file or of another one can give
+    # it its own `len` or `as_bytes`; only a `str` has those methods inherently.
+    if _is_pub(code, table.start()) or re.search(r'(?<![\w#])[bc]r?#*"', table['array']):
         return False
     scopes = _block_scopes(code, table.start())
     if re.search(r'\binclude\s*!', code) or (not any(_block_is(code, brace, 'fn') for brace in scopes)
