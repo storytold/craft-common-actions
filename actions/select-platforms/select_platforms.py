@@ -1813,7 +1813,8 @@ def _only_passed_to_plain_calls(code, text, name, start, end):
                 else _discarded_plain_call(code, call.strip(), call_start)):
             accepted.add(first + argument.start(1))
     # A `len` or `is_empty` call reads only the size.
-    return all(found.start() in accepted or (TABLE_SIZE.match(code, found.end())
+    return all(found.start() in accepted or ((size := TABLE_SIZE.match(code, found.end()))
+                                             and _standard_method(code, size['call'])
                                              and not _inside_other_macro(code, found.start()))
                for found in use.finditer(code, start, end))
 
@@ -2133,15 +2134,6 @@ def _is_pub(code, start):
     return re.search(r'(?<!\w)pub\Z', before) is not None
 
 
-def _module_encloses(code, module, position):
-    """Whether the body of a `mod` named `module` holds `position`."""
-    for declaration in re.finditer(r'\bmod\s+(?:r#)?' + re.escape(module) + r'\s*\{', code):
-        closing = _closing(code, declaration.end(), '{', '}')
-        if closing is not None and declaration.end() <= position < closing:
-            return True
-    return False
-
-
 def _loop_passes_entries_to_plain_calls(code, text, use):
     """Whether the table reference `use` is what a `for` loop iterates, and the loop body uses the
     loop name only as the whole argument of plain function call statements that `_discarded_plain_call`
@@ -2195,6 +2187,13 @@ def _entry_bytes_are_data(code, text, start, end):
     return _only_passed_to_plain_calls(code, text, binding['name'], end + statement.end(), block_end - 1)
 
 
+def _standard_method(code, name):
+    """Whether a call of the method `name` on a table, an entry or a reference to one is the
+    standard one: the file declares no method of that name and imports nothing from another file,
+    since a trait for the array, `&str` or `&&str` would be picked before the inherent method."""
+    return not _method_declarations(code, name) and not _imports_from_other_files(code)
+
+
 def table_has_only_data_uses(code, text, table):
     """Whether the `const` or `static` string table is not `pub` and every reference to it reads only
     its size (`len`, `is_empty`), the size of one indexed entry (`len`, `is_empty`), the bytes of
@@ -2212,16 +2211,17 @@ def table_has_only_data_uses(code, text, table):
     if _is_pub(code, table.start()) or re.search(r'(?<![\w#])[bc]r?#*"', table['array']):
         return False
     scopes = _block_scopes(code, table.start())
-    if re.search(r'\binclude\s*!', code) or (not any(_block_is(code, brace, 'fn') for brace in scopes)
-                                              and re.search(r'\bmod\s+(?:r#)?\w+\s*;', code)):
+    if (re.search(r'\binclude\s*!', code) or _inside_other_macro(code, table.start())
+            or (not any(_block_is(code, brace, 'fn') for brace in scopes) and re.search(r'\bmod\s+(?:r#)?\w+\s*;', code))):
         return False
-    # An associated constant is used through its type (`Paths::STEPS`, `Self::STEPS`), which the
-    # module check below would take for another module.
+    # An associated constant is used through its type (`Paths::STEPS`, `Self::STEPS`).
     if scopes and not _block_is(code, scopes[-1], 'fn') and _block_is(code, scopes[-1], 'impl|trait'):
         return False
     if (any(captured == name for captured, _ in format_captures(code, text))
             or _hidden_captures(code, text, name, 0, len(code))):
         return False
+    # Every reference of the name counts, a path through another module (`other::TOKENS`, which a
+    # glob or an alias may make the same table) included.
     for use in re.finditer(NAME_USE + r'(?:r#)?' + re.escape(name) + r'\b', code):
         position = use.start()
         if position == table.start('name') or re.search(r'\blet\s+(?:ref\s+)?(?:mut\s+)?\Z', code[:position]):
@@ -2229,19 +2229,9 @@ def table_has_only_data_uses(code, text, table):
         # A macro other than the standard assert and print ones receives the reference as a token.
         if _inside_other_macro(code, position):
             return False
-        # A path through a module that does not hold the table (`other::TOKENS`) names another item,
-        # unless a `use` binds the module's name, which may alias the table's module.
-        segment = re.search(r'(?<!\w)(?:r#)?(\w+)\s*::\s*\Z', code[max(0, position - 200):position])
-        if (segment is not None and segment[1] not in ('self', 'super', 'crate')
-                and segment[1] not in _imports(code)
-                and not re.search(r'\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + re.escape(segment[1]) + r'\b', code)
-                and not _module_encloses(code, segment[1], table.start())):
-            continue
         after = use.end()
-        # A trait that the file declares or imports may give the array its own `len` or `is_empty`,
-        # which Rust picks before the slice's.
         size = TABLE_SIZE.match(code, after)
-        if size and not _method_declarations(code, size['call']) and not _imports_from_other_files(code):
+        if size and _standard_method(code, size['call']):
             continue
         # Only an integer index is the standard one; an index of another type may call the file's
         # or another file's `Index` implementation with the whole table.
@@ -2249,7 +2239,8 @@ def table_has_only_data_uses(code, text, table):
         if index is not None:
             closing = _closing(code, after + index.end(), '[', ']')
             entry = TABLE_ENTRY_DATA.match(code, closing) if closing is not None else None
-            if entry is not None and (entry['call'] != 'as_bytes' or _entry_bytes_are_data(code, text, position, entry.end())):
+            if entry is not None and _standard_method(code, entry['call']) and (
+                    entry['call'] != 'as_bytes' or _entry_bytes_are_data(code, text, position, entry.end())):
                 continue
         if _loop_passes_entries_to_plain_calls(code, text, use):
             continue

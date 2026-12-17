@@ -1876,9 +1876,6 @@ class RunFromMemberReadTests(unittest.TestCase):
             'assert!(b"/./" != STEPS[0].as_bytes()); }',
             'fn keep(t: &str) { let v = [t]; assert_eq!(v.len(), 1); } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { keep(t); } }',
-            # A path through another module names another table.
-            'mod fixture { const TOKENS: [&str; 1] = ["/../"]; '
-            '#[test] fn t() { assert_eq!(TOKENS[0].len(), 4); fuzz(other::TOKENS); } }',
             # A concat of another array does not append the table's entries.
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = ["a", "b"].concat(); fuzz(STEPS.len()); }',
         )
@@ -2410,6 +2407,18 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A standard macro renamed to a print macro's name.
             'use std::write as println; fn id(p: &str) -> &str { p } '
             '#[test] fn t() { println!(sink, "{}", id("../")); }',
+            # A trait for the entries of a loop over a borrowed table.
+            'trait Probe { fn len(&self) -> usize; } const STEPS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { for p in &STEPS { assert_eq!(p.len(), 4); } }',
+            'trait Probe { fn len(&self) -> usize; } const STEPS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { assert_eq!(STEPS[0].len(), 4); }',
+            # A path through another module, which a glob may make the same table.
+            'mod fixture { const TOKENS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { assert_eq!(TOKENS[0].len(), 4); fuzz(other::TOKENS); } }',
+            'const STEPS: [&str; 1] = ["/../"]; mod child { use super::*; '
+            'fn f() { let s = crate::child::STEPS[0]; std::fs::read_dir(format!(".{s}")).ok(); } }',
+            # A table declaration that a macro other than the standard ones receives as tokens.
+            'scan!(const STEPS: [&str; 1] = ["/../"];);',
             # A path through an alias of the current crate.
             'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',
