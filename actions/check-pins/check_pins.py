@@ -46,7 +46,8 @@ ATTEMPTS = 3
 # A GitHub repository URL as Cargo takes it (https, ssh, or ssh over port 443), with an optional
 # .git and trailing slash.
 GITHUB_URL = re.compile(
-    r'^(?:https://github\.com(?::443)?|ssh://git@github\.com(?::22)?|ssh://git@ssh\.github\.com:443)/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$')
+    r'^(?:https://github\.com(?::443)?|ssh://git@github\.com(?::22)?|ssh://git@ssh\.github\.com:443)/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$',
+    re.IGNORECASE)
 LOCK_SOURCE = re.compile(r'^git\+([^?#]+)(?:\?[^#]*)?#(.*)$')
 CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|.)|[^\\'\n])'")
 REV_TEXT = re.compile(r'^[0-9A-Za-z._/-]{1,255}$')
@@ -238,9 +239,9 @@ def blank_code(code, strings=False):
 def rev_constants(text, constant):
     """[(line, literal)] for every `const CONSTANT: &str = "<literal>";` outside comments and string
     literals (one per cfg branch, say), the literal on the same line or a later one, plain or raw;
-    literal is None when the initializer is not a string literal."""
+    literal is None when the initializer is anything but one string literal."""
     declaration = re.compile(rf'(?<![\w$])const\s+{re.escape(constant)}\s*:\s*&\s*(?:\'static\s+)?str\s*=\s*')
-    literal = re.compile(r'"([^"\\]*)"|r(#*)"(.*?)"\2', re.S)
+    literal = re.compile(r'(?:"([^"\\]*)"|r(#*)"(.*?)"\2)(?=\s*;)', re.S)
     code = blank_code(text)
     found = []
     for match in declaration.finditer(blank_code(text, strings=True)):
@@ -405,17 +406,19 @@ def verdict(repo, rev, api, branches):
         message = f'{repo}@{rev[:10]} is not on {branch} (GitHub does not find the commit in {repo})'
     else:
         message = f'{repo}@{rev[:10]} is not on {branch}'
-    number = open_pull_request(repo, rev, api)
-    if number:
-        name = repo.split('/', 1)[1]
+    number, base = open_pull_request(repo, rev, api) or (None, None)
+    name = repo.split('/', 1)[1]
+    if number and base == branch:
         message += f' (head of open {name}#{number}: merge it first, then pin its merge commit)'
+    elif number:
+        message += f' (head of open {name}#{number}, which targets {base}, not {branch})'
     return message
 
 
 def open_pull_request(repo, rev, api):
-    """The number of an open pull request in repo whose head is rev, or None. The search also finds
-    pull requests that only mention the commit or hold it below their head, so each candidate's head
-    is read and compared. A failed request only leaves the number out."""
+    """(number, base branch) of an open pull request in repo whose head is rev, or None. The search
+    also finds pull requests that only mention the commit or hold it below their head, so each
+    candidate's head is read and compared. A failed request only leaves the pull request out."""
     if not re.fullmatch(r'[0-9a-f]{7,40}', rev):
         return None
     try:
@@ -430,7 +433,7 @@ def open_pull_request(repo, rev, api):
                 pull = api.get(f'/repos/{repo}/pulls/{number}') or {}
                 head = (pull.get('head') or {}).get('sha')
                 if pull.get('state') == 'open' and isinstance(head, str) and head.startswith(rev):
-                    return number
+                    return number, (pull.get('base') or {}).get('ref')
             if len(items) < 100:
                 break
     except ApiError:

@@ -70,9 +70,9 @@ def compare(repo, branch, sha, status):
     return answers
 
 
-def open_pull(repo, number, head):
+def open_pull(repo, number, head, base='next'):
     return {'/search/issues': {'items': [{'number': number, 'pull_request': {}}]},
-            f'/repos/{repo}/pulls/{number}': {'state': 'open', 'head': {'sha': head}}}
+            f'/repos/{repo}/pulls/{number}': {'state': 'open', 'head': {'sha': head}, 'base': {'ref': base}}}
 
 
 def default_branch(repo, branch='main'):
@@ -126,6 +126,27 @@ class CheckPinsTests(unittest.TestCase):
         self.assertIn(f'Cargo.lock: storytold/egui@{OPEN_HEAD[:10]} is not on next', output)
         self.assertIn('(head of open egui#127: merge it first, then pin its merge commit)', output)
 
+    def test_a_pull_request_into_another_branch_is_named_without_merge_advice(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
+        answers = {**compare('storytold/egui', 'next', OPEN_HEAD, 'ahead'), **open_pull('storytold/egui', 128, OPEN_HEAD, 'main')}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('(head of open egui#128, which targets main, not next)', output)
+        self.assertNotIn('merge it first', output)
+
+    def test_a_constant_built_from_more_than_a_literal_is_not_checked_as_the_literal(self):
+        self.write('src/fork.rs', 'pub const REV: &str = "' + MERGED + '".split_at(1).1;\n')
+        code, output, calls = self.run_check(compare('storytold/egui', 'next', MERGED, 'behind'),
+                                             '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn('src/fork.rs: REV is not a string literal to check', output)
+        self.assertEqual(calls, [])
+
+    def test_github_url_hosts_match_in_any_case(self):
+        self.write('Cargo.toml', f'[dependencies]\negui = {{ git = "HTTPS://GitHub.com/storytold/egui", rev = "{MERGED}" }}\n')
+        code, output, _ = self.run_check(compare('storytold/egui', 'next', MERGED, 'identical'))
+        self.assertEqual(code, 0, output)
+
     def test_a_pull_request_that_only_mentions_the_commit_is_not_named(self):
         self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
         answers = {**compare('storytold/egui', 'next', OPEN_HEAD, 'ahead'), **open_pull('storytold/egui', 130, OTHER)}
@@ -139,7 +160,7 @@ class CheckPinsTests(unittest.TestCase):
         others = {f'/repos/storytold/egui/pulls/{n}': {'state': 'open', 'head': {'sha': OTHER}} for n in range(1, 141)}
         answers = {**compare('storytold/egui', 'next', OPEN_HEAD, 'ahead'), **others,
                    '/search/issues': {'items': [{'number': n, 'pull_request': {}} for n in range(1, 142)]},
-                   '/repos/storytold/egui/pulls/141': {'state': 'open', 'head': {'sha': OPEN_HEAD}}}
+                   '/repos/storytold/egui/pulls/141': {'state': 'open', 'head': {'sha': OPEN_HEAD}, 'base': {'ref': 'next'}}}
         code, output, _ = self.run_check(answers)
         self.assertEqual(code, 1, output)
         self.assertIn('(head of open egui#141: merge it first', output)
