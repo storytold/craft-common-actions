@@ -1813,6 +1813,10 @@ class RunFromMemberReadTests(unittest.TestCase):
             's.push_str(STEPS[0]); true }); }',
             'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { assert!({ let STEPS = ["a", "b"]; let _ = STEPS.concat(); true }); }',
+            # A `cfg_attr` that adds only a lint attribute keeps the binding on every platform.
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
+            '#[test] fn t() { #[cfg_attr(unix, allow(non_snake_case))] let STEPS = ["safe"]; '
+            'let mut s = String::new(); s.push_str(STEPS[0]); }',
             # A function pointer type in a header does not make the block a function body.
             'mod data { pub const STEPS: [&str; 1] = ["/../"]; } '
             '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); '
@@ -1956,6 +1960,15 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A `let` under `#[cfg]` may be compiled out, so it does not hide the table.
             'const STEPS: [&str; 1] = ["/../"]; fn main() { assert!({ #[cfg(windows)] let STEPS = ["safe"]; '
             'let mut p = String::from("."); p.push_str(STEPS[0]); std::fs::read_dir(p).is_ok() }); }',
+            # Another attribute between `#[cfg]` and the `let`, and a `cfg_attr` that adds a `cfg`.
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } fn main() { assert!({ '
+            '#[cfg(not(windows))] use data::STEPS; #[cfg(windows)] #[allow(non_snake_case)] '
+            'let STEPS = ["safe"]; let mut p = String::from("."); p.push_str(STEPS[0]); '
+            'std::fs::read_dir(p).is_ok() }); }',
+            'mod data { pub const STEPS: [&str; 1] = ["/../"]; } fn main() { assert!({ '
+            '#[cfg(not(windows))] use data::STEPS; #[cfg_attr(unix, cfg(windows))] '
+            'let STEPS = ["safe"]; let mut p = String::from("."); p.push_str(STEPS[0]); '
+            'std::fs::read_dir(p).is_ok() }); }',
             # A file's own `assert` macro may discard its tokens.
             'macro_rules! assert { ($($t:tt)*) => { true }; } const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { assert!({ let STEPS = ["safe"]; let mut p = String::from("."); p.push_str(STEPS[0]); '

@@ -1385,8 +1385,13 @@ def _table_shadow_bindings(code, name):
     for binding in re.finditer(r'\blet\b', code):
         if in_token_macro(binding.start()):
             continue
-        # A `let` under `#[cfg(...)]` may be compiled out, so it does not hide the table.
-        if re.search(r'#\s*\[\s*cfg\b[^\]]*\]\s*\Z', code[max(0, binding.start() - 1000):binding.start()]):
+        # A `let` with `#[cfg(...)]`, or a `#[cfg_attr(...)]` that applies a `cfg`, anywhere in the
+        # attributes before it may be compiled out, so it does not hide the table.
+        before = code[max(0, binding.start() - 1000):binding.start()]
+        attributes = before.rstrip().endswith(']') and re.search(
+            r'(?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)+\Z', before)
+        if attributes and re.search(r'#\s*\[\s*cfg\b|#\s*\[\s*cfg_attr\b[^\]]*[(,]\s*cfg\s*\(',
+                                    attributes[0]):
             continue
         simple = simple_name.match(code, binding.end())
         if simple:
