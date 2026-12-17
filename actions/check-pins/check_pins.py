@@ -28,6 +28,7 @@ It needs Python 3.11 or newer (tomllib).
 The token is $GITHUB_TOKEN (optional), the API is $GITHUB_API_URL (default https://api.github.com).
 """
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,7 @@ import urllib.request
 
 DEFAULT_BRANCHES = 'storytold/egui=next,storytold/winit=craft/0.30.13,storytold/harfbuzz=rust-subset-15.0.0'
 ATTEMPTS = 3
+LOOKUP_FAILURES = 2
 # A GitHub repository URL as Cargo takes it (https, ssh, or ssh over port 443), with an optional
 # .git and trailing slash.
 GITHUB_URL = re.compile(
@@ -63,6 +65,9 @@ SKIP_DIRS = {'target', 'node_modules'}
 DEPENDENCY_TABLES = ('dependencies', 'dev-dependencies', 'dev_dependencies', 'build-dependencies',
                      'build_dependencies')
 RAW_STRING = re.compile(r'[bc]?r(#*)"')
+# The type of a string slice constant: `&str` or `&'static str`, with str optionally spelled by its
+# path in core or std.
+STR_TYPE = re.compile(r"&\s*(?:'static(?:\s+|(?=::)))?(?:(?:::\s*)?(?:r#)?(?:core|std)\s*::\s*(?:r#)?primitive\s*::\s*)?(?:r#)?str")
 
 
 class Pin:
@@ -245,8 +250,10 @@ def blank_code(code, strings=False):
 def rev_constants(text, constant):
     """[(line, literal)] for every `const CONSTANT: &str = "<literal>";` outside comments and string
     literals (one per cfg branch, say), the literal on the same line or a later one, plain or raw;
-    literal is None when the initializer is anything but one string literal."""
-    declaration = re.compile(rf'(?<![\w$])const\s+(?:r#)?{re.escape(constant)}\s*:\s*&\s*(?:\'static\s+)?str\s*=\s*')
+    the type is `&str`, `&'static str` or either with str spelled `core::primitive::str` or
+    `std::primitive::str`; literal is None when the initializer is anything but one string literal.
+    Constants of other types and declarations with no value (in a trait) are not read."""
+    declaration = re.compile(rf'(?<![\w$])const\s+(?:r#)?{re.escape(constant)}\s*:\s*{STR_TYPE.pattern}\s*=\s*')
     literal = re.compile(r'(?:"((?:[^"\\]|\\.)*)"|r(#*)"(.*?)"\2)(?=\s*;)', re.S)
     code = blank_code(text)
     found = []
@@ -355,18 +362,59 @@ def collect(root, extra):
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, message, rate_limited=False):
+        super().__init__(message)
+        self.rate_limited = rate_limited
+
+
+def rate_limited(error):
+    """Whether an HTTP error is GitHub's rate limit: 429, or 403 with no requests left, a
+    Retry-After header or a message that names a rate limit (a secondary rate limit)."""
+    if error.code == 429:
+        return True
+    if error.code != 403:
+        return False
+    headers = error.headers or {}
+    if headers.get('x-ratelimit-remaining') == '0' or headers.get('retry-after') is not None:
+        return True
+    try:
+        body = error.read() or b''
+    except (OSError, AttributeError, ValueError, http.client.HTTPException):
+        body = b''
+    return b'rate limit' in body.lower()
+
+
+def rate_limit_wait(error, now):
+    """Seconds until a rate limit resets: Retry-After, else x-ratelimit-reset (epoch seconds) when
+    the quota is spent, else one minute."""
+    headers = error.headers or {}
+    retry = headers.get('retry-after')
+    if retry is not None and retry.strip().isdigit():
+        return int(retry)
+    reset = headers.get('x-ratelimit-reset')
+    if primary_rate_limit(error) and reset is not None and reset.strip().isdigit():
+        return max(0, int(reset) - now)
+    return 60
+
+
+def primary_rate_limit(error):
+    """Whether a rate limit is the spent quota of one API (search, or the rest), not a secondary
+    limit that applies to every request."""
+    return (error.headers or {}).get('x-ratelimit-remaining') == '0'
 
 
 class GitHub:
     """GET requests to the REST API, each tried ATTEMPTS times; answers are cached for the run."""
 
-    def __init__(self, token=None, url=None, opener=None, sleep=time.sleep):
+    def __init__(self, token=None, url=None, opener=None, sleep=time.sleep, clock=time.time):
         self.token = token
         self.url = (url or os.environ.get('GITHUB_API_URL') or 'https://api.github.com').rstrip('/')
         self.opener = opener or self._open
         self.sleep = sleep
+        self.clock = clock
         self.cache = {}
+        # {quota: the time its rate limit resets}
+        self.limited = {}
 
     def _open(self, path):
         headers = {'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'}
@@ -376,13 +424,19 @@ class GitHub:
         with urllib.request.urlopen(request, timeout=60) as response:
             return json.loads(response.read() or b'null')
 
-    def get(self, path):
+    def get(self, path, stop_at_rate_limit=False):
         """The JSON answer; None for 404 and 422 (no such repository or commit); raises ApiError
-        after ATTEMPTS failures of any other kind, and again for every later call with the path."""
+        after ATTEMPTS failures of any other kind, and again for every later call with the path.
+        With stop_at_rate_limit, a rate limit raises at once, and so does every such call under the
+        same quota (search, or the rest of the API; both for a secondary limit) without a request
+        until the limit resets."""
         if path in self.cache:
             if isinstance(self.cache[path], ApiError):
                 raise self.cache[path]
             return self.cache[path]
+        quota = 'search' if path.startswith('/search/') else 'core'
+        if stop_at_rate_limit and self.clock() < self.limited.get(quota, 0):
+            raise ApiError(f'GET {path} skipped: the {quota} rate limit was reached', True)
         last = None
         for attempt in range(ATTEMPTS):
             try:
@@ -393,8 +447,13 @@ class GitHub:
                     answer = None
                     break
                 last = f'HTTP {error.code}'
-            except (urllib.error.URLError, OSError, ValueError) as error:
-                last = str(getattr(error, 'reason', None) or error)
+                if stop_at_rate_limit and rate_limited(error):
+                    until = self.clock() + rate_limit_wait(error, self.clock())
+                    for spent in [quota] if primary_rate_limit(error) else ['search', 'core']:
+                        self.limited[spent] = max(self.limited.get(spent, 0), until)
+                    raise ApiError(f'GET {path} failed ({last})', True)
+            except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
+                last = str(getattr(error, 'reason', None) or error) or type(error).__name__
             if attempt + 1 < ATTEMPTS:
                 self.sleep(5 * (attempt + 1))
         else:
@@ -406,8 +465,9 @@ class GitHub:
 
 def check(pins, api, branches):
     """[(pin, message)] for the pins whose commit is not on their repository's integration branch,
-    one per file and commit (a lockfile repeats a commit for each package it builds)."""
-    failures = []
+    one per file and commit (a lockfile repeats a commit for each package it builds). Every pin is
+    checked before any open pull request is looked up for a failing one."""
+    failing = []
     reported = set()
     for pin in pins:
         if (pin.file, pin.repo, pin.rev) in reported:
@@ -415,66 +475,110 @@ def check(pins, api, branches):
         reported.add((pin.file, pin.repo, pin.rev))
         why = verdict(pin.repo, pin.rev, api, branches)
         if why:
-            failures.append((pin, f'{pin.file}: {why}'))
-    return failures
+            failing.append((pin, *why))
+    return [(pin, f'{pin.file}: {message}{hint(pin.repo, pin.rev, api, branch) if branch else ""}')
+            for pin, message, branch in failing]
 
 
 def verdict(repo, rev, api, branches):
-    """None when rev is on repo's integration branch, else why not. The branch is resolved to its
-    tip commit first, so a tag with the same name is never compared instead."""
+    """None when rev is on repo's integration branch, else (why not, the branch when an open pull
+    request may be named). The branch is resolved to its tip commit first, so a tag with the same
+    name is never compared instead."""
     quoted = urllib.parse.quote
     try:
         branch = branches.get(repo)
         if not branch:
             info = api.get(f'/repos/{repo}')
             if not info or not info.get('default_branch'):
-                return f'{repo}@{rev[:10]} cannot be checked: GitHub has no repository {repo}'
+                return f'{repo}@{rev[:10]} cannot be checked: GitHub has no repository {repo}', None
             branch = info['default_branch']
         tip = ((api.get(f'/repos/{repo}/branches/{quoted(branch, safe="")}') or {}).get('commit') or {}).get('sha')
         if not isinstance(tip, str) or not re.fullmatch(r'[0-9a-f]{40}', tip):
-            return f'{repo}@{rev[:10]} cannot be checked: {repo} has no branch {branch} (set it in integration-branches)'
+            return f'{repo}@{rev[:10]} cannot be checked: {repo} has no branch {branch} (set it in integration-branches)', None
         compare = api.get(f'/repos/{repo}/compare/{tip}...{quoted(rev, safe="")}?per_page=1')
     except ApiError as error:
-        return f'{repo}@{rev[:10]} cannot be checked against its branch: {error}'
+        return f'{repo}@{rev[:10]} cannot be checked against its branch: {error}', None
     if compare and compare.get('status') in ('identical', 'behind'):
         return None
     if compare is None:
-        message = f'{repo}@{rev[:10]} is not on {branch} (GitHub does not find the commit in {repo})'
-    else:
-        message = f'{repo}@{rev[:10]} is not on {branch}'
-    number, base = open_pull_request(repo, rev, api) or (None, None)
+        return f'{repo}@{rev[:10]} is not on {branch} (GitHub does not find the commit in {repo})', branch
+    return f'{repo}@{rev[:10]} is not on {branch}', branch
+
+
+def hint(repo, rev, api, branch):
+    """The text naming the open pull request whose head is rev, or ''."""
+    number, base = open_pull_request(repo, rev, api, branch) or (None, None)
     name = repo.split('/', 1)[1]
     if number and base == branch:
-        message += f' (head of open {name}#{number}: merge it first, then pin its merge commit)'
-    elif number:
-        message += f' (head of open {name}#{number}, which targets {base}, not {branch})'
-    return message
+        return f' (head of open {name}#{number}: merge it first, then pin its merge commit)'
+    if number:
+        return f' (head of open {name}#{number}, which targets {base}, not {branch})'
+    return ''
 
 
-def open_pull_request(repo, rev, api):
-    """(number, base branch) of an open pull request in repo whose head is rev, or None. The search
+def open_pull_request(repo, rev, api, branch):
+    """(number, base branch) of an open pull request in repo whose head is rev, or None. A rev that
+    is not a full commit hash (a tag or an abbreviated hash) is resolved to its commit first, to
+    compare with each head; a tag is searched for by that commit and a hash as written. The search
     also finds pull requests that only mention the commit or hold it below their head, so each
-    candidate's head is read and compared. A failed request only leaves the pull request out."""
-    if not re.fullmatch(r'[0-9a-f]{7,40}', rev):
-        return None
+    candidate's head is read and compared. Pull requests into branch are searched for first, then
+    any; a failed search moves on to the next. The first pull request found into another branch is
+    named only when the rest of its search page holds none into branch. A failed request only
+    leaves the pull request out. A rate-limited request is not retried and ends the lookup, and so
+    do failed lookups of LOOKUP_FAILURES pull requests."""
+    failed, fallback, found_on_page = set(), None, False
     try:
-        # The search API returns at most 1,000 results, in pages of up to 100.
-        for page in range(1, 11):
-            query = urllib.parse.urlencode({'q': f'{rev} repo:{repo} is:pr is:open', 'per_page': '100', 'page': str(page)})
-            items = (api.get(f'/search/issues?{query}') or {}).get('items') or []
-            for item in items:
-                number = item.get('number')
-                if 'pull_request' not in item or not isinstance(number, int):
-                    continue
-                pull = api.get(f'/repos/{repo}/pulls/{number}') or {}
-                head = (pull.get('head') or {}).get('sha')
-                if pull.get('state') == 'open' and isinstance(head, str) and head.startswith(rev):
-                    return number, (pull.get('base') or {}).get('ref')
-            if len(items) < 100:
-                break
+        # A commit hash, full or abbreviated, is searched for as written.
+        term = rev if re.fullmatch(r'[0-9a-f]{7,40}', rev) else None
+        if not re.fullmatch(r'[0-9a-f]{40}', rev):
+            try:
+                sha = (api.get(f'/repos/{repo}/commits/{urllib.parse.quote(rev, safe="")}', stop_at_rate_limit=True) or {}).get('sha')
+            except ApiError as error:
+                if error.rate_limited:
+                    return None
+                sha = None
+            if isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{40}', sha):
+                # A tag made of hex digits is not a prefix of its commit.
+                term = term if term and sha.startswith(term) else None
+                rev = sha
+            elif not term:
+                return None
+        for qualifier in (f' base:{branch}', ''):
+            # The search API returns at most 1,000 results, in pages of up to 100.
+            for page in range(1, 11):
+                query = urllib.parse.urlencode({'q': f'{term or rev} repo:{repo} is:pr is:open{qualifier}',
+                                                'per_page': '100', 'page': str(page)})
+                try:
+                    items = (api.get(f'/search/issues?{query}', stop_at_rate_limit=True) or {}).get('items') or []
+                except ApiError as error:
+                    if error.rate_limited:
+                        return fallback
+                    break
+                for item in items:
+                    number = item.get('number')
+                    if 'pull_request' not in item or not isinstance(number, int):
+                        continue
+                    try:
+                        pull = api.get(f'/repos/{repo}/pulls/{number}', stop_at_rate_limit=True) or {}
+                    except ApiError as error:
+                        failed.add(number)
+                        if error.rate_limited or len(failed) >= LOOKUP_FAILURES:
+                            return fallback
+                        continue
+                    head = (pull.get('head') or {}).get('sha')
+                    base = (pull.get('base') or {}).get('ref')
+                    if pull.get('state') != 'open' or not isinstance(head, str) or not head.startswith(rev):
+                        continue
+                    if base == branch:
+                        return number, base
+                    # The search for branch can list a pull request since moved to another base.
+                    fallback = fallback or (number, base)
+                    found_on_page = found_on_page or not qualifier
+                if found_on_page or len(items) < 100:
+                    break
     except ApiError:
-        return None
-    return None
+        return fallback
+    return fallback
 
 
 def escape(text, property_value=False):
