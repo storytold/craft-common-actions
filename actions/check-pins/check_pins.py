@@ -21,7 +21,8 @@ request's number. A pin whose GitHub repository cannot be told from its URL fail
 named constant that is not in its file. A GitHub request that fails is tried three times, then the
 step fails. Each answer is kept for the rest of the run.
 
-Usage: check_pins.py [--directory DIR] [--integration-branches LIST] [--extra-rev-files LINES]
+Usage: check_pins.py [--directory DIR] [--integration-branches LIST] [--extra-rev-files LINES] [--require-git]
+--require-git (the action passes it) fails when DIR is not a git checkout.
 It needs Python 3.11 or newer (tomllib).
 The token is $GITHUB_TOKEN (optional), the API is $GITHUB_API_URL (default https://api.github.com).
 """
@@ -50,9 +51,10 @@ GITHUB_URL = re.compile(
     re.IGNORECASE)
 LOCK_SOURCE = re.compile(r'^git\+([^?#]+)(?:\?[^#]*)?#(.*)$')
 CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|.)|[^\\'\n])'")
-REV_TEXT = re.compile(r'^[0-9A-Za-z._/-]{1,255}$')
-# A branch name: no whitespace, control characters or the characters git refuses in a ref name
-# (`~ ^ : ? * [ \`), and no comma or `=`, which separate the input's items.
+# A ref name (a rev, a branch): no whitespace, control characters or the characters git refuses in
+# a ref name (`~ ^ : ? * [ \`). A branch in integration-branches also has no comma or `=`, which
+# separate the input's items.
+REV_TEXT = re.compile(r'^[^\s\x00-\x1f\x7f~^:?*\[\\]{1,255}$')
 BRANCH_NAME = re.compile(r'^[^\s\x00-\x1f\x7f~^:?*\[\\,=]{1,255}$')
 REPO_NAME = re.compile(r'^[\w.-]+/[\w.-]+$')
 SKIP_DIRS = {'target', 'node_modules'}
@@ -240,7 +242,7 @@ def rev_constants(text, constant):
     """[(line, literal)] for every `const CONSTANT: &str = "<literal>";` outside comments and string
     literals (one per cfg branch, say), the literal on the same line or a later one, plain or raw;
     literal is None when the initializer is anything but one string literal."""
-    declaration = re.compile(rf'(?<![\w$])const\s+{re.escape(constant)}\s*:\s*&\s*(?:\'static\s+)?str\s*=\s*')
+    declaration = re.compile(rf'(?<![\w$])const\s+(?:r#)?{re.escape(constant)}\s*:\s*&\s*(?:\'static\s+)?str\s*=\s*')
     literal = re.compile(r'(?:"([^"\\]*)"|r(#*)"(.*?)"\2)(?=\s*;)', re.S)
     code = blank_code(text)
     found = []
@@ -454,6 +456,7 @@ def main(argv=None, api=None):
     parser.add_argument('--integration-branches', default=DEFAULT_BRANCHES,
                         help=f'owner/repo=branch items, comma- or newline-separated (default: {DEFAULT_BRANCHES})')
     parser.add_argument('--extra-rev-files', default='', help='path:CONSTANT=owner/repo lines')
+    parser.add_argument('--require-git', action='store_true', help='fail unless the directory is a git checkout')
     args = parser.parse_args(argv)
     try:
         branches = parse_branches(args.integration_branches)
@@ -463,6 +466,9 @@ def main(argv=None, api=None):
     root = Path(args.directory)
     if not root.is_dir():
         parser.error(f'--directory is not a directory: {root}')
+    if args.require_git and not (root / '.git').exists():
+        print(f'error: {root.resolve()} is not a git checkout; run actions/checkout before check-pins')
+        return 1
     if tomllib is None:
         print(f'error: check-pins needs Python 3.11 or newer; {sys.executable} is {sys.version.split()[0]}')
         return 1

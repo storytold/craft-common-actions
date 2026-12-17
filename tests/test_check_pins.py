@@ -142,6 +142,27 @@ class CheckPinsTests(unittest.TestCase):
         self.assertIn('src/fork.rs: REV is not a string literal to check', output)
         self.assertEqual(calls, [])
 
+    def test_a_raw_identifier_declaration_is_checked(self):
+        self.write('src/fork.rs', '#[cfg(windows)]\npub const REV: &str = "' + MERGED + '";\n'
+                   '#[cfg(not(windows))]\npub const r#REV: &str = "' + OTHER + '";\n')
+        answers = {**compare('storytold/egui', 'next', MERGED, 'behind'),
+                   **compare('storytold/egui', 'next', OTHER, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+
+    def test_a_manifest_rev_that_is_a_tag_is_compared(self):
+        self.write('Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "v1.0.0+patch" }\n')
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1.0.0%2Bpatch', 'behind')}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 0, output)
+
+    def test_require_git_fails_outside_a_checkout(self):
+        self.write('Cargo.toml', '[package]\nname = "app"\n')
+        code, output, _ = self.run_check({}, '--require-git')
+        self.assertEqual(code, 1, output)
+        self.assertIn('is not a git checkout; run actions/checkout before check-pins', output)
+
     def test_github_url_hosts_match_in_any_case(self):
         self.write('Cargo.toml', f'[dependencies]\negui = {{ git = "HTTPS://GitHub.com/storytold/egui", rev = "{MERGED}" }}\n')
         code, output, _ = self.run_check(compare('storytold/egui', 'next', MERGED, 'identical'))
