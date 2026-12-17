@@ -729,6 +729,37 @@ jobs:
           name: macos-regression-results-${{ github.run_attempt }}
           path: ${{ steps.macos-regression.outputs.evidence-path }}
           if-no-files-found: warn
+      - name: Record macOS regression setup
+        # Limit onboarding to Craft desktop apps. PhotoCraft uses its existing manifest path.
+        if: >-
+          matrix.arch == 'universal' && inputs.macos-regression-manifest == '' &&
+          github.ref == 'refs/heads/release' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          contains(fromJSON('[
+          "storytold/anicraft", "storytold/cadcraft", "storytold/craft-anything",
+          "storytold/craft-launcher", "storytold/deckcraft", "storytold/designcraft",
+          "storytold/effectcraft", "storytold/figcraft", "storytold/filmcraft",
+          "storytold/fontcraft", "storytold/gridcraft", "storytold/lightcraft",
+          "storytold/loopcraft", "storytold/materialcraft", "storytold/pdfcraft",
+          "storytold/soundcraft", "storytold/stencilcraft", "storytold/texturecraft",
+          "storytold/vectorcraft", "storytold/wordcraft"
+          ]'), github.repository)
+        continue-on-error: true
+        shell: bash
+        run: |
+          shopt -s nullglob
+          images=(dist/release/*.dmg)
+          {
+            printf '### macOS release regression\n\n0 scenarios configured.\n\n'
+            printf -- '- Source commit `%s`\n' "$BUILD_SHA"
+            if [[ ${#images[@]} -eq 1 && -f "${images[0]}" ]]; then
+              image="${images[0]}"
+              checksum="$(shasum -a 256 < "$image")"
+              printf -- '- Staged DMG `%s`\n- SHA-256 `%s`\n' "${image##*/}" "${checksum%% *}"
+            else
+              printf -- '- Package checksum unavailable. Expected one staged DMG.\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload macOS release package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

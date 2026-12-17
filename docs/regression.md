@@ -114,6 +114,8 @@ Use `--artifact-glob ID PATTERN` when the staged filename varies by release. Quo
 
 The reusable `release.yml` runs this command in the universal macOS packaging job when the caller sets `macos-regression-manifest`. The catalog uses the `macos-arm64` target and `macos-universal-dmg` artifact ID. Each attempt writes to a fresh runner directory and uploads its own evidence even when the check fails. After a passing check and evidence upload, the job uploads the DMG for draft creation. A successful retry can replace the previous package upload. A passing `check-release --github-output` passes the approved inventory to the draft job. That job compares the downloaded asset's checksum with the tested digest using the `SHA256SUMS.txt` it already generates. Its summary lists any other checksummed files outside the regression gate, such as a separately packaged CLI zip.
 
+For Craft apps listed in the release workflow's onboarding step, a real release without a catalog shows **0 scenarios configured** in the macOS job summary. The step records the source commit and staged universal DMG checksum using the packaging runner. The summary is informational. Setting `macos-regression-manifest` opts the release into the required checks described above.
+
 The version job runs `preflight-release` before build jobs start, including on scheduled dry runs. Both packaging checks require the catalog to resolve inside the app checkout. Preflight validates the catalog against the release job's app, host, artifact IDs, and required coverage, then checks the required fixtures and adapter files. Run the same check locally without a package.
 
 ```sh
