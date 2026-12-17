@@ -1229,7 +1229,7 @@ def tuple_data_literals(code, text):
             return helper_reads[(call, position)]
 
         captures = list(format_captures(body_code, text[start:end - 1]))
-        hidden = {name for name in names if _hidden_captures(code, text, name, start, end - 1)}
+        hidden = {name for name in names if _hidden_captures(code, text, name, start, end - 1, strict=bound)}
         for call, macro, first, last, _ in arguments:
             if macro and (first, last) not in data_spans:
                 continue
@@ -1509,9 +1509,10 @@ def _is_data_macro(code, call, extra=frozenset(), position=None, call_start=None
 # crate root), where a `macro_rules!` of a parent file defined before `mod child;` can shadow a
 # standard macro named alone. relative_paths sets it before each check that uses it.
 _CHILD_MODULE = [False]
-# The paths of crate roots, which no other file of the crate declares as a module.
-CRATE_ROOT = re.compile(r'(?:\A|/)(?:build\.rs|src/(?:lib|main)\.rs|src/bin/[^/]+\.rs|src/bin/[^/]+/main\.rs'
-                        r'|(?:tests|benches|examples)/[^/]+\.rs|(?:tests|benches|examples)/[^/]+/main\.rs)\Z')
+# The paths of crate roots relative to the member's directory, which no other file of the crate
+# declares as a module.
+CRATE_ROOT = re.compile(r'build\.rs|src/(?:lib|main)\.rs|src/bin/[^/]+\.rs|src/bin/[^/]+/main\.rs'
+                        r'|(?:tests|benches|examples)/[^/]+\.rs|(?:tests|benches|examples)/[^/]+/main\.rs')
 
 
 def _in_module_scope(child_module, check, *arguments):
@@ -1722,6 +1723,14 @@ def _standard_types(code, signature):
                for kind in types)
 
 
+@functools.lru_cache(maxsize=64)
+def _item_names(code):
+    """The names that a `const` or `static` item or a `use` in `code` binds."""
+    names = set(re.findall(r'\b(?:const|static)\s+(?:mut\s+)?(?:r#)?([^\W\d]\w*)', code))
+    names.update(bound for use in re.finditer(r'\buse\b([^;]*);', code) for _, bound in _use_bindings(use[1]))
+    return frozenset(names)
+
+
 def _only_builtin_attributes(code, start):
     """Whether the item at `start` (after its attributes, visibility and qualifiers) carries only
     built-in attributes that do not change it: an attribute macro, also one that `cfg_attr`
@@ -1773,6 +1782,9 @@ def _body_proven_non_reading(code, function, visited):
     lets, parameters = _binding_names(signature + ';' + inner)
     local = set(lets) | parameters | {name for pattern in re.findall(r'\bfor\s+(.*?)\s+in\b', inner)
                                       for name in re.findall(r'(?<![\w#])(?:r#)?([^\W\d]\w*)', pattern)}
+    # A pattern name that a `const` or `static` of the file, or an import, also binds names that
+    # item (`if let policy = policy` with a constant `policy`), not a new local.
+    local -= _item_names(code)
     # A string prefix (`b"..."`, `r#"..."#`) is not a name.
     for word in re.finditer(r'(?<![\w#.\'])(?:r#)?([^\W\d]\w*)\b(?!["#])', inner):
         if (word[1] not in local and word[1] not in BODY_KEYWORDS and not re.fullmatch(STANDARD_TYPE_NAMES, word[1])
@@ -1838,13 +1850,16 @@ def _path_declarations(code, path, start):
                  and re.search(r'\bmod\s+(?:r#)?' + re.escape(segments[0]) + r'\s*\Z', _compact_before(code, scopes[-1], 200)))
 
 
-def _hidden_captures(code, text, name, start, end):
+def _hidden_captures(code, text, name, start, end, strict=True):
     """Whether a string literal between `start` and `end` may capture `name` where format_captures
     does not look: a literal that is not raw and spells a character with a hexadecimal or Unicode
     escape (`"\\x7bname}"`, `"{\\x74}"`), whose captures the step does not decode, a capture of
     `name` with spaces in it (`{name }`), or a capture of `name` (`{name}`, `{name:?}`) inside the
     arguments of a macro other than the standard assert, print and value macros, which may pass the
-    literal on to `format!`."""
+    literal on to `format!`. With `strict`, a standard macro is one that the strict check of
+    `_is_data_macro` accepts; without it, as for a loop over a table in its header, one named alone
+    that the file neither defines nor imports under another name where the literal is, or one named
+    through `std`, `core` or `alloc`."""
     capture = re.compile(r'(?<!\{)\{\s*(?:r#)?' + re.escape(name) + r'\s*[:}]')
     spaced = re.compile(r'(?<!\{)\{(?:\s+(?:r#)?' + re.escape(name) + r'\b\s*|(?:r#)?' + re.escape(name) + r'\s+)[:}]')
     for literal in STRING_LITERAL.finditer(code, start, end):
@@ -1854,7 +1869,9 @@ def _hidden_captures(code, text, name, start, end):
         if spaced.search(text, literal.start(), literal.end()):
             return True
         if capture.search(text, literal.start(), literal.end()) and any(
-                not _is_data_macro(code, call, HELPER_MACROS | STRICT_DATA_MACROS, call_start=position)
+                not _is_data_macro(code, call, HELPER_MACROS | STRICT_DATA_MACROS, call_start=position) if strict
+                else ('::' in call and not STANDARD_PATH.match(call))
+                or not _is_data_macro(code, call, HELPER_MACROS | STRICT_DATA_MACROS, position=literal.start())
                 for _, _, call, _, position, _ in _enclosing_arguments(code, literal.start(), macros_only=True)):
             return True
     return False
@@ -2131,9 +2148,11 @@ def _data_macro_argument(code, call, call_start, first, last, names=()):
 
 @functools.lru_cache(maxsize=64)
 def _macro_arguments(code):
-    """The argument spans of each macro invocation in `code`, by the offset of the invocation."""
+    """The argument spans of each macro invocation in `code`, by the offset of the invocation. A
+    comma inside generic arguments (`make::<u8, u16>()`) does not end an argument; a span that
+    differs from the plain scan's then matches no argument there, and the value counts as a read."""
     spans = {}
-    for _, macro, low, high, offset in _call_argument_spans(code):
+    for _, macro, low, high, offset in _call_argument_spans(code, track_generics=True):
         if macro:
             spans.setdefault(offset, []).append((low, high))
     return spans
@@ -2374,7 +2393,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     attributes.update(m.start('literal') for m in source_includes(code))
     data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
-    child_module = CRATE_ROOT.search(path) is None
+    child_module = CRATE_ROOT.fullmatch(posixpath.relpath(path, directory or '.')) is None
     _CHILD_MODULE[0] = child_module
     data_literals.update(tuple_data_literals(code, text))
     const_array_literals = {literal.start(): data for data in CONST_STRING_ARRAY.finditer(code)

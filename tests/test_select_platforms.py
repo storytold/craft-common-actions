@@ -2430,6 +2430,15 @@ class RunFromMemberReadTests(unittest.TestCase):
             # An attribute macro that may replace the function's body.
             '#[scan] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
             '#[cfg_attr(unix, scan)] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            # A capture in an argument of a macro that another module supplies.
+            '#[test] fn t() { for (p, l) in [("../", "x")] { checks::assert_eq!(true, true, "{p}"); assert_eq!(p, l); } }',
+            'use checks::assert_eq; '
+            '#[test] fn t() { let cases = [("../", "x")]; for (p, l) in cases { std::assert_ne!(p, l); assert_eq!(true, true, "{p}"); } }',
+            # A compared value whose generic arguments hold a comma.
+            'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(make::<u8, u16>(), id("../")); }',
+            # A pattern name that names a constant of another type.
+            'const policy: Policy = Policy; fn check(p: &str) -> bool { if let policy = policy { policy == *p } else { false } } '
+            '#[test] fn t() { assert!(check("../")); }',
             # A path through an alias of the current crate.
             'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',
@@ -2450,6 +2459,8 @@ class RunFromMemberReadTests(unittest.TestCase):
                                              'a', cwd_relative=True)), ['.'])
         self.assertEqual(list(relative_paths('a/src/entry.rs', helper + '#[test] fn t() { std::assert!(has_traversal("../")); }',
                                              'a', cwd_relative=True)), [])
+        self.assertEqual(list(relative_paths('a/src/util/build.rs', helper + '#[test] fn t() { assert!(has_traversal("../")); }',
+                                             'a', cwd_relative=True)), ['.'])
         # A table or a function with an attribute macro, which may use or replace the item.
         for text in ('#[scan] const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }',
                      '#[rustfmt::skip] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }'):
