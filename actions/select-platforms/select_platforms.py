@@ -1110,9 +1110,10 @@ def table_loop(code, text, data):
     to a name inside a function body, the table is the whole initializer, and that loop is the only
     mention of the name in the rest of the block (for a `let`) or the whole block (for an item): a
     match whose `names` group holds the loop's names and that ends after the `{` of the loop body,
-    or None. A `const` or `static` outside a function body can be used from other files."""
+    or None. A `const` or `static` outside a function body can be used from other files, and code
+    that a file includes (`include!`) can use any table in scope where it is included."""
     binding = TABLE_BINDING.search(code, max(0, data.start() - 200), data.start())
-    if binding is None or not re.match(r'\s*;', code[data.end():]):
+    if binding is None or not re.match(r'\s*;', code[data.end():]) or re.search(r'\binclude\s*!', code):
         return None
     name = binding['name']
     blocks = _block_scopes(code, data.start())
@@ -1653,9 +1654,10 @@ def _standard_types(code, signature):
     not, so that no method or operator of another type can run on them, and `code` declares or
     imports nothing under any of those names (`use probe::Probe as String;`) and nothing that
     `_foreign_import` flags, since an imported trait can add a method of a standard name to a
-    standard type (`str` has no `iter`, and an imported trait may supply one)."""
+    standard type (`str` has no `iter`, and an imported trait may supply one), and includes no
+    other file (`include!`), whose items the step does not read."""
     if (re.search(r'\b(?:struct|enum|union|type|trait|mod|crate)\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b'
-                  r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b', code)
+                  r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b|\binclude\s*!', code)
             or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) or _foreign_import(code, path)
                    for use in re.finditer(r'\buse\b([^;]*);', code) for path, bound in _use_bindings(use[1]))):
         return False

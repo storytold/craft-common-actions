@@ -2367,6 +2367,8 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A `use` that names the table gives it another name.
             'const STEPS: [&str; 1] = ["/../"]; mod child { #[test] fn t() { let STEPS = ["x"]; '
             'use super::{STEPS as PARTS}; let _ = STEPS.len(); std::fs::read_dir(format!(".{}", PARTS[0])).ok(); } }',
+            'fn check(p: &str) -> bool { p.iter() } include!("iterish.rs"); #[test] fn t() { std::assert!(check("../")); }',
+            '#[test] fn t() { let cases = [("../", "x")]; for (p, e) in cases { assert_ne!(p, e); } include!("read.rs"); }',
             # A table that included code in the same function can see.
             '#[test] fn t() { const STEPS: [&str; 1] = ["/../"]; assert_eq!(STEPS[0].len(), 4); include!("read.rs"); }',
             # A use of the table's name after a `let` of the same name.
