@@ -2443,6 +2443,10 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A compared value whose generic arguments hold a comma.
             'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(make::<u8, u16>(), id("../")); }',
             'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(<Probe as Factory<u8, u16>>::make(), id("../")); }',
+            # A capture after an escaped brace in another macro's argument, and a qualified attribute.
+            'fn parse(t: &str) -> bool { t.is_empty() } const STEPS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { for t in STEPS { parse(t); open!(0, "{{{t}}}"); } }',
+            '#[cfg::rewrite] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
             # A standard-looking macro import through a module that another `use` binds to `std`.
             'use support::std; use std::assert_eq; '
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { assert_eq!(s, "x"); } }',

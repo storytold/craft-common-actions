@@ -1742,8 +1742,8 @@ def _only_builtin_attributes(code, start):
     applies, may replace the item or use its contents in any way."""
     attributes = re.search(r'((?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?'
                            r'(?:(?:const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*\Z', code[:start])
-    return all(re.fullmatch(r'#\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test)\b'
-                            r'(?:[^\[\]]|\[[^\[\]]*\])*\]', attribute[0])
+    return all(re.fullmatch(r'#\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test)\s*'
+                            r'(?:[(=](?:[^\[\]]|\[[^\[\]]*\])*)?\]', attribute[0])
                for attribute in re.finditer(r'#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]', attributes[1]))
 
 
@@ -1865,8 +1865,9 @@ def _hidden_captures(code, text, name, start, end, strict=True):
     `_is_data_macro` accepts; without it, as for a loop over a table in its header, one named alone
     that the file neither defines nor imports under another name where the literal is, or one named
     through `std`, `core` or `alloc`."""
-    capture = re.compile(r'(?<!\{)\{\s*(?:r#)?' + re.escape(name) + r'\s*[:}]')
-    spaced = re.compile(r'(?<!\{)\{(?:\s+(?:r#)?' + re.escape(name) + r'\b\s*|(?:r#)?' + re.escape(name) + r'\s+)[:}]')
+    # A brace before the capture may close an escaped pair (`"{{{name}}}"`), so it is not skipped.
+    capture = re.compile(r'\{\s*(?:r#)?' + re.escape(name) + r'\s*[:}]')
+    spaced = re.compile(r'\{(?:\s+(?:r#)?' + re.escape(name) + r'\b\s*|(?:r#)?' + re.escape(name) + r'\s+)[:}]')
     for literal in STRING_LITERAL.finditer(code, start, end):
         if not re.match(r'[bc]?r', text[literal.start():literal.end()]) and FORMAT_ESCAPE.search(
                 text, literal.start(), literal.end()):
