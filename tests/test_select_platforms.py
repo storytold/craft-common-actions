@@ -2369,6 +2369,16 @@ class RunFromMemberReadTests(unittest.TestCase):
             'use super::{STEPS as PARTS}; let _ = STEPS.len(); std::fs::read_dir(format!(".{}", PARTS[0])).ok(); } }',
             'fn check(p: &str) -> bool { p.iter() } include!("iterish.rs"); #[test] fn t() { std::assert!(check("../")); }',
             '#[test] fn t() { let cases = [("../", "x")]; for (p, e) in cases { assert_ne!(p, e); } include!("read.rs"); }',
+            # A trait of the file or of another one that gives the array its own `len`.
+            'trait Probe { fn len(&self) -> usize; } impl Probe for [&str; 1] { fn len(&self) -> usize { '
+            'std::fs::read_dir(format!(".{}", self[0])).iter().count() } } '
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }',
+            'use probe::Probe; const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }',
+            # A trait of the parent module, which is another file when the `use` is at the top of the file.
+            'use super::Probe; fn scan(p: &str) -> bool { p.iter() } #[test] fn t() { std::assert!(scan("../")); }',
+            # A path through an alias of the current crate.
+            'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',
             # A table that included code in the same function can see.
             '#[test] fn t() { const STEPS: [&str; 1] = ["/../"]; assert_eq!(STEPS[0].len(), 4); include!("read.rs"); }',
             # A use of the table's name after a `let` of the same name.
@@ -2383,6 +2393,10 @@ class RunFromMemberReadTests(unittest.TestCase):
         text = ('fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { '
                 + 'assert!(' * 210 + 'parse("../")' + ')' * 210 + '; }')
         self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), [])
+        # A long chain of helpers is not proved, and checking it does not exhaust the stack.
+        text = (''.join(f'fn h{i}(p: &str) -> bool {{ h{i + 1}(p) }} ' for i in range(250))
+                + 'fn h250(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(h0("../")); }')
+        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
 
     def test_a_const_table_entry_that_a_path_call_reads_is_a_read(self):
         # The same `/../` literal read directly is a read, so a table entry that reaches a path call is one too.

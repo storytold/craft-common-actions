@@ -116,7 +116,7 @@ TUPLE_FOR = re.compile(r'\bfor\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+
 # A name is used unless a member access precedes it; a range operator (`..name`) is a use.
 NAME_USE = r'(?:(?<![.\w])|(?<=\.\.))'
 # A use of a string table that reads only its size: a `len` or `is_empty` call on the table.
-TABLE_SIZE = re.compile(r'\s*\.\s*(?:len|is_empty)\s*\(\s*\)')
+TABLE_SIZE = re.compile(r'\s*\.\s*(?P<call>len|is_empty)\s*\(\s*\)')
 # A call after an index of a string table that reads only the entry's bytes or size, and that no
 # further call, field or index uses. `_entry_bytes_are_data` checks where `as_bytes` bytes go.
 TABLE_ENTRY_DATA = re.compile(r'\s*\.\s*(?P<call>as_bytes|len|is_empty)\s*\(\s*\)(?!\s*[.\[])')
@@ -163,6 +163,8 @@ STANDARD_TYPE_NAMES = r'(?:str|String|[ui](?:8|16|32|64|128|size)|f32|f64|bool|c
 # The keywords that a function body proven not to read may use.
 BODY_KEYWORDS = frozenset(('as', 'break', 'continue', 'else', 'false', 'for', 'if', 'in', 'let', 'loop', 'match',
                            'move', 'mut', 'ref', 'return', 'true', 'while'))
+# The most functions one proof that a call reads no path may visit.
+PROOF_FUNCTION_LIMIT = 64
 # The data macros that compare their first two arguments.
 COMPARE_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_assert_ne'))
 # A string literal, a `bool` or a number, in blanked source (which blanks a character literal whole).
@@ -1637,15 +1639,24 @@ def _name_only_called(code, name):
     return True
 
 
-def _foreign_import(code, path):
-    """Whether the `use` path `path` may bring in an item of another file: anything but one item or
-    a glob of the current or parent module (`self::name`, `super::*`), or a path through `std`,
-    `core` or `alloc` when the file declares or imports nothing of that name."""
-    path = re.sub(r'\s+', '', path).removeprefix('::')
-    if re.fullmatch(r'(?:self|super)::(?:r#)?(?:\w+|\*)', path):
-        return False
-    crate = re.match(r'(std|core|alloc)::', path)
-    return crate is None or _shadows_standard_crate(code, crate[1])
+@functools.lru_cache(maxsize=64)
+def _imports_from_other_files(code):
+    """Whether a `use` in `code` may bring in an item of another file, such as a trait that adds a
+    method to a standard type: anything but one item or a glob of the current module
+    (`self::name`, `self::*`), one item or a glob of the parent module from inside an inline module
+    of this file (`super::*`), or a path through `std`, `core` or `alloc` when the file declares or
+    imports nothing of that name. At the top of a file the parent module is another file."""
+    for use in re.finditer(r'\buse\b([^;]*);', code):
+        inline = any(_block_is(code, brace, 'mod') for brace in _block_scopes(code, use.start()))
+        for path, _ in _use_bindings(use[1]):
+            path = re.sub(r'\s+', '', path).removeprefix('::')
+            if re.fullmatch(r'self::(?:r#)?(?:\w+|\*)', path) or (
+                    inline and re.fullmatch(r'super::(?:r#)?(?:\w+|\*)', path)):
+                continue
+            crate = re.match(r'(std|core|alloc)::', path)
+            if crate is None or _shadows_standard_crate(code, crate[1]):
+                return True
+    return False
 
 
 def _standard_types(code, signature):
@@ -1653,13 +1664,14 @@ def _standard_types(code, signature):
     from the name to the body) is a string, a byte slice, a number, a `bool` or a `char`, borrowed or
     not, so that no method or operator of another type can run on them, and `code` declares or
     imports nothing under any of those names (`use probe::Probe as String;`) and nothing that
-    `_foreign_import` flags, since an imported trait can add a method of a standard name to a
+    `_imports_from_other_files` flags, since an imported trait can add a method of a standard name to a
     standard type (`str` has no `iter`, and an imported trait may supply one), and includes no
     other file (`include!`), whose items the step does not read."""
     if (re.search(r'\b(?:struct|enum|union|type|trait|mod|crate)\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b'
                   r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b|\binclude\s*!', code)
-            or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) or _foreign_import(code, path)
-                   for use in re.finditer(r'\buse\b([^;]*);', code) for path, bound in _use_bindings(use[1]))):
+            or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) for use in re.finditer(r'\buse\b([^;]*);', code)
+                   for _, bound in _use_bindings(use[1]))
+            or _imports_from_other_files(code)):
         return False
     match = re.fullmatch(r'\s*\((?P<parameters>[^()]*)\)\s*(?:->\s*(?P<result>[^{}]+?))?\s*', signature)
     if match is None:
@@ -1683,6 +1695,9 @@ def _body_proven_non_reading(code, function, visited):
     types only, so the standard methods and operators on them run no code of the file or of another."""
     if function.start() in visited:
         return True
+    # A long chain of calls is not proved, which keeps the recursion well inside Python's limit.
+    if len(visited) >= PROOF_FUNCTION_LIMIT:
+        return False
     visited.add(function.start())
     blocks = _block_scopes(code, function.start())
     if blocks and _block_is(code, blocks[-1], 'impl|trait'):
@@ -2221,10 +2236,14 @@ def table_has_only_data_uses(code, text, table):
         segment = re.search(r'(?<!\w)(?:r#)?(\w+)\s*::\s*\Z', code[max(0, position - 200):position])
         if (segment is not None and segment[1] not in ('self', 'super', 'crate')
                 and segment[1] not in _imports(code)
+                and not re.search(r'\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + re.escape(segment[1]) + r'\b', code)
                 and not _module_encloses(code, segment[1], table.start())):
             continue
         after = use.end()
-        if TABLE_SIZE.match(code, after):
+        # A trait that the file declares or imports may give the array its own `len` or `is_empty`,
+        # which Rust picks before the slice's.
+        size = TABLE_SIZE.match(code, after)
+        if size and not _method_declarations(code, size['call']) and not _imports_from_other_files(code):
             continue
         index = re.match(r'\s*\[', code[after:])
         if index is not None:
