@@ -1718,6 +1718,13 @@ so missing embedded fonts fail explicitly. Use `linux-test-packages` to install 
 and set `CRAFT_PDF_TEST_FONT_DIR` before archive compilation and either test runner. Fixture provisioning
 failures stop that job and prevent the dependent scan. The scan still needs to finish and pass its quality gate.
 
+Pass `archive-build-env` to set environment variables for the instrumented coverage build only: the
+sharded test archive, or the single-job `cargo llvm-cov` build. Give newline-separated `NAME=value`
+lines, for example `VECTORCRAFT_EMBED_FONTS=1` so the test binaries compile their fonts in, as the
+app's gate does, instead of reading them from a folder that the shard runners lack. Each name must be
+a shell identifier, and a malformed line fails the build. Blank lines are skipped. Test shards do not
+receive these variables, because the point is compile-time configuration. The default is empty.
+
 Sharded Rust coverage continues after test failures when the shard produced coverage profiles, so
 SonarCloud can still analyse the code. Each shard reports its test outcome in the job summary;
 failing tests also produce a warning annotation pointing to the test log. A green coverage job

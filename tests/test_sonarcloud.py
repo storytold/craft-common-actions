@@ -176,7 +176,7 @@ class SonarCloudTests(unittest.TestCase):
                 env={**os.environ, **coverage.get('env', {}), 'PATH': f'{bin_dir}:{os.environ["PATH"]}',
                      'CARGO_CALLS': str(calls), 'GITHUB_OUTPUT': str(output),
                      'CARGO_FEATURES': '', 'SQLX_OFFLINE_INPUT': 'false',
-                     'RUST_TEST_THREADS_INPUT': '', 'COVERAGE_IGNORE': ''},
+                     'RUST_TEST_THREADS_INPUT': '', 'COVERAGE_IGNORE': '', 'ARCHIVE_BUILD_ENV': ''},
                 capture_output=True,
                 text=True,
             )
@@ -209,7 +209,7 @@ class SonarCloudTests(unittest.TestCase):
                 env={**os.environ, **coverage.get('env', {}), 'PATH': f'{bin_dir}:{os.environ["PATH"]}',
                      'THREADS_CALLS': str(calls), 'GITHUB_OUTPUT': str(root / 'output'),
                      'CARGO_FEATURES': '', 'SQLX_OFFLINE_INPUT': 'false',
-                     'RUST_TEST_THREADS_INPUT': '1', 'COVERAGE_IGNORE': ''},
+                     'RUST_TEST_THREADS_INPUT': '1', 'COVERAGE_IGNORE': '', 'ARCHIVE_BUILD_ENV': ''},
                 capture_output=True,
                 text=True,
             )
@@ -232,7 +232,7 @@ class SonarCloudTests(unittest.TestCase):
                 env={**os.environ, **coverage.get('env', {}), 'PATH': f'{bin_dir}:{os.environ["PATH"]}',
                      'CARGO_CALLS': str(calls), 'GITHUB_OUTPUT': str(root / 'output'),
                      'CARGO_FEATURES': '', 'SQLX_OFFLINE_INPUT': 'false',
-                     'RUST_TEST_THREADS_INPUT': '0', 'COVERAGE_IGNORE': ''},
+                     'RUST_TEST_THREADS_INPUT': '0', 'COVERAGE_IGNORE': '', 'ARCHIVE_BUILD_ENV': ''},
                 capture_output=True,
                 text=True,
             )
