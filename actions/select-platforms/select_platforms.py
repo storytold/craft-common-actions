@@ -1249,6 +1249,15 @@ def tuple_data_literals(code, text):
                                           for around, around_macro, low, high, offset
                                           in arguments if not around_macro and low <= position < high)
                               for captured, position in captures if captured == name)}
+        if bound:
+            # In a loop over a bound table, nothing but proven calls and a data macro may take an
+            # entry (`Probe == id(p)` runs `Probe`'s `PartialEq`), and a capture is data only in a
+            # data macro's own format string.
+            data_names = {name for name in data_names
+                          if all(_bound_entry_is_data(code, start + use.start(), start + use.end(), frozenset(names))
+                                 for use in re.finditer(r'(?<![\w#])(?:r#)?' + re.escape(name) + r'\b', body_code))
+                          and all(_capture_in_data_macro(code, start + position)
+                                  for captured, position in captures if captured == name)}
         array = code[data.start():data.end()]
         rows = [list(STRING_LITERAL.finditer(array, row.start(), row.end()))
                 for row in re.finditer(r'\([^)]*\)', array)]
@@ -1259,6 +1268,27 @@ def tuple_data_literals(code, text):
             for name, literal in zip(names, row):
                 if name in data_names:
                     yield data.start() + literal.start()
+
+
+def _bound_entry_is_data(code, start, end, names):
+    """Whether the loop name from `start` to `end` is the whole argument of a data macro that
+    `_data_macro_argument` accepts (after any `&` or `*`), or of calls that `is_call_data` accepts."""
+    if is_call_data(code, start, end, names):
+        return True
+    for first, last, call, macro, position, _ in _enclosing_arguments(code, start):
+        return bool(macro and re.compile(r'[\s&*]*').match(code, first, last).end() == start
+                    and not code[end:last].strip() and _data_macro_argument(code, call, position, first, last, names))
+    return False
+
+
+def _capture_in_data_macro(code, position):
+    """Whether the format capture at `position` is in a literal that is the whole argument of a data
+    macro that `_data_macro_argument` accepts, so that only the standard formatting reads it."""
+    for first, last, call, macro, call_start, _ in _enclosing_arguments(code, position):
+        literal = STRING_LITERAL.match(code, re.compile(r'\s*').match(code, first, last).end(), last)
+        return bool(macro and literal is not None and literal.start() <= position < literal.end()
+                    and not code[literal.end():last].strip() and _data_macro_argument(code, call, call_start, first, last))
+    return False
 
 
 @functools.lru_cache(maxsize=64)
@@ -1275,7 +1305,8 @@ def _defined_macros(code):
 @functools.lru_cache(maxsize=64)
 def _imports(code):
     """The names that `use` declarations in `code` bind, other than from `std`, `core` or `alloc`
-    when the file declares no module, crate or import of that name, each with the offsets of those
+    when the file declares no module, crate or import of that name (a renamed item at the root of
+    one of those crates, which may be a macro, is kept), each with the offsets of those
     declarations, whether the declaration renames the item (`use a::scan as dbg;`) and the imported
     path. A glob binds
     `*`, except a glob of the current module (`use self::*;`) or, inside an inline `mod` block, of
@@ -1285,7 +1316,10 @@ def _imports(code):
         for path, bound in _use_bindings(use[1]):
             path = re.sub(r'\s+', '', path).removeprefix('::')
             standard = re.match(r'(std|core|alloc)::', path)
-            if (standard and not _declares_name(code, standard[1])) or path == 'self::*' or (
+            # A standard macro is at the root of its crate, so `use std::write as println;` renames
+            # a macro and stays an import.
+            renamed_macro = re.fullmatch(r'(?:std|core|alloc)::(?:r#)?\w+', path) and path.split('::')[-1] != bound
+            if (standard and not renamed_macro and not _declares_name(code, standard[1])) or path == 'self::*' or (
                     path == 'super::*' and any(_block_is(code, brace, 'mod') for brace in _block_scopes(code, use.start()))):
                 continue
             imports.setdefault(bound, []).append((use.start(), path.split('::')[-1] != bound, path))
@@ -1500,63 +1534,6 @@ def _strict_data_macro(code, call, extra, call_start, enclosing=True):
     return _is_data_macro(code, call, extra, call_start)
 
 
-def _block_statement_ends_at(code, position):
-    """Whether a statement that starts with a block expression (`if`, `match`, `loop`, `while`,
-    `for`, `unsafe` or a bare block) ends just before `position`, so that its value is dropped. The
-    statement starts after the previous `;` or the opening brace of its block; an unmatched `(` or
-    `[` in between makes it an argument instead (`f(if c { a } else { b })`). The next token must be
-    a `;` or the start of another statement: Rust does not continue a block expression statement
-    with an operator or a method call."""
-    if not (code[position] in ';{#' or (re.match(r'(?:r#)?\w', code[position:position + 3])
-                                        and not re.match(r'as\b', code[position:position + 3]))):
-        return False
-    depth = 0
-    start = 0
-    for index in range(position - 1, -1, -1):
-        char = code[index]
-        if char in ')]}':
-            depth += 1
-        elif char in '([{':
-            if not depth:
-                if char != '{':
-                    return False
-                start = index + 1
-                break
-            depth -= 1
-        elif char == ';' and not depth:
-            start = index + 1
-            break
-    return re.match(r'(?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*(?:(?:if|match|loop|while|for|unsafe)\b|\{)',
-                    code[start:position].strip()) is not None
-
-
-def _ends_loop_body(code, end, tail):
-    """Whether only closing braces, and the `else` branches after them, lie between `end` and the
-    loop body's closing brace at `tail`, so that the expression ending at `end` is the last one of
-    blocks that each end their enclosing block (`if enabled { parse(t) } else { skip(t) }`), or
-    whether those blocks form a block expression statement, whose value is dropped
-    (`if enabled { parse(t) } done();`)."""
-    position = end
-    closed = False
-    while True:
-        while position < tail and code[position].isspace():
-            position += 1
-        if position >= tail:
-            return position == tail
-        if closed and code[position] != '}':
-            return _block_statement_ends_at(code, position)
-        if code[position] != '}':
-            return False
-        closed = True
-        position += 1
-        branch = re.compile(r'\s*else\b[^{};]*\{').match(code, position, tail)
-        if branch is not None:
-            closing = _closing(code, branch.end(), '{', '}')
-            if closing is None or closing > tail:
-                return False
-            position = closing
-
-
 def _names_binding(code, name, position):
     """Whether `name` may be a variable rather than a function at `position`: a `let` before it
     binds the name (`let f = scan;`), or a function or closure parameter anywhere has the name.
@@ -1590,12 +1567,12 @@ def _argument_counts(code):
     return counts
 
 
-def _discarded_plain_call(code, call, call_start, tail=None):
+def _discarded_plain_call(code, call, call_start):
     """Whether the call `call` at `call_start` is a plain function call (no method, macro or path)
-    with one argument, is a statement of its own whose result is dropped (`parse(t);`,
-    `let _ = parse(t);`, or the last expression of a `for` loop body that ends at `tail`, also
-    inside blocks that end there, as in `if enabled { parse(t) }`), is not a
-    path call or reader, and no declaration of it in the file has a body that reaches a path."""
+    with one argument, is a statement of its own that ends with `;` and drops its result
+    (`parse(t);`, `let _ = parse(t);`), is not a path call or reader, and is a function that
+    `_proven_non_reading_function` proves. A call without the `;` may be the value of a block that
+    a `return` or a binding takes."""
     if ('::' in call or _is_path_call(call) or is_path_reader(code, call, call_start)
             or _inside_other_macro(code, call_start) or _names_binding(code, call, call_start)):
         return False
@@ -1610,7 +1587,7 @@ def _discarded_plain_call(code, call, call_start, tail=None):
     if opening is None or opening['macro'] or opening['open'] != '(':
         return False
     end = _closing(code, opening.end(), '(', ')')
-    if end is None or not (re.match(r'\s*;', code[end:]) or (tail is not None and _ends_loop_body(code, end, tail))):
+    if end is None or not re.match(r'\s*;', code[end:]):
         return False
     if _argument_counts(code).get(call_start) != 1:
         return False
@@ -1818,12 +1795,11 @@ def _hidden_captures(code, text, name, start, end):
     return False
 
 
-def _only_passed_to_plain_calls(code, text, name, start, end, loop_body=False):
+def _only_passed_to_plain_calls(code, text, name, start, end):
     """Whether every use of `name` between `start` and `end` is a `len` or `is_empty` call on it or
     an argument of an assert or print macro that `_data_macro_argument` accepts or the whole
     argument of a call that `_discarded_plain_call` accepts, and no string literal there captures
-    it. With `loop_body`, the
-    text up to `end` is a `for` loop body, whose last expression is discarded too."""
+    it."""
     if (any(captured == name and start <= position < end for captured, position in format_captures(code, text))
             or _hidden_captures(code, text, name, start, end)):
         return False
@@ -1834,7 +1810,7 @@ def _only_passed_to_plain_calls(code, text, name, start, end, loop_body=False):
         argument = re.fullmatch(r'\s*(?:&\s*)?((?:r#)?' + re.escape(name) + r')\s*', code[first:last])
         if start <= first < end and argument and (
                 _data_macro_argument(code, call, call_start, first, last) if macro
-                else _discarded_plain_call(code, call.strip(), call_start, end if loop_body else None)):
+                else _discarded_plain_call(code, call.strip(), call_start)):
             accepted.add(first + argument.start(1))
     # A `len` or `is_empty` call reads only the size.
     return all(found.start() in accepted or (TABLE_SIZE.match(code, found.end())
@@ -2177,7 +2153,7 @@ def _loop_passes_entries_to_plain_calls(code, text, use):
     end = _closing(code, opening.end(), '{', '}')
     if end is None:
         return False
-    return _only_passed_to_plain_calls(code, text, loop['var'], opening.end(), end - 1, loop_body=True)
+    return _only_passed_to_plain_calls(code, text, loop['var'], opening.end(), end - 1)
 
 
 def _entry_bytes_are_data(code, text, start, end):
@@ -2281,8 +2257,9 @@ def table_has_only_data_uses(code, text, table):
     return True
 
 
-def is_call_data(code, start, end):
-    """Whether the literal is a whole call argument inside an assert or print macro.
+def is_call_data(code, start, end, names=()):
+    """Whether the literal (or loop name, with `names` the loop's names that a compared value may
+    be) is a whole call argument inside an assert or print macro.
     Every enclosing call must be one that `_proven_data_call` proves, each one with its chained
     methods must be the whole argument of the next (after any `&`, or for the macro any `!`), the
     macro argument must be one that `_data_macro_argument` accepts, and it must contain no block or
@@ -2308,7 +2285,7 @@ def is_call_data(code, start, end):
             # A call of an indexed or parenthesized value (`readers[0](id("../"))`) is a call the
             # scanner does not name, and a method on an array or index (`[id("../")].probe()`) has a
             # receiver it does not follow.
-            return (_data_macro_argument(code, call, position, first, last)
+            return (_data_macro_argument(code, call, position, first, last, names)
                     and '{' not in argument and '|' not in argument and not re.search(r'::\s*<', argument)
                     and not re.search(r'[\])]\s*\(|\]\s*\.', argument))
         if not _proven_data_call(code, call, first, position):

@@ -1805,7 +1805,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in TOKENS { parse(t); } }',
             'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
-            '#[test] fn t() { for t in TOKENS { parse(t,); } for t in TOKENS { parse(t) } }',
+            '#[test] fn t() { for t in TOKENS { parse(t,); } for t in TOKENS { let _ = parse(t); } }',
             # A macro qualified with `std` is the standard one even when the file defines its own.
             'macro_rules! assert { ($($t:tt)*) => { std::fs::read_dir(".").ok() }; } '
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
@@ -1830,7 +1830,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!(format!(\"{:?}\", make(p)).run(), l); } }",
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let bytes = STEPS[0].as_bytes(); assert_eq!(bytes.len(), 4); }',
             'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { '
-            'assert_eq!(check(p), l == "", "{}", format!("input: {p}")); } }',
+            'assert_eq!(check(p), l == "", "input: {p}"); } }',
             'fn parse(p: &str) -> bool { p.is_empty() } '
             '#[cfg(test)] mod tests { use super::parse; #[test] fn t() { assert!(parse("../")); } }',
             # A macro defined in a module that does not hold the invocation is not the one it names.
@@ -1844,7 +1844,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn inspect(s: &str) { println!("{s}"); } const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in TOKENS { #[cfg(unix)] inspect(t); } }',
             'fn parse(t: &str) -> bool { t.is_empty() } fn skip(t: &str) -> bool { t.is_empty() } '
-            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) } else { skip(t) } } }',
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t); } else { skip(t); } } }',
             # A renaming import through a module names that module's function, and a later `let`
             # replaces an earlier alias.
             'mod a { pub fn scan(p: &str) -> bool { p.is_empty() } } mod b { pub fn scan(p: &str) -> bool { '
@@ -1871,11 +1871,6 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[test] fn t() { assert_eq!(parse("../"), false); }',
             'use std::mem::drop as assert_eq; fn parse(p: &str) -> bool { p.is_empty() } '
             '#[test] fn t() { assert_eq!(parse("../"), false); }',
-            # A block expression statement drops its value.
-            'fn parse(t: &str) -> bool { t.is_empty() } '
-            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) }; } }',
-            'fn parse(t: &str) -> bool { t.is_empty() } '
-            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) } done(); } }',
             # Entry bytes compared inside an assert, and a dropped helper that keeps them in memory.
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(STEPS[0].as_bytes() == b"/x/"); '
             'assert!(b"/./" != STEPS[0].as_bytes()); }',
@@ -2404,6 +2399,17 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A table of byte strings, whose entries a trait can give their own `len`.
             'trait Probe { fn len(&self) -> usize; } type Steps = [&\'static [u8; 4]; 1]; const STEPS: Steps = [b"/../"]; '
             '#[test] fn t() { assert_eq!(STEPS[0].len(), 4); }',
+            # A call without a `;`, whose value a block, a `return` or the caller may take.
+            'fn id(t: &str) -> &str { t } const STEPS: [&str; 1] = ["/../"]; '
+            'fn first() -> &\'static str { for t in STEPS { return { id(t) } } "" }',
+            'fn parse(t: &str) -> bool { t.is_empty() } '
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) }; } }',
+            # An entry that an operator takes from a proven call before the macro does.
+            'fn id(p: &str) -> &str { p } #[test] fn t() { let cases = [("../", "x")]; '
+            'for (p, e) in cases { assert_eq!(probe == id(p), e == ""); } }',
+            # A standard macro renamed to a print macro's name.
+            'use std::write as println; fn id(p: &str) -> &str { p } '
+            '#[test] fn t() { println!(sink, "{}", id("../")); }',
             # A path through an alias of the current crate.
             'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',
