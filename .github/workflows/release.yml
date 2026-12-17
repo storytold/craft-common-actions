@@ -696,6 +696,47 @@ jobs:
         if: always()
         run: |
           if [ -n "${MACOS_KEYCHAIN:-}" ]; then security delete-keychain "$MACOS_KEYCHAIN" || true; fi
+      - &record-release-regression
+        name: Record release regression setup
+        if: >-
+          ${{ !inputs.dry-run && github.ref == 'refs/heads/release' &&
+              github.repository == format('storytold/{0}', inputs.app-name) &&
+              (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        continue-on-error: true
+        shell: bash
+        env:
+          PACKAGE_ARCH: ${{ matrix.arch }}
+          SCENARIOS_CONFIGURED: ${{ runner.os == 'macOS' && matrix.arch == 'universal' && inputs.macos-regression-manifest != '' }}
+        run: |
+          python_command=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python_command=python; fi
+          "$python_command" -B - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          runner_os = os.environ["RUNNER_OS"]
+          package_arch = os.environ["PACKAGE_ARCH"]
+          patterns = {"macOS": "*.dmg", "Windows": "*.msi", "Linux": "*.AppImage"}
+          pattern = patterns[runner_os]
+          packages = [path for path in Path("dist/release").glob(pattern) if path.is_file()]
+          status = "0 scenarios configured."
+          if os.environ["SCENARIOS_CONFIGURED"] == "true":
+              status = "Scenarios configured in the macOS release gate."
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"### Release regression on {runner_os} ({package_arch})\n\n{status}\n\n")
+              summary.write(f"- Source commit `{os.environ['GITHUB_SHA']}`\n")
+              if len(packages) == 1:
+                  package = packages[0]
+                  digest = hashlib.sha256()
+                  with package.open("rb") as stream:
+                      for block in iter(lambda: stream.read(1024 * 1024), b""):
+                          digest.update(block)
+                  summary.write(f"- Staged package `{package.name}`\n- SHA-256 `{digest.hexdigest()}`\n")
+              else:
+                  summary.write(f"- Package checksum unavailable. Expected one staged `{pattern}` file.\n")
+          PY
       - name: Check out release regression tooling
         if: matrix.arch == 'universal' && inputs.macos-regression-manifest != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -729,37 +770,6 @@ jobs:
           name: macos-regression-results-${{ github.run_attempt }}
           path: ${{ steps.macos-regression.outputs.evidence-path }}
           if-no-files-found: warn
-      - name: Record macOS regression setup
-        # Limit onboarding to Craft desktop apps. PhotoCraft uses its existing manifest path.
-        if: >-
-          matrix.arch == 'universal' && inputs.macos-regression-manifest == '' &&
-          github.ref == 'refs/heads/release' &&
-          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-          contains(fromJSON('[
-          "storytold/anicraft", "storytold/cadcraft", "storytold/craft-anything",
-          "storytold/craft-launcher", "storytold/deckcraft", "storytold/designcraft",
-          "storytold/effectcraft", "storytold/figcraft", "storytold/filmcraft",
-          "storytold/fontcraft", "storytold/gridcraft", "storytold/lightcraft",
-          "storytold/loopcraft", "storytold/materialcraft", "storytold/pdfcraft",
-          "storytold/soundcraft", "storytold/stencilcraft", "storytold/texturecraft",
-          "storytold/vectorcraft", "storytold/wordcraft"
-          ]'), github.repository)
-        continue-on-error: true
-        shell: bash
-        run: |
-          shopt -s nullglob
-          images=(dist/release/*.dmg)
-          {
-            printf '### macOS release regression\n\n0 scenarios configured.\n\n'
-            printf -- '- Source commit `%s`\n' "$BUILD_SHA"
-            if [[ ${#images[@]} -eq 1 && -f "${images[0]}" ]]; then
-              image="${images[0]}"
-              checksum="$(shasum -a 256 < "$image")"
-              printf -- '- Staged DMG `%s`\n- SHA-256 `%s`\n' "${image##*/}" "${checksum%% *}"
-            else
-              printf -- '- Package checksum unavailable. Expected one staged DMG.\n'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload macOS release package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -897,6 +907,7 @@ jobs:
         # standards/processes.md: no custom action may start PowerShell or another script host
         # (PdfCraft 0.23.0's did, and Defender blocked it).
         uses: $/actions/msi-lint
+      - *record-release-regression
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-${{ matrix.arch }}
@@ -1005,6 +1016,7 @@ jobs:
               APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --version || true
             fi
           done
+      - *record-release-regression
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-${{ matrix.arch }}
