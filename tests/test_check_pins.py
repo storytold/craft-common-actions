@@ -87,7 +87,7 @@ def tip(repo, branch):
 
 
 def branch_answer(repo, branch):
-    return {f'/repos/{repo}/branches/{urllib.parse.quote(branch, safe="")}': {'commit': {'sha': tip(repo, branch)}}}
+    return {f'/repos/{repo}/branches/{urllib.parse.quote(branch, safe="")}': {'name': branch, 'commit': {'sha': tip(repo, branch)}}}
 
 
 def compare(repo, branch, sha, status):
@@ -919,7 +919,7 @@ class CheckPinsTests(unittest.TestCase):
         with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
             code, output, _ = self.run_check({})
         self.assertEqual(code, 1, output)
-        self.assertIn("::error file=Cargo.toml::Cargo.toml: dependencies.x has a rev that is not a commit", output)
+        self.assertIn("::error file=Cargo.toml,line=2::Cargo.toml: dependencies.x has a rev that is not a commit", output)
 
     def test_an_empty_rev_is_not_annotated_on_another_line(self):
         self.write('Cargo.toml', 'dependencies.x.git = "https://github.com/storytold/x"\ndependencies.x."r\\u0065v" = ""\n'
@@ -938,7 +938,35 @@ class CheckPinsTests(unittest.TestCase):
         with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
             code, output, _ = self.run_check(answers)
         self.assertEqual(code, 1, output)
-        self.assertIn('::error file=Cargo.toml::Cargo.toml: storytold/x@abcdef0 is not on main', output)
+        self.assertIn('::error file=Cargo.toml,line=2::Cargo.toml: storytold/x@abcdef0 is not on main', output)
+
+    def test_an_escaped_rev_whose_text_is_nowhere_else_is_annotated_on_its_line(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v.1', 'ahead'),
+                   '/repos/storytold/x/commits/v.1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, _ = self.parses('[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "\\u0076.1" }\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=2::', output)
+
+    def test_many_rev_constants_are_numbered_in_order(self):
+        self.write('src/fork.rs', ''.join(f'#[cfg(feature = "f{n}")]\nconst REV: &str = "{MERGED}";\n' for n in range(3))
+                   + 'const REV: &str =\n    "' + OTHER + '";\n')
+        self.assertEqual([line for line, _ in check_pins.rev_constants((self.root / 'src/fork.rs').read_text(), 'REV')],
+                         [2, 4, 6, 8])
+
+    def test_the_lines_of_many_rev_constants_are_counted_in_one_pass(self):
+        text = ''.join(f'#[cfg(feature = "f{n}")]\nconst REV: &str = "{MERGED}";\n' for n in range(200))
+        scanned = []
+
+        class Counted(str):
+            def count(self, sub, start=0, end=None):
+                scanned.append((end if end is not None else len(self)) - start)
+                return str.count(self, sub, start, len(self) if end is None else end)
+
+        blank = check_pins.blank_code
+        with patch.object(check_pins, 'blank_code', side_effect=lambda code, strings=False: Counted(blank(code, strings))):
+            found = check_pins.rev_constants(text, 'REV')
+        self.assertEqual(found[-1][0], 400)
+        self.assertLessEqual(sum(scanned), len(text))
 
     def test_a_rev_in_a_table_that_closes_far_below_is_annotated_on_its_line(self):
         long_url = '\\\n'.join(['https://github.com/storytold/x'] + [''] * 59 + ['?ref=1.0.0'])
@@ -1176,6 +1204,15 @@ class CheckPinsTests(unittest.TestCase):
         self.assertIn('Cargo.toml: it is larger than 1 MiB, which check-pins does not read', output)
         self.assertIn('src/fork.rs: it is larger than 1 MiB, which check-pins does not read for REV', output)
         self.assertEqual(calls, [])
+
+    def test_a_renamed_integration_branch_fails(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui?branch=next#{MERGED}'))
+        # GitHub follows the old name of a renamed branch to the branch's new name.
+        answers = {'/repos/storytold/egui/branches/next': {'name': 'main', 'commit': {'sha': tip('storytold/egui', 'main')}},
+                   f'/repos/storytold/egui/compare/{tip("storytold/egui", "main")}...{MERGED}': {'status': 'behind'}}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('storytold/egui has no branch next (set it in integration-branches)', output)
 
     def test_a_file_outside_the_checkout_is_not_read(self):
         outside = Path(self.temp.name).parent / f'{Path(self.temp.name).name}-outside.rs'

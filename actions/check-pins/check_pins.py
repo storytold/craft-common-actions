@@ -378,10 +378,11 @@ def rev_lines(text, wanted, budget=None):
             previous = end
             if end >= number:
                 break
-    # A path no parse placed (its rev written with escapes, say) gets the line where the string at
-    # its `rev` key starts, when the scan has room in the budget.
-    for path, numbers in holding.items():
-        if path not in done and numbers and not spent:
+    # A path no parse placed (its rev written with escapes, say, whether or not its text is also
+    # elsewhere) gets the line where the string at its `rev` key starts, when the scan has room in
+    # the budget.
+    for path in holding:
+        if path not in done and not spent:
             line = assignment(path, None)
             if line is not None:
                 found[path] = line
@@ -622,7 +623,7 @@ def rev_constants(text, constant):
     # one sweep keeps the groups open at the declaration on a stack, the innermost on top.
     macros = macro_spans(blanked)
     following, open_groups = 0, []
-    found = []
+    found, number, counted = [], 1, 0
     for match in declaration.finditer(blanked):
         if match[0].count('(') != match[0].count(')'):
             # Parentheses that do not pair up are not a type's (a macro's delimiters, say).
@@ -638,7 +639,10 @@ def rev_constants(text, constant):
             # A rule's matcher, or a template that takes the value from the macro's input.
             continue
         value = literal.match(code, match.end())
-        number = code.count('\n', 0, value.start() if value else match.start()) + 1
+        # Declarations come in order, so the newlines are counted on from the previous one.
+        position = value.start() if value else match.start()
+        number += code.count('\n', counted, position)
+        counted = position
         found.append((number, None if not value else unescape(value[1]) if value[1] is not None else value[3]))
     return found
 
@@ -1028,8 +1032,11 @@ def verdict(repo, rev, api, branches):
             if not info or not info.get('default_branch'):
                 return f'{repo}@{shown_rev(rev)} cannot be checked: GitHub has no repository {repo}', None
             branch = info['default_branch']
-        tip = ((api.get(f'/repos/{repo}/branches/{quoted(branch, safe="")}') or {}).get('commit') or {}).get('sha')
-        if not isinstance(tip, str) or not re.fullmatch(r'[0-9a-f]{40}', tip):
+        found = api.get(f'/repos/{repo}/branches/{quoted(branch, safe="")}')
+        found = found if isinstance(found, dict) else {}
+        tip = (found.get('commit') or {}).get('sha')
+        # GitHub answers for a renamed branch with the branch under its new name.
+        if found.get('name') != branch or not isinstance(tip, str) or not re.fullmatch(r'[0-9a-f]{40}', tip):
             return f'{repo}@{shown_rev(rev)} cannot be checked: {repo} has no branch {branch} (set it in integration-branches)', None
         compare = api.get(f'/repos/{repo}/compare/{tip}...{quoted(rev, safe="")}?per_page=1')
     except ApiError as error:
