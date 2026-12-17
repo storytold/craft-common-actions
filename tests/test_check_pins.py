@@ -210,6 +210,15 @@ class CheckPinsTests(unittest.TestCase):
         self.assertNotIn('secret', output)
         self.assertEqual(calls, [])
 
+    def test_a_patch_source_url_is_shown_without_its_credentials(self):
+        self.write('Cargo.toml', '[patch."https://user:secret@github.com/storytold/egui"]\n'
+                   'egui = { git = "https://github.com/storytold/egui", branch = "next" }\n')
+        code, output, calls = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn('Cargo.toml: patch.https://github.com/storytold/egui.egui is a git dependency with no rev', output)
+        self.assertNotIn('secret', output)
+        self.assertEqual(calls, [])
+
     def test_a_full_hash_rev_is_still_compared(self):
         self.write('Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "{MERGED}" }}\n')
         code, output, calls = self.run_check({**default_branch('storytold/x'), **compare('storytold/x', 'main', MERGED, 'behind')})

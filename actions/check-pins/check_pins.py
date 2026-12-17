@@ -522,7 +522,8 @@ def manifest_pins(path, text):
 
     locator = Locator(text)
     for key, git, rev in entries:
-        where = '.'.join(key)
+        # A [patch] table's source may be a URL with credentials, shown without them.
+        where = '.'.join(shown(part) if key[0] == 'patch' and index == 1 else part for index, part in enumerate(key))
         repo = repo_of(git) if isinstance(git, str) else None
         line = locator.line(key, rev) if isinstance(rev, str) else None
         if rev is None:
