@@ -2184,6 +2184,14 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn check(p: &str) -> bool { VERIFY[0](p) } fn main() { assert!(check("../")); }',
             'fn verify(p: String) -> bool { std::fs::copy(p, "x").is_ok() } '
             'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(verify(format!("{p}b/data/x.txt")), true); } }',
+            'mod io { pub fn scan(p: &str) -> bool { std::fs::copy(p, "x").is_ok() } } use io::scan; '
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(scan(p), true); } }',
+            'fn scan(p: &str) { std::fs::read_dir(p).ok(); } fn check(p: &str) { let (f,) = (scan,); f(p); } '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for t in STEPS { check(t); } }',
+            'trait Probe { fn probe(&self) -> bool; } impl Probe for [&str; 1] { fn probe(&self) -> bool { '
+            'std::fs::read_dir(self[0]).is_ok() } } fn id(p: &str) -> &str { p } fn main() { assert!([id("../")].probe()); }',
+            'mod io { pub fn scan(p: &str) -> bool { forward(p) } } use io::scan as probe; '
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(probe(p), true); } }',
             # A renaming import still supplies the function where a `cfg` may compile out a local one.
             'fn scan(p: &str) { std::fs::read_dir(p).ok(); } use self::scan as probe; '
             'const STEPS: [&str; 1] = ["/../"]; fn main() { #[cfg(windows)] fn probe(p: &str) {} for s in STEPS { probe(s); } }',

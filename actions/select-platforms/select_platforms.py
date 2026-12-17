@@ -1182,11 +1182,11 @@ def tuple_data_literals(code, text):
                     name = call.strip()
                     functions = (_local_function_binds(code, name, start + position)
                                  or _parent_function_binds(code, name, start + position))
-                    # In a loop over a bound table, a name that a `let`, a parameter or a renaming
-                    # import may bind (`let probe = scan;`, `use self::scan as probe;`) may call any
-                    # reader, so it keeps the read.
+                    # In a loop over a bound table, a name that a `let` or a parameter may bind
+                    # (`let probe = scan;`) may call any reader, and a visible import of it
+                    # (`use io::scan;`, `use self::scan as probe;`) may bring in one.
                     reads = (bound and (_names_binding(code, name, start + position)
-                                        or any(renamed for _, renamed, _ in _imports(code).get(name, ())))
+                                        or _import_reads(code, name, start + position))
                              or any(_function_body_reads_path(code, function, set(), filesystem_only=True)
                                     for function in functions))
                 helper_reads[(call, position)] = reads
@@ -1618,7 +1618,9 @@ def _import_reads(code, name, position, plain_unknown=True, visited=None):
         functions = _path_declarations(code, path, start) if not path.endswith('*') else ()
         if not functions and (renamed or plain_unknown):
             return True
-        if any(_function_body_reads_path(code, function, visited, filesystem_only=True) for function in functions):
+        # A renamed target is checked without trusting calls the step cannot resolve, since a
+        # wrapper may pass the value on to a function of another file.
+        if any(_function_body_reads_path(code, function, visited, filesystem_only=not renamed) for function in functions):
             return True
     return False
 
@@ -1820,13 +1822,20 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
             # target is checked, since a `cfg` or a reassignment decides which one runs, and one the
             # step cannot resolve may reach the filesystem.
             at = _block_scopes(code, position)
-            for alias in re.finditer(r'\blet\s+(?:mut\s+)?(?:r#)?' + re.escape(name)
-                                     + r'\s*(?::[^=;]+)?=\s*(?:r#)?(\w+(?:\s*::\s*(?:r#)?\w+)*)\s*;', inner[:call.start()]):
-                if at[:len(scopes := _block_scopes(code, body + alias.start()))] == scopes:
-                    targets = _path_declarations(code, alias[1], body + alias.start())
-                    if not targets:
-                        return True
-                    functions = tuple(functions) + tuple(targets)
+            alias_pattern = re.compile(r'\blet\s+(?:mut\s+)?(?:r#)?' + re.escape(name)
+                                       + r'\s*(?::[^=;]+)?=\s*(?:r#)?(\w+(?:\s*::\s*(?:r#)?\w+)*)\s*;')
+            identifier = re.compile(r'(?<![\w#])(?:r#)?' + re.escape(name) + r'\b')
+            for binding in re.finditer(r'\blet\s+([^=;]+)=', inner[:call.start()]):
+                if (not identifier.search(binding[1])
+                        or at[:len(scopes := _block_scopes(code, body + binding.start()))] != scopes):
+                    continue
+                alias = alias_pattern.match(inner, binding.start())
+                # A binding other than a plain alias (`let (f,) = (scan,);`) holds what the step
+                # cannot resolve.
+                targets = _path_declarations(code, alias[1], body + alias.start()) if alias else ()
+                if not targets:
+                    return True
+                functions = tuple(functions) + tuple(targets)
             if _import_reads(code, name, position, plain_unknown=False, visited=visited):
                 return True
         if not functions and not filesystem_only:
@@ -2197,10 +2206,11 @@ def is_call_data(code, start, end):
         if macro:
             argument = code[first:last]
             # A call of an indexed or parenthesized value (`readers[0](id("../"))`) is a call the
-            # scanner does not name.
+            # scanner does not name, and a method on an array or index (`[id("../")].probe()`) has a
+            # receiver it does not follow.
             return (_is_data_macro(code, call, STRICT_DATA_MACROS, call_start=position)
                     and '{' not in argument and '|' not in argument and not re.search(r'::\s*<', argument)
-                    and not re.search(r'[\])]\s*\(', argument))
+                    and not re.search(r'[\])]\s*\(|\]\s*\.', argument))
         if not _known_non_reading_call(code, call, first, position):
             return False
     return False
