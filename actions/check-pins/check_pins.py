@@ -9,8 +9,11 @@ The pins are read from the checked-out tree:
     [dev-dependencies], [build-dependencies], their [target.<cfg>.*] forms,
     [workspace.dependencies], [patch.<source>] and [replace];
   - the Rust string constants named by --extra-rev-files, one `path:CONSTANT=owner/repo` per line,
-    for a commit a source file holds with no URL beside it. The literal may be on a later line than
-    the declaration. Declarations inside comments and string literals are skipped.
+    for a commit a source file holds with no URL beside it: constants typed `&str` or
+    `&'static str`, `str` also written as a `core::primitive` or `std::primitive` path, the literal
+    plain (with its escapes decoded) or raw. The literal may be on a later line than the
+    declaration. Declarations inside comments and string literals, declarations with no value and
+    constants of other types are skipped.
 
 For each distinct repository and commit, the branch's tip is read and the GitHub compare API is
 asked for `<tip>...<commit>`: `identical` or `behind` means the branch contains the commit, and
@@ -18,9 +21,13 @@ anything else fails. The branch is the one --integration-branches names for the 
 storytold/egui=next, storytold/winit=craft/0.30.13 and storytold/harfbuzz=rust-subset-15.0.0), or
 else the repository's default branch; a named branch the repository does not have fails. A failing
 commit that is the head of an open pull request in its repository is reported with that pull
-request's number. A pin whose GitHub repository cannot be told from its URL fails, and so does a
-named constant that is not in its file. A GitHub request that fails is tried three times, then the
-step fails. Each answer is kept for the rest of the run.
+request's number, once every pin has been compared. A pin whose GitHub repository cannot be told
+from its URL fails, and so does a named constant that is not in its file. A GitHub request that
+fails is tried three times, sleeping at most 15 seconds in all between attempts, then the step
+fails; so does a request GitHub rate-limits for longer than that sleep. After a rate limit, a
+branch or compare request to the same GitHub API sleeps until the limit resets when that fits in
+the request's 15 seconds and fails without being sent otherwise, and a pull request lookup is
+skipped until the limit resets. Each answer is kept for the rest of the run.
 
 Usage: check_pins.py [--directory DIR] [--integration-branches LIST] [--extra-rev-files LINES] [--require-git]
 --require-git (the action passes it) fails when DIR is not a git checkout.
@@ -28,13 +35,18 @@ It needs Python 3.11 or newer (tomllib).
 The token is $GITHUB_TOKEN (optional), the API is $GITHUB_API_URL (default https://api.github.com).
 """
 import argparse
+import bisect
+import datetime
+import email.utils
 import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
+import threading
 import time
 try:
     import tomllib
@@ -47,6 +59,19 @@ import urllib.request
 DEFAULT_BRANCHES = 'storytold/egui=next,storytold/winit=craft/0.30.13,storytold/harfbuzz=rust-subset-15.0.0'
 ATTEMPTS = 3
 LOOKUP_FAILURES = 2
+# Lines past a line holding a rev that the locator reads to close the table or string around it.
+LOCATE_LINES = 50
+# Characters of a manifest the locator parses at most, over all its parses; past them a failing pin
+# is annotated on its file alone.
+LOCATE_CHARACTERS = 2_000_000
+# Distinct revs of one manifest the locator looks for in one pass at most.
+LOCATE_REVS = 100
+# Seconds a request's retries wait in all (5, then 10).
+RETRY_DELAYS = 15
+# Bytes of a 403 answer read to find a secondary rate limit's message, and the seconds the read
+# may take.
+RATE_LIMIT_BODY = 4096
+RATE_LIMIT_BODY_SECONDS = 5
 # A GitHub repository URL as Cargo takes it (https, ssh, or ssh over port 443), with an optional
 # .git and trailing slash.
 GITHUB_URL = re.compile(
@@ -71,6 +96,8 @@ STR_TYPE = re.compile(r"&\s*(?:'static(?:\s+|(?=::)))?(?:(?:::\s*)?(?:r#)?(?:cor
 
 
 class Pin:
+    """A pinned commit; line is its line number, None, or a function that returns one of them."""
+
     def __init__(self, file, line, repo, rev):
         self.file, self.line, self.repo, self.rev = file, line, repo, rev
 
@@ -120,6 +147,140 @@ def line_of(text, needle):
     return None
 
 
+def rev_lines(text, wanted, budget=None):
+    """{key path: line number} for each dependency key path in wanted ({key path: rev}): the line
+    holding the rev text where TOML reads that rev in place; an empty rev gets no line. The
+    lines holding any wanted text are taken in order, and for each the start of text that ends on
+    it, or on one of the LOCATE_LINES lines after it, is parsed while budget (a one-item list of
+    characters, LOCATE_CHARACTERS when not given) has room for it; each parse takes its length. A
+    path a parse places for the first time gets its first line holding the text after the previous
+    successful parse, and no line when there is none (a rev written with escapes). A path no parse
+    places gets the first line holding its text, unless the budget ran out first, when it gets no
+    line. Finding the lines that hold the revs' text is one scan, which takes the text's length
+    for each rev from the budget too; a rev it has no room for is not located. Only the paths each
+    parse places are kept, not the parse."""
+    budget = [LOCATE_CHARACTERS] if budget is None else budget
+    # A rev longer than any ref name (which the check rejects anyway) is not looked for.
+    wanted = {path: rev for path, rev in wanted.items() if 0 < len(rev) <= 255}
+    if not wanted:
+        return {}
+    # The scan below tries every rev at every character, so it costs the text's length for each
+    # rev: the revs half the budget can afford (LOCATE_REVS at most) are looked for, leaving the
+    # rest for parses, and the others are not located (their pins are annotated on the file
+    # alone).
+    affordable = min(LOCATE_REVS, budget[0] // 2 // max(len(text), 1))
+    revs = list(dict.fromkeys(wanted.values()))[:affordable]
+    if not revs:
+        budget[0] = 0
+        return {}
+    budget[0] -= len(text) * len(revs)
+    lines, found = text.splitlines(keepends=True), {}
+    # ends[count]: the characters in the first count lines.
+    ends = [0]
+    for line in lines:
+        ends.append(ends[-1] + len(line))
+    # One list of lines per distinct rev, shared by the paths pinned to it, from one scan of the
+    # text for all of them: at each place the longest rev starting there is found, and with it
+    # every rev that is a start of that one.
+    revs.sort(key=len, reverse=True)
+    wanted = {path: rev for path, rev in wanted.items() if rev in revs}
+    any_rev = re.compile('(?=(' + '|'.join(map(re.escape, revs)) + '))')
+    starts = {rev: [other for other in revs if rev.startswith(other)] for rev in revs}
+    by_rev = {rev: [] for rev in revs}
+    for number, line in enumerate(lines, 1):
+        if not line.lstrip().startswith('#'):
+            longest = {match.group(1) for match in any_rev.finditer(line.rstrip('\r\n'))}
+            held = {start for rev in longest for start in starts[rev]}
+            for rev in held:
+                by_rev[rev].append(number)
+    holding = {path: by_rev[rev] for path, rev in wanted.items()}
+
+    def placed(count):
+        """The wanted paths whose rev is in place in the first count lines; None when they do not
+        parse."""
+        try:
+            data = tomllib.loads(''.join(lines[:count]))
+        except tomllib.TOMLDecodeError:
+            return None
+        result = set()
+        for path, rev in wanted.items():
+            node = data
+            for key in path:
+                node = node.get(key) if isinstance(node, dict) else None
+            if isinstance(node, dict) and node.get('rev') == rev:
+                result.add(path)
+        return result
+
+    previous, done, unparsed, spent = 0, set(), set(), False
+    for number in sorted({number for numbers in by_rev.values() for number in numbers}):
+        if len(done) == len(wanted) or spent:
+            break
+        # The line before the candidate comes first: a parse that ends there moves `previous` past
+        # the lines holding the text that come before it.
+        for end in range(max(number - 1, previous + 1), min(number + LOCATE_LINES, len(lines)) + 1):
+            if end in unparsed:
+                continue
+            if budget[0] < ends[end]:
+                spent = True
+                break
+            budget[0] -= ends[end]
+            paths = placed(end)
+            if paths is None:
+                unparsed.add(end)
+                continue
+            # A path placed now got its rev after the previous parse that did not place it, on the
+            # first line holding the text since then.
+            for path in paths - done:
+                numbers = holding[path]
+                after = bisect.bisect_right(numbers, previous)
+                line = numbers[after] if after < len(numbers) and numbers[after] <= end else None
+                if line is not None:
+                    found[path] = line
+                done.add(path)
+            previous = end
+            if end >= number:
+                break
+    for path, numbers in holding.items():
+        if path not in done and numbers and not spent:
+            found[path] = numbers[0]
+    return found
+
+
+class Locator:
+    """The lines of one manifest's revs, located only for pins whose annotations need them: each
+    such pin's line is requested first, and the first line read locates every requested one in a
+    single pass of rev_lines, with one LOCATE_CHARACTERS budget for the manifest."""
+
+    def __init__(self, text):
+        self.text, self.budget, self.requested, self.found = text, [LOCATE_CHARACTERS], {}, {}
+
+    def line(self, key, rev):
+        return Line(self, key, rev)
+
+    def locate(self, key):
+        if self.requested:
+            located = rev_lines(self.text, self.requested, self.budget)
+            # A key the pass leaves out is not located again.
+            self.found.update({key: located.get(key) for key in self.requested})
+            self.requested = {}
+        return self.found.get(key)
+
+
+class Line:
+    """The line of one rev in a manifest: request() asks for it, and calling it returns it."""
+
+    def __init__(self, locator, key, rev):
+        self.locator, self.key, self.rev = locator, key, rev
+
+    def request(self):
+        if self.key not in self.locator.found:
+            self.locator.requested[self.key] = self.rev
+
+    def __call__(self):
+        self.request()
+        return self.locator.locate(self.key)
+
+
 def lock_pins(path, text):
     pins, problems = [], []
     try:
@@ -151,44 +312,46 @@ def manifest_pins(path, text):
     except tomllib.TOMLDecodeError as error:
         return [], [(path, None, f'{path} is not valid TOML: {error}')]
 
-    def entry(where, dependency):
-        git = dependency.get('git') if isinstance(dependency, dict) else None
-        if not isinstance(git, str) or 'rev' not in dependency:
-            return
-        rev = dependency['rev']
-        repo = repo_of(git)
-        line = line_of(text, rev) if isinstance(rev, str) else None
+    entries = []
+
+    def table(where, dependencies):
+        if isinstance(dependencies, dict):
+            for name, dependency in dependencies.items():
+                git = dependency.get('git') if isinstance(dependency, dict) else None
+                if isinstance(git, str) and 'rev' in dependency:
+                    entries.append(((*where, name), git, dependency['rev']))
+
+    def sections(where, owner):
+        """The dependency tables of a manifest or of one of its target tables; where is the key
+        path of owner."""
+        for key in DEPENDENCY_TABLES:
+            table((*where, key), owner.get(key))
+
+    def tables(key):
+        value = manifest.get(key)
+        return value.items() if isinstance(value, dict) else ()
+
+    sections((), manifest)
+    for cfg, target in tables('target'):
+        if isinstance(target, dict):
+            sections(('target', cfg), target)
+    for key, value in tables('workspace'):
+        if key == 'dependencies':
+            table(('workspace', 'dependencies'), value)
+    for source, patches in tables('patch'):
+        table(('patch', source), patches)
+    table(('replace',), manifest.get('replace'))
+
+    locator = Locator(text)
+    for key, git, rev in entries:
+        where, repo = '.'.join(key), repo_of(git)
+        line = locator.line(key, rev) if isinstance(rev, str) else None
         if not isinstance(rev, str) or not REV_TEXT.fullmatch(rev):
             problems.append((path, line, f'{path}: {where} has a rev that is not a commit: {rev!r}'))
         elif not repo:
             problems.append((path, line, f'{path}: {where} pins {rev[:10]} from {shown(git)}, which is not a GitHub repository'))
         else:
             pins.append(Pin(path, line, repo, rev))
-
-    def table(where, dependencies):
-        if isinstance(dependencies, dict):
-            for name, dependency in dependencies.items():
-                entry(f'{where}.{name}', dependency)
-
-    def sections(where, owner):
-        """The dependency tables of a manifest or of one of its target tables."""
-        for key in DEPENDENCY_TABLES:
-            table(f'{where}{key}', owner.get(key))
-
-    def tables(key):
-        value = manifest.get(key)
-        return value.items() if isinstance(value, dict) else ()
-
-    sections('', manifest)
-    for cfg, target in tables('target'):
-        if isinstance(target, dict):
-            sections(f'target.{cfg}.', target)
-    for key, value in tables('workspace'):
-        if key == 'dependencies':
-            table('workspace.dependencies', value)
-    for source, patches in tables('patch'):
-        table(f'patch.{source}', patches)
-    table('replace', manifest.get('replace'))
     return pins, problems
 
 
@@ -345,8 +508,8 @@ def collect(root, extra):
     for path, constant, repo in extra:
         try:
             text = (root / path).read_text(encoding='utf-8')
-        except OSError as error:
-            problems.append((path, None, f'{path}: cannot read it for {constant} ({error.strerror or error})'))
+        except (OSError, UnicodeDecodeError) as error:
+            problems.append((path, None, f'{path}: cannot read it for {constant} ({getattr(error, "strerror", None) or error})'))
             continue
         found = rev_constants(text, constant)
         if not found:
@@ -367,40 +530,113 @@ class ApiError(Exception):
         self.rate_limited = rate_limited
 
 
-def rate_limited(error):
-    """Whether an HTTP error is GitHub's rate limit: 429, or 403 with no requests left, a
-    Retry-After header or a message that names a rate limit (a secondary rate limit)."""
-    if error.code == 429:
-        return True
-    if error.code != 403:
-        return False
-    headers = error.headers or {}
-    if headers.get('x-ratelimit-remaining') == '0' or headers.get('retry-after') is not None:
-        return True
+def error_body(error):
+    """Up to RATE_LIMIT_BODY bytes of an HTTP error's body, lowercased; b'' when it cannot be read
+    or does not arrive within RATE_LIMIT_BODY_SECONDS, and then the read is interrupted."""
+    result = []
+
+    def read():
+        try:
+            result.append(error.read(RATE_LIMIT_BODY) or b'')
+        except Exception:  # noqa: BLE001 - any failure leaves the body unread
+            pass
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    wait_for(reader, RATE_LIMIT_BODY_SECONDS)
+    if reader.is_alive():
+        interrupt(error)
+    return result[0].lower() if result else b''
+
+
+def wait_for(thread, seconds):
+    """Wait for thread to end, at most seconds."""
+    thread.join(seconds)
+
+
+def interrupt(error):
+    """Stop a stalled read of an HTTP error's body by shutting down the socket under the response
+    (the caller closes the response). A read the shutdown does not end (on Windows, a blocked
+    receive can stay blocked) ends at the request's 60-second socket timeout."""
+    sock = getattr(getattr(getattr(getattr(error, 'fp', None), 'fp', None), 'raw', None), '_sock', None)
     try:
-        body = error.read() or b''
-    except (OSError, AttributeError, ValueError, http.client.HTTPException):
-        body = b''
-    return b'rate limit' in body.lower()
+        if sock is not None:
+            sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
-def rate_limit_wait(error, now):
-    """Seconds until a rate limit resets: Retry-After, else x-ratelimit-reset (epoch seconds) when
-    the quota is spent, else one minute."""
+def close_in_background(response):
+    """Close a response on a thread of its own, so a close that waits for a read does not hold up
+    the caller."""
+    def close():
+        try:
+            response.close()
+        except Exception:  # noqa: BLE001 - the response is done with either way
+            pass
+    threading.Thread(target=close, daemon=True).start()
+
+
+def rate_limit(error):
+    """The kind of GitHub rate limit an HTTP error is: 'secondary' (it applies to every request)
+    when its message names a secondary rate limit, 'primary' (one API's quota is spent) when no
+    requests are left and its message says the API rate limit was exceeded, 'unclear' when no
+    requests are left and the message does not say which (it may be either), 'secondary' for any
+    other 429, Retry-After or message naming a rate limit, else None."""
+    if error.code not in (403, 429):
+        return None
     headers = error.headers or {}
-    retry = headers.get('retry-after')
-    if retry is not None and retry.strip().isdigit():
-        return int(retry)
+    spent = headers.get('x-ratelimit-remaining') == '0'
+    # A blank Retry-After counts as absent.
+    if not spent and (error.code == 429 or (headers.get('retry-after') or '').strip()):
+        return 'secondary'
+    # Only the message can tell a secondary limit from a spent quota, or a refusal from a limit.
+    body = error_body(error)
+    if b'secondary rate limit' in body:
+        return 'secondary'
+    if spent:
+        return 'primary' if b'api rate limit exceeded' in body else 'unclear'
+    return 'secondary' if b'rate limit' in body else None
+
+
+def retry_after(value, now):
+    """Seconds a Retry-After header value asks to wait, given as seconds or as an HTTP date; None
+    when it is missing or cannot be read."""
+    if value is None or not value.strip():
+        return None
+    digits = value.strip().lstrip('0') or '0'
+    if re.fullmatch(r'[0-9]{1,10}', digits):
+        return int(digits)
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            # An HTTP date without a zone (the asctime form) is in UTC.
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        return max(0, when.timestamp() - now)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def rate_limit_pauses(error, kind, quota, now):
+    """{API: seconds} each API (search, or core for the rest) waits after a rate limit of kind on
+    quota: Retry-After pauses both, and so does a secondary limit without it (for one minute) and
+    an unclear one (until the spent quota's x-ratelimit-reset when it reports one, else for one
+    minute); a spent quota pauses quota until the later of x-ratelimit-reset (epoch seconds) and
+    Retry-After, or for one minute when neither is given. Both apply when a response reports
+    both."""
+    headers = error.headers or {}
+    retry = retry_after(headers.get('retry-after'), now)
     reset = headers.get('x-ratelimit-reset')
-    if primary_rate_limit(error) and reset is not None and reset.strip().isdigit():
-        return max(0, int(reset) - now)
-    return 60
-
-
-def primary_rate_limit(error):
-    """Whether a rate limit is the spent quota of one API (search, or the rest), not a secondary
-    limit that applies to every request."""
-    return (error.headers or {}).get('x-ratelimit-remaining') == '0'
+    reset = max(0, int(reset) - now) if reset is not None and re.fullmatch(r'[0-9]{1,12}', reset.strip()) else None
+    spent = headers.get('x-ratelimit-remaining') == '0'
+    pauses = {}
+    if kind in ('secondary', 'unclear') or retry is not None:
+        # A Retry-After may come with a secondary limit whose message was not read.
+        both = retry if retry is not None else reset if kind == 'unclear' and reset is not None else 60
+        pauses = {'search': both, 'core': both}
+    if spent:
+        known = [wait for wait in (reset, retry) if wait is not None]
+        pauses[quota] = max(pauses.get(quota, 0), max(known) if known else 60)
+    return pauses
 
 
 class GitHub:
@@ -424,60 +660,90 @@ class GitHub:
         with urllib.request.urlopen(request, timeout=60) as response:
             return json.loads(response.read() or b'null')
 
-    def get(self, path, stop_at_rate_limit=False):
+    def get(self, path, optional=False):
         """The JSON answer; None for 404 and 422 (no such repository or commit); raises ApiError
         after ATTEMPTS failures of any other kind, and again for every later call with the path.
-        With stop_at_rate_limit, a rate limit raises at once, and so does every such call under the
-        same quota (search, or the rest of the API; both for a secondary limit) without a request
-        until the limit resets."""
+        A request waits at most RETRY_DELAYS seconds in all. A rate limit pauses its quota (search,
+        or the rest of the API; both for a secondary limit) until it resets. An optional request
+        raises at a rate limit, or during a pause without being sent. A required one waits for a
+        limit that resets within the seconds it has left, else raises."""
         if path in self.cache:
             if isinstance(self.cache[path], ApiError):
                 raise self.cache[path]
             return self.cache[path]
         quota = 'search' if path.startswith('/search/') else 'core'
-        if stop_at_rate_limit and self.clock() < self.limited.get(quota, 0):
-            raise ApiError(f'GET {path} skipped: the {quota} rate limit was reached', True)
-        last = None
+        pause = max(0, self.limited.get(quota, 0) - self.clock())
+        if pause:
+            if optional or pause > RETRY_DELAYS:
+                raise ApiError(f'GET {path} not sent: GitHub rate limit for the {quota} API', True)
+            self.sleep(pause)
+        last, waited = None, pause
         for attempt in range(ATTEMPTS):
             try:
                 answer = self.opener(path)
                 break
             except urllib.error.HTTPError as error:
                 if error.code in (404, 422):
+                    close_in_background(error)
                     answer = None
                     break
                 last = f'HTTP {error.code}'
-                if stop_at_rate_limit and rate_limited(error):
-                    until = self.clock() + rate_limit_wait(error, self.clock())
-                    for spent in [quota] if primary_rate_limit(error) else ['search', 'core']:
-                        self.limited[spent] = max(self.limited.get(spent, 0), until)
-                    raise ApiError(f'GET {path} failed ({last})', True)
+                # The headers' waits count from their arrival, before any time spent on the body.
+                arrived = self.clock()
+                kind = rate_limit(error)
+                # Done with the response: a cached failure keeps the error, not its connection.
+                close_in_background(error)
+                if kind:
+                    for api, pause in rate_limit_pauses(error, kind, quota, arrived).items():
+                        self.limited[api] = max(self.limited.get(api, 0), arrived + pause)
+                    # A limit that has already reset still gets the usual delay.
+                    wait = self.limited.get(quota, 0) - self.clock()
+                    if wait <= 0:
+                        wait = max(0, min(5 * (attempt + 1), RETRY_DELAYS - waited))
+                    if optional or attempt + 1 == ATTEMPTS or wait > RETRY_DELAYS - waited:
+                        failure = ApiError(f'GET {path} failed: GitHub rate limit ({last})', True)
+                        if attempt + 1 == ATTEMPTS and not optional:
+                            # Every attempt was used, as for any other failure: kept for the run.
+                            # An optional lookup is left to the quota's pause instead.
+                            self.cache[path] = failure
+                        raise failure
+                    self.sleep(wait)
+                    waited += wait
+                    continue
             except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
                 last = str(getattr(error, 'reason', None) or error) or type(error).__name__
-            if attempt + 1 < ATTEMPTS:
-                self.sleep(5 * (attempt + 1))
-        else:
-            self.cache[path] = ApiError(f'GET {path} failed {ATTEMPTS} times ({last})')
-            raise self.cache[path]
+            if attempt + 1 == ATTEMPTS:
+                self.cache[path] = ApiError(f'GET {path} failed {ATTEMPTS} times ({last})')
+                raise self.cache[path]
+            # The usual delay, cut to what is left of RETRY_DELAYS (none when it is spent).
+            delay = max(0, min(5 * (attempt + 1), RETRY_DELAYS - waited))
+            if delay:
+                self.sleep(delay)
+                waited += delay
         self.cache[path] = answer
         return answer
 
 
 def check(pins, api, branches):
     """[(pin, message)] for the pins whose commit is not on their repository's integration branch,
-    one per file and commit (a lockfile repeats a commit for each package it builds). Every pin is
-    checked before any open pull request is looked up for a failing one."""
-    failing = []
-    reported = set()
+    one per file and commit (a lockfile repeats a commit for each package it builds). Each
+    repository and commit is checked once, and every one before any open pull request is looked up
+    for a failing one."""
+    failing, reported, verdicts, hints = [], set(), {}, {}
     for pin in pins:
         if (pin.file, pin.repo, pin.rev) in reported:
             continue
         reported.add((pin.file, pin.repo, pin.rev))
-        why = verdict(pin.repo, pin.rev, api, branches)
-        if why:
-            failing.append((pin, *why))
-    return [(pin, f'{pin.file}: {message}{hint(pin.repo, pin.rev, api, branch) if branch else ""}')
-            for pin, message, branch in failing]
+        if (pin.repo, pin.rev) not in verdicts:
+            verdicts[pin.repo, pin.rev] = verdict(pin.repo, pin.rev, api, branches)
+        if verdicts[pin.repo, pin.rev]:
+            failing.append((pin, *verdicts[pin.repo, pin.rev]))
+    result = []
+    for pin, message, branch in failing:
+        if branch and (pin.repo, pin.rev) not in hints:
+            hints[pin.repo, pin.rev] = hint(pin.repo, pin.rev, api, branch)
+        result.append((pin, f'{pin.file}: {message}{hints.get((pin.repo, pin.rev), "") if branch else ""}'))
+    return result
 
 
 def verdict(repo, rev, api, branches):
@@ -532,7 +798,7 @@ def open_pull_request(repo, rev, api, branch):
         term = rev if re.fullmatch(r'[0-9a-f]{7,40}', rev) else None
         if not re.fullmatch(r'[0-9a-f]{40}', rev):
             try:
-                sha = (api.get(f'/repos/{repo}/commits/{urllib.parse.quote(rev, safe="")}', stop_at_rate_limit=True) or {}).get('sha')
+                sha = (api.get(f'/repos/{repo}/commits/{urllib.parse.quote(rev, safe="")}', optional=True) or {}).get('sha')
             except ApiError as error:
                 if error.rate_limited:
                     return None
@@ -549,7 +815,7 @@ def open_pull_request(repo, rev, api, branch):
                 query = urllib.parse.urlencode({'q': f'{term or rev} repo:{repo} is:pr is:open{qualifier}',
                                                 'per_page': '100', 'page': str(page)})
                 try:
-                    items = (api.get(f'/search/issues?{query}', stop_at_rate_limit=True) or {}).get('items') or []
+                    items = (api.get(f'/search/issues?{query}', optional=True) or {}).get('items') or []
                 except ApiError as error:
                     if error.rate_limited:
                         return fallback
@@ -559,7 +825,7 @@ def open_pull_request(repo, rev, api, branch):
                     if 'pull_request' not in item or not isinstance(number, int):
                         continue
                     try:
-                        pull = api.get(f'/repos/{repo}/pulls/{number}', stop_at_rate_limit=True) or {}
+                        pull = api.get(f'/repos/{repo}/pulls/{number}', optional=True) or {}
                     except ApiError as error:
                         failed.add(number)
                         if error.rate_limited or len(failed) >= LOOKUP_FAILURES:
@@ -615,7 +881,18 @@ def main(argv=None, api=None):
     pins, problems = collect(root, extra)
     failures = problems + [(pin.file, pin.line, message) for pin, message in check(pins, api, branches)]
     annotate = os.environ.get('GITHUB_ACTIONS') == 'true'
-    for file, line, message in sorted(set(failures), key=lambda f: (f[0], f[1] or 0, f[2])):
+    # A manifest line is a function that locates it; it is located only for an annotation, and the
+    # lines of one manifest are requested together so they are located in one pass. Each failure
+    # is kept once (a function stands for its pin, so two pins whose messages read the same both
+    # stay).
+    failures = list(dict.fromkeys(failures))
+    if annotate:
+        for _, line, _ in failures:
+            if callable(line):
+                line.request()
+    failures = [(file, (line() if annotate else None) if callable(line) else line, message)
+                for file, line, message in failures]
+    for file, line, message in sorted(failures, key=lambda f: (f[0], f[1] or 0, f[2])):
         if annotate:
             where = f'file={escape(file, True)}' + (f',line={line}' if line else '')
             print(f'::error {where}::{escape(message)}')

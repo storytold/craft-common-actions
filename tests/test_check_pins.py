@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ACTION_DIR = ROOT / 'actions/check-pins'
 
 sys.path.insert(0, str(ACTION_DIR))
+import check_pins  # noqa: E402
 from check_pins import ApiError, GitHub, main  # noqa: E402
 
 MERGED = 'a' * 40
@@ -37,21 +39,13 @@ class TruncatedBody(io.RawIOBase):
         raise http.client.IncompleteRead(b'')
 
 
-class UnreadBody(io.RawIOBase):
-    """A response body that must not be read."""
-
-    def read(self, *args):
-        raise AssertionError('the body of a required request was read')
-
-
 class FakeApi:
     """Answers GET paths from a table: a dict or list is the JSON answer, an int is an HTTP error
     with that status, 'rate-limited' and 'secondary-rate-limited' are GitHub's 403 rate-limit
     answers (by header and by message), 'truncated-403' is a 403 whose body cannot be read,
-    'truncated' is a body that ends early, 'unread-403' is a 403 whose body fails the test when
-    read, a tuple holds one such answer per request for its key in turn, and a path not in the table
-    is a 404. A key matches its path without the query, or, ending in `/`, every path under it.
-    Records every path asked for."""
+    'truncated' is a body that ends early, a tuple holds one such answer per request for its key in
+    turn, and a path not in the table is a 404. A key matches its path without the query, or, ending
+    in `/`, every path under it. Records every path asked for."""
 
     def __init__(self, answers):
         self.answers = answers
@@ -65,13 +59,12 @@ class FakeApi:
                     asked = sum(1 for c in self.calls if c.split('?')[0] == key or (key.endswith('/') and c.startswith(key)))
                     answer = answer[min(asked, len(answer)) - 1]
                 if answer == 'rate-limited':
-                    raise urllib.error.HTTPError(path, 403, 'rate limit', {'x-ratelimit-remaining': '0'}, None)
+                    message = io.BytesIO(b'{"message": "API rate limit exceeded for installation."}')
+                    raise urllib.error.HTTPError(path, 403, 'rate limit', {'x-ratelimit-remaining': '0'}, message)
                 if answer == 'truncated':
                     raise http.client.IncompleteRead(b'{"sha"')
                 if answer == 'truncated-403':
                     raise urllib.error.HTTPError(path, 403, 'Forbidden', {}, TruncatedBody())
-                if answer == 'unread-403':
-                    raise urllib.error.HTTPError(path, 403, 'Forbidden', {}, UnreadBody())
                 if answer == 'secondary-rate-limited':
                     message = io.BytesIO(b'{"message": "You have exceeded a secondary rate limit."}')
                     raise urllib.error.HTTPError(path, 403, 'Forbidden', {'x-ratelimit-remaining': '4999'}, message)
@@ -247,11 +240,603 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(output.count('failed 3 times (HTTP 503)'), 2, output)
         self.assertEqual(len([c for c in calls if '/compare/' in c]), 3, calls)
 
-    def test_a_refused_required_request_is_retried_without_reading_its_body(self):
-        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={MERGED}#{MERGED}'))
-        code, output, calls = self.run_check({**branch_answer('storytold/egui', 'next'), '/repos/storytold/egui/compare/': 'unread-403'})
+    def test_a_rate_limited_comparison_is_reported_and_not_retried(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={MERGED}#{MERGED}',
+                                      f'git+https://github.com/storytold/egui.git?rev={OTHER}#{OTHER}'))
+        code, output, calls = self.run_check({**branch_answer('storytold/egui', 'next'), '/repos/storytold/egui/compare/': 'rate-limited'})
         self.assertEqual(code, 1, output)
-        self.assertIn('failed 3 times (HTTP 403)', output)
+        self.assertEqual(output.count('GitHub rate limit'), 2, output)
+        self.assertEqual(len([c for c in calls if '/compare/' in c]), 1, calls)
+        self.assertEqual(self.sleeps, [])
+
+    def test_a_required_request_waits_for_a_rate_limit_that_resets_within_its_retries(self):
+        def opener(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(path, 429, 'Too Many Requests', {'retry-after': '6'}, None)
+            return {'status': 'behind'}
+        calls = []
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        self.assertEqual(api.get('/repos/storytold/egui/compare/a...b'), {'status': 'behind'})
+        self.assertEqual(self.sleeps, [6])
+
+    def test_a_commit_pinned_in_two_files_gets_one_verdict(self):
+        self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={MERGED}#{MERGED}'))
+        self.write('Cargo.toml', f'[dependencies]\negui = {{ git = "https://github.com/storytold/egui.git", rev = "{MERGED}" }}\n')
+        answers = {**branch_answer('storytold/egui', 'next'),
+                   '/repos/storytold/egui/compare/': ('rate-limited', {'status': 'behind'})}
+        with patch.object(check_pins, 'verdict', side_effect=check_pins.verdict) as verdicts:
+            code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(verdicts.call_count, 1)
+        self.assertEqual(output.count('GitHub rate limit'), 2, output)
+
+    def test_a_retry_after_date_is_waited_for(self):
+        def opener(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(path, 429, 'Too Many Requests',
+                                             {'retry-after': 'Thu, 01 Jan 1970 00:16:46 GMT'}, None)
+            return {'status': 'behind'}
+        calls = []
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        self.assertEqual(api.get('/repos/storytold/egui/compare/a...b'), {'status': 'behind'})
+        self.assertEqual(self.sleeps, [6])
+
+    def test_a_rev_that_is_not_a_string_is_reported_with_annotations_on(self):
+        code, output, _ = self.parses('[dependencies]\nx = { git = "https://github.com/storytold/x", rev = ["a"] }\n', {})
+        self.assertEqual(code, 1, output)
+        self.assertIn("::error file=Cargo.toml::Cargo.toml: dependencies.x has a rev that is not a commit: ['a']", output)
+
+    def test_failing_pins_of_one_manifest_share_its_parse_budget(self):
+        metadata = ''.join(f'm{n} = "1.0.0"\n' for n in range(200))
+        pins = ''.join(f'x{n} = {{ git = "https://github.com/storytold/x{n}", rev = "1.0.0" }}\n' for n in range(10))
+        answers = {}
+        for n in range(10):
+            answers.update({**default_branch(f'storytold/x{n}'), **compare(f'storytold/x{n}', 'main', '1.0.0', 'ahead'),
+                            f'/repos/storytold/x{n}/commits/1.0.0': {'sha': OPEN_HEAD}})
+        answers['/search/issues'] = {'items': []}
+        with patch.object(check_pins, 'LOCATE_CHARACTERS', 50_000):
+            code, output, _ = self.parses(f'[package.metadata]\n{metadata}\n[dependencies]\n{pins}', answers)
+        self.assertEqual(code, 1, output)
+        self.assertLessEqual(self.located_characters, 50_000)
+
+    def test_a_retry_after_date_a_fraction_of_a_second_away_is_waited_for(self):
+        def opener(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(path, 429, 'Too Many Requests',
+                                             {'retry-after': 'Thu, 01 Jan 1970 00:16:41 GMT'}, None)
+            return {'status': 'behind'}
+        calls = []
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000.25)
+        self.assertEqual(api.get('/repos/storytold/egui/compare/a...b'), {'status': 'behind'})
+        self.assertEqual(self.sleeps, [0.75])
+
+    def test_a_retry_after_date_without_a_zone_is_in_utc(self):
+        def opener(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(path, 429, 'Too Many Requests', {'retry-after': 'Thu Jan  1 00:16:46 1970'}, None)
+            return {'status': 'behind'}
+        calls = []
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        tzset = getattr(check_pins.time, 'tzset', lambda: None)
+        try:
+            with patch.dict(os.environ, {'TZ': 'Asia/Tokyo'}):
+                tzset()
+                self.assertEqual(api.get('/repos/storytold/egui/compare/a...b'), {'status': 'behind'})
+        finally:
+            # The environment is restored by now; read the original zone again.
+            tzset()
+        self.assertEqual(self.sleeps, [6])
+
+    def test_a_rate_limit_that_has_already_reset_still_gets_the_usual_delay(self):
+        def opener(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(path, 429, 'Too Many Requests', {'retry-after': '0'}, None)
+            return {'status': 'behind'}
+        calls = []
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        self.assertEqual(api.get('/repos/storytold/egui/compare/a...b'), {'status': 'behind'})
+        self.assertEqual(self.sleeps, [5])
+
+    def test_a_rate_limit_named_by_its_headers_is_handled_without_reading_the_body(self):
+        reads = []
+
+        class Recorded(io.RawIOBase):
+            def read(self, *args):
+                reads.append(args)
+                return b''
+
+        def opener(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(path, 429, 'Too Many Requests', {'retry-after': '2'}, Recorded())
+            return {'status': 'behind'}
+        calls = []
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        self.assertEqual(api.get('/repos/storytold/egui/compare/a...b'), {'status': 'behind'})
+        self.assertEqual(self.sleeps, [2])
+        self.assertEqual(reads, [])
+
+    def test_a_rev_assignment_in_a_comment_is_not_taken_for_the_rev(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'abcdef0', 'ahead'),
+                   '/repos/storytold/x/commits/abcdef0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, _ = self.parses('[dependencies]\nx = { git = "https://github.com/storytold/x#a", rev = """\n'
+                                      'abcdef0\\\n""" }  # was rev = "abcdef0"\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=3::', output)
+
+    def test_another_dependencys_rev_assignment_is_not_taken_for_the_rev(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'abcdef0', 'ahead'),
+                   '/repos/storytold/x/commits/abcdef0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []},
+                   **default_branch('storytold/y'), **compare('storytold/y', 'main', 'abcdef0', 'behind')}
+        code, output, _ = self.parses('[workspace]\ndependencies = { x = { git = "https://github.com/storytold/x", rev = """\n'
+                                      'abcdef0\\\n'
+                                      '""" }, y = { git = "https://github.com/storytold/y", rev = "abcdef0" } }\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=3::', output)
+
+    def test_a_rev_assignment_of_the_same_alias_in_another_table_is_not_taken_for_the_rev(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'abcdef0', 'ahead'),
+                   '/repos/storytold/x/commits/abcdef0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []},
+                   **default_branch('storytold/y'), **compare('storytold/y', 'main', 'abcdef0', 'behind')}
+        code, output, _ = self.parses(
+            'target = { unix = { dependencies = { d = { git = "https://github.com/storytold/x", rev = """\n'
+            'abcdef0\\\n'
+            '""" } } }, windows = { dependencies = { d = { git = "https://github.com/storytold/y", rev = "abcdef0" } } } }\n',
+            answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=2::', output)
+
+    def test_a_rev_assignment_inside_a_string_is_not_taken_for_the_rev(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'abcdef0', 'ahead'),
+                   '/repos/storytold/x/commits/abcdef0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, _ = self.parses('[dependencies]\nx = { "r\\u0065v" = "abcdef0", git = """\n'
+                                      'rev = "abcdef0"\\\n'
+                                      'https://github.com/storytold/x""" }\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=2::', output)
+
+    def test_a_start_of_text_that_did_not_parse_is_not_parsed_again(self):
+        inside = ''.join('1.0.0\n' for _ in range(3)) + ''.join('text\n' for _ in range(60))
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', '1.0.0', 'ahead'),
+                   '/repos/storytold/x/commits/1.0.0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, parses = self.parses(f'[package]\ndescription = """\n{inside}"""\n\n[dependencies]\n'
+                                           'x = { git = "https://github.com/storytold/x", rev = "1.0.0" }\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=69::', output)
+        located = self.parsed[1:]
+        self.assertEqual(len(located), len(set(located)))
+
+    def test_two_failing_tags_that_read_the_same_are_both_reported_outside_ci(self):
+        self.write('Cargo.toml', '[dependencies]\na = { git = "https://github.com/storytold/x", rev = "refs/tags/v1" }\n'
+                   'b = { git = "https://github.com/storytold/x", rev = "refs/tags/v2" }\n')
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'refs%2Ftags%2Fv1', 'ahead'),
+                   **compare('storytold/x', 'main', 'refs%2Ftags%2Fv2', 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count('storytold/x@refs/tags/ is not on main'), 2, output)
+
+    def test_a_branch_lookup_rate_limited_on_every_attempt_is_not_asked_again_for_another_pin(self):
+        self.write('Cargo.lock', lock(*(f'git+https://github.com/storytold/egui.git?rev={sha}#{sha}' for sha in (MERGED, OTHER, OPEN_HEAD))))
+        calls = []
+
+        def opener(path):
+            calls.append(path)
+            raise urllib.error.HTTPError(path, 429, 'Too Many Requests', {'retry-after': '0'}, None)
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(['--directory', str(self.root)], api=api)
+        self.assertEqual(code, 1, output.getvalue())
+        self.assertEqual(len([c for c in calls if '/branches/' in c]), check_pins.ATTEMPTS, calls)
+
+    def test_a_rate_limit_wait_counts_from_the_headers_not_from_the_body(self):
+        now = [1000]
+
+        class Slow(io.RawIOBase):
+            def read(self, *args):
+                now[0] += 4
+                return b''
+
+        def opener(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(path, 403, 'Forbidden', {'retry-after': '17', 'x-ratelimit-remaining': '0'}, Slow())
+            return {'status': 'behind'}
+        calls = []
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: now[0])
+        self.assertEqual(api.get('/repos/storytold/egui/compare/a...b'), {'status': 'behind'})
+        self.assertEqual(self.sleeps, [13])
+
+    def test_every_error_response_is_closed(self):
+        closed = []
+
+        class Body(io.RawIOBase):
+            def __init__(self, name):
+                super().__init__()
+                self.name = name
+
+            def read(self, *args):
+                return b''
+
+            def close(self):
+                closed.append(self.name)
+                super().close()
+
+        def opener(path):
+            calls.append(path)
+            code, headers = ((429, {'retry-after': '0'}), (503, {}), (404, {}))[min(len(calls), 3) - 1]
+            # Each error is kept here, so only the code under test can close it.
+            errors.append(urllib.error.HTTPError(path, code, 'error', headers, Body(f'{code}-{len(calls)}')))
+            raise errors[-1]
+        calls, errors = [], []
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        self.assertIsNone(api.get('/repos/storytold/egui/compare/a...b'))
+        for thread in threading.enumerate():
+            if thread.name.endswith('(close)'):
+                thread.join()
+        self.assertEqual(sorted(closed), ['404-3', '429-1', '503-2'])
+
+    def test_only_failing_pins_are_located(self):
+        pins = ''.join(f'x{n} = {{ git = "https://github.com/storytold/x", rev = "{MERGED}" }}\n' for n in range(150))
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', MERGED, 'behind'),
+                   **default_branch('storytold/y'), **compare('storytold/y', 'main', OTHER, 'ahead'),
+                   '/search/issues': {'items': []}}
+        code, output, _ = self.parses(f'[package.metadata]\nnote = "{OTHER}"\n\n[dependencies]\n{pins}'
+                                      f'y = {{ git = "https://github.com/storytold/y", rev = "{OTHER}" }}\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=155::', output)
+
+    def test_a_retry_after_with_leading_zeros_is_read(self):
+        self.assertEqual(check_pins.retry_after('00000000005', 1000), 5)
+        self.assertEqual(check_pins.retry_after('0', 1000), 0)
+
+    def test_an_optional_lookup_rate_limited_on_its_last_attempt_resumes_after_the_reset(self):
+        now = [1000]
+        fake = FakeApi({'/repos/storytold/egui/pulls/1': (503, 503, 'rate-limited', {'state': 'open'})})
+        api = GitHub(opener=fake, sleep=self.sleeps.append, clock=lambda: now[0])
+        with self.assertRaises(ApiError):
+            api.get('/repos/storytold/egui/pulls/1', optional=True)
+        now[0] += 61
+        self.assertEqual(api.get('/repos/storytold/egui/pulls/1', optional=True), {'state': 'open'})
+
+    def test_a_blank_retry_after_is_missing(self):
+        self.assertIsNone(check_pins.retry_after('  ', 1000))
+        refusal = urllib.error.HTTPError('/x', 403, 'Forbidden', {'retry-after': ' ', 'x-ratelimit-remaining': '4000'},
+                                         io.BytesIO(b'{"message": "Resource not accessible by integration"}'))
+        self.assertIsNone(check_pins.rate_limit(refusal))
+
+    def test_an_ambiguous_429_waits_for_the_spent_quotas_reset(self):
+        def opener(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(path, 429, 'Too Many Requests',
+                                             {'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1005'}, io.BytesIO(b''))
+            return {'status': 'behind'}
+        calls = []
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        self.assertEqual(api.get('/repos/storytold/egui/compare/a...b'), {'status': 'behind'})
+        self.assertEqual(self.sleeps, [5])
+
+    def test_revs_are_looked_for_only_as_far_as_the_budget_allows_scans(self):
+        text = '[dependencies]\n' + ''.join(f'x{n} = {{ rev = "v{n}" }}\n' for n in range(10))
+        lines = check_pins.rev_lines(text, {('dependencies', f'x{n}'): f'v{n}' for n in range(10)}, [6 * len(text)])
+        # Half the budget scans for 3 revs; the other half is left for the parses that place them.
+        self.assertEqual(sorted(lines), [('dependencies', f'x{n}') for n in range(3)])
+
+    def test_malformed_rate_limit_headers_wait_a_minute(self):
+        def opener(path):
+            raise urllib.error.HTTPError(path, 429, 'Too Many Requests', {'retry-after': '\u00b2'}, None)
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        with self.assertRaisesRegex(ApiError, 'GitHub rate limit'):
+            api.get('/repos/storytold/egui/compare/a...b')
+        self.assertEqual(api.limited['core'], 1060)
+
+    def test_two_declarations_with_the_same_problem_are_both_reported_outside_ci(self):
+        self.write('src/fork.rs', '#[cfg(windows)]\npub const REV: &str = concat!("a", "b");\n'
+                   '#[cfg(unix)]\npub const REV: &str = concat!("c", "d");\n')
+        code, output, _ = self.run_check({}, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count('REV is not a string literal to check'), 2, output)
+
+    def test_a_spent_quota_is_waited_for_until_its_reset_even_with_a_shorter_retry_after(self):
+        def opener(path):
+            raise urllib.error.HTTPError(path, 403, 'Forbidden', {'retry-after': '2', 'x-ratelimit-remaining': '0',
+                                                                 'x-ratelimit-reset': '1060'}, None)
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        with self.assertRaisesRegex(ApiError, 'GitHub rate limit'):
+            api.get('/repos/storytold/egui/compare/a...b')
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(api.limited['core'], 1060)
+
+    def test_a_request_waits_at_most_the_retry_delays_in_all(self):
+        def opener(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(path, 429, 'Too Many Requests', {'retry-after': retry}, None)
+            raise urllib.error.HTTPError(path, 503, 'Unavailable', {}, None)
+        # After a 12-second wait the usual 10-second delay is cut to the 3 seconds left.
+        calls, retry = [], '12'
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        with self.assertRaisesRegex(ApiError, 'failed 3 times'):
+            api.get('/repos/storytold/egui/compare/a...b')
+        self.assertEqual(self.sleeps, [12, 3])
+        # A wait that uses all 15 seconds still leaves the third attempt, sent at once.
+        calls, retry = [], '15'
+        self.sleeps.clear()
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        with self.assertRaisesRegex(ApiError, 'failed 3 times'):
+            api.get('/repos/storytold/egui/compare/a...b')
+        self.assertEqual(self.sleeps, [15])
+        self.assertEqual(len(calls), 3, calls)
+
+    def test_a_spent_quota_waits_for_a_retry_after_longer_than_its_reset(self):
+        def opener(path):
+            raise urllib.error.HTTPError(path, 403, 'Forbidden', {'retry-after': '60', 'x-ratelimit-remaining': '0',
+                                                                 'x-ratelimit-reset': '1005'}, None)
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        with self.assertRaisesRegex(ApiError, 'GitHub rate limit'):
+            api.get('/repos/storytold/egui/compare/a...b')
+        self.assertEqual(self.sleeps, [])
+        # Retry-After pauses the search API too: the response may be a secondary limit whose
+        # message was not read.
+        self.assertEqual(api.limited, {'search': 1060, 'core': 1060})
+
+    def test_a_secondary_limit_on_a_spent_quota_waits_for_the_quota_reset(self):
+        def opener(path):
+            raise urllib.error.HTTPError(path, 403, 'Forbidden', {'retry-after': '5', 'x-ratelimit-remaining': '0',
+                                                                 'x-ratelimit-reset': '1060'},
+                                         io.BytesIO(b'{"message": "You have exceeded a secondary rate limit."}'))
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        with self.assertRaisesRegex(ApiError, 'GitHub rate limit'):
+            api.get('/repos/storytold/egui/pulls/1', optional=True)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(api.limited, {'search': 1005, 'core': 1060})
+
+    def test_a_secondary_rate_limit_message_pauses_both_apis_even_with_no_requests_left(self):
+        def opener(path):
+            raise urllib.error.HTTPError(path, 403, 'Forbidden', {'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1005'},
+                                         io.BytesIO(b'{"message": "You have exceeded a secondary rate limit."}'))
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        with self.assertRaises(ApiError):
+            api.get('/repos/storytold/egui/pulls/1', optional=True)
+        self.assertEqual(api.limited, {'search': 1060, 'core': 1060})
+
+    def test_a_stalled_error_body_is_given_up_and_the_headers_decide(self):
+        closed, reading, readers, pending = threading.Event(), threading.Event(), [], []
+        self.addCleanup(closed.set)
+        test_thread = threading.current_thread()
+
+        class Socket:
+            def shutdown(self, how):
+                # Records whether the read was under way when the socket was shut down.
+                pending.append(reading.is_set() and not closed.is_set())
+                closed.set()
+
+        class Stalled(io.RawIOBase):
+            # The layers urllib puts over a response's socket: response.fp.raw._sock.
+            fp = type('Buffered', (), {'raw': type('SocketIO', (), {'_sock': Socket()})()})()
+
+            def read(self, *args):
+                readers.append(threading.current_thread())
+                reading.set()
+                # A read on the test's own thread returns at once, so the assertions below report
+                # it; any other read ends when the socket is shut down, or when the test ends.
+                if threading.current_thread() is not test_thread:
+                    closed.wait()
+                return b''
+
+        def opener(path):
+            raise urllib.error.HTTPError(path, 403, 'Forbidden', {'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1060'},
+                                         Stalled())
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+
+        def deadline_passes(thread, seconds):
+            # The deadline passes once the read is under way.
+            reading.wait()
+        with patch.object(check_pins, 'wait_for', deadline_passes), \
+                self.assertRaisesRegex(ApiError, 'GitHub rate limit'):
+            api.get('/repos/storytold/egui/compare/a...b')
+        # Without its message the limit is unclear: both APIs wait for the reported reset.
+        self.assertEqual(api.limited, {'search': 1060, 'core': 1060})
+        self.assertEqual(pending, [True])
+        self.assertNotIn(threading.current_thread(), readers)
+
+    def test_a_secondary_limit_named_only_in_the_body_pauses_a_required_request(self):
+        def opener(path):
+            raise urllib.error.HTTPError(path, 403, 'Forbidden', {'x-ratelimit-remaining': '4000'},
+                                         io.BytesIO(b'{"message": "You have exceeded a secondary rate limit."}'))
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        with self.assertRaisesRegex(ApiError, 'GitHub rate limit'):
+            api.get('/repos/storytold/egui/compare/a...b')
+        self.assertEqual(api.limited, {'search': 1060, 'core': 1060})
+
+    def test_a_rev_is_annotated_where_toml_reads_it_not_where_its_text_appears(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', '1.0.0', 'ahead'),
+                   '/repos/storytold/x/commits/1.0.0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        for form, manifest, line in (
+                ('escaped key', '[dependencies]\nx = { git = "https://github.com/storytold/x", "r\\u0065v" = "1.0.0" }\n', 2),
+                ('nested inline tables', '[workspace]\ndependencies = { x = { git = "https://github.com/storytold/x", rev = "1.0.0" } }\n', 2),
+                ('a multi-line value after the rev', '[dependencies]\nx = { rev = "1.0.0", git = """\nhttps://github.com/storytold/x""" }\n', 2),
+                ('a header inside a string', '[package]\ndescription = """\n[dependencies]\nx = { rev = "1.0.0" }\n"""\n\n'
+                                             '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "1.0.0" }\n', 8)):
+            with self.subTest(form=form):
+                self.write('Cargo.toml', manifest + '\n[package.metadata.pins]\nrev = "1.0.0"\n')
+                with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+                    code, output, _ = self.run_check(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(f'::error file=Cargo.toml,line={line}::', output)
+
+    def parses(self, manifest, answers):
+        """(exit code, output, tomllib parses) of a run with CI annotations on the manifest; the
+        characters the locator parsed (all but the manifest's own parse) go in
+        self.located_characters."""
+        self.write('Cargo.toml', manifest)
+        loads = check_pins.tomllib.loads
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}), \
+                patch.object(check_pins.tomllib, 'loads', side_effect=loads) as counted:
+            code, output, _ = self.run_check(answers)
+        self.located_characters = sum(len(call.args[0]) for call in counted.call_args_list) - len(manifest)
+        self.parsed = [call.args[0] for call in counted.call_args_list]
+        return code, output, counted.call_count
+
+    def test_lines_are_located_only_for_annotated_failures(self):
+        filler = ''.join(f'dep{n} = "1.{n}"\n' for n in range(2000))
+        pins = ''.join(f'x{n} = {{ git = "https://github.com/storytold/x", rev = "{MERGED}" }}\n' for n in range(100))
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', MERGED, 'behind')}
+        code, output, parses = self.parses(f'[dependencies]\n{filler}{pins}', answers)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(parses, 1)
+
+    def test_a_failing_pin_in_a_long_manifest_is_located_with_bounded_parses(self):
+        filler = ''.join(f'dep{n} = "1.{n}"\n' for n in range(2000))
+        code, output, parses = self.parses(f'[dependencies]\n{filler}x = {{ git = "https://github.com/storytold/x", rev = "" }}\n', {})
+        self.assertEqual(code, 1, output)
+        self.assertIn("Cargo.toml: dependencies.x has a rev that is not a commit: ''", output)
+        self.assertLess(parses, 10)
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', '1.0.0', 'ahead'),
+                   '/repos/storytold/x/commits/1.0.0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        pin = '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "1.0.0" }\n'
+        with patch.object(check_pins, 'LOCATE_CHARACTERS', 100_000):
+            # Unrelated lines that hold the rev text: the parses stop at LOCATE_CHARACTERS, and the
+            # pin is annotated on its file alone rather than on one of them.
+            metadata = ''.join(f'm{n} = "1.0.0"\n' for n in range(2000))
+            code, output, _ = self.parses(f'[package.metadata]\n{metadata}\n{pin}', answers)
+            self.assertEqual(code, 1, output)
+            self.assertLessEqual(self.located_characters, 100_000)
+            self.assertIn('::error file=Cargo.toml::Cargo.toml: storytold/x@1.0.0 is not on main', output)
+            # Lines holding the text inside a long string: no start of text parses in their lookahead.
+            inside = ''.join('1.0.0\n' for _ in range(500))
+            code, output, _ = self.parses(f'[package]\ndescription = """\n{inside}"""\n\n{pin}', answers)
+            self.assertEqual(code, 1, output)
+            self.assertLessEqual(self.located_characters, 100_000)
+
+    def test_the_failing_pins_of_a_manifest_are_located_in_one_pass(self):
+        pins = ''.join(f'x{n} = {{ git = "https://github.com/storytold/x", rev = "v{n}" }}\n' for n in range(400))
+        manifest = f'[dependencies]\n{pins}'
+        with patch.object(check_pins, 'LOCATE_CHARACTERS', 20 * len(manifest)), \
+                patch.object(check_pins, 'rev_lines', side_effect=check_pins.rev_lines) as located:
+            code, output, _ = self.parses(manifest, {})
+        self.assertEqual(code, 1, output)
+        self.assertEqual(located.call_count, 1)
+        self.assertLessEqual(self.located_characters, 20 * len(manifest))
+        self.assertIn('::error file=Cargo.toml,line=2::', output)
+
+    def test_a_rev_longer_than_a_ref_name_is_not_looked_for(self):
+        rev = 'a' * 300
+        lines = check_pins.rev_lines(f'[dependencies]\nx = {{ rev = "{rev}" }}\n', {('dependencies', 'x'): rev})
+        self.assertEqual(lines, {})
+
+    def test_dependencies_that_share_a_rev_are_each_located(self):
+        text = '[dependencies]\n' + ''.join(f'x{n} = {{ rev = "v1" }}\n' for n in range(5))
+        lines = check_pins.rev_lines(text, {('dependencies', f'x{n}'): 'v1' for n in range(5)})
+        self.assertEqual(lines, {('dependencies', f'x{n}'): n + 2 for n in range(5)})
+
+    def test_only_locate_revs_distinct_revs_are_located(self):
+        lines = check_pins.rev_lines('[dependencies]\n' + ''.join(f'x{n} = {{ rev = "v{n}" }}\n' for n in range(150)),
+                                     {('dependencies', f'x{n}'): f'v{n}' for n in range(150)})
+        self.assertEqual(len(lines), check_pins.LOCATE_REVS)
+        self.assertEqual(lines[('dependencies', 'x0')], 2)
+
+    def test_a_rev_that_starts_another_rev_is_located_on_its_own_line(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
+                   **compare('storytold/x', 'main', 'v1%22', 'ahead'),
+                   '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, _ = self.parses('[dependencies]\na = { git = "https://github.com/storytold/x", rev = "v1" }\n'
+                                      'b = { git = "https://github.com/storytold/x", rev = \'v1"\' }\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=2::Cargo.toml: storytold/x@v1 is not on main', output)
+
+    def test_an_ambiguous_429_with_the_quota_spent_pauses_both_apis(self):
+        def opener(path):
+            raise urllib.error.HTTPError(path, 429, 'Too Many Requests', {'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1060'},
+                                         io.BytesIO(b''))
+        api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: 1000)
+        with self.assertRaisesRegex(ApiError, 'GitHub rate limit'):
+            api.get('/repos/storytold/egui/compare/a...b')
+        self.assertEqual(api.limited, {'search': 1060, 'core': 1060})
+
+    def test_a_403_whose_body_cannot_be_read_is_an_ordinary_failure(self):
+        class Overflowing(io.RawIOBase):
+            def read(self, *args):
+                raise OverflowError('Content-Length too large')
+
+        def opener(path):
+            raise urllib.error.HTTPError(path, 403, 'Forbidden', {}, Overflowing())
+        api = GitHub(opener=opener, sleep=self.sleeps.append)
+        with self.assertRaisesRegex(ApiError, 'failed 3 times'):
+            api.get('/repos/storytold/egui/compare/a...b')
+
+    def test_a_rev_with_a_line_end_is_not_annotated_on_a_line_of_another_string(self):
+        self.write('Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "main\\n" }\n'
+                   '\n[package]\ndescription = """\nmain\n"""\n')
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            code, output, _ = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn("::error file=Cargo.toml::Cargo.toml: dependencies.x has a rev that is not a commit", output)
+
+    def test_an_empty_rev_is_not_annotated_on_another_line(self):
+        self.write('Cargo.toml', 'dependencies.x.git = "https://github.com/storytold/x"\ndependencies.x."r\\u0065v" = ""\n'
+                   '\n[package.metadata]\nrev = "x"\n')
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            code, output, _ = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertIn("::error file=Cargo.toml::Cargo.toml: dependencies.x has a rev that is not a commit", output)
+
+    def test_a_rev_written_with_escapes_is_not_annotated_on_another_pins_line(self):
+        self.write('Cargo.toml', '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "\\u0061bcdef0" }\n'
+                   f'y = {{ git = "https://github.com/storytold/y", rev = "{MERGED}" }}\n')
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'abcdef0', 'ahead'),
+                   '/repos/storytold/x/commits/abcdef0': 404, '/search/issues': {'items': []},
+                   **default_branch('storytold/y'), **compare('storytold/y', 'main', MERGED, 'behind')}
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml::Cargo.toml: storytold/x@abcdef0 is not on main', output)
+
+    def test_a_rev_in_a_table_that_closes_far_below_is_annotated_on_its_line(self):
+        long_url = '\\\n'.join(['https://github.com/storytold/x'] + [''] * 59 + ['?ref=1.0.0'])
+        self.write('Cargo.toml', f'[dependencies]\nx = {{ rev = "1.0.0", git = """{long_url}""" }}\n')
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', '1.0.0', 'ahead'),
+                   '/repos/storytold/x/commits/1.0.0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=2::', output)
+
+    def test_a_manifest_rev_is_annotated_on_its_own_line(self):
+        for key, value, line in (('rev', '"1.0.0"', 6), ('"rev"', '"1.0.0"', 6), ('rev', "'''1.0.0'''", 6),
+                                 ('rev', '"""\n1.0.0"""', 7)):
+            with self.subTest(key=key, value=value):
+                self.write('Cargo.toml', '[package]\nname = "app"\nversion = "1.0.0"\n\n'
+                           f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", {key} = {value} }}\n'
+                           f'\n[package.metadata.pins]\nrev = "1.0.0"\n')
+                answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', '1.0.0', 'ahead'),
+                           '/repos/storytold/x/commits/1.0.0': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+                with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+                    code, output, _ = self.run_check(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(f'::error file=Cargo.toml,line={line}::', output)
+        for form, manifest in (('table', '[dependencies.x]\ngit = "https://github.com/storytold/x"\nrev = "1.0.0"\n'),
+                               ('root dotted keys', 'dependencies.x.git = "https://github.com/storytold/x"\n\ndependencies.x.rev = "1.0.0"\n'),
+                               ('escaped target key', '[target."cfg(target_os = \\"linux\\")".dependencies]\n\n'
+                                                      'x = { git = "https://github.com/storytold/x", rev = "1.0.0" }\n')):
+            with self.subTest(form=form):
+                self.write('Cargo.toml', manifest + '\n[package]\nname = "app"\nversion = "1.0.0"\n')
+                with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+                    code, output, _ = self.run_check(answers)
+                self.assertIn('::error file=Cargo.toml,line=3::', output)
+
+    def test_an_extra_rev_file_that_is_not_utf8_is_reported(self):
+        (self.root / 'src').mkdir()
+        (self.root / 'src/fork.rs').write_bytes(b'pub const REV: &str = "\xff";\n')
+        code, output, _ = self.run_check({}, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn('src/fork.rs: cannot read it for REV', output)
 
     def test_a_pull_request_into_the_branch_later_on_the_page_is_preferred(self):
         self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
@@ -500,19 +1085,19 @@ class CheckPinsTests(unittest.TestCase):
         first_search = next(i for i, c in enumerate(calls) if c.startswith('/search/'))
         self.assertFalse([c for c in calls[first_search:] if '/compare/' in c], calls)
 
-    def test_optional_requests_resume_after_the_rate_limit_resets(self):
+    def test_requests_resume_after_the_rate_limit_resets(self):
         now = [1000]
         fake = FakeApi({'/search/issues': ('rate-limited', {'items': []})})
         api = GitHub(opener=fake, sleep=self.sleeps.append, clock=lambda: now[0])
         with self.assertRaises(ApiError):
-            api.get('/search/issues?q=a', stop_at_rate_limit=True)
+            api.get('/search/issues?q=a')
         with self.assertRaises(ApiError):
-            api.get('/search/issues?q=b', stop_at_rate_limit=True)
+            api.get('/search/issues?q=b')
         self.assertEqual(len(fake.calls), 1, fake.calls)
         now[0] += 61
-        self.assertEqual(api.get('/search/issues?q=a', stop_at_rate_limit=True), {'items': []})
+        self.assertEqual(api.get('/search/issues?q=a'), {'items': []})
 
-    def test_a_secondary_rate_limit_pauses_every_optional_request_for_a_minute(self):
+    def test_a_secondary_rate_limit_pauses_every_request_for_a_minute(self):
         now = [1000]
         message = b'{"message": "You have exceeded a secondary rate limit."}'
 
@@ -525,13 +1110,13 @@ class CheckPinsTests(unittest.TestCase):
         calls = []
         api = GitHub(opener=opener, sleep=self.sleeps.append, clock=lambda: now[0])
         with self.assertRaises(ApiError):
-            api.get('/search/issues?q=a', stop_at_rate_limit=True)
+            api.get('/search/issues?q=a', optional=True)
         now[0] += 30
         with self.assertRaises(ApiError):
-            api.get('/repos/storytold/x/commits/v1.0', stop_at_rate_limit=True)
+            api.get('/repos/storytold/x/commits/v1.0')
         self.assertEqual(len(calls), 1, calls)
         now[0] += 31
-        self.assertEqual(api.get('/repos/storytold/x/commits/v1.0', stop_at_rate_limit=True), {'sha': OPEN_HEAD})
+        self.assertEqual(api.get('/repos/storytold/x/commits/v1.0'), {'sha': OPEN_HEAD})
 
     def test_a_pull_request_lookup_that_fails_once_is_tried_again(self):
         self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
