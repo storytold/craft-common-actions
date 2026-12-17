@@ -25,6 +25,7 @@ from check_pins import ApiError, GitHub, main  # noqa: E402
 MERGED = 'a' * 40
 OPEN_HEAD = '2d57eb587d2aca5d58b965ff48a5a59e435f08cf'
 OTHER = 'c' * 40
+EMITTED = 'e' * 40
 
 
 def lock(*sources):
@@ -122,7 +123,7 @@ class CheckPinsTests(unittest.TestCase):
     def write(self, name, text):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding='utf-8')
 
     def run_check(self, answers, *args):
         fake = FakeApi(answers)
@@ -1121,6 +1122,87 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
         self.assertNotIn('is not a string literal', output)
+
+    def test_a_rev_constant_with_a_parenthesized_type_is_checked(self):
+        self.write('src/fork.rs', '#[cfg(windows)]\npub const REV: &str = "' + MERGED + '";\n'
+                   "#[cfg(not(windows))]\npub const REV: (&'static (str)) = \"" + OTHER + '";\n'
+                   # A macro's delimiter after the type is not part of it.
+                   'macro_rules! pin { ((const REV: &str) = "example";) => {}; }\n'
+                   # A macro's pattern or template that takes the value from the macro's input holds
+                   # no pin; a template with a literal does.
+                   "macro_rules! pinned { (const REV: (&str) = $rev:literal;) => { const REV: &str = $rev; }; ('}') => {}; }\n"
+                   'macro_rules! π { ($rev:literal) => { const REV: &str = $ /* gap */ rev ; }; }\n'
+                   # A definition a template holds has matchers of its own.
+                   'macro_rules! outer { () => { macro_rules! inner { (const REV: (&str) = "example";) => {}; } }; }\n'
+                   'macro_rules! q\u0301 { ($q\u0301:literal) => { const REV: (&str) = $q\u0301; }; }\n'
+                   'macro_rules! wp { ($\u2118:literal) => { const REV: (&str) = $\u2118; }; }\n'
+                   # A template of a definition inside a matcher is part of that matcher.
+                   'macro_rules! wraps { (macro_rules! inner { () => { const REV: &str = "example"; } }) => {}; }\n'
+                   'macro_rules! emitted { () => { const REV: (&str) = "' + EMITTED + '"; }; }\n'
+                   'macro_rules! matched { (const REV: (&str) = "example";) => {}; [x] => {} }\n')
+        answers = {**compare('storytold/egui', 'next', MERGED, 'behind'),
+                   **compare('storytold/egui', 'next', OTHER, 'ahead'),
+                   **compare('storytold/egui', 'next', EMITTED, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+        self.assertIn(f'src/fork.rs: storytold/egui@{EMITTED[:10]} is not on next', output)
+        self.assertNotIn('example', output)
+        self.assertNotIn('is not a string literal', output)
+
+    def test_a_computed_rev_in_a_macro_template_is_reported(self):
+        self.write('src/fork.rs', 'pub const REV: &str = "' + MERGED + '";\n'
+                   'macro_rules! pinned { () => { const REV: &str = concat!("a", "b"); }; }\n'
+                   'macro_rules! rev { () => { const REV: &str = $crate::REV; }; }\n')
+        answers = {**compare('storytold/egui', 'next', MERGED, 'behind')}
+        code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count('src/fork.rs: REV is not a string literal to check'), 2, output)
+
+    def test_two_branches_for_one_repository_are_rejected(self):
+        error = io.StringIO()
+        with patch('sys.stderr', error), self.assertRaises(SystemExit) as raised:
+            self.run_check({}, '--integration-branches', 'storytold/egui=missing,Storytold/EGUI=next')
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn('integration-branches names two branches for storytold/egui: missing and next', error.getvalue())
+
+    def test_a_file_larger_than_the_limit_is_reported_and_not_checked(self):
+        filler = '#' * (1024 * 1024) + '\n'
+        self.write('Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "{OTHER}" }}\n{filler}')
+        self.write('src/fork.rs', 'pub const REV: &str = "' + OTHER + '";\n//' + filler)
+        with patch.object(check_pins, 'MAX_FILE_BYTES', 1024 * 1024):
+            code, output, calls = self.run_check({}, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn('Cargo.toml: it is larger than 1 MiB, which check-pins does not read', output)
+        self.assertIn('src/fork.rs: it is larger than 1 MiB, which check-pins does not read for REV', output)
+        self.assertEqual(calls, [])
+
+    def test_a_rev_after_a_multiline_url_holding_its_text_is_annotated_on_its_line(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
+                   '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, _ = self.parses('[dependencies]\nx = { git = """https://github.com/storytold/x?v1\\\n'
+                                      '    """, rev = "v1" }\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=3::', output)
+
+    def test_a_rev_before_a_multiline_url_holding_its_text_keeps_its_line_without_budget_for_a_scan(self):
+        text = '[dependencies]\nx = { rev = "1.0.0", git = """https://github.com/storytold/x\\\n?1.0.0""" }\n'
+        wanted = {('dependencies', 'x'): '1.0.0'}
+        budget = [10 ** 9]
+        self.assertEqual(check_pins.rev_lines(text, wanted, budget), {('dependencies', 'x'): 2})
+        # The same budget less one character has no room left for the scan of the whole text.
+        self.assertEqual(check_pins.rev_lines(text, wanted, [10 ** 9 - budget[0] - 1]), {('dependencies', 'x'): 2})
+
+    def test_the_scan_for_an_ambiguous_rev_line_does_not_take_the_budget_of_later_revs(self):
+        filler = ''.join(f'dep{n} = "1.{n}"\n' for n in range(200))
+        text = ('[dependencies]\nx = { rev = "1.0.0", git = """https://github.com/storytold/x\\\n?1.0.0""" }\n'
+                f'{filler}y = {{ git = "https://github.com/storytold/y", rev = "2.0.0" }}\n')
+        wanted = {('dependencies', 'x'): '1.0.0', ('dependencies', 'y'): '2.0.0'}
+        budget = [10 ** 9]
+        self.assertEqual(check_pins.rev_lines(text, wanted, budget), {('dependencies', 'x'): 2, ('dependencies', 'y'): 204})
+        # Less one character, the budget has no room for the scan, which comes after y is located.
+        tight = [10 ** 9 - budget[0] - 1]
+        self.assertEqual(check_pins.rev_lines(text, wanted, tight), {('dependencies', 'x'): 2, ('dependencies', 'y'): 204})
 
     def test_a_rev_constant_with_static_before_a_path_is_checked(self):
         self.write('src/fork.rs', "pub const REV: &'static::r#core::primitive::r#str = \"" + OTHER + '";\n')

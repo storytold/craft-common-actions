@@ -10,10 +10,12 @@ The pins are read from the checked-out tree:
     [workspace.dependencies], [patch.<source>] and [replace];
   - the Rust string constants named by --extra-rev-files, one `path:CONSTANT=owner/repo` per line,
     for a commit a source file holds with no URL beside it: constants typed `&str` or
-    `&'static str`, `str` also written as a `core::primitive` or `std::primitive` path, the literal
+    `&'static str`, `str` also written as a `core::primitive` or `std::primitive` path, the type or
+    `str` also in parentheses, the literal
     plain (with its escapes decoded) or raw. The literal may be on a later line than the
-    declaration. Declarations inside comments and string literals, declarations with no value and
-    constants of other types are skipped.
+    declaration. Declarations inside comments and string literals, declarations with no value,
+    declarations in a `macro_rules!` rule's matcher or with a metavariable (`$rev`) as the value in
+    its template, and constants of other types are skipped.
 
 For each distinct repository and commit, the branch's tip is read and the GitHub compare API is
 asked for `<tip>...<commit>`: `identical` or `behind` means the branch contains the commit, and
@@ -22,7 +24,8 @@ storytold/egui=next, storytold/winit=craft/0.30.13 and storytold/harfbuzz=rust-s
 else the repository's default branch; a named branch the repository does not have fails. A failing
 commit that is the head of an open pull request in its repository is reported with that pull
 request's number, once every pin has been compared. A pin whose GitHub repository cannot be told
-from its URL fails, and so does a named constant that is not in its file. A GitHub request that
+from its URL fails, and so do a named constant that is not in its file and a file larger than
+MAX_FILE_BYTES (16 MiB), which is not read. A GitHub request that
 fails is tried three times, sleeping at most 15 seconds in all between attempts, then the step
 fails; so does a request GitHub rate-limits for longer than that sleep. After a rate limit, a
 branch or compare request to the same GitHub API sleeps until the limit resets when that fits in
@@ -66,6 +69,9 @@ LOCATE_LINES = 50
 LOCATE_CHARACTERS = 2_000_000
 # Distinct revs of one manifest the locator looks for in one pass at most.
 LOCATE_REVS = 100
+# Bytes of a manifest, lockfile or Rust source the check reads at most; a larger file is reported
+# without being read.
+MAX_FILE_BYTES = 16 * 1024 * 1024
 # Seconds a request's retries wait in all (5, then 10).
 RETRY_DELAYS = 15
 # Bytes of a 403 answer read to find a secondary rate limit's message, and the seconds the read
@@ -102,8 +108,9 @@ DEPENDENCY_TABLES = ('dependencies', 'dev-dependencies', 'dev_dependencies', 'bu
                      'build_dependencies')
 RAW_STRING = re.compile(r'[bc]?r(#*)"')
 # The type of a string slice constant: `&str` or `&'static str`, with str optionally spelled by its
-# path in core or std.
-STR_TYPE = re.compile(r"&\s*(?:'static(?:\s+|(?=::)))?(?:(?:::\s*)?(?:r#)?(?:core|std)\s*::\s*(?:r#)?primitive\s*::\s*)?(?:r#)?str")
+# path in core or std, and either the whole type or str in parentheses.
+STR_TYPE = re.compile(r"(?:\(\s*)*&\s*(?:'static(?:\s+|(?=::|\()))?(?:\(\s*)*"
+                      r"(?:(?:::\s*)?(?:r#)?(?:core|std)\s*::\s*(?:r#)?primitive\s*::\s*)?(?:r#)?str(?![\w$])(?:\s*\))*")
 
 
 class Pin:
@@ -185,11 +192,18 @@ def key_path(key):
 def source_lines(text, sources):
     """{source: the line its text starts on} for each of sources (git sources) that the TOML string
     of a package's `source` key holds whole, as TOML reads it, the first such string for each (the
-    key and its `=` on the line the string opens on), from one pass over the brackets, braces,
-    strings and comments of text. A string counts at the key path `package.[].source` or
-    `patch.unused.[].source` (`[]` an item of an array, None in the path), made of its table
-    header, the keys of the inline tables and arrays around it and its own key; a `[` that opens a
-    line outside any array or inline table starts a table header, read to the line's end."""
+    key and its `=` on the line the string opens on). A string counts at the key path
+    `package.[].source` or `patch.unused.[].source` (`[]` an item of an array, None in the path)."""
+    return string_lines(text, {source: dict.fromkeys(SOURCE_PATHS, source) for source in sources})
+
+
+def string_lines(text, wanted):
+    """{name: the line its value starts on} for the names in wanted ({value: {key path: name}}):
+    the first TOML string of text whose value, as TOML reads it, is a value of wanted at one of its
+    key paths, from one pass over the brackets, braces, strings and comments of text. A string's
+    key path is made of its table header, the keys of the inline tables and arrays around it
+    (None for an item of an array) and its own key; a `[` that opens a line outside any array or
+    inline table starts a table header, read to the line's end."""
     lines, line, counted = {}, 1, 0
     # table: the key path of the table header the token is under (None for a header that does not
     # parse); nesting: the key paths the inline tables and arrays open around it add; key_start:
@@ -235,12 +249,13 @@ def source_lines(text, sources):
                 value = tomllib.loads(f'v = {body}')['v']
             except tomllib.TOMLDecodeError:
                 continue
-        if (value in sources and value not in lines and table is not None and key is not None
-                and (*table, *(part for keys in nesting for part in keys), *key_path(key)) in SOURCE_PATHS):
-            start = token.start() + delimiter + lead
-            line += text.count('\n', counted, start)
-            counted = start
-            lines[value] = line
+        if value in wanted and table is not None and key is not None:
+            name = wanted[value].get((*table, *(part for keys in nesting for part in keys), *key_path(key)))
+            if name is not None and name not in lines:
+                start = token.start() + delimiter + lead
+                line += text.count('\n', counted, start)
+                counted = start
+                lines[name] = line
     return lines
 
 
@@ -250,8 +265,13 @@ def rev_lines(text, wanted, budget=None):
     lines holding any wanted text are taken in order, and for each the start of text that ends on
     it, or on one of the LOCATE_LINES lines after it, is parsed while budget (a one-item list of
     characters, LOCATE_CHARACTERS when not given) has room for it; each parse takes its length. A
-    path a parse places for the first time gets its first line holding the text after the previous
-    successful parse, and no line when there is none (a rev written with escapes). A path no parse
+    path a parse places for the first time gets the line holding the text after the previous
+    successful parse when there is exactly one; when there are several (a multiline string in the
+    same table holds the text too), the one where the string at its `rev` key starts, from one scan
+    of the text after every other path is located that takes the text's length from the budget, or
+    the first of them when the budget
+    has no room for the scan; no line when there is none (a rev written with escapes) or the scan
+    does not find it among them. A path no parse
     places gets the first line holding its text, unless the budget ran out first, when it gets no
     line. Finding the lines that hold the revs' text is one scan, which takes the text's length
     for each rev from the budget too; a rev it has no room for is not located. Only the paths each
@@ -308,7 +328,24 @@ def rev_lines(text, wanted, budget=None):
                 result.add(path)
         return result
 
-    previous, done, unparsed, spent = 0, set(), set(), False
+    assigned = []
+
+    def assignment(path, unscanned):
+        """The line where the string at path's `rev` key starts, from one scan of the text for every
+        wanted path (taking the text's length from the budget); None when there is no such string,
+        and unscanned when the budget has no room for the scan."""
+        if not assigned:
+            if budget[0] < len(text):
+                assigned.append(None)
+            else:
+                budget[0] -= len(text)
+                by_value = {}
+                for each, rev in wanted.items():
+                    by_value.setdefault(rev, {})[(*each, 'rev')] = each
+                assigned.append(string_lines(text, by_value))
+        return unscanned if assigned[0] is None else assigned[0].get(path)
+
+    previous, done, unparsed, spent, ambiguous = 0, set(), set(), False, {}
     for number in sorted({number for numbers in by_rev.values() for number in numbers}):
         if len(done) == len(wanted) or spent:
             break
@@ -326,13 +363,18 @@ def rev_lines(text, wanted, budget=None):
                 unparsed.add(end)
                 continue
             # A path placed now got its rev after the previous parse that did not place it, on the
-            # first line holding the text since then.
+            # one line holding the text since then; with more than one such line (a multiline
+            # string in the same table), on the one where the string at its `rev` key starts,
+            # found once every other path is located.
             for path in paths - done:
                 numbers = holding[path]
                 after = bisect.bisect_right(numbers, previous)
-                line = numbers[after] if after < len(numbers) and numbers[after] <= end else None
-                if line is not None:
-                    found[path] = line
+                stop = bisect.bisect_right(numbers, end)
+                if stop - after == 1:
+                    found[path] = numbers[after]
+                elif stop > after:
+                    # The bounds of the candidate lines in the list the path shares with others.
+                    ambiguous[path] = (after, stop)
                 done.add(path)
             previous = end
             if end >= number:
@@ -340,6 +382,12 @@ def rev_lines(text, wanted, budget=None):
     for path, numbers in holding.items():
         if path not in done and numbers and not spent:
             found[path] = numbers[0]
+    for path, (after, stop) in ambiguous.items():
+        numbers = holding[path]
+        line = assignment(path, numbers[after])
+        index = bisect.bisect_left(numbers, line, after, stop) if line is not None else stop
+        if index < stop and numbers[index] == line:
+            found[path] = line
     return found
 
 
@@ -507,17 +555,85 @@ def blank_code(code, strings=False):
     return ''.join(out)
 
 
+# A `macro_rules!` definition's start: its name (any run of characters that are not whitespace,
+# brackets or punctuation that ends a name) and the bracket that opens its body.
+MACRO_RULES = re.compile(r'(?<![\w$])macro_rules\s*!\s*[^\s(){}\[\]!;,=]+\s*([({\[])')
+CLOSING = {'(': ')', '{': '}', '[': ']'}
+# A macro template's value that is one metavariable and nothing else: `$` and a name (any run of
+# characters that are not whitespace or punctuation), then `;`, in code whose comments are blanked.
+METAVARIABLE = re.compile(r'\$\s*(?:r#)?[^\s;:.,+\-*/%&|^!<>=?@#$"\'`~(){}\[\]]+\s*;')
+
+
+def macro_spans(code):
+    """[(start, end, matcher)] of the arms' groups of each `macro_rules!` definition in code
+    (comments and string contents already blanked), definitions inside a template included, sorted
+    by start, from one pass over code's brackets: matcher is True for a rule's matcher and for any
+    group inside one, False for a template. A group runs to its matching bracket or the end of
+    code."""
+    bodies = {match.start(1) for match in MACRO_RULES.finditer(code)}
+    if not bodies:
+        return []
+    spans = []
+    # One frame per open bracket: [start, is a rule's group, inside a matcher, whether the next
+    # group of a definition's body is a matcher (None for a bracket that is not a body)].
+    frames = []
+    index = min(bodies)
+    while index < len(code):
+        char = code[index]
+        if char in CLOSING:
+            parent = frames[-1] if frames else None
+            inherited = bool(parent and parent[2])
+            if index in bodies:
+                frames.append([index, False, inherited, True])
+            elif parent and parent[3] is not None:
+                frames.append([index, True, inherited or parent[3], None])
+                parent[3] = not parent[3]
+            else:
+                frames.append([index, False, inherited, None])
+        elif char in ')}]' and frames:
+            start, group, matcher, _ = frames.pop()
+            if group:
+                spans.append((start, index + 1, matcher))
+        elif char == "'" and CHAR_LITERAL.match(code, index):
+            index = CHAR_LITERAL.match(code, index).end()
+            continue
+        index += 1
+    spans += [(start, len(code), matcher) for start, group, matcher, _ in frames if group]
+    return sorted(spans)
+
+
 def rev_constants(text, constant):
     """[(line, literal)] for every `const CONSTANT: &str = "<literal>";` outside comments and string
     literals (one per cfg branch, say), the literal on the same line or a later one, plain or raw;
     the type is `&str`, `&'static str` or either with str spelled `core::primitive::str` or
-    `std::primitive::str`; literal is None when the initializer is anything but one string literal.
-    Constants of other types and declarations with no value (in a trait) are not read."""
+    `std::primitive::str`, the type or str also in parentheses; literal is None when the
+    initializer is anything but one string literal. Constants of other types and declarations with
+    no value (in a trait) are not read, and neither are declarations in a `macro_rules!` rule's
+    matcher or in its template when the value is a metavariable (`$rev`); any other declaration in
+    a template is read like one outside a macro."""
     declaration = re.compile(rf'(?<![\w$])const\s+(?:r#)?{re.escape(constant)}\s*:\s*{STR_TYPE.pattern}\s*=\s*')
     literal = re.compile(r'(?:"((?:[^"\\]|\\.)*)"|r(#*)"(.*?)"\2)(?=\s*;)', re.S)
     code = blank_code(text)
+    blanked = blank_code(text, strings=True)
+    # The groups are sorted by start and nest without crossing, and the declarations come in order:
+    # one sweep keeps the groups open at the declaration on a stack, the innermost on top.
+    macros = macro_spans(blanked)
+    following, open_groups = 0, []
     found = []
-    for match in declaration.finditer(blank_code(text, strings=True)):
+    for match in declaration.finditer(blanked):
+        if match[0].count('(') != match[0].count(')'):
+            # Parentheses that do not pair up are not a type's (a macro's delimiters, say).
+            continue
+        while following < len(macros) and macros[following][0] <= match.start():
+            while open_groups and open_groups[-1][1] <= macros[following][0]:
+                open_groups.pop()
+            open_groups.append(macros[following])
+            following += 1
+        while open_groups and open_groups[-1][1] <= match.start():
+            open_groups.pop()
+        if open_groups and (open_groups[-1][2] or METAVARIABLE.match(blanked, match.end())):
+            # A rule's matcher, or a template that takes the value from the macro's input.
+            continue
         value = literal.match(code, match.end())
         number = code.count('\n', 0, value.start() if value else match.start()) + 1
         found.append((number, None if not value else unescape(value[1]) if value[1] is not None else value[3]))
@@ -569,7 +685,9 @@ def parse_extra(lines):
 
 
 def parse_branches(text):
-    """{owner/repo: branch} from `owner/repo=branch` items separated by commas or newlines."""
+    """{owner/repo: branch} from `owner/repo=branch` items separated by commas or newlines; raises
+    ValueError for an item that does not parse and for two different branches named for one
+    repository (repository names compare without case)."""
     branches = {}
     for item in re.split(r'[,\n]', text):
         item = item.strip()
@@ -579,13 +697,33 @@ def parse_branches(text):
         repo, branch = repo.strip().lower(), branch.strip()
         if not REPO_NAME.fullmatch(repo) or not BRANCH_NAME.fullmatch(branch):
             raise ValueError(f'integration-branches item is not owner/repo=branch: {item}')
+        if branches.get(repo, branch) != branch:
+            raise ValueError(f'integration-branches names two branches for {repo}: {branches[repo]} and {branch}')
         branches[repo] = branch
     return branches
+
+
+class FileTooLarge(Exception):
+    pass
+
+
+def read_file(file):
+    """The UTF-8 text of file, its line ends read as `\\n`; raises OSError or UnicodeDecodeError
+    when it cannot be read, and FileTooLarge, before reading it, when it holds more than
+    MAX_FILE_BYTES bytes."""
+    with open(file, 'rb') as handle:
+        if os.fstat(handle.fileno()).st_size > MAX_FILE_BYTES:
+            raise FileTooLarge()
+        data = handle.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:
+        raise FileTooLarge()
+    return data.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
 
 
 def collect(root, extra):
     """(pins, problems) for the tree at root. A problem is (file, line, message)."""
     pins, problems = [], []
+    too_large = f'it is larger than {MAX_FILE_BYTES // (1024 * 1024)} MiB, which check-pins does not read'
     for name, reader in (('Cargo.lock', lock_pins), ('Cargo.toml', manifest_pins)):
         try:
             paths = tracked(root, name)
@@ -594,7 +732,10 @@ def collect(root, extra):
             continue
         for path in paths:
             try:
-                text = (root / path).read_text(encoding='utf-8')
+                text = read_file(root / path)
+            except FileTooLarge:
+                problems.append((path, None, f'{path}: {too_large}'))
+                continue
             except (OSError, UnicodeDecodeError) as error:
                 problems.append((path, None, f'{path}: cannot read it ({getattr(error, "strerror", None) or error}); '
                                              'check-pins needs a full checkout'))
@@ -604,7 +745,10 @@ def collect(root, extra):
             problems += wrong
     for path, constant, repo in extra:
         try:
-            text = (root / path).read_text(encoding='utf-8')
+            text = read_file(root / path)
+        except FileTooLarge:
+            problems.append((path, None, f'{path}: {too_large} for {constant}'))
+            continue
         except (OSError, UnicodeDecodeError) as error:
             problems.append((path, None, f'{path}: cannot read it for {constant} ({getattr(error, "strerror", None) or error})'))
             continue
