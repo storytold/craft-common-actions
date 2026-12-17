@@ -27,10 +27,13 @@ on:
         type: string
         required: false
         default: ""
-      linux-test-mysql:
-        description: "Start an isolated socket-only MySQL on hosted Ubuntu coverage runners"
-        type: boolean
-        default: false
+      mysql-test-url-env:
+        description: >-
+          Opt in to an isolated socket-only MySQL on hosted Ubuntu coverage runners and
+          export its test URL under this environment variable name
+        type: string
+        required: false
+        default: ""
       pdf-test-fonts:
         description: "Provision the caller's pinned PDF test fonts with scripts/fetch-pdf-test-fonts.py"
         type: boolean
@@ -470,8 +473,22 @@ jobs:
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
       - name: Start socket-only test MySQL
-        if: inputs.linux-test-mysql
+        if: inputs.mysql-test-url-env != ''
         uses: storytold/craft-common-actions/actions/mysql-test-fixture@main
+      - name: Export socket-only test MySQL URL
+        if: inputs.mysql-test-url-env != ''
+        shell: bash
+        env:
+          MYSQL_TEST_URL_ENV: ${{ inputs.mysql-test-url-env }}
+        run: |
+          if [[ ! "$MYSQL_TEST_URL_ENV" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+            echo "::error::mysql-test-url-env must be an uppercase environment variable name, got '$MYSQL_TEST_URL_ENV'"
+            exit 1
+          fi
+          test -S /tmp/mysql.sock
+          printf '%s=%s\n' "$MYSQL_TEST_URL_ENV" \
+            'mysql://root@localhost/coverage_test?socket=/tmp/mysql.sock&ssl-mode=DISABLED' \
+            >> "$GITHUB_ENV"
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.150
@@ -763,8 +780,22 @@ jobs:
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
       - name: Start socket-only test MySQL
-        if: steps.token.outputs.available == 'true' && inputs.shards <= 1 && inputs.linux-test-mysql
+        if: steps.token.outputs.available == 'true' && inputs.shards <= 1 && inputs.mysql-test-url-env != ''
         uses: storytold/craft-common-actions/actions/mysql-test-fixture@main
+      - name: Export socket-only test MySQL URL
+        if: steps.token.outputs.available == 'true' && inputs.shards <= 1 && inputs.mysql-test-url-env != ''
+        shell: bash
+        env:
+          MYSQL_TEST_URL_ENV: ${{ inputs.mysql-test-url-env }}
+        run: |
+          if [[ ! "$MYSQL_TEST_URL_ENV" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+            echo "::error::mysql-test-url-env must be an uppercase environment variable name, got '$MYSQL_TEST_URL_ENV'"
+            exit 1
+          fi
+          test -S /tmp/mysql.sock
+          printf '%s=%s\n' "$MYSQL_TEST_URL_ENV" \
+            'mysql://root@localhost/coverage_test?socket=/tmp/mysql.sock&ssl-mode=DISABLED' \
+            >> "$GITHUB_ENV"
       - name: Install Rust and cargo-llvm-cov
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         run: |
