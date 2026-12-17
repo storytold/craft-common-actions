@@ -2074,6 +2074,21 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A macro between the tuple loop name and the assertion receives the name first.
             'fn id(p: &str) -> &str { p } fn main() { let rows = [("../", "x")]; '
             'for (p, l) in rows { assert_eq!(scan!(id(p)), true); } }',
+            # A call of an indexed value is a call the step cannot name.
+            'fn id(p: &str) -> &str { p } fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+            'fn main() { let readers = [scan]; assert!(readers[0](id("../"))); }',
+            # A renaming import calls the function it names.
+            'fn scan(t: &str) { std::fs::read_dir(format!(".{t}")).ok(); } use self::scan as probe; '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for p in STEPS { probe(p); } }',
+            # A declared method chained onto a helper's result may read the row.
+            "struct W<'a>(&'a str); impl W<'_> { fn run(&self) -> bool { std::fs::read_dir(self.0).is_ok() } } "
+            "fn make(p: &str) -> W { W(p) } fn main() { let rows = [(\"../\", \"x\")]; "
+            "for (p, l) in rows { assert_eq!(make(p).run(), true); } }",
+            # A bound tuple table takes only standard assertions.
+            'use helpers::assert_eq; fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
+            # An `impl` with a braced const argument still declares methods.
+            'struct Scanner<const N: usize>; impl Scanner<{ 1 + 1 }> { fn scan(&self, p: &str) -> bool { '
+            'std::fs::read_dir(p).is_ok() } } fn main() { let s = Scanner; assert!(s.scan("../")); }',
             # A `write!` format string after the destination captures the entry.
             'const STEPS: [&str; 1] = ["/../"]; fn main() { for t in STEPS { assert_ne!(t, ""); '
             'let mut p = String::new(); write!(&mut p, "{t}").ok(); std::fs::read_dir(p).ok(); } }',
