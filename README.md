@@ -1355,6 +1355,8 @@ let the caller select those jobs).
    delayed draft event from cancelling a `full-ci` or ready run. Non-PR events
    continue to group by `github.ref` (scoped by `github.workflow`).
 
+   Note that `cancel-in-progress: false` protects a **running** job, not a **pending** one: under [GitHub's default concurrency behavior](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency), a later `labeled` event in the same full tier can still replace a pending ready run, so keep the separate required check below to enforce completion.
+
 Draft-skipped jobs are **skipped**, not absent; GitHub reports a skipped job
 as success, so it can satisfy a required check without running. A ready event
 starts a new run for the same head commit, but branch protection does not by
