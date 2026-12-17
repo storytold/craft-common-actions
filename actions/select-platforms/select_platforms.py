@@ -1784,7 +1784,8 @@ def _body_proven_non_reading(code, function, visited):
     blocks = _block_scopes(code, function.start())
     if blocks and _block_is(code, blocks[-1], 'impl|trait'):
         return False
-    if not _only_builtin_attributes(code, function.start()):
+    # A macro around the declaration (`wrap!(fn check(...) {...})`) may emit any other function.
+    if not _only_builtin_attributes(code, function.start()) or _inside_other_macro(code, function.start()):
         return False
     body = _function_body_open(code, function.end())
     if body is None:

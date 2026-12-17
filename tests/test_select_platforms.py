@@ -2450,6 +2450,8 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[custom] pub const fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
             '#[custom(' + 'x, ' * 800 + ')] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
             '#[custom(a[b[c]])] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            # A helper declared inside a macro, which may emit another function.
+            'wrap!(fn check(p: &str) -> bool { p.is_empty() }); #[test] fn t() { assert!(check("../")); }',
             # A table declared as a type other than an array or slice of `&str`.
             'const STEPS: &dyn Inspect = &["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }',
             # A qualified macro path that a glob import may resolve to another module.
