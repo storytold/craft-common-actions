@@ -121,8 +121,8 @@ ARRAY_BINDING = re.compile(r'\b(?P<kind>let|const|static)\s+(?:mut\s+)?(?:r#)?(?
 # A use of a string table that reads only its size: a `len` or `is_empty` call on the table.
 TABLE_SIZE = re.compile(r'\s*\.\s*(?:len|is_empty)\s*\(\s*\)')
 # A call after an index of a string table that reads only the entry's bytes or size, and that no
-# further call, field or index uses.
-TABLE_ENTRY_DATA = re.compile(r'\s*\.\s*(?:as_bytes|len|is_empty)\s*\(\s*\)(?!\s*[.\[])')
+# further call, field or index uses. `_entry_bytes_are_data` checks where `as_bytes` bytes go.
+TABLE_ENTRY_DATA = re.compile(r'\s*\.\s*(?P<call>as_bytes|len|is_empty)\s*\(\s*\)(?!\s*[.\[])')
 # A `let`, `const` or `static` that binds the tuple table after it to a name.
 TABLE_BINDING = re.compile(r'\b(?P<kind>let|const|static)\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;{}]+)?=\s*&?\s*\Z')
 PATH_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize|join|push'
@@ -155,6 +155,14 @@ FILESYSTEM_READ_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metad
 CALL_ARGUMENTS = re.compile(r'\b(?P<call>\w+(?:\s*::\s*\w+)*)\s*(?P<macro>!)?\s*(?P<open>[(\[{])')
 DATA_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_assert_ne',
                          'print', 'println', 'eprint', 'eprintln'))
+# The macros besides DATA_MACROS whose whole arguments are data in the strict check.
+STRICT_DATA_MACROS = frozenset(('assert', 'debug_assert'))
+# A `#[macro_use]` attribute, also one that `cfg_attr` applies on some platforms.
+MACRO_USE = r'#\s*\[\s*(?:cfg_attr\s*\((?:[^\[\]]|\[[^\[\]]*\])*\bmacro_use\b(?:[^\[\]]|\[[^\[\]]*\])*|macro_use\b[^\]]*)\]'
+# A `#[macro_export]` attribute, also one that `cfg_attr` applies on some platforms.
+MACRO_EXPORT = MACRO_USE.replace('macro_use', 'macro_export')
+# A macro path through `std`, `core` or `alloc`, absolute or not.
+STANDARD_PATH = re.compile(r'\s*(?P<absolute>::\s*)?(?P<crate>std|core|alloc)\s*::\s*\w+\s*\Z')
 # Standard macros whose arguments are expressions that run, so a block among them is code.
 EXPRESSION_MACROS = DATA_MACROS | frozenset(('assert', 'debug_assert', 'dbg', 'format', 'format_args', 'panic',
                                              'unreachable', 'todo', 'unimplemented', 'vec', 'write', 'writeln',
@@ -990,10 +998,11 @@ def _file_readers(code):
 
 
 def format_captures(code, text):
-    """Names and positions of implicit captures in literal first macro arguments."""
-    for _, macro, first, last in call_arguments(code):
+    """Names and positions of implicit captures in literal first macro arguments, and in any literal
+    argument of `write!` and `writeln!`, whose format string comes after the destination."""
+    for call, macro, first, last in call_arguments(code):
         # A first argument follows the opening delimiter; later ones follow a comma.
-        if not macro or code[first - 1] not in '([{':
+        if not macro or (code[first - 1] not in '([{' and call.split('::')[-1].strip() not in ('write', 'writeln')):
             continue
         start = first + len(code[first:last]) - len(code[first:last].lstrip())
         literal = STRING_LITERAL.match(code, start, last)
@@ -1028,7 +1037,7 @@ def repeat_is_data(code, text, name, after):
         if re.match(r'\s*\.\s*(?:len|is_empty)\s*\(\s*\)', code[position + len(name):]):
             continue
         if any(re.fullmatch(r'\s*&?\s*' + re.escape(name) + r'\s*', code[first:last])
-               and ((macro and call.split('::')[-1].strip() in DATA_MACROS)
+               and ((macro and _is_data_macro(code, call, position=first))
                     or (not macro and non_reading_closure(call.strip(), first)))
                for call, macro, first, last in arguments):
             continue
@@ -1042,7 +1051,7 @@ def repeat_is_data(code, text, name, after):
         if not around:
             return False
         _, call, macro = min(around)
-        if not (macro and call.split('::')[-1].strip() in DATA_MACROS):
+        if not (macro and _is_data_macro(code, call, position=position)):
             return False
     return True
 
@@ -1100,7 +1109,7 @@ def tuple_data_literals(code, text):
         safe_uses = set()
         arguments = _call_argument_spans(body_code, track_generics=True)
         data_spans = [(first, last) for call, macro, first, last, _ in arguments
-                      if macro and call.split('::')[-1].strip() in DATA_MACROS]
+                      if macro and _is_data_macro(code, call, position=start + first)]
         # The argument scanner does not include calls with explicit generic arguments.
         unsafe_spans = {(first, last) for first, last in data_spans if re.search(r'::\s*<', body_code[first:last])}
         # A path call or a path method on its result can read even inside a data macro.
@@ -1126,7 +1135,7 @@ def tuple_data_literals(code, text):
 
         captures = list(format_captures(body_code, text[start:end - 1]))
         for call, macro, first, last, _ in arguments:
-            if macro and call.split('::')[-1].strip() not in DATA_MACROS:
+            if macro and not _is_data_macro(code, call, position=start + first):
                 continue
             # A function's own argument is data only inside a data macro's argument, since an
             # unknown function (an alias or a helper) may read the path.
@@ -1161,6 +1170,339 @@ def tuple_data_literals(code, text):
 @functools.lru_cache(maxsize=64)
 def _call_argument_spans(code, track_generics=False):
     return tuple(call_arguments(code, with_position=True, track_generics=track_generics))
+
+
+@functools.lru_cache(maxsize=64)
+def _defined_macros(code):
+    """The names of the macros that `code` defines with `macro_rules!`."""
+    return frozenset(re.findall(r'\bmacro_rules\s*!\s*(?:r#)?(\w+)', code))
+
+
+@functools.lru_cache(maxsize=64)
+def _imports(code):
+    """The names that `use` declarations in `code` bind, other than from `std`, `core` or `alloc`
+    when the file declares no module, crate or import of that name, each with the offsets of those
+    declarations and whether the declaration renames the item (`use a::scan as dbg;`). A glob binds
+    `*`, except a glob of the current module (`use self::*;`) or, inside an inline `mod` block, of
+    its parent (`use super::*;`), whose macros and imports are in the file."""
+    imports = {}
+    for use in re.finditer(r'\buse\b([^;]*);', code):
+        for path, bound in _use_bindings(use[1]):
+            path = re.sub(r'\s+', '', path).removeprefix('::')
+            standard = re.match(r'(std|core|alloc)::', path)
+            if (standard and not _declares_name(code, standard[1])) or path == 'self::*' or (
+                    path == 'super::*' and any(_block_is(code, brace, 'mod') for brace in _block_scopes(code, use.start()))):
+                continue
+            imports.setdefault(bound, []).append((use.start(), path.split('::')[-1] != bound))
+    return imports
+
+
+@functools.lru_cache(maxsize=64)
+def _shadows_standard_crate(code, crate):
+    """Whether the file declares a module, crate or import named `crate` (`std`, `core` or
+    `alloc`), so that a path through it may name something else."""
+    return _declares_name(code, crate) or crate in _imports(code)
+
+
+def _standard_path(code, qualifier, call_start=None):
+    """Whether the `STANDARD_PATH` match `qualifier` names the standard crate: an absolute path
+    (`::std::`, also when the scanner left the leading `::` before `call_start`) unless an
+    `extern crate` takes the name, and any other path unless the file declares or imports the name."""
+    crate = qualifier['crate']
+    absolute = qualifier['absolute'] is not None or (
+        call_start is not None and re.search(r'(?<![\w:])::\s*\Z', _compact_before(code, call_start)) is not None)
+    if absolute:
+        return re.search(r'\bextern\s+crate\s+(?:r#)?\w+\s+as\s+(?:r#)?' + crate + r'\b', code) is None
+    return not _shadows_standard_crate(code, crate)
+
+
+def _compact_before(code, position, limit=100):
+    """Up to `limit` characters before `position`, with each run of whitespace (blanked comments
+    included) shortened to one space, so that a long comment does not hide the path before a name."""
+    kept = []
+    index = position - 1
+    gap = False
+    while index >= 0 and len(kept) < limit:
+        char = code[index]
+        if char.isspace():
+            gap = True
+        else:
+            if gap and kept:
+                kept.append(' ')
+            gap = False
+            kept.append(char)
+        index -= 1
+    return ''.join(reversed(kept))
+
+
+def _declares_name(code, name):
+    """Whether the file declares a module or crate named `name`, or imports something as `name`."""
+    return re.search(r'\b(?:mod|crate|as)\s+(?:r#)?' + name + r'\b', code) is not None
+
+
+@functools.lru_cache(maxsize=64)
+def _macro_argument_spans(code):
+    """The argument spans of the macro invocations in `code`, with each macro's name and offset."""
+    return tuple((call, first, last, position) for call, macro, first, last, position in _call_argument_spans(code)
+                 if macro)
+
+
+def _inside_other_macro(code, position):
+    """Whether `position` is inside an argument of a macro other than an assert or print macro that
+    `_is_data_macro` accepts strictly: such a macro receives the tokens before anything in them runs
+    (`wrapper!(assert_eq!(s, ""))`)."""
+    return any(first <= position < last and not _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=start)
+               for call, first, last, start in _macro_argument_spans(code))
+
+
+@functools.lru_cache(maxsize=64)
+def _macro_use_elsewhere(code):
+    """Whether the file takes macros with `#[macro_use]` from a module file or an external crate,
+    which the step does not read."""
+    return re.search(MACRO_USE + r'\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?'
+                     r'(?:mod\s+(?:r#)?\w+\s*;|extern\s+crate\b)', code) is not None
+
+
+def _import_visible(code, name, position, strict):
+    """Whether a `use` that renames an item to `name`, or with `strict` any `use` that binds `name`
+    or a glob that `_imports` keeps (`use helpers::*;`), is in a block that holds `position`, or
+    anywhere in the file without `position`. An import does not reach into an inline module that
+    does not glob-import its parent (`use super::*;`)."""
+    imports = _imports(code)
+    declarations = [start for start, renamed in imports.get(name, ()) if renamed or strict]
+    if strict:
+        declarations += [start for start, _ in imports.get('*', ())]
+    if position is None:
+        return bool(declarations)
+    at = _block_scopes(code, position)
+    return any(at[:len(scopes)] == scopes
+               and all(not _block_is(code, brace, 'mod') or _module_globs_parent(code, brace) for brace in at[len(scopes):])
+               for scopes in (_block_scopes(code, start) for start in declarations))
+
+
+def _module_globs_parent(code, brace):
+    """Whether the inline module whose block opens at `brace` glob-imports its parent (`use super::*;`,
+    `use super::{*};`)."""
+    end = _closing(code, brace + 1, '{', '}') or len(code)
+    return any(_block_scopes(code, use.start())[-1:] == [brace]
+               and any(re.sub(r'\s+', '', path).removeprefix('::') == 'super::*' for path, _ in _use_bindings(use[1]))
+               for use in re.compile(r'\buse\b([^;]*);').finditer(code, brace + 1, end))
+
+
+def _macro_defined_at(code, name, position):
+    """Whether a `macro_rules!` definition of `name` in the file may be the macro that an invocation
+    at `position` names: a definition earlier in an enclosing block, or in a `#[macro_use]` module
+    that ends before it, or any `#[macro_export]` definition."""
+    at = _block_scopes(code, position)
+    for definition in re.finditer(r'\bmacro_rules\s*!\s*(?:r#)?' + re.escape(name) + r'\b', code):
+        if re.search(MACRO_EXPORT + r'\s*(?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*\Z', code[:definition.start()]):
+            return True
+        if definition.start() > position:
+            continue
+        scopes = _block_scopes(code, definition.start())
+        common = 0
+        while common < min(len(scopes), len(at)) and scopes[common] == at[common]:
+            common += 1
+        if all(_block_is(code, brace, 'mod') and re.search(
+                MACRO_USE + r'\s*(?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?\w+\s*\Z',
+                code[:brace]) for brace in scopes[common:]):
+            return True
+    return False
+
+
+def _is_data_macro(code, call, extra=frozenset(), position=None, call_start=None):
+    """Whether the macro `call` is one of DATA_MACROS or `extra` and is either qualified with
+    `std`, `core` or `alloc` or is not a macro that the file defines or imports under that name from
+    another (`use scan as dbg;`) where the invocation at `position` can see it, which may pass its
+    arguments to a path call. Without `position`, a definition or import anywhere in the file
+    counts.
+
+    With `call_start`, the offset of the invocation, the check is strict, since the step cannot read
+    a macro of another file or crate: the invocation must name the macro alone or through `std`,
+    `core` or `alloc`, with no other path or raw prefix (`checks::r#assert_eq!`). A macro named
+    alone also needs a file that does not import a macro of that name, glob-import anything but its
+    own parent or current module (`use super::*;`) where the invocation can see it, or take macros
+    with `#[macro_use]` from a module file or a crate anywhere, and the invocation must not sit
+    inside the arguments of another macro that does not pass this check."""
+    # The scanner reads a keyword before an absolute path as a segment (`return ::std::assert`).
+    keyword = re.match(r'\s*(\w+)\s*::', call)
+    if keyword is not None and keyword[1] in RUST_KEYWORDS:
+        call = '::' + call[keyword.end():]
+    if call_start is not None:
+        return _strict_data_macro(code, call, frozenset(extra), call_start)
+    name = call.split('::')[-1].strip()
+    if name not in DATA_MACROS | extra:
+        return False
+    qualifier = STANDARD_PATH.match(call)
+    if qualifier is not None and _standard_path(code, qualifier):
+        return True
+    if '::' in call:
+        # A path may name a macro that a module defines or re-exports (`helpers::assert_eq!`), so
+        # any definition or renaming import of the name in the file counts.
+        position = None
+    if _import_visible(code, name, position, False):
+        return False
+    if name not in _defined_macros(code):
+        return True
+    return position is not None and not _macro_defined_at(code, name, position)
+
+
+@functools.lru_cache(maxsize=4096)
+def _strict_data_macro(code, call, extra, call_start):
+    """`_is_data_macro` with `call_start`. Each invocation is checked once, since the check of an
+    enclosing macro repeats for every invocation inside it."""
+    name = call.split('::')[-1].strip()
+    if name not in DATA_MACROS | extra:
+        return False
+    # The scanner leaves a raw name's path out of `call` (`std::r#assert!` gives `assert` after
+    # `std::r#`), so the path is read from the text before it. A raw spelling names the same macro.
+    # Any other path or raw prefix (`checks::r#std::assert_eq!`), or a `#[macro_use]` module file
+    # or crate, may supply a macro of the same name.
+    before = _compact_before(code, call_start)
+    raw = re.search(r'(?<![\w#])r#\Z', before)
+    qualifier = STANDARD_PATH.match(call)
+    if raw is not None:
+        before = before[:raw.start()]
+        path = re.search(r'(?<![\w:])(?P<absolute>::\s*)?(?P<crate>std|core|alloc)\s*::\s*\Z', before)
+        if path is not None and '::' not in call:
+            qualifier, before = path, before[:path.start()]
+    # A keyword before `::` (`return ::std::assert!`) starts an absolute path, not a segment.
+    segment = re.search(r'(?:(?<![\w#])r#)?(\w+)\s*::\s*\Z', before)
+    if (before.rstrip().endswith('#') or (segment is not None and segment[1] not in RUST_KEYWORDS)
+            or _inside_other_macro(code, call_start)):
+        return False
+    if qualifier is not None and _standard_path(code, qualifier, call_start):
+        return True
+    if '::' in call or qualifier is not None or _macro_use_elsewhere(code) or _import_visible(code, name, call_start, True):
+        return False
+    return _is_data_macro(code, call, extra, call_start)
+
+
+def _block_statement_ends_at(code, position):
+    """Whether a statement that starts with a block expression (`if`, `match`, `loop`, `while`,
+    `for`, `unsafe` or a bare block) ends just before `position`, so that its value is dropped. The
+    statement starts after the previous `;` or the opening brace of its block; an unmatched `(` or
+    `[` in between makes it an argument instead (`f(if c { a } else { b })`). The next token must be
+    a `;` or the start of another statement: Rust does not continue a block expression statement
+    with an operator or a method call."""
+    if not (code[position] in ';{#' or (re.match(r'(?:r#)?\w', code[position:position + 3])
+                                        and not re.match(r'as\b', code[position:position + 3]))):
+        return False
+    depth = 0
+    start = 0
+    for index in range(position - 1, -1, -1):
+        char = code[index]
+        if char in ')]}':
+            depth += 1
+        elif char in '([{':
+            if not depth:
+                if char != '{':
+                    return False
+                start = index + 1
+                break
+            depth -= 1
+        elif char == ';' and not depth:
+            start = index + 1
+            break
+    return re.match(r'(?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*(?:(?:if|match|loop|while|for|unsafe)\b|\{)',
+                    code[start:position].strip()) is not None
+
+
+def _ends_loop_body(code, end, tail):
+    """Whether only closing braces, and the `else` branches after them, lie between `end` and the
+    loop body's closing brace at `tail`, so that the expression ending at `end` is the last one of
+    blocks that each end their enclosing block (`if enabled { parse(t) } else { skip(t) }`), or
+    whether those blocks form a block expression statement, whose value is dropped
+    (`if enabled { parse(t) } done();`)."""
+    position = end
+    closed = False
+    while True:
+        while position < tail and code[position].isspace():
+            position += 1
+        if position >= tail:
+            return position == tail
+        if closed and code[position] != '}':
+            return _block_statement_ends_at(code, position)
+        if code[position] != '}':
+            return False
+        closed = True
+        position += 1
+        branch = re.compile(r'\s*else\b[^{};]*\{').match(code, position, tail)
+        if branch is not None:
+            closing = _closing(code, branch.end(), '{', '}')
+            if closing is None or closing > tail:
+                return False
+            position = closing
+
+
+@functools.lru_cache(maxsize=64)
+def _argument_counts(code):
+    """The number of arguments of each call, by the offset of the call. A trailing comma leaves an
+    empty span that is not an argument."""
+    counts = {}
+    for _, _, first, last, position in _call_argument_spans(code):
+        if code[first:last].strip():
+            counts[position] = counts.get(position, 0) + 1
+    return counts
+
+
+def _discarded_plain_call(code, call, call_start, tail=None):
+    """Whether the call `call` at `call_start` is a plain function call (no method, macro or path)
+    with one argument, is a statement of its own whose result is dropped (`parse(t);`,
+    `let _ = parse(t);`, or the last expression of a `for` loop body that ends at `tail`, also
+    inside blocks that end there, as in `if enabled { parse(t) }`), is not a
+    path call or reader, and no declaration of it in the file has a body that reaches a path."""
+    if ('::' in call or _is_path_call(call) or is_path_reader(code, call, call_start)
+            or _inside_other_macro(code, call_start)):
+        return False
+    # The call's name may be a raw identifier (`r#parse(t);`).
+    before = re.sub(r'\br#\Z', '', _compact_before(code, call_start, 1000))
+    before = re.sub(r'\blet\s+_\s*=\s*\Z', '', before.rstrip()).rstrip()
+    # Attributes on the statement (`#[cfg(unix)] parse(t);`) decide only whether it runs.
+    before = re.sub(r'(?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)+\Z', '', before).rstrip()
+    if before and before[-1] not in '{};':
+        return False
+    opening = CALL_ARGUMENTS.match(code, call_start)
+    if opening is None or opening['macro'] or opening['open'] != '(':
+        return False
+    end = _closing(code, opening.end(), '(', ')')
+    if end is None or not (re.match(r'\s*;', code[end:]) or (tail is not None and _ends_loop_body(code, end, tail))):
+        return False
+    if _argument_counts(code).get(call_start) != 1:
+        return False
+    return not _plain_function_reaches_filesystem(code, call, tuple(_block_scopes(code, call_start)))
+
+
+@functools.lru_cache(maxsize=256)
+def _plain_function_reaches_filesystem(code, call, scopes):
+    """Whether a declaration that the plain call `call` inside the blocks `scopes` resolves to has
+    a body that reaches the filesystem or a process. The result of a dropped call is not used, so
+    building a path string does not count. The lookups depend only on the blocks around the call,
+    so they run at the position just inside the innermost block."""
+    position = scopes[-1] + 1 if scopes else 0
+    functions = _local_function_binds(code, call, position) or _parent_function_binds(code, call, position)
+    return any(_function_body_reads_path(code, function, set(), filesystem_only=True) for function in functions)
+
+
+def _only_passed_to_plain_calls(code, text, name, start, end, loop_body=False):
+    """Whether every use of `name` between `start` and `end` is a `len` or `is_empty` call on it or
+    the whole argument of an assert or print macro or of a call that `_discarded_plain_call`
+    accepts, and no format string there captures it. With `loop_body`, the
+    text up to `end` is a `for` loop body, whose last expression is discarded too."""
+    if any(captured == name and start <= position < end for captured, position in format_captures(code, text)):
+        return False
+    use = re.compile(NAME_USE + r'(?:r#)?' + re.escape(name) + r'\b')
+    # The positions of the uses that are the whole argument of an accepted call.
+    accepted = set()
+    for call, macro, first, last, call_start in _call_argument_spans(code):
+        argument = re.fullmatch(r'\s*(?:&\s*)?((?:r#)?' + re.escape(name) + r')\s*', code[first:last])
+        if start <= first < end and argument and (
+                _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=call_start) if macro
+                else _discarded_plain_call(code, call.strip(), call_start, end if loop_body else None)):
+            accepted.add(first + argument.start(1))
+    # A `len` or `is_empty` call reads only the size.
+    return all(found.start() in accepted or TABLE_SIZE.match(code, found.end())
+               for found in use.finditer(code, start, end))
 
 
 def _is_path_call(name):
@@ -1224,9 +1566,10 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
     inner = code[body.end():end - 1]
     if (FILESYSTEM_BODY_NAME if filesystem_only else PATH_BODY_NAME).search(inner):
         return True
-    if any(call['macro'] and call['call'].split('::')[-1].strip() not in DATA_MACROS | {
+    if any(call['macro'] and not _is_data_macro(code, call['call'], frozenset((
             'assert', 'debug_assert', 'format', 'format_args', 'write', 'writeln', 'vec',
-            'matches', 'panic', 'concat', 'stringify', 'unreachable', 'todo', 'unimplemented'}
+            'matches', 'panic', 'concat', 'stringify', 'unreachable', 'todo', 'unimplemented')),
+            body.end() + call.start())
            for call in CALL_ARGUMENTS.finditer(inner)):
         return True
     for call in BODY_CALL.finditer(inner):
@@ -1366,7 +1709,7 @@ def _table_shadow_bindings(code, name):
     # (`stringify!(let STEPS = ...)`). A block inside a standard expression macro
     # (`assert!({ let ... })`) runs, so a `let` in that block binds. A macro the file defines itself
     # may discard its tokens.
-    expression_macros = EXPRESSION_MACROS - set(re.findall(r'\bmacro_rules\s*!\s*(?:r#)?(\w+)', code))
+    expression_macros = EXPRESSION_MACROS - _defined_macros(code)
     macro_spans = []
     block_spans = []
     for call, macro, first, last, _ in _call_argument_spans(code):
@@ -1491,32 +1834,55 @@ def _module_encloses(code, module, position):
 
 def _loop_passes_entries_to_plain_calls(code, text, use):
     """Whether the table reference `use` is what a `for` loop iterates, and the loop body uses the
-    loop name only as a whole argument of plain function calls (no method, macro or path) that do
-    not read paths, such as `for t in TOKENS { parse(t); }`."""
-    loop = re.search(r'\bfor\s+(?:&\s*)?(?:mut\s+)?(?P<var>\w+)\s+in\s*&?\s*\Z', code[max(0, use.start() - 200):use.start()])
+    loop name only as the whole argument of plain function call statements that `_discarded_plain_call`
+    accepts, such as `for t in TOKENS { parse(t); }`."""
+    loop = re.search(r'\bfor\s+(?:&\s*)?(?:mut\s+)?(?:r#)?(?P<var>\w+)\s+in\s*&?\s*\Z', code[max(0, use.start() - 200):use.start()])
     opening = re.compile(r'(?:\s*\.\s*(?:iter|into_iter)\s*\(\s*\))?\s*\{').match(code, use.end())
     if loop is None or opening is None:
         return False
     end = _closing(code, opening.end(), '{', '}')
     if end is None:
         return False
-    if any(captured == loop['var'] and opening.end() <= position < end
-           for captured, position in format_captures(code, text)):
+    return _only_passed_to_plain_calls(code, text, loop['var'], opening.end(), end - 1, loop_body=True)
+
+
+def _entry_bytes_are_data(code, text, start, end):
+    """Whether the bytes of the table entry from `start` to `end` (`STEPS[0].as_bytes()`) go only to
+    a data macro or a dropped plain call: they are the whole argument of an assert or print macro,
+    or one side of an `==` or `!=` that is the whole argument of one, the whole argument of a call
+    that `_discarded_plain_call` accepts, or the whole initializer of a `let` whose name the rest of
+    the block uses only that way (`let token = TOKENS[0].as_bytes(); fuzz(token);`). Bytes that
+    reach any other call can be decoded back into a path."""
+    prefix = re.compile(r'[\s&]*(?:(?:r#)?\w+\s*::\s*)*\Z')
+    compared_prefix = re.compile(r'[=!]=[\s&]*(?:(?:r#)?\w+\s*::\s*)*\Z')
+    for call, macro, first, last, call_start in _call_argument_spans(code):
+        if not (first <= start and end <= last):
+            continue
+        before, after = code[first:start], code[end:last]
+        if prefix.match(before) and not after.strip():
+            if macro:
+                return _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=call_start)
+            return _discarded_plain_call(code, call.strip(), call_start)
+        if macro and ((prefix.match(before) and re.match(r'\s*[=!]=(?!=)', after))
+                      or (compared_prefix.search(before) and not after.strip())):
+            return _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=call_start)
+    binding = re.search(r'\blet\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*(?::[^=;]+)?=\s*&?\s*(?:(?:r#)?\w+\s*::\s*)*\Z',
+                        code[max(0, start - 200):start])
+    statement = re.match(r'\s*;', code[end:])
+    blocks = _block_scopes(code, start)
+    if binding is None or statement is None or not blocks:
         return False
-    body = code[opening.end():end - 1]
-    spans = [(first, last) for call, macro, first, last, call_start in _call_argument_spans(body)
-             if not macro and '::' not in call and not body[:call_start].rstrip().endswith('.')
-             and not _is_path_call(call) and not is_path_reader(code, call, opening.end() + call_start)
-             and body[first:last].strip().lstrip('&').strip() == loop['var']]
-    return all(any(first <= name.start() < last for first, last in spans)
-               for name in re.finditer(r'(?<![.\w])' + re.escape(loop['var']) + r'\b', body))
+    block_end = _closing(code, blocks[-1] + 1, '{', '}')
+    if block_end is None:
+        return False
+    return _only_passed_to_plain_calls(code, text, binding['name'], end + statement.end(), block_end - 1)
 
 
 def table_has_only_data_uses(code, text, table):
     """Whether the `const` or `static` string table is not `pub` and every reference to it reads only
-    its size (`len`, `is_empty`), the bytes or size of one indexed entry (`as_bytes`, `len`,
-    `is_empty`), or is a `for` loop that passes each entry whole to plain calls that do not read
-    paths. A `pub` table can be used from other files, and any other use (a binding, a slice, a
+    its size (`len`, `is_empty`), the size of one indexed entry (`len`, `is_empty`), the bytes of
+    one indexed entry (`as_bytes`) that go only where `_entry_bytes_are_data` allows, or is a `for`
+    loop that passes each entry whole to dropped plain calls that do not read paths. A `pub` table can be used from other files, and any other use (a binding, a slice, a
     method or macro argument, a format capture) may append an entry to a path."""
     name = table['name']
     if _is_pub(code, table.start()):
@@ -1538,7 +1904,8 @@ def table_has_only_data_uses(code, text, table):
         index = re.match(r'\s*\[', code[after:])
         if index is not None:
             closing = _closing(code, after + index.end(), '[', ']')
-            if closing is not None and TABLE_ENTRY_DATA.match(code, closing):
+            entry = TABLE_ENTRY_DATA.match(code, closing) if closing is not None else None
+            if entry is not None and (entry['call'] != 'as_bytes' or _entry_bytes_are_data(code, text, position, entry.end())):
                 continue
         if _loop_passes_entries_to_plain_calls(code, text, use):
             continue
@@ -1560,7 +1927,7 @@ def is_call_data(code, start, end):
     for _, call, macro, first, last, position in around:
         if macro:
             argument = code[first:last]
-            return (call.split('::')[-1].strip() in DATA_MACROS | {'assert', 'debug_assert'}
+            return (_is_data_macro(code, call, STRICT_DATA_MACROS, call_start=position)
                     and '{' not in argument and '|' not in argument and not re.search(r'::\s*<', argument))
         if not _known_non_reading_call(code, call, first, position):
             return False
@@ -1682,14 +2049,13 @@ def let_join_segments(code, text, start, end):
     arguments = list(call_arguments(code))
     # Macros whose arguments only show a value, and the arguments of function calls.
     shown = [(first, last) for call, macro, first, last in arguments
-             if macro and call.split('::')[-1].strip() in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
+             if macro and _is_data_macro(code, call, frozenset(('assert', 'debug_assert', 'panic')), first)]
     called = [(first, last) for call, macro, first, last in arguments if not macro]
     local_closures = set(re.findall(r'\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=;]+)?=\s*(?:move\s+)?\|', code))
     local_functions = set(re.findall(r'\bfn\s+(\w+)', code)) | local_closures
     read_dir_names = _read_dir_aliases(code) | {'read_dir'}
     capture_shown = [(first, last) for call, macro, first, last in arguments
-                     if macro and call.split('::')[-1].strip()
-                     in DATA_MACROS | {'assert', 'debug_assert', 'panic'}]
+                     if macro and _is_data_macro(code, call, frozenset(('assert', 'debug_assert', 'panic')), first)]
     for captured, position in format_captures(code, text):
         if (captured == name and position >= after
                 and (not any(low <= position < high for low, high in capture_shown)

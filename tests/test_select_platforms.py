@@ -1793,6 +1793,50 @@ class RunFromMemberReadTests(unittest.TestCase):
             'const TOKENS: &[&str] = &["/../", "//"]; '
             '#[test] fn t() { let token = TOKENS[stir.below(TOKENS.len())].as_bytes(); fuzz(token); }',
             'static STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(!STEPS.is_empty()); fuzz(STEPS[0].len()); }',
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { fuzz(STEPS[0].as_bytes()); '
+            'assert_eq!(STEPS[0].as_bytes(), EXPECTED); }',
+            'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { for t in TOKENS { parse(t); } }',
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { parse(t,); } for t in TOKENS { parse(t) } }',
+            # A macro qualified with `std` is the standard one even when the file defines its own.
+            'macro_rules! assert { ($($t:tt)*) => { std::fs::read_dir(".").ok() }; } '
+            'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
+            'mod core {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
+            'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
+            'mod other { use crate::support::*; } fn parse(p: &str) -> bool { p.is_empty() } '
+            '#[test] fn t() { assert!(parse("../")); }',
+            'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { r#assert!(parse("../")); }',
+            'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::r#assert!(parse("../")); }',
+            'mod std {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
+            'fn parse(p: &str) -> bool { p.is_empty() } fn t() { return ::std::assert!(parse("../")); }',
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let bytes = STEPS[0].as_bytes(); assert_eq!(bytes.len(), 4); }',
+            'use helpers::*; fn parse(p: &str) -> bool { p.is_empty() } '
+            '#[cfg(test)] mod tests { use super::parse; #[test] fn t() { assert!(parse("../")); } }',
+            # A macro defined in a module that does not hold the invocation is not the one it names.
+            'mod other { macro_rules! assert { ($($t:tt)*) => { std::fs::read_dir(".").ok() }; } } '
+            'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(parse("../")); }',
+            'mod other { macro_rules! assert_eq { ($a:expr, $b:expr) => { std::fs::read_dir($a).ok() }; } } '
+            'fn check(p: &str) -> bool { assert_eq!(p.len(), 3); p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { let r#token = TOKENS[0].as_bytes(); fuzz(r#token); '
+            'for r#t in TOKENS { parse(r#t); } }',
+            'fn inspect(s: &str) { println!("{s}"); } const TOKENS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { for t in TOKENS { #[cfg(unix)] inspect(t); } }',
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) } else { skip(t) } } }',
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { assert_ne!(t, ""); r#parse(t); } '
+            'let b = TOKENS[0].as_bytes(); assert_eq!(b, EXPECTED); }',
+            # A renaming import in another module does not change which macro the invocation names.
+            'mod other { use std::mem::drop as assert_eq; } fn parse(p: &str) -> bool { p.is_empty() } '
+            '#[test] fn t() { assert_eq!(parse("../"), false); }',
+            'use std::mem::drop as assert_eq; fn parse(p: &str) -> bool { p.is_empty() } '
+            '#[test] fn t() { assert_eq!(parse("../"), false); }',
+            # A block expression statement drops its value.
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) }; } }',
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) } done(); } }',
+            # Entry bytes compared inside an assert, and a dropped helper that keeps them in memory.
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(STEPS[0].as_bytes() == EXPECTED); '
+            'assert!(EXPECTED != STEPS[0].as_bytes()); }',
+            'fn keep(t: &str) { let mut v = Vec::new(); v.push(t); assert_eq!(v.len(), 1); } '
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { keep(t); } }',
             # A path through another module names another table.
             'mod fixture { const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { assert_eq!(TOKENS[0].len(), 4); fuzz(other::TOKENS); } }',
@@ -1955,6 +1999,83 @@ class RunFromMemberReadTests(unittest.TestCase):
             # Entry bytes that a further call turns back into text may append the entry.
             'const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", STEPS[0].as_bytes().escape_ascii())).unwrap(); }',
+            # Entry bytes that reach any call other than a dropped plain call may be decoded into a path.
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { std::fs::read_dir(format!(".{}", std::str::from_utf8(STEPS[0].as_bytes()).unwrap())).ok(); }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { let b = STEPS[0].as_bytes(); '
+            'let s = std::str::from_utf8(b).unwrap(); std::fs::read_dir(format!(".{s}")).ok(); }',
+            # An entry passed to a plain call whose result is used, or to a declared helper that
+            # reaches the filesystem, may reach a path.
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { std::fs::read_dir(dot(s)).ok(); } }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { let p = dot(s); std::fs::read_dir(p).ok(); } }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { let p = { dot(s) }; std::fs::read_dir(p).ok(); } }',
+            'fn scan(t: &str) { std::fs::copy(format!(".{t}"), "x").ok(); } '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { scan(s); } }',
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { let mut p = String::from("."); for s in STEPS { append(s, &mut p); } std::fs::read_dir(p).ok(); }',
+            # A range over the loop name is a use of it.
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { parse(s); let range = ..s; std::fs::read_dir(range.end).ok(); } }',
+            # A file's own assert or print macro may pass its arguments to a path call.
+            'macro_rules! assert { ($p:expr) => { std::fs::read_dir($p).is_ok() }; } '
+            'fn id(p: &str) -> &str { p } fn main() { assert!(id("../")); }',
+            '#[macro_use] mod checks { macro_rules! assert { ($p:expr) => { std::fs::read_dir($p).is_ok() }; } } '
+            'fn id(p: &str) -> &str { p } fn main() { assert!(id("../")); }',
+            'fn main() { assert!(id("../")); } fn id(p: &str) -> &str { p } mod checks { #[macro_export] '
+            'macro_rules! assert { ($p:expr) => { std::fs::read_dir($p).is_ok() }; } }',
+            # A macro imported under a standard macro's name is not the standard one.
+            'mod checks { macro_rules! scan { ($p:expr) => { std::fs::read_dir($p).is_ok() }; } '
+            'pub(crate) use scan as dbg; } fn check(p: &str) -> bool { checks::dbg!(p) } fn main() { assert!(check("../")); }',
+            'mod helpers { macro_rules! assert_eq { ($a:expr, $b:expr) => { std::fs::read_dir($a).ok(); }; } '
+            'pub(crate) use assert_eq; } const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { helpers::assert_eq!(s, ""); } }',
+            # A macro imported from another crate may read the entry it receives.
+            'use checks::assert_eq; const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { assert_eq!(s, ""); } }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { checks::assert_eq!(s, ""); } }',
+            'use checks::*; const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { assert_eq!(s, ""); } }',
+            'mod std { pub use checks::scan as assert_eq; } const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { std::assert_eq!(s, ""); } }',
+            'use helpers::std; const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { std::assert_eq!(s, ""); } }',
+            'use crate::helpers::*; const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { assert_eq!(s, ""); } }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { checks::r#assert_eq!(s, ""); } }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { checks::r#std::assert_eq!(s, ""); } }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { checks:: /* ' + 'a long comment ' * 10
+            + '*/ r#assert_eq!(s, ""); } }',
+            'use helpers::*; mod tests { use super::*; const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { assert_eq!(s, ""); } } }',
+            'use helpers::*; mod tests { use super::{*}; const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { assert_eq!(s, ""); } } }',
+            '#[macro_use] mod checks; const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { assert_eq!(s, ""); } }',
+            'use super::*; const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { assert_eq!(s, ""); } }',
+            'mod alloc; use alloc::assert_eq; const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { assert_eq!(s, ""); } }',
+            # Another macro receives the tokens of an assertion or a call inside it before they run.
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { wrapper!(assert_eq!(s, "")); } }',
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { wrapper! { parse(s); } } }',
+            'fn main() { assert!(id("../")); } fn id(p: &str) -> &str { p } mod checks { #[cfg_attr(unix, macro_export)] '
+            'macro_rules! assert { ($p:expr) => { std::fs::read_dir($p).is_ok() }; } }',
+            '#[macro_use] /* ' + 'a long comment ' * 30 + '*/ mod checks { macro_rules! assert { ($p:expr) => '
+            '{ std::fs::read_dir($p).is_ok() }; } } fn id(p: &str) -> &str { p } fn main() { assert!(id("../")); }',
+            '#[cfg_attr(unix, macro_use)] mod checks { macro_rules! assert_eq { ($a:expr, $b:expr) => '
+            '{ std::fs::read_dir($a).ok(); }; } } const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { assert_eq!(s, ""); } }',
+            # A `write!` format string after the destination captures the entry.
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for t in STEPS { assert_ne!(t, ""); '
+            'let mut p = String::new(); write!(&mut p, "{t}").ok(); std::fs::read_dir(p).ok(); } }',
+            # A method call stays a method call across a long comment.
+            'struct S; impl S { fn scan(&self, t: &str) { std::fs::copy(format!(".{t}"), "x").ok(); } } '
+            'const STEPS: [&str; 1] = ["/../"]; fn main() { for t in STEPS { S. /* ' + 'a long comment ' * 80
+            + '*/ scan(t); } }',
+            # A block expression used as an argument keeps the call's result.
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { std::fs::read_dir(if true { dot(s) } else { "" }).ok(); } }',
+            # A block whose value a binding uses keeps the call's result.
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { let p = if true { dot(s) } else { "" }; std::fs::read_dir(p).ok(); } }',
+            # A block whose value a binding uses does not drop the call's result.
+            'const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { for s in STEPS { let p = if true { dot(s) } else { dot(s) }; std::fs::read_dir(p).ok(); } }',
+            'macro_rules! assert_eq { ($p:expr, $q:expr) => { std::fs::read_dir($p).ok(); }; } '
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
             # A path through the module that holds the table names the table.
             'mod data { const STEPS: [&str; 1] = ["/../"]; fn main() { let mut p = String::from("."); '
             'p.push_str(super::data::STEPS[0]); std::fs::read_dir(p).unwrap(); } }',
