@@ -937,7 +937,7 @@ jobs:
         if: always() && steps.package-regression.outputs.evidence-path != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ env.CRAFT_TARGET }}-regression-results-${{ github.run_attempt }}
+          name: package-regression-results-${{ env.CRAFT_TARGET }}-${{ github.run_attempt }}
           path: ${{ steps.package-regression.outputs.evidence-path }}
           if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
