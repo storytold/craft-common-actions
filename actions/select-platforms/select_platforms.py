@@ -1213,6 +1213,9 @@ def tuple_data_literals(code, text):
                              for use in re.finditer(r'\b' + re.escape(name) + r'\b', body_code))
                       and all(any(low <= position < high for low, high in data_spans)
                               and not any(low <= position < high for low, high in unsafe_spans)
+                              # A call around the capture receives the formatted value.
+                              and not any(reads_through_helper(around, offset) for around, around_macro, low, high, offset
+                                          in arguments if not around_macro and low <= position < high)
                               for captured, position in captures if captured == name)}
         array = code[data.start():data.end()]
         rows = [list(STRING_LITERAL.finditer(array, row.start(), row.end()))
@@ -1596,26 +1599,26 @@ def _plain_function_reaches_filesystem(code, call, scopes):
     return any(_function_body_reads_path(code, function, set(), filesystem_only=True) for function in functions)
 
 
-def _import_reads(code, name, position, renamed_only=False, visited=None):
+def _import_reads(code, name, position, plain_unknown=True, visited=None):
     """Whether a `use` visible at `position` that binds `name` (`use io::scan;`, `use self::scan as
-    probe;`, or a glob; with `renamed_only`, only a renaming one) may bring in a function that
-    reaches the filesystem: one that the file declares with such a body, or one the step cannot
-    find in the file. `visited` holds the functions already being checked, which an import cycle
-    reaches again."""
+    probe;`, or a glob) may bring in a function that reaches the filesystem: one that the file
+    declares with such a body, or one the step cannot find in the file. Without `plain_unknown`, a
+    glob or an import that keeps the item's name (`use helpers::parse;`) and that the step cannot
+    resolve in the file does not count, as for any other function of another file. `visited` holds
+    the functions already being checked, which an import cycle reaches again."""
     visited = set() if visited is None else visited
     at = _block_scopes(code, position)
     imports = _imports(code)
-    candidates = list(imports.get(name, ())) + list(imports.get('*', ()))
+    candidates = list(imports.get(name, ())) + (list(imports.get('*', ())) if plain_unknown else [])
     for start, renamed, path in candidates:
-        if renamed_only and not renamed:
-            continue
         scopes = _block_scopes(code, start)
         if at[:len(scopes)] != scopes or not all(
                 not _block_is(code, brace, 'mod') or _module_globs_parent(code, brace) for brace in at[len(scopes):]):
             continue
         functions = _path_declarations(code, path, start) if not path.endswith('*') else ()
-        if not functions or any(_function_body_reads_path(code, function, visited, filesystem_only=True)
-                                for function in functions):
+        if not functions and (renamed or plain_unknown):
+            return True
+        if any(_function_body_reads_path(code, function, visited, filesystem_only=True) for function in functions):
             return True
     return False
 
@@ -1786,6 +1789,9 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
                        for _, _, around, _, start, _ in _enclosing_arguments(code, body + call.start(), True))
            for call in CALL_ARGUMENTS.finditer(inner)):
         return True
+    # A call of an indexed or parenthesized value (`VERIFY[0](p)`) is a call the scanner does not name.
+    if re.search(r'[\])]\s*\(', inner):
+        return True
     for call in BODY_CALL.finditer(inner):
         name = call['name']
         before = inner[:call.start()].rstrip()
@@ -1821,7 +1827,7 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
                     if not targets:
                         return True
                     functions = tuple(functions) + tuple(targets)
-            if _import_reads(code, name, position, renamed_only=True, visited=visited):
+            if _import_reads(code, name, position, plain_unknown=False, visited=visited):
                 return True
         if not functions and not filesystem_only:
             return True
@@ -2133,7 +2139,8 @@ def table_has_only_data_uses(code, text, table):
     one indexed entry (`as_bytes`) that go only where `_entry_bytes_are_data` allows, or is a `for`
     loop that passes each entry whole to dropped plain calls that do not read paths. A `pub` table
     can be used from other files, and so can a table outside a function body in a file that declares
-    a module in another file (`mod child;`), since a child module sees its parent's private items.
+    a module in another file (`mod child;`) or includes another file (`include!`), since a child
+    module sees its parent's private items and included code shares the scope.
     Any other use (a binding, a slice, a method or macro argument, a format capture) may append an
     entry to a path."""
     name = table['name']
@@ -2141,7 +2148,7 @@ def table_has_only_data_uses(code, text, table):
         return False
     scopes = _block_scopes(code, table.start())
     if (not any(_block_is(code, brace, 'fn') for brace in scopes)
-            and re.search(r'\bmod\s+(?:r#)?\w+\s*;', code)):
+            and re.search(r'\bmod\s+(?:r#)?\w+\s*;|\binclude\s*!', code)):
         return False
     # An associated constant is used through its type (`Paths::STEPS`, `Self::STEPS`), which the
     # module check below would take for another module.

@@ -2175,6 +2175,15 @@ class RunFromMemberReadTests(unittest.TestCase):
             'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { check(s); } }',
             'mod io { pub use reader::scan; fn other() { fn scan(p: &str) { let _ = p; } } } use io::scan as walk; '
             'fn check(p: &str) { walk(p); } const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { check(s); } }',
+            # Included code shares a module-level table's scope; a helper's plain import and indexed
+            # callback may read; a call around a capture receives the formatted entry.
+            'const STEPS: [&str; 1] = ["/../"]; include!("scan.rs"); fn main() { assert!(!STEPS.is_empty()); }',
+            'mod io { pub fn inspect(p: &str) { std::fs::copy(p, "x").ok(); } } use io::inspect; '
+            'fn check(p: &str) { inspect(p); } const STEPS: [&str; 1] = ["/../"]; fn main() { for t in STEPS { check(t); } }',
+            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } const VERIFY: [fn(&str) -> bool; 1] = [scan]; '
+            'fn check(p: &str) -> bool { VERIFY[0](p) } fn main() { assert!(check("../")); }',
+            'fn verify(p: String) -> bool { std::fs::copy(p, "x").is_ok() } '
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(verify(format!("{p}b/data/x.txt")), true); } }',
             # A renaming import still supplies the function where a `cfg` may compile out a local one.
             'fn scan(p: &str) { std::fs::read_dir(p).ok(); } use self::scan as probe; '
             'const STEPS: [&str; 1] = ["/../"]; fn main() { #[cfg(windows)] fn probe(p: &str) {} for s in STEPS { probe(s); } }',
