@@ -957,6 +957,31 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn('::error file=Cargo.toml,line=5::', output)
 
+    def test_an_escaped_rev_after_a_multiline_url_holding_its_text_is_annotated_on_its_line(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
+                   '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, _ = self.parses('[dependencies]\nx = { git = """https://github.com/storytold/x?v1\n'
+                                      '""", rev = "v\\u0031" }\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=3::', output)
+
+    def test_a_rev_on_the_one_line_a_parse_adds_keeps_its_line_after_an_escape_without_budget_for_a_scan(self):
+        text = '[package]\nname = "app"\n\n[dependencies]\nx = { git = "https://github.com/storytold/x?v1", rev = "v\\u0031" }\n'
+        wanted = {('dependencies', 'x'): 'v1'}
+        # Room for the search for the rev's text and the parses of the first 4 and 5 lines, and none
+        # for a scan of the whole text.
+        first_four = len(''.join(text.splitlines(keepends=True)[:4]))
+        budget = [len(text) + first_four + len(text)]
+        self.assertEqual(check_pins.rev_lines(text, wanted, budget), {('dependencies', 'x'): 5})
+        self.assertEqual(budget, [0])
+
+    def test_a_backslash_in_a_comment_or_another_string_does_not_drop_a_rev_line_without_budget_for_a_scan(self):
+        text = ('[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "v1", features = [\n'
+                '  "foo\\u002Dbar",  # C:\\src\n] }\n')
+        # The line is known without a scan of the whole text, which a tight budget may not allow.
+        with patch.object(check_pins, 'string_lines', side_effect=AssertionError('scanned')):
+            self.assertEqual(check_pins.rev_lines(text, {('dependencies', 'x'): 'v1'}), {('dependencies', 'x'): 2})
+
     def test_many_rev_constants_are_numbered_in_order(self):
         self.write('src/fork.rs', ''.join(f'#[cfg(feature = "f{n}")]\nconst REV: &str = "{MERGED}";\n' for n in range(3))
                    + 'const REV: &str =\n    "' + OTHER + '";\n')

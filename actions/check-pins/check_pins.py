@@ -368,18 +368,29 @@ def rev_lines(text, wanted, budget=None):
                 unparsed.add(end)
                 continue
             # A path placed now got its rev after the previous parse that did not place it, on the
-            # one line holding the text since then; with more than one such line (a multiline
-            # string in the same table), on the one where the string at its `rev` key starts,
-            # found once every other path is located.
+            # one line holding the text since then. With more than one such line (a multiline
+            # string in the same table), or a basic string since then written with escapes whose
+            # value is the rev (its text may be elsewhere), it gets the line where the string at
+            # its `rev` key starts, found once every other path is located; without room for that
+            # scan, the first such line, or no line for an escaped rev. The lines since then parse
+            # as TOML from their start, so their tokens are whole.
+            escaped = set()
+            for token in TOML_TOKEN.finditer(text, ends[previous], ends[end]):
+                if token[0].startswith('"') and re.search(r'\\\S', token[0]):
+                    try:
+                        escaped.add(tomllib.loads(f'v = {token[0]}')['v'])
+                    except tomllib.TOMLDecodeError:
+                        pass
             for path in paths - done:
                 numbers = holding[path]
                 after = bisect.bisect_right(numbers, previous)
                 stop = bisect.bisect_right(numbers, end)
-                if stop - after == 1:
+                escapes = wanted[path] in escaped
+                # A parse that adds one line holding the text placed the rev on that line.
+                if stop - after == 1 and (not escapes or numbers[after] == end == previous + 1):
                     found[path] = numbers[after]
-                elif stop > after:
-                    # The bounds of the candidate lines in the list the path shares with others.
-                    ambiguous[path] = (after, stop)
+                elif stop > after or escapes:
+                    ambiguous[path] = None if escapes or stop == after else numbers[after]
                 done.add(path)
             previous = end
             if end >= number:
@@ -392,11 +403,10 @@ def rev_lines(text, wanted, budget=None):
             line = assignment(path, None)
             if line is not None:
                 found[path] = line
-    for path, (after, stop) in ambiguous.items():
-        numbers = holding[path]
-        line = assignment(path, numbers[after])
-        index = bisect.bisect_left(numbers, line, after, stop) if line is not None else stop
-        if index < stop and numbers[index] == line:
+    # The scan reads each string at its key, so the line it finds is the rev's own.
+    for path, unscanned in ambiguous.items():
+        line = assignment(path, unscanned)
+        if line is not None:
             found[path] = line
     return found
 
