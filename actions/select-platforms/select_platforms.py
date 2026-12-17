@@ -1124,8 +1124,14 @@ def table_loop(code, text, data):
     or None. A `const` or `static` outside a function body can be used from other files, and code
     that a file includes (`include!`) can use any table in scope where it is included."""
     binding = TABLE_BINDING.search(code, max(0, data.start() - 200), data.start())
+    # A declared type other than an array or slice of `&str` tuples (`&dyn Rows`) may iterate
+    # through another file's code.
+    declared = re.search(r':(.*)=\s*&?\s*\Z', binding[0], re.S) if binding is not None else None
     if (binding is None or not re.match(r'\s*;', code[data.end():]) or re.search(r'\binclude\s*!', code)
-            or not _only_builtin_attributes(code, binding.start())):
+            or not _only_builtin_attributes(code, binding.start())
+            or (declared is not None and not re.fullmatch(
+                r"\s*(?:&\s*(?:'static\s*)?)?\[\s*\(\s*&\s*(?:'static\s*)?str(?:\s*,\s*&\s*(?:'static\s*)?str)*\s*,?\s*\)"
+                r"\s*(?:;[^\[\]]*)?\]\s*", declared[1]))):
         return None
     name = binding['name']
     blocks = _block_scopes(code, data.start())
@@ -1414,9 +1420,12 @@ def _inside_other_macro(code, position):
     """Whether `position` is inside an argument of a macro other than an assert or print macro that
     `_is_data_macro` accepts strictly: such a macro receives the tokens before anything in them runs
     (`wrapper!(assert_eq!(s, ""))`). Every enclosing macro is in the list, so each one is checked
-    without checking its own enclosing macros again, which deep nesting would turn into deep recursion."""
-    return any(not _strict_data_macro(code, call, STRICT_DATA_MACROS, start, False)
-               for _, _, call, _, start, _ in _enclosing_arguments(code, position, macros_only=True))
+    without checking its own enclosing macros again, which deep nesting would turn into deep recursion.
+    An item around `position` with an attribute other than the built-in ones (`#[tokio::test]`)
+    counts too, since an attribute macro receives the whole item and may rewrite it."""
+    return (any(not _strict_data_macro(code, call, STRICT_DATA_MACROS, start, False)
+                for _, _, call, _, start, _ in _enclosing_arguments(code, position, macros_only=True))
+            or any(not _builtin_attributes(code[_item_start(code, brace):brace]) for brace in _block_scopes(code, position)))
 
 
 @functools.lru_cache(maxsize=64)
@@ -1741,11 +1750,20 @@ def _only_builtin_attributes(code, start):
     """Whether the item at `start` (after its attributes, visibility and qualifiers) carries only
     built-in attributes that do not change it: an attribute macro, also one that `cfg_attr`
     applies, may replace the item or use its contents in any way."""
-    attributes = re.search(r'((?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?'
-                           r'(?:(?:const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*\Z', code[:start])
+    # The shortened text ends without the space before the item's keyword.
+    before = _compact_before(code, start, 2000)
+    attributes = re.search(r'((?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*)(?:pub(?:\s*\([^)]*\))?(?:\s+|\Z))?'
+                           r'(?:(?:const|async|unsafe|extern(?:\s+"[^"]*")?)(?:\s+|\Z))*\Z', before)
+    # A `]` just before the attributes ends one the pattern could not read whole: one longer than
+    # the shortened text, or one with deeper brackets.
+    return not before[:attributes.start()].rstrip().endswith(']') and _builtin_attributes(attributes[1])
+
+
+def _builtin_attributes(text):
+    """Whether every attribute in `text` is a built-in one that does not change its item."""
     return all(re.fullmatch(r'#\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test)\s*'
                             r'(?:[(=](?:[^\[\]]|\[[^\[\]]*\])*)?\]', attribute[0])
-               for attribute in re.finditer(r'#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]', attributes[1]))
+               for attribute in re.finditer(r'#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]', text))
 
 
 def _body_proven_non_reading(code, function, visited):
@@ -2121,6 +2139,30 @@ def _block_header(code, brace):
     return ''.join(reversed(kept))
 
 
+@functools.lru_cache(maxsize=4096)
+def _item_start(code, brace):
+    """The offset where the item or statement whose block opens at `brace` starts, its attributes
+    included: just after the previous `{`, `}` or `;` outside parentheses and brackets, skipping
+    braced const arguments as `_block_header` does."""
+    depth = 0
+    index = brace - 1
+    while index >= 0:
+        char = code[index]
+        if char == '}' and (depth or re.match(r'\s*[>,]', code[index + 1:brace])):
+            depth += 1
+        elif char in ')]':
+            depth += 1
+        elif char in '([' and depth:
+            depth -= 1
+        elif char == '{' and depth:
+            depth -= 1
+        elif depth == 0 and char in '{};':
+            break
+        index -= 1
+    start = index + 1
+    return start + len(code[start:brace]) - len(code[start:brace].lstrip())
+
+
 def _block_is(code, brace, keywords):
     """Whether the block that opens at `brace` belongs to an item that starts with one of `keywords`.
     `fn` needs a name after it, since `fn(u8)` is a function pointer type."""
@@ -2165,10 +2207,10 @@ def _macro_arguments(code):
     return spans
 
 
-def _plain_value(code, first, last, names=()):
+def _plain_value(code, first, last, names=(), compared=True):
     """Whether the expression from `first` to `last` is a literal, a `bool` or a number, one of
     `names`, or a call that `_proven_data_call` proves, with any borrow, dereference or `!` before
-    it, or an `==` or `!=` of two such values."""
+    it, or (with `compared`) one `==` or `!=` of two such values."""
     depth = 0
     for operator in re.compile(r'[()\[\]{}]|(?<![=!<>])[=!]=(?!=)').finditer(code, first, last):
         if operator[0] in '([{':
@@ -2176,8 +2218,8 @@ def _plain_value(code, first, last, names=()):
         elif operator[0] in ')]}':
             depth -= 1
         elif not depth:
-            return (_plain_value(code, first, operator.start(), names)
-                    and _plain_value(code, operator.end(), last, names))
+            return (compared and _plain_value(code, first, operator.start(), names, False)
+                    and _plain_value(code, operator.end(), last, names, False))
     value = re.compile(r'\s*[&*!]*\s*').match(code, first, last).end()
     if PLAIN_VALUE.fullmatch(code, value, last) or (
             re.fullmatch(r'(?:r#)?(\w+)\s*', code[value:last]) and code[value:last].strip().removeprefix('r#') in names):
@@ -2308,7 +2350,10 @@ def table_has_only_data_uses(code, text, table):
     scopes = _block_scopes(code, table.start())
     if (re.search(r'\binclude\s*!', code) or _inside_other_macro(code, table.start())
             or not _only_builtin_attributes(code, table.start())
-            or (not any(_block_is(code, brace, 'fn') for brace in scopes) and re.search(r'\bmod\s+(?:r#)?\w+\s*;', code))):
+            # A table outside a function body is visible to a module in another file (`mod child;`),
+            # and to the scope of a file that includes this one, which a module file may be.
+            or (not any(_block_is(code, brace, 'fn') for brace in scopes)
+                and (_CHILD_MODULE[0] or re.search(r'\bmod\s+(?:r#)?\w+\s*;', code)))):
         return False
     # An associated constant is used through its type (`Paths::STEPS`, `Self::STEPS`).
     if scopes and not _block_is(code, scopes[-1], 'fn') and _block_is(code, scopes[-1], 'impl|trait'):

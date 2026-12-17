@@ -2447,10 +2447,19 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(t: &str) -> bool { t.is_empty() } const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in STEPS { parse(t); open!(0, "{{{t}}}"); } }',
             '#[cfg::rewrite] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            '#[custom] pub const fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            '#[custom(' + 'x, ' * 800 + ')] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            '#[custom(a[b[c]])] fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
             # A table declared as a type other than an array or slice of `&str`.
             'const STEPS: &dyn Inspect = &["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }',
             # A qualified macro path that a glob import may resolve to another module.
             'use imports::*; const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { alloc::assert_eq!(s, "x"); } }',
+            # A bound tuple table declared as a type with its own iteration.
+            '#[test] fn t() { const ROWS: &dyn Rows = &[("../", "x")]; for &(p, e) in ROWS { assert_ne!(p, e); } }',
+            # An attribute macro on the enclosing test, which receives its whole body.
+            'fn check(p: &str) -> bool { p.is_empty() } #[tokio::test] async fn t() { assert!(check("../")); }',
+            # A long chain of comparisons is not a plain value.
+            'fn id(p: &str) -> &str { p } #[test] fn t() { assert_eq!(id("../"), true == true == true); }',
             # A standard-looking macro import through a module that another `use` binds to `std`.
             'use support::std; use std::assert_eq; '
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { assert_eq!(s, "x"); } }',
@@ -2479,6 +2488,11 @@ class RunFromMemberReadTests(unittest.TestCase):
                                              'a', cwd_relative=True)), [])
         self.assertEqual(list(relative_paths('a/src/util/build.rs', helper + '#[test] fn t() { assert!(has_traversal("../")); }',
                                              'a', cwd_relative=True)), ['.'])
+        # A table outside a function body in a module file, which an including file can see.
+        self.assertEqual(list(relative_paths('a/src/tables.rs', 'const STEPS: [&str; 1] = ["/../"]; '
+                                             '#[test] fn t() { let _ = STEPS.len(); }', 'a', cwd_relative=True)), ['.'])
+        self.assertEqual(list(relative_paths('a/tests/tables.rs', 'const STEPS: [&str; 1] = ["/../"]; '
+                                             '#[test] fn t() { let _ = STEPS.len(); }', 'a', cwd_relative=True)), [])
         # A file under `tests/` that another test declares as a module is not a crate root there.
         workspace, sources = self.two_members('a/tests/data.rs', 'mod helper;\n', kind='test')
         sources['a/tests/helper.rs'] = helper + '#[test] fn t() { assert!(has_traversal("../")); }\n'
