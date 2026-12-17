@@ -1798,7 +1798,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn label(p: &str) -> String { p.to_owned() } #[test] fn t() { assert_eq!(label("../").len(), 3); }',
             # A private table whose uses read only its size or an entry's bytes.
             'fn fuzz(t: &[u8]) -> bool { t.is_empty() } const TOKENS: &[&str] = &["/../", "//"]; '
-            '#[test] fn t() { let token = TOKENS[stir.below(TOKENS.len())].as_bytes(); fuzz(token); }',
+            '#[test] fn t() { let token = TOKENS[1].as_bytes(); fuzz(token); assert_eq!(TOKENS.len(), 2); }',
             'static STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(!STEPS.is_empty()); fuzz(STEPS[0].len()); }',
             'fn fuzz(t: &[u8]) -> bool { t.is_empty() } const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { fuzz(STEPS[0].as_bytes()); assert_eq!(STEPS[0].as_bytes(), b"/x/"); }',
@@ -2392,6 +2392,15 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A table that a format string captures through an escaped brace.
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); '
             'std::fs::read_dir(format!(".\\x7bSTEPS:?}")).ok(); }',
+            # An index other than an integer, which may call an `Index` implementation with the table.
+            'fn fuzz(t: &[u8]) -> bool { t.is_empty() } const TOKENS: &[&str] = &["/../", "//"]; '
+            '#[test] fn t() { let token = TOKENS[stir.below(TOKENS.len())].as_bytes(); fuzz(token); }',
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS[Probe].len(), 4); }',
+            # A size call on a loop entry that another macro receives as tokens.
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for t in STEPS { scan!(t.len()); } }',
+            # A value that another expression takes before the next call does.
+            'fn id(p: &str) -> &str { p } fn check(b: bool) -> bool { b } '
+            '#[test] fn t() { assert!(check(probe == id("../"))); }',
             # A path through an alias of the current crate.
             'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',
@@ -2413,6 +2422,9 @@ class RunFromMemberReadTests(unittest.TestCase):
         text = (''.join(f'fn h{i}(p: &str) -> bool {{ h{i + 1}(p) }} ' for i in range(250))
                 + 'fn h250(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(h0("../")); }')
         self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
+        text = (''.join(f'fn h{i}(p: &str) -> bool {{ h{i + 1}(p) }} ' for i in range(350))
+                + 'fn h350(p: &str) -> bool { p.is_empty() } fn main() { for (p, l) in [("../", "x")] { assert_eq!(h0(p), l); } }')
+        self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
 
     def test_a_const_table_entry_that_a_path_call_reads_is_a_read(self):
         # The same `/../` literal read directly is a read, so a table entry that reaches a path call is one too.

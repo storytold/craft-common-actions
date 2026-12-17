@@ -1837,7 +1837,8 @@ def _only_passed_to_plain_calls(code, text, name, start, end, loop_body=False):
                 else _discarded_plain_call(code, call.strip(), call_start, end if loop_body else None)):
             accepted.add(first + argument.start(1))
     # A `len` or `is_empty` call reads only the size.
-    return all(found.start() in accepted or TABLE_SIZE.match(code, found.end())
+    return all(found.start() in accepted or (TABLE_SIZE.match(code, found.end())
+                                             and not _inside_other_macro(code, found.start()))
                for found in use.finditer(code, start, end))
 
 
@@ -1945,6 +1946,9 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
     whether it may reach the filesystem or a process: building a path string does not count."""
     if function.start() in visited:
         return False
+    # A long chain of calls counts as a read, which keeps the recursion well inside Python's limit.
+    if len(visited) >= PROOF_FUNCTION_LIMIT:
+        return True
     visited.add(function.start())
     body = _function_body_open(code, function.end())
     if body is None:
@@ -2261,7 +2265,9 @@ def table_has_only_data_uses(code, text, table):
         size = TABLE_SIZE.match(code, after)
         if size and not _method_declarations(code, size['call']) and not _imports_from_other_files(code):
             continue
-        index = re.match(r'\s*\[', code[after:])
+        # Only an integer index is the standard one; an index of another type may call the file's
+        # or another file's `Index` implementation with the whole table.
+        index = re.match(r'\s*\[(?=\s*\d[\d_]*(?:usize)?\s*\])', code[after:])
         if index is not None:
             closing = _closing(code, after + index.end(), '[', ']')
             entry = TABLE_ENTRY_DATA.match(code, closing) if closing is not None else None
@@ -2275,10 +2281,10 @@ def table_has_only_data_uses(code, text, table):
 
 def is_call_data(code, start, end):
     """Whether the literal is a whole call argument inside an assert or print macro.
-    Every enclosing call must be one that `_proven_data_call` proves, the outermost one with its
-    chained methods must be the whole macro argument (after any `&` or `!`), which
-    `_data_macro_argument` accepts, and the macro argument must contain no block or closure or call
-    with explicit generic arguments."""
+    Every enclosing call must be one that `_proven_data_call` proves, each one with its chained
+    methods must be the whole argument of the next (after any `&`, or for the macro any `!`), the
+    macro argument must be one that `_data_macro_argument` accepts, and it must contain no block or
+    closure or call with explicit generic arguments."""
     around = [(last - first, call, macro, first, last, position)
               for first, last, call, macro, position, _ in _enclosing_arguments(code, start) if end <= last]
     if not around or around[0][2]:
@@ -2288,14 +2294,19 @@ def is_call_data(code, start, end):
         return False
     outer = None
     for _, call, macro, first, last, position in around:
+        if outer is not None:
+            # Anything else in the argument (`Probe == id("../")`) may run code on the inner result.
+            closing = _closing(code, outer[0], '(', ')')
+            if (closing is None or closing > last
+                    or re.compile(r'[\s&!]*' if macro else r'[\s&]*').match(code, first, last).end() != outer[1]
+                    or CALL_CHAIN.match(code, closing, last).end() != last):
+                return False
         if macro:
             argument = code[first:last]
-            chain = CALL_CHAIN.match(code, _closing(code, outer[0], '(', ')') or last, last)
             # A call of an indexed or parenthesized value (`readers[0](id("../"))`) is a call the
             # scanner does not name, and a method on an array or index (`[id("../")].probe()`) has a
             # receiver it does not follow.
-            return (re.compile(r'[\s&!]*').match(code, first, last).end() == outer[1] and chain.end() == last
-                    and _data_macro_argument(code, call, position, first, last)
+            return (_data_macro_argument(code, call, position, first, last)
                     and '{' not in argument and '|' not in argument and not re.search(r'::\s*<', argument)
                     and not re.search(r'[\])]\s*\(|\]\s*\.', argument))
         if not _proven_data_call(code, call, first, position):
