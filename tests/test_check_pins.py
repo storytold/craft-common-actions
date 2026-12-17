@@ -1119,6 +1119,31 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertTrue(flags and all(flag & getattr(os, 'O_NONBLOCK', 0) == getattr(os, 'O_NONBLOCK', 0) for flag in flags), flags)
 
+    def test_a_file_whose_path_leads_outside_after_the_check_is_not_read(self):
+        self.write('fork.rs', f'pub const REV: &str = "{MERGED}";\n')
+        outside = Path(self.temp.name + '-outside.rs')
+        outside.write_text(f'pub const REV: &str = "{OTHER}";\n', encoding='utf-8')
+        self.addCleanup(outside.unlink)
+        inside = (self.root / 'fork.rs').resolve()
+        real_open, real_stat, swapped = os.open, os.stat, []
+
+        def swapping_open(path, flag, *args, **kwargs):
+            # A parent directory changed after the check: the path now leads to the outside file.
+            swapped.append(path)
+            return real_open(outside, flag, *args, **kwargs)
+
+        def swapped_stat(path, *args, **kwargs):
+            return real_stat(outside if swapped and Path(path) == inside else path, *args, **kwargs)
+        with patch.object(check_pins.os, 'open', swapping_open), patch.object(check_pins.os, 'stat', swapped_stat):
+            code, output, calls = self.run_check({}, '--extra-rev-files', 'fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn('fork.rs: it leads outside the checkout', output)
+        self.assertNotIn(OTHER[:10], output)
+        self.assertEqual(calls, [])
+
+    def test_an_extra_rev_file_path_may_hold_a_colon(self):
+        self.assertEqual(check_pins.parse_extra('src/a:b.rs:REV=storytold/egui'), [('src/a:b.rs', 'REV', 'storytold/egui')])
+
     def test_requests_and_the_token_go_only_to_github_coms_api(self):
         sent = []
 

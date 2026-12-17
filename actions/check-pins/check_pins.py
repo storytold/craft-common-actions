@@ -720,7 +720,8 @@ def parse_extra(lines):
         line = line.strip()
         if not line:
             continue
-        match = re.fullmatch(r'([^:]+):([A-Za-z_][A-Za-z0-9_]*)=([\w.-]+/[\w.-]+)', line)
+        # The path is everything before the last `:`, so a path may hold a colon.
+        match = re.fullmatch(r'(.+):([A-Za-z_][A-Za-z0-9_]*)=([\w.-]+/[\w.-]+)', line)
         if not match:
             raise ValueError(f'extra-rev-files line is not path:CONSTANT=owner/repo: {line}')
         entries.append((match[1].strip(), match[2], match[3].lower()))
@@ -769,17 +770,19 @@ def read_file(root, path):
     if not any(os.path.samestat(os.stat(parent), top_stat) for parent in file.parents):
         raise OutsideCheckout()
     # A named pipe or a device could block the open or the read.
-    if not stat.S_ISREG(os.stat(file).st_mode):
+    checked = os.stat(file)
+    if not stat.S_ISREG(checked.st_mode):
         raise OSError(f'{path} is not a regular file')
     # The path is opened as given, so a path the system does not follow (through a regular file,
-    # say) still fails; the file opened must be the one checked above. The open does not block (a
-    # named pipe put in the file's place opens at once), and what it opened is checked again.
+    # say) still fails. The file opened must be the one checked above, compared with what was read
+    # then (a path read again could lead elsewhere by now). The open does not block (a named pipe
+    # put in the file's place opens at once), and what it opened is checked again.
     flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
     with open(os.open(root / path, flags), 'rb') as handle:
         opened = os.fstat(handle.fileno())
         if not stat.S_ISREG(opened.st_mode):
             raise OSError(f'{path} is not a regular file')
-        if not os.path.samestat(opened, os.stat(file)):
+        if not os.path.samestat(opened, checked):
             raise OutsideCheckout()
         if opened.st_size > MAX_FILE_BYTES:
             raise FileTooLarge()
