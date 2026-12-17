@@ -1132,14 +1132,24 @@ def table_loop(code, text, data):
     uses = [use for use in re.finditer(NAME_USE + re.escape(name) + r'\b', code[:end])
             if use.start() >= start and use.start() != binding.start('name')]
     if len(uses) != 1 or any(captured == name and start <= position < end
-                             for captured, position in format_captures(code, text)):
+                             for captured, position in format_captures(code, text)) or _hidden_captures(
+                                 code, text, name, start, end):
         return None
     loop = re.compile(r'\bfor\s*&?\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+in\s+&?\s*' + re.escape(name)
                       + r'(?:\s*\.\s*(?:iter|into_iter)\s*\(\s*\))?\s*\{')
     for match in loop.finditer(code, max(0, uses[0].start() - 200), end):
         if match.start() < uses[0].start() < match.end():
-            return match
+            return match if _standard_iteration(code, match[0]) else None
     return None
+
+
+def _standard_iteration(code, loop):
+    """Whether the `for` loop header `loop` iterates a table with the standard methods: it calls no
+    `iter` or `into_iter`, or the file declares no method of those names and imports nothing from
+    another file. A trait can give an array its own `iter`, which Rust picks before the slice's."""
+    return (re.search(r'\.\s*(?:iter|into_iter)\s*\(', loop) is None
+            or not (_method_declarations(code, 'iter') or _method_declarations(code, 'into_iter')
+                    or _imports_from_other_files(code)))
 
 
 def tuple_data_literals(code, text):
@@ -1151,7 +1161,9 @@ def tuple_data_literals(code, text):
         bound = loop is None or body is None
         if bound:
             loop = body = table_loop(code, text, data)
-        if loop is None:
+        # A macro other than the standard assert and print ones receives the table and the loop as
+        # tokens, and may use them in any way (`scan!(for (p, l) in [("../", "x")] {})`).
+        if loop is None or _inside_other_macro(code, data.start()) or _inside_other_macro(code, loop.start()):
             continue
         start = body.end()
         end = _closing(code, start, '{', '}')
@@ -2156,7 +2168,7 @@ def _loop_passes_entries_to_plain_calls(code, text, use):
     accepts, such as `for t in TOKENS { parse(t); }`."""
     loop = re.search(r'\bfor\s+(?:&\s*)?(?:mut\s+)?(?:r#)?(?P<var>\w+)\s+in\s*&?\s*\Z', code[max(0, use.start() - 200):use.start()])
     opening = re.compile(r'(?:\s*\.\s*(?:iter|into_iter)\s*\(\s*\))?\s*\{').match(code, use.end())
-    if loop is None or opening is None:
+    if loop is None or opening is None or not _standard_iteration(code, opening[0]):
         return False
     end = _closing(code, opening.end(), '{', '}')
     if end is None:
@@ -2225,12 +2237,16 @@ def table_has_only_data_uses(code, text, table):
     # module check below would take for another module.
     if scopes and not _block_is(code, scopes[-1], 'fn') and _block_is(code, scopes[-1], 'impl|trait'):
         return False
-    if any(captured == name for captured, _ in format_captures(code, text)):
+    if (any(captured == name for captured, _ in format_captures(code, text))
+            or _hidden_captures(code, text, name, 0, len(code))):
         return False
     for use in re.finditer(NAME_USE + r'(?:r#)?' + re.escape(name) + r'\b', code):
         position = use.start()
         if position == table.start('name') or re.search(r'\blet\s+(?:ref\s+)?(?:mut\s+)?\Z', code[:position]):
             continue
+        # A macro other than the standard assert and print ones receives the reference as a token.
+        if _inside_other_macro(code, position):
+            return False
         # A path through a module that does not hold the table (`other::TOKENS`) names another item,
         # unless a `use` binds the module's name, which may alias the table's module.
         segment = re.search(r'(?<!\w)(?:r#)?(\w+)\s*::\s*\Z', code[max(0, position - 200):position])

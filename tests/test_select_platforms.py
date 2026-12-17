@@ -2376,6 +2376,22 @@ class RunFromMemberReadTests(unittest.TestCase):
             'use probe::Probe; const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }',
             # A trait of the parent module, which is another file when the `use` is at the top of the file.
             'use super::Probe; fn scan(p: &str) -> bool { p.iter() } #[test] fn t() { std::assert!(scan("../")); }',
+            # A trait of the file that gives the array its own `iter`.
+            'trait Probe { fn iter(&self) -> std::slice::Iter<\'_, &str>; } fn parse(t: &str) -> bool { t.is_empty() } '
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS.iter() { parse(s); } }',
+            'trait Probe { fn iter(&self) -> std::slice::Iter<\'_, (&str, &str)>; } '
+            '#[test] fn t() { let cases = [("../", "x")]; for (p, e) in cases.iter() { assert_ne!(p, e); } }',
+            # A table or a loop that a macro other than the standard ones receives as tokens.
+            'fn parse(t: &str) -> bool { t.is_empty() } '
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { scan!(for s in STEPS { parse(s); }); }',
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { scan!(STEPS.len()); }',
+            '#[test] fn t() { scan!(for (p, l) in [("../", "x")] { assert_eq!(p, l); }); }',
+            '#[test] fn t() { let cases = [("../", "x")]; scan!(for (p, e) in cases {}); }',
+            '#[test] fn t() { let cases = [("../", "x")]; for (p, e) in cases { assert_ne!(p, e); } '
+            'std::fs::read_dir(format!(".\\x7bcases:?}")).ok(); }',
+            # A table that a format string captures through an escaped brace.
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); '
+            'std::fs::read_dir(format!(".\\x7bSTEPS:?}")).ok(); }',
             # A path through an alias of the current crate.
             'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',
