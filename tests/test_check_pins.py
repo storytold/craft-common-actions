@@ -982,6 +982,18 @@ class CheckPinsTests(unittest.TestCase):
         with patch.object(check_pins, 'string_lines', side_effect=AssertionError('scanned')):
             self.assertEqual(check_pins.rev_lines(text, {('dependencies', 'x'): 'v1'}), {('dependencies', 'x'): 2})
 
+    def test_a_manifest_with_a_byte_order_mark_and_a_url_with_a_user_is_checked(self):
+        (self.root / 'Cargo.toml').write_bytes(
+            b'\xef\xbb\xbf[dependencies]\nx = { git = "https://git@github.com/storytold/x.git", rev = "v1" }\n')
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
+                   '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('Cargo.toml: storytold/x@v1 is not on main', output)
+        self.assertNotIn('git@', output)
+        # A URL parser reads a backslash in an https authority as a path separator.
+        self.assertIsNone(check_pins.repo_of('https://evil.example\\@github.com/storytold/x'))
+
     def test_many_rev_constants_are_numbered_in_order(self):
         self.write('src/fork.rs', ''.join(f'#[cfg(feature = "f{n}")]\nconst REV: &str = "{MERGED}";\n' for n in range(3))
                    + 'const REV: &str =\n    "' + OTHER + '";\n')

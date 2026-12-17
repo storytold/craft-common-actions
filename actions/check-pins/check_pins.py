@@ -83,10 +83,11 @@ RETRY_DELAYS = 15
 # may take.
 RATE_LIMIT_BODY = 4096
 RATE_LIMIT_BODY_SECONDS = 5
-# A GitHub repository URL as Cargo takes it (https, ssh, or ssh over port 443), with an optional
-# .git and trailing slash.
+# A GitHub repository URL as Cargo takes it (https, with or without user information, ssh, or ssh
+# over port 443), with an optional .git and trailing slash.
 GITHUB_URL = re.compile(
-    r'^(?:https://github\.com(?::443)?|ssh://git@github\.com(?::22)?|ssh://git@ssh\.github\.com:443)/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$',
+    r'^(?:https://(?:[^@/?#\\]*@)?github\.com(?::443)?|ssh://git@github\.com(?::22)?|ssh://git@ssh\.github\.com:443)'
+    r'/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$',
     re.IGNORECASE)
 LOCK_SOURCE = re.compile(r'^git\+([^?#]+)(?:\?[^#]*)?#(.*)$')
 # A bracket or a brace, a TOML comment, or a string of any of the four kinds (multiline basic,
@@ -759,7 +760,8 @@ def read_file(root, path):
         data = handle.read(MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES:
         raise FileTooLarge()
-    return data.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+    # Cargo and rustc accept a leading byte order mark, and so does the check.
+    return data.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
 
 
 def collect(root, extra):
