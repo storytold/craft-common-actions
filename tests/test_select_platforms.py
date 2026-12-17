@@ -1806,9 +1806,6 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[test] fn t() { for t in TOKENS { parse(t); } }',
             'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in TOKENS { parse(t,); } for t in TOKENS { let _ = parse(t); } }',
-            # A macro qualified with `std` is the standard one even when the file defines its own.
-            'macro_rules! assert { ($($t:tt)*) => { std::fs::read_dir(".").ok() }; } '
-            'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
             'mod core {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { r#assert!(parse("../")); }',
@@ -1832,11 +1829,6 @@ class RunFromMemberReadTests(unittest.TestCase):
             'assert_eq!(check(p), l == "", "input: {p}"); } }',
             'fn parse(p: &str) -> bool { p.is_empty() } '
             '#[cfg(test)] mod tests { use super::parse; #[test] fn t() { assert!(parse("../")); } }',
-            # A macro defined in a module that does not hold the invocation is not the one it names.
-            'mod other { macro_rules! assert { ($($t:tt)*) => { std::fs::read_dir(".").ok() }; } } '
-            'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(parse("../")); }',
-            'mod other { macro_rules! assert_eq { ($a:expr, $b:expr) => { std::fs::read_dir($a).ok() }; } } '
-            'fn check(p: &str) -> bool { assert_eq!(p.len(), 3); p.is_empty() } #[test] fn t() { assert!(check("../")); }',
             'fn fuzz(t: &[u8]) -> bool { t.is_empty() } fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { let r#token = TOKENS[0].as_bytes(); fuzz(r#token); '
             'for r#t in TOKENS { parse(r#t); } }',
@@ -1865,9 +1857,6 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { assert_ne!(t, ""); r#parse(t); } '
             'let bytes = TOKENS[0].as_bytes(); assert_eq!(bytes, b"/x/"); }',
-            # A renaming import in another module does not change which macro the invocation names.
-            'mod other { use std::mem::drop as assert_eq; } fn parse(p: &str) -> bool { p.is_empty() } '
-            '#[test] fn t() { assert_eq!(parse("../"), false); }',
             # Entry bytes compared inside an assert, and a dropped helper that keeps them in memory.
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(STEPS[0].as_bytes() == b"/x/"); '
             'assert!(b"/./" != STEPS[0].as_bytes()); }',
@@ -2521,7 +2510,20 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
         # A macro other than a standard one may declare a function that shadows the file's helper.
         for text in (helper + '#[test] fn t() { support::declare_check!(); assert!(has_traversal("../")); }',
-                     helper + '#[test] fn t() { support::r#dbg!(); assert!(has_traversal("../")); }'):
+                     helper + '#[test] fn t() { support::r#dbg!(); assert!(has_traversal("../")); }',
+                     'macro_rules! dbg { ($k:tt) => { $k has_traversal(p: &str) -> bool { std::fs::read_dir(p).is_ok() } }; } '
+                     + helper + '#[test] fn t() { dbg!(fn); std::assert!(has_traversal("../")); }',
+                     'use support::declare as dbg; '
+                     + helper + '#[test] fn t() { dbg!(); std::assert!(has_traversal("../")); }',
+                     # A file that defines or renames macros, anywhere in it.
+                     'macro_rules! assert { ($($t:tt)*) => { std::fs::read_dir(".").ok() }; } '
+                     'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
+                     'mod other { macro_rules! assert { ($($t:tt)*) => { std::fs::read_dir(".").ok() }; } } '
+                     'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(parse("../")); }',
+                     'mod other { macro_rules! assert_eq { ($a:expr, $b:expr) => { std::fs::read_dir($a).ok() }; } } '
+                     'fn check(p: &str) -> bool { assert_eq!(p.len(), 3); p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+                     'mod other { use std::mem::drop as assert_eq; } fn parse(p: &str) -> bool { p.is_empty() } '
+                     '#[test] fn t() { assert_eq!(parse("../"), false); }'):
             with self.subTest(text=text):
                 self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
         # A keyword before a negation is not a macro invocation.

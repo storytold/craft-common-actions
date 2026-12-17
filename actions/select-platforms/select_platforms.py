@@ -1758,8 +1758,11 @@ def _file_keeps_standard_types(code):
                 or _imports_from_other_files(code)
                 # A macro other than a standard one may declare a function in the caller's scope that
                 # shadows the file's helper (`support::declare_check!();`).
+                # A macro the file defines or imports may take a standard macro's name.
+                or _defined_macros(code) or _macro_use_elsewhere(code)
                 # A keyword before a negation (`if !(enabled)`) is not a macro.
                 or any(macro and call.strip() not in RUST_KEYWORDS and (call.split('::')[-1].strip() not in KNOWN_MACROS
+                                  or call.split('::')[-1].strip() in _imports(code)
                                   or ('::' in call and not STANDARD_PATH.match(_without_keyword(call)))
                                   or not _raw_macro_path_standard(code, call, start))
                        for call, macro, _, _, start in _call_argument_spans(code)))
