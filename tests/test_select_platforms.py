@@ -1810,6 +1810,8 @@ class RunFromMemberReadTests(unittest.TestCase):
             'mod std {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } fn t() { return ::std::assert!(parse("../")); }',
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let bytes = STEPS[0].as_bytes(); assert_eq!(bytes.len(), 4); }',
+            '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { '
+            'assert_eq!(check(p), l, "{}", format!("input: {p}")); } }',
             'use helpers::*; fn parse(p: &str) -> bool { p.is_empty() } '
             '#[cfg(test)] mod tests { use super::parse; #[test] fn t() { assert!(parse("../")); } }',
             # A macro defined in a module that does not hold the invocation is not the one it names.
@@ -2058,6 +2060,20 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[cfg_attr(unix, macro_use)] mod checks { macro_rules! assert_eq { ($a:expr, $b:expr) => '
             '{ std::fs::read_dir($a).ok(); }; } } const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { for s in STEPS { assert_eq!(s, ""); } }',
+            # A child module in another file sees a private table at module level.
+            'mod child; const STEPS: [&str; 1] = ["/../"]; fn main() { assert!(!STEPS.is_empty()); }',
+            # A module alias may name the table's module.
+            'mod data { const STEPS: [&str; 1] = ["/../"]; use crate::data as alias; '
+            'fn main() { let mut p = String::from("."); p.push_str(alias::STEPS[0]); std::fs::read_dir(p).ok(); } }',
+            # A call through a local binding runs whatever the binding holds.
+            'fn scan(t: &str) { std::fs::read_dir(format!(".{t}")).ok(); } const STEPS: [&str; 1] = ["/../"]; '
+            'fn main() { let f = scan; for s in STEPS { f(s); } }',
+            # An index after a call hides the method that follows it.
+            'trait Probe { fn probe(&self) -> bool; } impl Probe for str { fn probe(&self) -> bool { '
+            'std::fs::read_dir(self).is_ok() } } fn id(p: &str) -> &str { p } fn main() { assert!(id("../")[..].probe()); }',
+            # A macro between the tuple loop name and the assertion receives the name first.
+            'fn id(p: &str) -> &str { p } fn main() { let rows = [("../", "x")]; '
+            'for (p, l) in rows { assert_eq!(scan!(id(p)), true); } }',
             # A `write!` format string after the destination captures the entry.
             'const STEPS: [&str; 1] = ["/../"]; fn main() { for t in STEPS { assert_ne!(t, ""); '
             'let mut p = String::new(); write!(&mut p, "{t}").ok(); std::fs::read_dir(p).ok(); } }',

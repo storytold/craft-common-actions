@@ -41,6 +41,7 @@ truncated when the array would be longer than CHANGED_FILES_LIMIT characters, or
 events, the label and a failed diff, both with an empty array) to GITHUB_OUTPUT.
 """
 import argparse
+import bisect
 import fnmatch
 import functools
 import glob
@@ -157,6 +158,8 @@ DATA_MACROS = frozenset(('assert_eq', 'assert_ne', 'debug_assert_eq', 'debug_ass
                          'print', 'println', 'eprint', 'eprintln'))
 # The macros besides DATA_MACROS whose whole arguments are data in the strict check.
 STRICT_DATA_MACROS = frozenset(('assert', 'debug_assert'))
+# Standard macros that only build a value from their arguments.
+VALUE_MACROS = frozenset(('format', 'format_args', 'vec', 'matches'))
 # A `#[macro_use]` attribute, also one that `cfg_attr` applies on some platforms.
 MACRO_USE = r'#\s*\[\s*(?:cfg_attr\s*\((?:[^\[\]]|\[[^\[\]]*\])*\bmacro_use\b(?:[^\[\]]|\[[^\[\]]*\])*|macro_use\b[^\]]*)\]'
 # A `#[macro_export]` attribute, also one that `cfg_attr` applies on some platforms.
@@ -1116,6 +1119,11 @@ def tuple_data_literals(code, text):
         unsafe_spans.update((first, last) for call, macro, first, last, _ in arguments
                             if not macro and (_is_path_call(call) or is_path_reader(code, call, start + first)
                                               or _chained_path_call(body_code, first)))
+        # A macro other than the standard ones that only build a value receives its tokens before
+        # they run (`assert_eq!(scan!(id(p)), true)`); `format!` in a diagnostic does not.
+        unsafe_spans.update((first, last) for call, macro, first, last, _ in arguments
+                            if macro and (first, last) not in data_spans
+                            and not _is_data_macro(code, call, VALUE_MACROS, position=start + first))
         helper_reads = {}
 
         def reads_through_helper(call, position, start=start, helper_reads=helper_reads):
@@ -1242,17 +1250,36 @@ def _declares_name(code, name):
 
 @functools.lru_cache(maxsize=64)
 def _macro_argument_spans(code):
-    """The argument spans of the macro invocations in `code`, with each macro's name and offset."""
-    return tuple((call, first, last, position) for call, macro, first, last, position in _call_argument_spans(code)
-                 if macro)
+    """The argument spans of the macro invocations in `code`, ordered by start, as `(first, last,
+    call, offset, parent)`, where `parent` indexes the nearest span that encloses the span, or is -1.
+    Argument spans nest or do not overlap."""
+    spans = sorted((first, last, call, position) for call, macro, first, last, position
+                   in _call_argument_spans(code) if macro)
+    nested, open_spans = [], []
+    for index, (first, last, call, position) in enumerate(spans):
+        while open_spans and spans[open_spans[-1]][1] <= first:
+            open_spans.pop()
+        nested.append((first, last, call, position, open_spans[-1] if open_spans else -1))
+        open_spans.append(index)
+    return tuple(nested)
 
 
 def _inside_other_macro(code, position):
     """Whether `position` is inside an argument of a macro other than an assert or print macro that
     `_is_data_macro` accepts strictly: such a macro receives the tokens before anything in them runs
     (`wrapper!(assert_eq!(s, ""))`)."""
-    return any(first <= position < last and not _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=start)
-               for call, first, last, start in _macro_argument_spans(code))
+    spans = _macro_argument_spans(code)
+    index = bisect.bisect_right(spans, (position, float('inf'))) - 1
+    # The innermost span that holds `position` is the last one starting at or before it, or one of
+    # that span's ancestors.
+    while index >= 0 and not spans[index][0] <= position < spans[index][1]:
+        index = spans[index][4]
+    while index >= 0:
+        _, _, call, start, parent = spans[index]
+        if not _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=start):
+            return True
+        index = parent
+    return False
 
 
 @functools.lru_cache(maxsize=64)
@@ -1435,6 +1462,28 @@ def _ends_loop_body(code, end, tail):
             position = closing
 
 
+def _names_binding(code, name, position):
+    """Whether `name` may be a variable rather than a function at `position`: a `let` before it
+    binds the name (`let f = scan;`), or a function or closure parameter anywhere has the name.
+    Calling a variable runs whatever it holds, which the step cannot see."""
+    first_let = _binding_names(code)[0].get(name)
+    return (first_let is not None and first_let < position) or name in _binding_names(code)[1]
+
+
+@functools.lru_cache(maxsize=64)
+def _binding_names(code):
+    """The names that `let` patterns bind, each with the offset of its first `let`, and the names
+    that a parameter (`name:`) or a closure parameter list holds anywhere in `code`."""
+    lets = {}
+    for binding in re.finditer(r'\blet\s+([^=;]+)=', code):
+        for name in re.findall(r'(?<![\w#])(?:r#)?([^\W\d]\w*)', binding[1]):
+            lets.setdefault(name, binding.start())
+    parameters = set(re.findall(r'(?<![\w#])(?:r#)?([^\W\d]\w*)\s*:(?!:)', code))
+    for closure in CLOSURE_PARAMETERS.finditer(code):
+        parameters.update(re.findall(r'(?<![\w#])(?:r#)?([^\W\d]\w*)', closure[1]))
+    return lets, frozenset(parameters)
+
+
 @functools.lru_cache(maxsize=64)
 def _argument_counts(code):
     """The number of arguments of each call, by the offset of the call. A trailing comma leaves an
@@ -1453,7 +1502,7 @@ def _discarded_plain_call(code, call, call_start, tail=None):
     inside blocks that end there, as in `if enabled { parse(t) }`), is not a
     path call or reader, and no declaration of it in the file has a body that reaches a path."""
     if ('::' in call or _is_path_call(call) or is_path_reader(code, call, call_start)
-            or _inside_other_macro(code, call_start)):
+            or _inside_other_macro(code, call_start) or _names_binding(code, call, call_start)):
         return False
     # The call's name may be a raw identifier (`r#parse(t);`).
     before = re.sub(r'\br#\Z', '', _compact_before(code, call_start, 1000))
@@ -1670,6 +1719,10 @@ def _known_non_reading_call(code, call, first, position):
     while end is not None:
         chained = CHAINED_METHOD.match(code, end)
         if chained is None:
+            # An index, `?` or field after the call hides any method that follows it
+            # (`id("../")[..].probe()`).
+            if re.match(r'\s*[\[?.]', code[end:end + 100]):
+                return False
             break
         end = _closing(code, chained.end(), '(', ')')
         if (end is None or code[chained.end():end - 1].strip()
@@ -1882,10 +1935,16 @@ def table_has_only_data_uses(code, text, table):
     """Whether the `const` or `static` string table is not `pub` and every reference to it reads only
     its size (`len`, `is_empty`), the size of one indexed entry (`len`, `is_empty`), the bytes of
     one indexed entry (`as_bytes`) that go only where `_entry_bytes_are_data` allows, or is a `for`
-    loop that passes each entry whole to dropped plain calls that do not read paths. A `pub` table can be used from other files, and any other use (a binding, a slice, a
-    method or macro argument, a format capture) may append an entry to a path."""
+    loop that passes each entry whole to dropped plain calls that do not read paths. A `pub` table
+    can be used from other files, and so can a table outside a function body in a file that declares
+    a module in another file (`mod child;`), since a child module sees its parent's private items.
+    Any other use (a binding, a slice, a method or macro argument, a format capture) may append an
+    entry to a path."""
     name = table['name']
     if _is_pub(code, table.start()):
+        return False
+    if (not any(_block_is(code, brace, 'fn') for brace in _block_scopes(code, table.start()))
+            and re.search(r'\bmod\s+(?:r#)?\w+\s*;', code)):
         return False
     if any(captured == name for captured, _ in format_captures(code, text)):
         return False
@@ -1893,9 +1952,11 @@ def table_has_only_data_uses(code, text, table):
         position = use.start()
         if position == table.start('name') or re.search(r'\blet\s+(?:ref\s+)?(?:mut\s+)?\Z', code[:position]):
             continue
-        # A path through a module that does not hold the table (`other::TOKENS`) names another item.
+        # A path through a module that does not hold the table (`other::TOKENS`) names another item,
+        # unless a `use` binds the module's name, which may alias the table's module.
         segment = re.search(r'(?<!\w)(?:r#)?(\w+)\s*::\s*\Z', code[max(0, position - 200):position])
         if (segment is not None and segment[1] not in ('self', 'super', 'crate')
+                and segment[1] not in _imports(code)
                 and not _module_encloses(code, segment[1], table.start())):
             continue
         after = use.end()
