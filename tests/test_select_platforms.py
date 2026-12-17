@@ -2501,27 +2501,35 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(text=text):
                 workspace, sources = self.two_members('a/tests/data.rs', text, kind='test')
                 self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/data.rs', '.', 'a')])
-        # In a module file, a parent file's `macro_rules!` may shadow a standard macro named alone,
-        # so only a macro named through `std` counts there.
+        # In a module file the parent or including file's scope, which the step does not read, may
+        # bind a standard macro's name or `std` itself, so no macro counts as standard there.
         helper = 'fn has_traversal(p: &str) -> bool { p.contains("..") } '
-        self.assertEqual(list(relative_paths('a/src/entry.rs', helper + '#[test] fn t() { assert!(has_traversal("../")); }',
-                                             'a', cwd_relative=True)), ['.'])
-        self.assertEqual(list(relative_paths('a/src/entry.rs', helper + '#[test] fn t() { std::assert!(has_traversal("../")); }',
+        for path, call in (('a/src/entry.rs', 'assert!'), ('a/src/entry.rs', 'std::assert!'),
+                           ('a/src/util/build.rs', 'assert!')):
+            with self.subTest(path=path, call=call):
+                text = helper + '#[test] fn t() { ' + call + '(has_traversal("../")); }'
+                self.assertEqual(list(relative_paths(path, text, 'a', cwd_relative=True)), ['.'])
+        # Code outside strings and comments with a character other than ASCII: a macro name with a
+        # combining mark, a name another normalization form may spell (`TO\u212aENS` is `TOKENS`).
+        for text in ('fn id(p: &str) -> &str { p } macro_rules! \u0915\u093e { () => { assert_eq!(id("../"), "") }; }',
+                     'fn id(p: &str) -> &str { p } #[test] fn t() { \u0915\u093e!(assert_eq!(id("../"), "")); }',
+                     'fn id(p: &str) -> &str { p } #[test] fn t() { \u0915\u093eassert_eq!(id("../"), ""); }',
+                     'const \u00c9TAPES: [&str; 1] = ["/../"]; #[test] fn t() { let _ = \u00c9TAPES.len(); }',
+                     'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = TOKENS.len(); '
+                     'std::fs::read_dir(format!(".{}", TO\u212aENS[0])).ok(); }'):
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
+        # A macro other than a standard one may declare a function that shadows the file's helper.
+        for text in (helper + '#[test] fn t() { support::declare_check!(); assert!(has_traversal("../")); }',
+                     helper + '#[test] fn t() { support::r#dbg!(); assert!(has_traversal("../")); }'):
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
+        # A keyword before a negation is not a macro invocation.
+        self.assertEqual(list(relative_paths('a/tests/data.rs', helper + '#[test] fn t() { if !(true) {} '
+                                             'assert!(has_traversal("../")); }', 'a', cwd_relative=True)), [])
+        # A byte order mark at the start of the file is not code.
+        self.assertEqual(list(relative_paths('a/tests/data.rs', '\ufeff' + helper + '#[test] fn t() { assert!(has_traversal("../")); }',
                                              'a', cwd_relative=True)), [])
-        self.assertEqual(list(relative_paths('a/src/util/build.rs', helper + '#[test] fn t() { assert!(has_traversal("../")); }',
-                                             'a', cwd_relative=True)), ['.'])
-        # A `macro_rules!` body whose name holds a combining mark.
-        text = 'fn id(p: &str) -> &str { p } macro_rules! \u0915\u093e { () => { assert_eq!(id("../"), "") }; }'
-        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
-        text = 'fn id(p: &str) -> &str { p } #[test] fn t() { \u0915\u093e!(assert_eq!(id("../"), "")); }'
-        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
-        text = 'fn id(p: &str) -> &str { p } #[test] fn t() { \u0915\u093eassert_eq!(id("../"), ""); }'
-        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
-        text = 'fn id(p: &str) -> &str { p } #[test] fn t() { let caf\u00e9 = true; assert!(caf\u00e9&&!(false)); assert_eq!(id("../"), ""); }'
-        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), [])
-        # A table whose name is not ASCII, which another normalization form of the name may reach.
-        text = 'const \u00c9TAPES: [&str; 1] = ["/../"]; #[test] fn t() { let _ = \u00c9TAPES.len(); }'
-        self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
         # A built-in inner attribute of the module around the test keeps the exemption.
         text = 'fn id(p: &str) -> &str { p } mod tests { #![allow(unused)] use super::*; #[test] fn t() { assert_eq!(id("../"), ""); } }'
         self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), [])

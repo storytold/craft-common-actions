@@ -174,6 +174,10 @@ STRICT_DATA_MACROS = frozenset(('assert', 'debug_assert'))
 # Standard macros that a helper body may use without reaching a path.
 HELPER_MACROS = frozenset(('assert', 'debug_assert', 'format', 'format_args', 'write', 'writeln', 'vec', 'matches',
                            'panic', 'concat', 'stringify', 'unreachable', 'todo', 'unimplemented'))
+# Standard macros that declare no item, so a file that invokes only these may hold proven helpers.
+KNOWN_MACROS = DATA_MACROS | STRICT_DATA_MACROS | HELPER_MACROS | frozenset((
+    'dbg', 'env', 'option_env', 'line', 'column', 'file', 'module_path', 'cfg', 'include_str', 'include_bytes',
+    'compile_error'))
 # Standard macros that only build a value from their arguments.
 VALUE_MACROS = frozenset(('format', 'format_args', 'vec', 'matches'))
 # A `#[macro_use]` attribute, also one that `cfg_attr` applies on some platforms.
@@ -1127,9 +1131,7 @@ def table_loop(code, text, data):
     # A declared type other than an array or slice of `&str` tuples (`&dyn Rows`) may iterate
     # through another file's code.
     declared = re.search(r':(.*)=\s*&?\s*\Z', binding[0], re.S) if binding is not None else None
-    # A name other than ASCII may be spelled in another normalization form elsewhere, which Rust
-    # treats as the same name.
-    if (binding is None or not re.match(r'\s*;', code[data.end():]) or _includes_code(code) or not binding['name'].isascii()
+    if (binding is None or not re.match(r'\s*;', code[data.end():]) or _includes_code(code)
             or not _only_builtin_attributes(code, binding.start())
             or (declared is not None and not re.fullmatch(
                 r"\s*(?:&\s*(?:'static\s*)?)?\[\s*\(\s*&\s*(?:'static\s*)?str(?:\s*,\s*&\s*(?:'static\s*)?str)*\s*,?\s*\)"
@@ -1429,24 +1431,15 @@ def _inside_other_macro(code, position):
     (`wrapper!(assert_eq!(s, ""))`). Every enclosing macro is in the list, so each one is checked
     without checking its own enclosing macros again, which deep nesting would turn into deep recursion.
     An item around `position` with an attribute other than the built-in ones (`#[tokio::test]`)
-    counts too, since an attribute macro receives the whole item and may rewrite it."""
-    return (any(not _strict_data_macro(code, call, STRICT_DATA_MACROS, start, False)
-                for _, _, call, _, start, _ in _enclosing_arguments(code, position, macros_only=True))
+    counts too, since an attribute macro receives the whole item and may rewrite it, and so does
+    any position in a file whose code outside strings and comments holds a character other than
+    ASCII: the scanner reads names with `\\w` and compares their spelling, while Rust also takes
+    combining marks into names and treats each normalization form of a name as the same name."""
+    return (not code.removeprefix('\ufeff').isascii()
+            or any(not _strict_data_macro(code, call, STRICT_DATA_MACROS, start, False)
+                   for _, _, call, _, start, _ in _enclosing_arguments(code, position, macros_only=True))
             or any(not _builtin_attributes(code[_item_start(code, brace):brace]) for brace in _block_scopes(code, position))
-            or any(first <= position < last for first, last in _macro_rules_bodies(code))
-            or _non_ascii_macro(code))
-
-
-@functools.lru_cache(maxsize=64)
-def _non_ascii_macro(code):
-    """Whether `code` invokes a macro whose name holds a character other than ASCII. The argument
-    scanner reads names with `\\w`, so such a macro (one with a combining mark) is missing from its
-    list or read in part."""
-    # Each name (ASCII letters, digits and `_`, and any character other than ASCII or whitespace)
-    # is read once, which keeps the scan linear.
-    invocation = re.compile(r'\s*!\s*[(\[{]')
-    return any(not name[0].isascii() and invocation.match(code, name.end())
-               for name in re.finditer(r'[^\x00-\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7f\s]+', code))
+            or any(first <= position < last for first, last in _macro_rules_bodies(code)))
 
 
 @functools.lru_cache(maxsize=64)
@@ -1607,9 +1600,13 @@ def _strict_data_macro_in(code, call, extra, call_start, enclosing, child_module
     if (before.rstrip().endswith('#') or (segment is not None and segment[1] not in RUST_KEYWORDS)
             or (enclosing and _inside_other_macro(code, call_start))):
         return False
+    # In a module file the scope of the including or parent file, which the step does not read, may
+    # bind the macro's name or `std` itself.
+    if child_module:
+        return False
     if qualifier is not None and _standard_path(code, qualifier, call_start, strict=True):
         return True
-    if (child_module or '::' in call or qualifier is not None or _macro_use_elsewhere(code)
+    if ('::' in call or qualifier is not None or _macro_use_elsewhere(code)
             or _import_visible(code, name, call_start, True)):
         return False
     return _is_data_macro(code, call, extra, call_start)
@@ -1684,8 +1681,7 @@ def _proven_non_reading_function(code, name, position, visited=None):
     method, a path, an alias, an import, a constructor or a function of another file, is a possible
     read. `visited` holds the functions already being proved, which recursion reaches again."""
     name = name.strip()
-    # A name other than ASCII may be spelled in another normalization form elsewhere.
-    if (not re.fullmatch(r'[^\W\d]\w*', name) or not name.isascii() or name in RUST_KEYWORDS or _is_path_call(name)
+    if (not re.fullmatch(r'[^\W\d]\w*', name) or name in RUST_KEYWORDS or _is_path_call(name)
             or FILESYSTEM_READ_CALL.search(name) or not _name_only_called(code, name)):
         return False
     if not (_local_function_binds(code, name, position) or _parent_function_binds(code, name, position)):
@@ -1759,7 +1755,35 @@ def _file_keeps_standard_types(code):
                 or _includes_code(code)
                 or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) for use in re.finditer(r'\buse\b([^;]*);', code)
                        for _, bound in _use_bindings(use[1]))
-                or _imports_from_other_files(code))
+                or _imports_from_other_files(code)
+                # A macro other than a standard one may declare a function in the caller's scope that
+                # shadows the file's helper (`support::declare_check!();`).
+                # A keyword before a negation (`if !(enabled)`) is not a macro.
+                or any(macro and call.strip() not in RUST_KEYWORDS and (call.split('::')[-1].strip() not in KNOWN_MACROS
+                                  or ('::' in call and not STANDARD_PATH.match(_without_keyword(call)))
+                                  or not _raw_macro_path_standard(code, call, start))
+                       for call, macro, _, _, start in _call_argument_spans(code)))
+
+
+def _raw_macro_path_standard(code, call, start):
+    """Whether the path before a macro `call` at `start` that the scanner left out of `call` is
+    none or a standard one: a raw name leaves its path out (`support::r#dbg!` gives `dbg`), and
+    only `r#name` alone or through `std`, `core` or `alloc` names the standard macro."""
+    before = _compact_before(code, start)
+    raw = re.search(r'(?<![\w#])r#\Z', before)
+    if raw is not None:
+        before = before[:raw.start()]
+    if re.search(r'\w\s*::\s*\Z', before) is None:
+        return True
+    return (raw is not None and '::' not in call
+            and re.search(r'(?<![\w:])(?:::\s*)?(?:std|core|alloc)\s*::\s*\Z', before) is not None)
+
+
+def _without_keyword(call):
+    """The call path `call` without a keyword that the scanner read as its first segment
+    (`return ::std::assert` gives `::std::assert`)."""
+    keyword = re.match(r'\s*(\w+)\s*(?=::)', call)
+    return call[keyword.end():] if keyword is not None and keyword[1] in RUST_KEYWORDS else call
 
 
 def _standard_types(code, signature):
@@ -2401,7 +2425,7 @@ def table_has_only_data_uses(code, text, table):
                                 declared[1])):
         return False
     scopes = _block_scopes(code, table.start())
-    if (_includes_code(code) or _inside_other_macro(code, table.start()) or not name.isascii()
+    if (_includes_code(code) or _inside_other_macro(code, table.start())
             or not _only_builtin_attributes(code, table.start())
             # A table outside a function body is visible to a module in another file (`mod child;`),
             # and to the scope of a file that includes this one, which a module file may be.
