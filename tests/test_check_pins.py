@@ -112,7 +112,8 @@ class CheckPinsTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.sleeps = []
-        environment = {key: value for key, value in os.environ.items() if key not in ('GITHUB_ACTIONS', 'GITHUB_WORKSPACE')}
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in ('GITHUB_ACTIONS', 'GITHUB_WORKSPACE', 'GITHUB_API_URL')}
         self.env = patch.dict(os.environ, environment, clear=True)
         self.env.start()
 
@@ -993,6 +994,43 @@ class CheckPinsTests(unittest.TestCase):
         self.assertNotIn('git@', output)
         # A URL parser reads a backslash in an https authority as a path separator.
         self.assertIsNone(check_pins.repo_of('https://evil.example\\@github.com/storytold/x'))
+
+    def test_an_api_other_than_github_com_fails_when_there_are_pins(self):
+        self.write('Cargo.toml', '[dependencies]\n')
+        with patch.dict(os.environ, {'GITHUB_API_URL': 'https://user:secret@ghes.example/api/v3'}):
+            code, output, calls = self.run_check({})
+        # With no pins, no API is needed.
+        self.assertEqual(code, 0, output)
+        self.write('Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "{MERGED}" }}\n')
+        with patch.dict(os.environ, {'GITHUB_API_URL': 'https://user:secret@ghes.example/api/v3'}):
+            code, output, calls = self.run_check({}, '--extra-rev-files', 'missing.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        # A file's own problem is still reported.
+        self.assertIn('missing.rs: cannot read it for REV', output)
+        self.assertIn('needs GITHUB_API_URL to be https://api.github.com', output)
+        self.assertNotIn('secret', output)
+        self.assertEqual(calls, [])
+        for url in ('https://api.github.com', 'https://API.github.com:443/', 'HTTPS://api.github.com/'):
+            self.assertTrue(check_pins.public_api(url), url)
+        for url in ('http://api.github.com', 'https://api.github.com:8443', 'https://api.github.com/v3',
+                    'https://x@api.github.com', 'https://api.github.com.evil.example'):
+            self.assertFalse(check_pins.public_api(url), url)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'named pipes are a POSIX feature')
+    def test_a_named_pipe_is_not_opened(self):
+        self.write('Cargo.toml', '[dependencies]\n')
+        os.mkfifo(self.root / 'fork.rs')
+        real_open = open
+
+        def guarded_open(file, *args, **kwargs):
+            # Opening the pipe with no writer would block the test instead of failing it.
+            if Path(file).name == 'fork.rs':
+                raise AssertionError('the named pipe was opened')
+            return real_open(file, *args, **kwargs)
+        with patch('builtins.open', guarded_open):
+            code, output, _ = self.run_check({}, '--extra-rev-files', 'fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn('fork.rs: cannot read it for REV (fork.rs is not a regular file)', output)
 
     def test_many_rev_constants_are_numbered_in_order(self):
         self.write('src/fork.rs', ''.join(f'#[cfg(feature = "f{n}")]\nconst REV: &str = "{MERGED}";\n' for n in range(3))

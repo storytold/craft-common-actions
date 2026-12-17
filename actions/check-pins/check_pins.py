@@ -38,7 +38,8 @@ Usage: check_pins.py [--directory DIR | --checkout-path PATH] [--integration-bra
 inside the workspace. --checkout-path (the action passes it) is read as actions/checkout reads its
 `path`: trimmed and normalized.
 It needs Python 3.11 or newer (tomllib).
-The token is $GITHUB_TOKEN (optional), the API is $GITHUB_API_URL (default https://api.github.com).
+The token is $GITHUB_TOKEN (optional), the API is $GITHUB_API_URL (default https://api.github.com);
+any other API fails, since the pins read are of github.com repositories.
 """
 import argparse
 import bisect
@@ -50,6 +51,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -749,6 +751,9 @@ def read_file(root, path):
     top_stat = os.stat(top)
     if not any(os.path.samestat(os.stat(parent), top_stat) for parent in file.parents):
         raise OutsideCheckout()
+    # A named pipe or a device could block the open or the read.
+    if not stat.S_ISREG(os.stat(file).st_mode):
+        raise OSError(f'{path} is not a regular file')
     # The path is opened as given, so a path the system does not follow (through a regular file,
     # say) still fails; the file opened must be the one checked above.
     with open(root / path, 'rb') as handle:
@@ -1167,6 +1172,18 @@ def escape(text, property_value=False):
     return text.replace(':', '%3A').replace(',', '%2C') if property_value else text
 
 
+def public_api(url):
+    """Whether url is github.com's REST API: https://api.github.com, port 443 written or not, with no
+    user information and no path but `/`."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (parts.scheme.lower() == 'https' and (parts.hostname or '') == 'api.github.com' and port in (None, 443)
+            and '@' not in parts.netloc and parts.path in ('', '/') and not parts.query and not parts.fragment)
+
+
 def work_tree_root(root):
     """Whether root holds `.git` and is the top of the work tree git finds there (not a directory of
     an enclosing repository's work tree). Raises RuntimeError, with git's message, when git cannot
@@ -1236,12 +1253,20 @@ def main(argv=None, api=None):
     if tomllib is None:
         print(f'error: check-pins needs Python 3.11 or newer; {sys.executable} is {sys.version.split()[0]}')
         return 1
-    api = api or GitHub(token=os.environ.get('GITHUB_TOKEN') or None)
-
     pins, problems = collect(root, extra)
+    # The pins it reads are on github.com, so another API (GitHub Enterprise Server's) cannot answer
+    # for them; a checkout with no pins needs no API.
+    # The files' own problems are still reported.
+    refused = bool(pins) and not public_api(os.environ.get('GITHUB_API_URL') or 'https://api.github.com')
+    if refused:
+        print('error: check-pins reads pins of github.com repositories and needs GITHUB_API_URL to be '
+              'https://api.github.com')
+    # The requests go to the canonical URL of the API that GITHUB_API_URL names.
+    api = api or GitHub(token=os.environ.get('GITHUB_TOKEN') or None, url='https://api.github.com')
     # (file, line, message, the pin's repository and rev, or None for a problem).
     failures = [(*problem, None) for problem in problems]
-    failures += [(pin.file, pin.line, message, (pin.repo, pin.rev)) for pin, message in check(pins, api, branches)]
+    failures += [(pin.file, pin.line, message, (pin.repo, pin.rev))
+                 for pin, message in check([] if refused else pins, api, branches)]
     # Annotations name files of the workflow's repository, so a checkout other than the workspace
     # (another repository, say) is reported in annotations without a file.
     try:
@@ -1272,7 +1297,7 @@ def main(argv=None, api=None):
         else:
             print(f'error: {message}')
     distinct = sorted({(pin.repo, pin.rev) for pin in pins})
-    if failures:
+    if failures or refused:
         return 1
     for repo, rev in distinct:
         print(f'{repo}@{shown_rev(rev)} is on {branches.get(repo) or "the default branch"}')
