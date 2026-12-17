@@ -1480,6 +1480,29 @@ def is_entry_appended(code, table):
     return False
 
 
+def table_reaches_path(code, table):
+    """Whether an entry of the `const` or `static` table reaches a path or filesystem call: an index,
+    `iter`, `get`, `first` or `last` reference inside a call's arguments, or a `for` loop over the table
+    whose body passes the loop name to such a call."""
+    spans = [(first, last) for call, macro, first, last, _ in _call_argument_spans(code)
+             if not macro and (_is_path_call(call) or is_path_reader(code, call, first))]
+    if any(first <= use.start() < last for use in _table_uses(code, table['name'], table.start(), '(?=' + TABLE_ENTRY + ')')
+           for first, last in spans):
+        return True
+    loops = re.finditer(r'\bfor\s+(?:&\s*)?(?:mut\s+)?(?P<var>\w+)\s+in\s*&?\s*' + re.escape(table['name'])
+                        + r'\b(?:\s*\.\s*(?:iter|into_iter)\s*\(\s*\))?\s*\{', code)
+    for loop in loops:
+        end = _closing(code, loop.end(), '{', '}')
+        if end is None:
+            return True
+        body = code[loop.end():end - 1]
+        for call, macro, first, last, _ in _call_argument_spans(body):
+            if not macro and (_is_path_call(call) or is_path_reader(code, call, loop.end() + first)) \
+                    and re.search(r'\b' + re.escape(loop['var']) + r'\b', body[first:last]):
+                return True
+    return False
+
+
 def is_call_data(code, start, end):
     """Whether the literal is a whole call argument inside an assert or print macro.
     Every enclosing call must qualify as data, and the macro argument must contain no block
@@ -1561,7 +1584,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
             # strings and never appended, directly or through an entry of the table, are an absolute path.
             if (not uses_manifest_dir and not named and match.start() in const_array_literals
                     and not is_appended(code, match.start(), match.end())
-                    and not is_entry_appended(code, const_array_literals[match.start()])):
+                    and not is_entry_appended(code, const_array_literals[match.start()])
+                    and not table_reaches_path(code, const_array_literals[match.start()])):
                 continue
             base = directory
             literal = literal[1:]

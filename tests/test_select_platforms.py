@@ -2004,6 +2004,18 @@ class RunFromMemberReadTests(unittest.TestCase):
             workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
             self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
 
+    def test_a_const_table_entry_that_a_path_call_reads_is_a_read(self):
+        # The same `/../` literal read directly is a read, so a table entry that reaches a path call is one too.
+        for text in ('const STEPS: [&str; 1] = ["/../"]; fn main() { std::fs::read_dir(STEPS[0]).ok(); }',
+                     'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { std::fs::read_dir(s).ok(); } }'):
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
+        # A table of fuzz tokens that a parser receives is still data.
+        text = 'const TOKENS: [&str; 1] = ["/../"]; fn main() { for t in TOKENS { let _ = parse(t); } }'
+        workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+
     def test_a_bound_parent_path_reads_only_the_directories_it_is_joined_with(self):
         loop = ('fn sources(path: &Path, files: &mut Vec<PathBuf>) { '
                 'for entry in read_dir(path).unwrap() { let path = entry.unwrap().path(); '
