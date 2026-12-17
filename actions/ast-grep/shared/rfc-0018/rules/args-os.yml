@@ -10,17 +10,22 @@ utils:
   # `std::env::{args}`, `std::{env::{args}}`, `std::{env::args}` and the root group `{std::env::args}`.
   # Each shape matches its own path structurally, so a `crate::local::{args}` group, a grouped
   # `args as x` (a use_as_clause, not an identifier) or a sibling group never count.
+  # The std path is accepted with or without a leading `::`, and only at the root of an import: a
+  # `std` or `std::env` group, or a `std::env::args` path, nested under another group's prefix
+  # (`use crate::local::{std::env::args}`) is a different path and is not matched.
   bare-group-member:
     any:
       - kind: scoped_use_list
         all:
-          - has: { field: path, regex: '^std::env$' }
+          - has: { field: path, regex: '^(::)?std::env$' }
           - has:
               field: list
               has: { kind: identifier, regex: '^args$' }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
       - kind: scoped_use_list
         all:
-          - has: { field: path, regex: '^std$' }
+          - has: { field: path, regex: '^(::)?std$' }
           - has:
               field: list
               has:
@@ -33,15 +38,19 @@ utils:
                           has: { kind: identifier, regex: '^args$' }
                   - kind: scoped_identifier
                     regex: '^env::args$'
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
       - kind: scoped_identifier
-        regex: '^std::env::args$'
+        regex: '^(::)?std::env::args$'
         inside: { kind: use_list, stopBy: neighbor }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
   # The same shapes for `args as $F`, with $F bound by the call.
   renamed-group-member:
     any:
       - kind: scoped_use_list
         all:
-          - has: { field: path, regex: '^std::env$' }
+          - has: { field: path, regex: '^(::)?std::env$' }
           - has:
               field: list
               has:
@@ -49,9 +58,11 @@ utils:
                 all:
                   - has: { field: path, regex: '^args$' }
                   - has: { field: alias, pattern: $F }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
       - kind: scoped_use_list
         all:
-          - has: { field: path, regex: '^std$' }
+          - has: { field: path, regex: '^(::)?std$' }
           - has:
               field: list
               has:
@@ -70,11 +81,15 @@ utils:
                     all:
                       - has: { field: path, regex: '^env::args$' }
                       - has: { field: alias, pattern: $F }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
       - kind: use_as_clause
         inside: { kind: use_list, stopBy: neighbor }
         all:
-          - has: { field: path, regex: '^std::env::args$' }
+          - has: { field: path, regex: '^(::)?std::env::args$' }
           - has: { field: alias, pattern: $F }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
 rule:
   any:
     - pattern: std::env::args()
@@ -91,7 +106,7 @@ rule:
                 has:
                   kind: use_declaration
                   any:
-                    - regex: std::env::args\s*;
+                    - regex: '^(pub(\([^)]*\))?\s+)?use\s+(::)?std::env::args\s*;'
                     - has:
                         matches: bare-group-member
                         stopBy: end
@@ -101,7 +116,7 @@ rule:
                 has:
                   kind: use_declaration
                   any:
-                    - regex: std::env::args\s*;
+                    - regex: '^(pub(\([^)]*\))?\s+)?use\s+(::)?std::env::args\s*;'
                     - has:
                         matches: bare-group-member
                         stopBy: end
@@ -111,7 +126,7 @@ rule:
                 has:
                   kind: use_declaration
                   any:
-                    - regex: std::env::args\s*;
+                    - regex: '^(pub(\([^)]*\))?\s+)?use\s+(::)?std::env::args\s*;'
                     - has:
                         matches: bare-group-member
                         stopBy: end
@@ -126,6 +141,7 @@ rule:
                 has:
                   any:
                     - pattern: use std::env::args as $F;
+                    - pattern: use ::std::env::args as $F;
                     - kind: use_declaration
                       has:
                         matches: renamed-group-member
@@ -136,6 +152,7 @@ rule:
                 has:
                   any:
                     - pattern: use std::env::args as $F;
+                    - pattern: use ::std::env::args as $F;
                     - kind: use_declaration
                       has:
                         matches: renamed-group-member
@@ -146,6 +163,7 @@ rule:
                 has:
                   any:
                     - pattern: use std::env::args as $F;
+                    - pattern: use ::std::env::args as $F;
                     - kind: use_declaration
                       has:
                         matches: renamed-group-member
