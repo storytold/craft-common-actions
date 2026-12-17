@@ -1824,6 +1824,24 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn inspect(s: &str) { println!("{s}"); } const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in TOKENS { #[cfg(unix)] inspect(t); } }',
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) } else { skip(t) } } }',
+            # A renaming import through a module names that module's function, and a later `let`
+            # replaces an earlier alias.
+            'mod a { pub fn scan(p: &str) -> bool { p.is_empty() } } mod b { pub fn scan(p: &str) -> bool { '
+            'std::fs::read_dir(p).is_ok() } } use a::scan as probe; '
+            '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
+            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn check(p: &str) -> bool { p.is_empty() } '
+            '#[test] fn t() { let probe = scan; let probe = check; for (p, l) in [("../", "x")] { assert_eq!(probe(p), false); } }',
+            'mod m { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } fn scan(p: &str) -> bool { p.is_empty() } '
+            '#[test] fn t() { let probe = scan; for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
+            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn check(p: &str) -> bool { p.is_empty() } '
+            'use self::scan as probe; #[test] fn t() { let probe = check; for (p, l) in [("../", "x")] { assert_eq!(probe(p), false); } }',
+            'mod m { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } fn scan(p: &str) -> bool { p.is_empty() } '
+            'use self::scan as probe; #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
+            'mod a { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } use a::scan as probe; '
+            '#[test] fn t() { fn probe(p: &str) -> bool { p.is_empty() } for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
+            # A `let` alias in another function does not change which function a name calls.
+            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn probe(p: &str) -> bool { p.is_empty() } '
+            'fn other() { let probe = scan; } #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { assert_ne!(t, ""); r#parse(t); } '
             'let b = TOKENS[0].as_bytes(); assert_eq!(b, EXPECTED); }',
             # A renaming import in another module does not change which macro the invocation names.
@@ -2089,6 +2107,16 @@ class RunFromMemberReadTests(unittest.TestCase):
             # An `impl` with a braced const argument still declares methods.
             'struct Scanner<const N: usize>; impl Scanner<{ 1 + 1 }> { fn scan(&self, p: &str) -> bool { '
             'std::fs::read_dir(p).is_ok() } } fn main() { let s = Scanner; assert!(s.scan("../")); }',
+            # A tuple loop's callee may be a renaming import or a binding of a reader.
+            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } use self::scan as probe; '
+            'fn main() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(probe(p), true); } }',
+            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
+            'fn main() { let probe = scan; let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(probe(p), true); } }',
+            # A braced const argument in a signature is not the function body.
+            'struct Flag<const N: usize>(bool); fn check(p: &str) -> Flag<{ 1 }> { Flag(std::fs::read_dir(p).is_ok()) } '
+            'fn main() { assert_eq!(check("../"), Flag(true)); }',
+            'struct W<T, const N: usize>(T, bool); fn check(p: &str) -> W<[u8; 4 >> 1], { 1 }> { '
+            'W([0; 2], std::fs::read_dir(p).is_ok()) } fn main() { assert_eq!(check("../"), W([0; 2], true)); }',
             # A `write!` format string after the destination captures the entry.
             'const STEPS: [&str; 1] = ["/../"]; fn main() { for t in STEPS { assert_ne!(t, ""); '
             'let mut p = String::new(); write!(&mut p, "{t}").ok(); std::fs::read_dir(p).ok(); } }',

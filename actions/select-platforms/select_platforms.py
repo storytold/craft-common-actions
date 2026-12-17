@@ -138,8 +138,6 @@ PATH_BODY_NAME = re.compile(r'\b(?:Path|PathBuf|fs|File|OpenOptions|Command|Walk
 FILESYSTEM_BODY_NAME = re.compile(r'\b(?:fs|File|OpenOptions|Command|WalkDir)\b')
 # A call or method in a function body may specify generic arguments with a turbofish.
 BODY_CALL = re.compile(r'\b(?:r#)?(?P<name>\w+)\s*(?:::\s*<[^;{}]*?>\s*)?\(')
-# A function signature ends at the opening brace of its body or at a semicolon.
-FUNCTION_BODY_START = re.compile(r'[^{;]*\{')
 # An inline module declaration ends at the opening brace of its body.
 INLINE_MOD = re.compile(r'\bmod\s+(?:r#)?\w+\s*\Z')
 # These characters can precede the opening parenthesis of a call or macro invocation.
@@ -632,37 +630,71 @@ def _shadowed(code, name, standard, position):
 
 def _block_scopes(code, at):
     """The offsets of the `{` of every block open at `at`, outermost first."""
+    positions, innermost, parents = _brace_index(code)
+    index = bisect.bisect_left(positions, at) - 1
+    block = innermost[index] if index >= 0 else -1
     blocks = []
-    for brace in re.finditer(r'[{}]', code[:at]):
+    while block >= 0:
+        blocks.append(positions[block])
+        block = parents[block]
+    return blocks[::-1]
+
+
+@functools.lru_cache(maxsize=64)
+def _brace_index(code):
+    """The offset of every brace in `code`, the innermost block open just after each one (as an
+    index of its `{`, or -1), and the enclosing block of each `{`, so that `_block_scopes` does not
+    rescan the file for every position."""
+    positions, innermost, parents = [], [], []
+    block = -1
+    for index, brace in enumerate(re.finditer(r'[{}]', code)):
+        positions.append(brace.start())
         if brace[0] == '{':
-            blocks.append(brace.start())
-        elif blocks:
-            blocks.pop()
-    return blocks
+            parents.append(block)
+            block = index
+        else:
+            parents.append(-1)
+            if block >= 0:
+                block = parents[block]
+        innermost.append(block)
+    return positions, innermost, parents
 
 
-@functools.lru_cache(maxsize=256)
 def _local_function_binds(code, name, position):
     """The matching function declarations at the deepest visible scope for the call.
     A declaration must be in the same module and deeper than every visible import of `name`."""
-    call_scope = _block_scopes(code, position)
+    return _local_function_binds_in(code, name, tuple(_block_scopes(code, position)))
+
+
+@functools.lru_cache(maxsize=4096)
+def _local_function_binds_in(code, name, call_scope):
+    """`_local_function_binds` for a call inside the blocks `call_scope`, which alone decide the answer."""
 
     def depth_in_scope(at):
-        scope = _block_scopes(code, at)
+        scope = tuple(_block_scopes(code, at))
         if call_scope[:len(scope)] != scope or any(INLINE_MOD.search(code, 0, brace)
                                                    for brace in call_scope[len(scope):]):
             return None
         return len(scope)
 
-    functions = [(depth, function) for function in re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code)
+    functions = [(depth, function) for function in _function_declarations(code, name)
                  if (depth := depth_in_scope(function.start())) is not None]
-    imports = [depth for use in re.finditer(r'\buse\b([^;]*);', code)
-               if (depth := depth_in_scope(use.start())) is not None
-               and any(bound == name for _, bound in _use_bindings(use[1]))]
+    imports = [depth for start in _use_binding_offsets(code).get(name, ())
+               if (depth := depth_in_scope(start)) is not None]
     deepest_import = max(imports, default=-1)
     deepest = max((depth for depth, _ in functions), default=-1)
     return tuple(function for depth, function in functions
                  if depth == deepest and depth > deepest_import)
+
+
+@functools.lru_cache(maxsize=64)
+def _use_binding_offsets(code):
+    """The offsets of the `use` declarations in `code` that bind each name."""
+    offsets = {}
+    for use in re.finditer(r'\buse\b([^;]*);', code):
+        for _, bound in _use_bindings(use[1]):
+            offsets.setdefault(bound, []).append(use.start())
+    return offsets
 
 
 def _read_dir_aliases(code):
@@ -1130,19 +1162,28 @@ def tuple_data_literals(code, text):
                             and not _is_data_macro(code, call, VALUE_MACROS, position=start + first))
         helper_reads = {}
 
-        def reads_through_helper(call, position, start=start, helper_reads=helper_reads):
+        def reads_through_helper(call, position, start=start, helper_reads=helper_reads, bound=bound):
             # Whether `call` names a function or method of the file whose body may reach the
             # filesystem. A method the file does not declare is data.
             if (call, position) not in helper_reads:
-                if code[:start + position].rstrip().endswith('.'):
-                    functions = _method_declarations(code, call.split('::')[-1].strip())
+                if _compact_before(code, start + position).endswith('.'):
+                    reads = any(_function_body_reads_path(code, function, set(), filesystem_only=True)
+                                for function in _method_declarations(code, call.split('::')[-1].strip()))
                 elif '::' in call:
-                    functions = _function_declarations(code, call.split('::')[-1].strip())
+                    reads = any(_function_body_reads_path(code, function, set(), filesystem_only=True)
+                                for function in _function_declarations(code, call.split('::')[-1].strip()))
                 else:
-                    functions = (_local_function_binds(code, call, start + position)
-                                 or _parent_function_binds(code, call, start + position))
-                helper_reads[(call, position)] = any(
-                    _function_body_reads_path(code, function, set(), filesystem_only=True) for function in functions)
+                    name = call.strip()
+                    functions = (_local_function_binds(code, name, start + position)
+                                 or _parent_function_binds(code, name, start + position))
+                    # In a loop over a bound table, a name that a `let`, a parameter or a renaming
+                    # import may bind (`let probe = scan;`, `use self::scan as probe;`) may call any
+                    # reader, so it keeps the read.
+                    reads = (bound and (_names_binding(code, name, start + position)
+                                        or any(renamed for _, renamed, _ in _imports(code).get(name, ())))
+                             or any(_function_body_reads_path(code, function, set(), filesystem_only=True)
+                                    for function in functions))
+                helper_reads[(call, position)] = reads
             return helper_reads[(call, position)]
 
         captures = list(format_captures(body_code, text[start:end - 1]))
@@ -1254,37 +1295,40 @@ def _declares_name(code, name):
 
 
 @functools.lru_cache(maxsize=64)
-def _macro_argument_spans(code):
-    """The argument spans of the macro invocations in `code`, ordered by start, as `(first, last,
-    call, offset, parent)`, where `parent` indexes the nearest span that encloses the span, or is -1.
-    Argument spans nest or do not overlap."""
-    spans = sorted((first, last, call, position) for call, macro, first, last, position
-                   in _call_argument_spans(code) if macro)
+def _argument_tree(code, macros_only):
+    """The argument spans of the calls in `code` (only macro invocations with `macros_only`),
+    ordered by start, as `(first, last, call, macro, offset, parent)`, where `parent` indexes the
+    nearest span that encloses the span, or is -1. Argument spans nest or do not overlap."""
+    spans = sorted((first, last, call, macro, position) for call, macro, first, last, position
+                   in _call_argument_spans(code) if macro or not macros_only)
     nested, open_spans = [], []
-    for index, (first, last, call, position) in enumerate(spans):
-        while open_spans and spans[open_spans[-1]][1] <= first:
+    for index, span in enumerate(spans):
+        while open_spans and spans[open_spans[-1]][1] <= span[0]:
             open_spans.pop()
-        nested.append((first, last, call, position, open_spans[-1] if open_spans else -1))
+        nested.append(span + (open_spans[-1] if open_spans else -1,))
         open_spans.append(index)
     return tuple(nested)
+
+
+def _enclosing_arguments(code, position, macros_only=False):
+    """The argument spans of `_argument_tree` that hold `position`, innermost first."""
+    spans = _argument_tree(code, macros_only)
+    index = bisect.bisect_right(spans, (position, float('inf'))) - 1
+    # The innermost span that holds `position` is the last one starting at or before it, or one of
+    # that span's ancestors.
+    while index >= 0 and not spans[index][0] <= position < spans[index][1]:
+        index = spans[index][5]
+    while index >= 0:
+        yield spans[index]
+        index = spans[index][5]
 
 
 def _inside_other_macro(code, position):
     """Whether `position` is inside an argument of a macro other than an assert or print macro that
     `_is_data_macro` accepts strictly: such a macro receives the tokens before anything in them runs
     (`wrapper!(assert_eq!(s, ""))`)."""
-    spans = _macro_argument_spans(code)
-    index = bisect.bisect_right(spans, (position, float('inf'))) - 1
-    # The innermost span that holds `position` is the last one starting at or before it, or one of
-    # that span's ancestors.
-    while index >= 0 and not spans[index][0] <= position < spans[index][1]:
-        index = spans[index][4]
-    while index >= 0:
-        _, _, call, start, parent = spans[index]
-        if not _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=start):
-            return True
-        index = parent
-    return False
+    return any(not _is_data_macro(code, call, STRICT_DATA_MACROS, call_start=start)
+               for _, _, call, _, start, _ in _enclosing_arguments(code, position, macros_only=True))
 
 
 @functools.lru_cache(maxsize=64)
@@ -1617,25 +1661,56 @@ def _parent_function_binds(code, name, position):
     return ()
 
 
+def _function_body_open(code, start):
+    """The offset just past the `{` that opens the body of the function whose signature continues
+    at `start`, or None when a `;` ends the declaration first. Braces inside parentheses, brackets
+    or generic arguments (`-> Flag<{ 1 }>`) are part of the signature."""
+    # The open delimiters; a `>` closes only a `<`, so a shift inside brackets (`[u8; 4 >> 1]`)
+    # does not end a generic argument list.
+    open_delimiters = []
+    index = start
+    while index < len(code):
+        char = code[index]
+        if char in '([' or (char == '<' and (not open_delimiters or open_delimiters[-1] == '<')):
+            open_delimiters.append(char)
+        elif char in ')]':
+            while open_delimiters and open_delimiters.pop() == '<':
+                pass
+        elif char == '>' and code[index - 1] not in '-=' and open_delimiters and open_delimiters[-1] == '<':
+            open_delimiters.pop()
+        elif char == '{':
+            if not open_delimiters:
+                return index + 1
+            # Skip the braced argument.
+            index = _closing(code, index + 1, '{', '}')
+            if index is None:
+                return None
+            continue
+        elif char == ';' and not open_delimiters:
+            return None
+        index += 1
+    return None
+
+
 def _function_body_reads_path(code, function, visited, filesystem_only=False):
     """Whether the declared function's body may construct or use a path. With `filesystem_only`,
     whether it may reach the filesystem or a process: building a path string does not count."""
     if function.start() in visited:
         return False
     visited.add(function.start())
-    body = FUNCTION_BODY_START.match(code, function.end())
+    body = _function_body_open(code, function.end())
     if body is None:
         return True
-    end = _closing(code, body.end(), '{', '}')
+    end = _closing(code, body, '{', '}')
     if end is None:
         return True
-    inner = code[body.end():end - 1]
+    inner = code[body:end - 1]
     if (FILESYSTEM_BODY_NAME if filesystem_only else PATH_BODY_NAME).search(inner):
         return True
     if any(call['macro'] and not _is_data_macro(code, call['call'], frozenset((
             'assert', 'debug_assert', 'format', 'format_args', 'write', 'writeln', 'vec',
             'matches', 'panic', 'concat', 'stringify', 'unreachable', 'todo', 'unimplemented')),
-            body.end() + call.start())
+            body + call.start())
            for call in CALL_ARGUMENTS.finditer(inner)):
         return True
     for call in BODY_CALL.finditer(inner):
@@ -1659,7 +1734,7 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
                 return True
             functions = _function_declarations(code, name)
         else:
-            position = body.end() + call.start()
+            position = body + call.start()
             functions = _local_function_binds(code, name, position) or _parent_function_binds(code, name, position)
         if not functions and not filesystem_only:
             return True
@@ -1668,6 +1743,7 @@ def _function_body_reads_path(code, function, visited, filesystem_only=False):
     return False
 
 
+@functools.lru_cache(maxsize=4096)
 def _function_declarations(code, name):
     """The function declarations with `name` anywhere in the file."""
     return tuple(re.finditer(r'\bfn\s+(?:r#)?' + re.escape(name) + r'\b', code))
@@ -1729,11 +1805,7 @@ def _known_non_reading_call(code, call, first, position):
     if before.endswith('.'):
         functions = _method_declarations(code, name)
     else:
-        identifier = r'\b' + re.escape(name) + r'\b'
-        if (any(re.search(identifier, binding[1]) for binding in re.finditer(r'\blet\s+([^=;]+)=', before))
-                or re.search(identifier + r'\s*:(?!:)', code)
-                or any(re.search(identifier, parameters[1]) for parameters in CLOSURE_PARAMETERS.finditer(code))
-                or is_path_reader(code, name, position)):
+        if _names_binding(code, name, position) or is_path_reader(code, name, position):
             return False
         functions = _local_function_binds(code, name, position) or _parent_function_binds(code, name, position)
         if not functions and name not in ('Some', 'Ok', 'Err'):
@@ -2015,8 +2087,8 @@ def is_call_data(code, start, end):
     """Whether the literal is a whole call argument inside an assert or print macro.
     Every enclosing call must qualify as data, and the macro argument must contain no block
     or closure or call with explicit generic arguments."""
-    around = sorted(((last - first, call, macro, first, last, position) for call, macro, first, last, position
-                     in _call_argument_spans(code) if first <= start and end <= last), key=lambda a: a[0])
+    around = [(last - first, call, macro, first, last, position)
+              for first, last, call, macro, position, _ in _enclosing_arguments(code, start) if end <= last]
     if not around or around[0][2]:
         return False
     _, _, _, first, last, _ = around[0]
