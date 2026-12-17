@@ -2,6 +2,10 @@
 from pathlib import Path
 import importlib.util
 import io
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -95,6 +99,95 @@ class Command(unittest.TestCase):
         code, _, err = run(['--cli', 'app-cli'], [])
         self.assertEqual(code, 1)
         self.assertIn('empty', err)
+
+
+def run_action(package, subcommands='', path_prefix=''):
+    """Run the action's shell step as CI does, with the inputs it reads from the environment."""
+    env = {**os.environ,
+           'CHECK_PATH': str(ROOT / 'actions/cli-package-check/check_cli_package.py'),
+           'PACKAGE': package, 'CLI': 'app-cli', 'SUBCOMMANDS': subcommands, 'BINARY': ''}
+    if path_prefix:
+        env['PATH'] = path_prefix + os.pathsep + env['PATH']
+    return subprocess.run(['bash', '-c', ACTION['runs']['steps'][0]['run']], env=env,
+                          capture_output=True, text=True)
+
+
+def build_deb(directory, paths):
+    """A minimal .deb that installs an empty file at each path."""
+    root = Path(directory) / 'root'
+    (root / 'DEBIAN').mkdir(parents=True)
+    (root / 'DEBIAN').chmod(0o755)  # dpkg-deb refuses a control directory that a umask has narrowed
+    (root / 'DEBIAN/control').write_text(
+        'Package: app-cli\nVersion: 1.0\nArchitecture: all\nMaintainer: Test <test@example.invalid>\n'
+        'Description: fixture\n')
+    for p in paths:
+        (root / p).parent.mkdir(parents=True, exist_ok=True)
+        (root / p).touch()
+    deb = Path(directory) / 'app-cli.deb'
+    subprocess.run(['dpkg-deb', '--build', '--root-owner-group', str(root), str(deb)],
+                   check=True, capture_output=True)
+    return str(deb)
+
+
+def fake_rpm(directory, listing):
+    """A stand-in for `rpm -qp --qf ... PACKAGE` that prints the listing in rpm's `mode path` format.
+    The package file is the listing itself, so the action's own parsing is what the test checks."""
+    package = Path(directory) / 'app-cli.rpm'
+    package.write_text('\n'.join(listing) + '\n')
+    shim = Path(directory) / 'bin' / 'rpm'
+    shim.parent.mkdir(exist_ok=True)
+    shim.write_text('#!/bin/sh\ncat "$4"\n')
+    shim.chmod(0o755)
+    return str(package), str(shim.parent)
+
+
+def rpm_listing(paths):
+    return [f'-rw-r--r-- /{p}' for p in paths]
+
+
+class DebPackage(unittest.TestCase):
+    def setUp(self):
+        if not shutil.which('dpkg-deb'):
+            self.fail('dpkg-deb is needed for the .deb fixture')
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def test_a_complete_deb_passes(self):
+        deb = build_deb(self.dir.name, FULL)
+        result = run_action(deb, 'convert info')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('completions', result.stdout)
+
+    def test_a_deb_missing_a_completion_fails_and_is_named(self):
+        deb = build_deb(self.dir.name, [p for p in FULL if 'site-functions' not in p])
+        result = run_action(deb, 'convert info')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('zsh completion', result.stderr)
+
+
+class RpmPackage(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def test_a_complete_rpm_passes(self):
+        package, shim = fake_rpm(self.dir.name, rpm_listing(FULL))
+        result = run_action(package, 'convert info', path_prefix=shim)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_an_rpm_missing_a_man_page_fails_and_is_named(self):
+        package, shim = fake_rpm(self.dir.name, rpm_listing([p for p in FULL if 'app-cli-info' not in p]))
+        result = run_action(package, 'convert info', path_prefix=shim)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('man page man/man1/app-cli-info.1', result.stderr)
+
+    def test_a_directory_named_like_a_man_page_does_not_count(self):
+        listing = [p for p in rpm_listing(FULL) if 'app-cli.1' not in p]
+        listing.append('drwxr-xr-x /usr/share/man/man1/app-cli.1.gz')
+        package, shim = fake_rpm(self.dir.name, listing)
+        result = run_action(package, '', path_prefix=shim)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('man page man/man1/app-cli.1', result.stderr)
 
 
 class ActionFile(unittest.TestCase):
