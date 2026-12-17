@@ -25,7 +25,7 @@ else the repository's default branch; a named branch the repository does not hav
 commit that is the head of an open pull request in its repository is reported with that pull
 request's number, once every pin has been compared. A pin whose GitHub repository cannot be told
 from its URL fails, and so do a named constant that is not in its file and a file larger than
-MAX_FILE_BYTES (16 MiB), which is not read. A GitHub request that
+MAX_FILE_BYTES (16 MiB) or leading outside the directory, which is not read. A GitHub request that
 fails is tried three times, sleeping at most 15 seconds in all between attempts, then the step
 fails; so does a request GitHub rate-limits for longer than that sleep. After a rate limit, a
 branch or compare request to the same GitHub API sleeps until the limit resets when that fits in
@@ -269,12 +269,11 @@ def rev_lines(text, wanted, budget=None):
     successful parse when there is exactly one; when there are several (a multiline string in the
     same table holds the text too), the one where the string at its `rev` key starts, from one scan
     of the text after every other path is located that takes the text's length from the budget, or
-    the first of them when the budget
-    has no room for the scan; no line when there is none (a rev written with escapes) or the scan
-    does not find it among them. A path no parse
-    places gets the first line holding its text, unless the budget ran out first, when it gets no
-    line. Finding the lines that hold the revs' text is one scan, which takes the text's length
-    for each rev from the budget too; a rev it has no room for is not located. Only the paths each
+    the first of them when the budget has no room for the scan; no line when there is none (a rev
+    written with escapes) or the scan does not find it among them. A path no parse places gets the
+    line where the string at its `rev` key starts, from the same scan, unless the budget ran out
+    first, when it gets no line. Finding the lines that hold the revs' text is one scan, which
+    takes the text's length for each rev from the budget too; a rev it has no room for is not located. Only the paths each
     parse places are kept, not the parse."""
     budget = [LOCATE_CHARACTERS] if budget is None else budget
     # A rev longer than any ref name (which the check rejects anyway) is not looked for.
@@ -379,9 +378,13 @@ def rev_lines(text, wanted, budget=None):
             previous = end
             if end >= number:
                 break
+    # A path no parse placed (its rev written with escapes, say) gets the line where the string at
+    # its `rev` key starts, when the scan has room in the budget.
     for path, numbers in holding.items():
         if path not in done and numbers and not spent:
-            found[path] = numbers[0]
+            line = assignment(path, None)
+            if line is not None:
+                found[path] = line
     for path, (after, stop) in ambiguous.items():
         numbers = holding[path]
         line = assignment(path, numbers[after])
@@ -707,12 +710,31 @@ class FileTooLarge(Exception):
     pass
 
 
-def read_file(file):
-    """The UTF-8 text of file, its line ends read as `\\n`; raises OSError or UnicodeDecodeError
-    when it cannot be read, and FileTooLarge, before reading it, when it holds more than
-    MAX_FILE_BYTES bytes."""
-    with open(file, 'rb') as handle:
-        if os.fstat(handle.fileno()).st_size > MAX_FILE_BYTES:
+class OutsideCheckout(Exception):
+    pass
+
+
+def read_file(root, path):
+    """The UTF-8 text of root/path, its line ends read as `\\n`; raises OutsideCheckout, before
+    reading it, when the path (its links followed) leads outside root, OSError or
+    UnicodeDecodeError when it cannot be read, and FileTooLarge, before reading it, when it holds
+    more than MAX_FILE_BYTES bytes."""
+    try:
+        file, top = (root / path).resolve(strict=True), root.resolve(strict=True)
+    except RuntimeError as error:  # a symbolic link loop, before Python 3.13
+        raise OSError(str(error)) from error
+    # The checkout is matched by its file system identity, not by name (two directories' names may
+    # differ only in case).
+    top_stat = os.stat(top)
+    if not any(os.path.samestat(os.stat(parent), top_stat) for parent in file.parents):
+        raise OutsideCheckout()
+    # The path is opened as given, so a path the system does not follow (through a regular file,
+    # say) still fails; the file opened must be the one checked above.
+    with open(root / path, 'rb') as handle:
+        opened = os.fstat(handle.fileno())
+        if not os.path.samestat(opened, os.stat(file)):
+            raise OutsideCheckout()
+        if opened.st_size > MAX_FILE_BYTES:
             raise FileTooLarge()
         data = handle.read(MAX_FILE_BYTES + 1)
     if len(data) > MAX_FILE_BYTES:
@@ -724,6 +746,7 @@ def collect(root, extra):
     """(pins, problems) for the tree at root. A problem is (file, line, message)."""
     pins, problems = [], []
     too_large = f'it is larger than {MAX_FILE_BYTES // (1024 * 1024)} MiB, which check-pins does not read'
+    outside = 'it leads outside the checkout, which check-pins does not read'
     for name, reader in (('Cargo.lock', lock_pins), ('Cargo.toml', manifest_pins)):
         try:
             paths = tracked(root, name)
@@ -732,9 +755,12 @@ def collect(root, extra):
             continue
         for path in paths:
             try:
-                text = read_file(root / path)
+                text = read_file(root, path)
             except FileTooLarge:
                 problems.append((path, None, f'{path}: {too_large}'))
+                continue
+            except OutsideCheckout:
+                problems.append((path, None, f'{path}: {outside}'))
                 continue
             except (OSError, UnicodeDecodeError) as error:
                 problems.append((path, None, f'{path}: cannot read it ({getattr(error, "strerror", None) or error}); '
@@ -745,9 +771,12 @@ def collect(root, extra):
             problems += wrong
     for path, constant, repo in extra:
         try:
-            text = read_file(root / path)
+            text = read_file(root, path)
         except FileTooLarge:
             problems.append((path, None, f'{path}: {too_large} for {constant}'))
+            continue
+        except OutsideCheckout:
+            problems.append((path, None, f'{path}: {outside} for {constant}'))
             continue
         except (OSError, UnicodeDecodeError) as error:
             problems.append((path, None, f'{path}: cannot read it for {constant} ({getattr(error, "strerror", None) or error})'))

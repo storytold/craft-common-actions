@@ -1177,6 +1177,45 @@ class CheckPinsTests(unittest.TestCase):
         self.assertIn('src/fork.rs: it is larger than 1 MiB, which check-pins does not read for REV', output)
         self.assertEqual(calls, [])
 
+    def test_a_file_outside_the_checkout_is_not_read(self):
+        outside = Path(self.temp.name).parent / f'{Path(self.temp.name).name}-outside.rs'
+        outside.write_text('pub const REV: &str = "' + OTHER + '";\n', encoding='utf-8')
+        self.addCleanup(outside.unlink)
+        self.write('Cargo.toml', '[dependencies]\n')
+        try:
+            os.symlink(outside, self.root / 'linked.rs')
+        except OSError:
+            linked = False
+        else:
+            linked = True
+        extra = f'../{outside.name}:REV=storytold/egui' + ('\nlinked.rs:REV=storytold/egui' if linked else '')
+        code, output, calls = self.run_check({}, '--extra-rev-files', extra)
+        self.assertEqual(code, 1, output)
+        self.assertIn(f'../{outside.name}: it leads outside the checkout, which check-pins does not read for REV', output)
+        if linked:
+            self.assertIn('linked.rs: it leads outside the checkout, which check-pins does not read for REV', output)
+        self.assertEqual(calls, [])
+
+    @unittest.skipUnless(os.name == 'posix', 'Windows paths drop `missing/..` before the file is opened')
+    def test_a_path_through_a_missing_directory_is_not_read(self):
+        self.write('src/fork.rs', 'pub const REV: &str = "' + MERGED + '";\n')
+        self.write('README.md', 'text\n')
+        code, output, calls = self.run_check({}, '--extra-rev-files', 'missing/../src/fork.rs:REV=storytold/egui\n'
+                                             'README.md/../src/fork.rs:REV=storytold/egui')
+        self.assertEqual(code, 1, output)
+        self.assertIn('missing/../src/fork.rs: cannot read it for REV', output)
+        # Nor does a path through a regular file.
+        self.assertIn('README.md/../src/fork.rs: cannot read it for REV', output)
+        self.assertEqual(calls, [])
+
+    def test_an_escaped_rev_is_annotated_on_its_assignment_not_on_the_same_text_elsewhere(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1234', 'ahead'),
+                   '/repos/storytold/x/commits/v1234': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        code, output, _ = self.parses('[package.metadata]\nv = "v1234"\n\n[dependencies]\n'
+                                      'x = { git = "https://github.com/storytold/x", rev = "v12\\u00334" }\n', answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('::error file=Cargo.toml,line=5::', output)
+
     def test_a_rev_after_a_multiline_url_holding_its_text_is_annotated_on_its_line(self):
         answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
                    '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
