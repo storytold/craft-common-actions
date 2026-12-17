@@ -182,8 +182,9 @@ MACRO_USE = r'#\s*\[\s*(?:cfg_attr\s*\((?:[^\[\]]|\[[^\[\]]*\])*\bmacro_use\b(?:
 MACRO_EXPORT = MACRO_USE.replace('macro_use', 'macro_export')
 # A macro path through `std`, `core` or `alloc`, absolute or not.
 STANDARD_PATH = re.compile(r'\s*(?P<absolute>::\s*)?(?P<crate>std|core|alloc)\s*::\s*\w+\s*\Z')
-# A hexadecimal or Unicode escape, which can spell a brace or a letter of a format capture.
-FORMAT_ESCAPE = re.compile(r'\\(?:x[0-7][0-9a-fA-F]|u\{)')
+# A hexadecimal or Unicode escape, which can spell a brace or a letter of a format capture, and a
+# line continuation, which can split one across lines.
+FORMAT_ESCAPE = re.compile(r'\\(?:x[0-7][0-9a-fA-F]|u\{|\r?\n)')
 # An escape that can spell `.` or `/`, or a line continuation after a dot.
 PATH_ESCAPE = re.compile(r'\\(?:x2[eEfF]|u\{(?:0[0_]*)?2_*[eEfF]_*\})|\.\\\r?\n')
 # TOML strings and comments, for toml_code. A multi-line string may end with one or two quotes of
@@ -1121,7 +1122,8 @@ def table_loop(code, text, data):
     or None. A `const` or `static` outside a function body can be used from other files, and code
     that a file includes (`include!`) can use any table in scope where it is included."""
     binding = TABLE_BINDING.search(code, max(0, data.start() - 200), data.start())
-    if binding is None or not re.match(r'\s*;', code[data.end():]) or re.search(r'\binclude\s*!', code):
+    if (binding is None or not re.match(r'\s*;', code[data.end():]) or re.search(r'\binclude\s*!', code)
+            or not _only_builtin_attributes(code, binding.start())):
         return None
     name = binding['name']
     blocks = _block_scopes(code, data.start())
@@ -2369,14 +2371,15 @@ def is_call_data(code, start, end, names=()):
     return False
 
 
-def relative_paths(path, text, directory, code=None, cwd_relative=False):
+def relative_paths(path, text, directory, code=None, cwd_relative=False, module_child=False):
     """The repository paths that the `../` literals in `text` (the file at `path`, in the member at
     `directory`) name, normalized; paths that leave the repository are left out. An include_str! or
     include_bytes! path is relative to the file, and module_paths resolves a `#[path]` path. Any
     other literal names a path only in a file that uses CARGO_MANIFEST_DIR, or with `cwd_relative`
     in a build script or test code (Cargo runs both from the member's directory), relative to the
     member: elsewhere `../` literals are data (relationship targets, hrefs) that tests feed to
-    parsers. Literals are decoded first, so escapes count."""
+    parsers. Literals are decoded first, so escapes count. `module_child` says that another file
+    declares or includes this one as a module, whose macros may then be in scope here."""
     if not may_climb(text):
         return
     uses_manifest_dir = 'CARGO_MANIFEST_DIR' in text
@@ -2393,7 +2396,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
     attributes.update(m.start('literal') for m in source_includes(code))
     data_literals = {literal.start() for data in PREFIX_TEST_LIST.finditer(code)
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
-    child_module = CRATE_ROOT.fullmatch(posixpath.relpath(path, directory or '.')) is None
+    child_module = module_child or CRATE_ROOT.fullmatch(posixpath.relpath(path, directory or '.')) is None
     _CHILD_MODULE[0] = child_module
     data_literals.update(tuple_data_literals(code, text))
     const_array_literals = {literal.start(): data for data in CONST_STRING_ARRAY.finditer(code)
@@ -3406,15 +3409,19 @@ class Workspace:
                 reads.setdefault((path, reader), set()).update(targets)
         owners = {}
         run_sources = self.run_sources(graph, compiled['nodes'], codes)
+        # The files that another file declares or includes as a module, in any context.
+        children = {target for targets in graph.values() for target, _ in targets}
         for (path, reader) in sorted(reads):
             text = sources[path]
             code = codes.get(path)
+            child = path in children
             found = reads[(path, reader)] | set(include_paths(path, text, code))
-            found.update(relative_paths(path, text, self.dirs[reader], code))
+            found.update(relative_paths(path, text, self.dirs[reader], code, module_child=child))
             if self.runs_from_member(path, code if code is not None else text, reader, run_sources):
                 # Literals in build scripts and tests count only when they name tracked files:
                 # many are data that the tests feed to parsers.
-                found.update(read for read in relative_paths(path, text, self.dirs[reader], code, cwd_relative=True)
+                found.update(read for read in relative_paths(path, text, self.dirs[reader], code, cwd_relative=True,
+                                                             module_child=child)
                              if any(covers(read, f) for f in files))
             for read in sorted(found):
                 if read not in owners:
