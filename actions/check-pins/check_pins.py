@@ -961,11 +961,41 @@ def rate_limit_pauses(error, kind, quota, now):
     return pauses
 
 
+API_URL = 'https://api.github.com'
+# The characters a token may hold: printable ASCII without spaces.
+TOKEN_TEXT = re.compile(r'[\x21-\x7e]+')
+REDIRECT_REFUSED = f'a redirect away from {API_URL} was refused'
+
+
+class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to API_URL's origin, so the token is not sent anywhere else; any
+    other redirect raises URLError with REDIRECT_REFUSED as its reason."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            target, origin = urllib.parse.urlsplit(newurl), urllib.parse.urlsplit(API_URL)
+            same = (target.scheme.lower() == origin.scheme and target.hostname == origin.hostname and target.port in (None, 443))
+        except ValueError:
+            same = False
+        if not same:
+            raise urllib.error.URLError(REDIRECT_REFUSED)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def make_opener(*handlers):
+    """The opener the client's requests go through: SameOriginRedirects in place of urllib's
+    redirect handler, and handlers."""
+    return urllib.request.build_opener(SameOriginRedirects, *handlers)
+
+
+OPENER = make_opener()
+
+
 class GitHub:
     """GET requests to the REST API, each tried ATTEMPTS times; answers are cached for the run."""
 
     # The only API the requests (and the token) go to.
-    URL = 'https://api.github.com'
+    URL = API_URL
 
     def __init__(self, token=None, opener=None, sleep=time.sleep, clock=time.time):
         self.token = token
@@ -981,7 +1011,7 @@ class GitHub:
         if self.token:
             headers['Authorization'] = f'Bearer {self.token}'
         request = urllib.request.Request(f'{self.URL}{path}', headers=headers)
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with OPENER.open(request, timeout=60) as response:
             return json.loads(response.read() or b'null')
 
     def get(self, path, optional=False):
@@ -1271,7 +1301,12 @@ def main(argv=None, api=None):
     if refused:
         print('error: check-pins reads pins of github.com repositories and needs GITHUB_API_URL to be '
               'https://api.github.com')
-    api = api or GitHub(token=os.environ.get('GITHUB_TOKEN') or None)
+    token = os.environ.get('GITHUB_TOKEN') or None
+    # A token the requests would send is checked first; it is not printed, as a header error would.
+    if pins and not refused and api is None and token is not None and not TOKEN_TEXT.fullmatch(token):
+        print('error: GITHUB_TOKEN holds a space, a line break or another character a token does not hold')
+        refused = True
+    api = api or GitHub(token=token)
     # (file, line, message, the pin's repository and rev, or None for a problem).
     failures = [(*problem, None) for problem in problems]
     failures += [(pin.file, pin.line, message, (pin.repo, pin.rev))

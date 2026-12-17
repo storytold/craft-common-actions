@@ -9,7 +9,10 @@ description: >-
 
 inputs:
   github-token:
-    description: "Token for the GitHub API reads (compare, repository and search)"
+    description: >-
+      Token for the GitHub API reads (compare, repository and search), sent only to
+      https://api.github.com. A token with a space, a line break or a character outside printable
+      ASCII fails the step when there are pins to check
     required: false
     default: ${{ github.token }}
   integration-branches:

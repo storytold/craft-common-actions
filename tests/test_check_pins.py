@@ -1,6 +1,7 @@
 """The pinned-commit check, run on small checkouts with a stand-in GitHub API."""
 from contextlib import redirect_stdout
 from pathlib import Path
+import email.message
 import hashlib
 import http.client
 import io
@@ -14,6 +15,8 @@ import unittest
 from unittest.mock import patch
 import urllib.error
 import urllib.parse
+import urllib.request
+import urllib.response
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION_DIR = ROOT / 'actions/check-pins'
@@ -1163,13 +1166,71 @@ class CheckPinsTests(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-        def urlopen(request, timeout):
-            sent.append((request.full_url, request.get_header('Authorization')))
-            return Response(b'{}')
-        with patch.dict(os.environ, {'GITHUB_API_URL': 'http://ghes.example/api/v3'}), \
-                patch.object(check_pins.urllib.request, 'urlopen', urlopen):
+        class Opener:
+            def open(self, request, timeout):
+                sent.append((request.full_url, request.get_header('Authorization')))
+                return Response(b'{}')
+        with patch.dict(os.environ, {'GITHUB_API_URL': 'http://ghes.example/api/v3'}), patch.object(check_pins, 'OPENER', Opener()):
             GitHub(token='secret').get('/repos/storytold/egui')
         self.assertEqual(sent, [('https://api.github.com/repos/storytold/egui', 'Bearer secret')])
+
+    def test_a_redirect_is_followed_only_on_the_apis_origin(self):
+        # The client's requests go through an opener that uses the handler.
+        self.assertTrue(any(isinstance(each, check_pins.SameOriginRedirects) for each in check_pins.OPENER.handlers))
+        self.assertFalse(any(type(each) is urllib.request.HTTPRedirectHandler for each in check_pins.OPENER.handlers))
+        handler = check_pins.SameOriginRedirects()
+        request = urllib.request.Request('https://api.github.com/repos/storytold/egui', headers={'Authorization': 'Bearer secret'})
+        followed = handler.redirect_request(request, None, 301, 'Moved', {}, 'https://api.github.com/repositories/1')
+        self.assertEqual(followed.full_url, 'https://api.github.com/repositories/1')
+        for url in ('https://evil.example/repos/x', 'http://api.github.com/repositories/1', 'https://api.github.com:8443/x',
+                    'https://api.github.com:0/x', 'https://api.github.com.evil.example/x'):
+            with self.subTest(url=url), self.assertRaisesRegex(urllib.error.URLError, 'redirect away from https://api.github.com'):
+                handler.redirect_request(request, None, 301, 'Moved', {}, url)
+
+    def test_the_client_keeps_its_token_on_a_same_origin_redirect_and_sends_nothing_elsewhere(self):
+        sent = []
+
+        class Transport(urllib.request.BaseHandler):
+            """Answers https requests: /old and /away redirect, anything else is JSON."""
+            handler_order = 100
+
+            def https_open(self, request):
+                sent.append((request.full_url, request.get_header('Authorization')))
+                path = urllib.parse.urlsplit(request.full_url).path
+                headers = email.message.Message()
+                if path in ('/repos/storytold/old', '/repos/storytold/away'):
+                    headers['Location'] = ('https://api.github.com/repositories/1' if path.endswith('old')
+                                           else 'https://evil.example/repositories/1')
+                    response = urllib.response.addinfourl(io.BytesIO(b''), headers, request.full_url, 301)
+                else:
+                    response = urllib.response.addinfourl(io.BytesIO(b'{"ok": true}'), headers, request.full_url, 200)
+                response.msg = 'Moved' if response.code == 301 else 'OK'
+                return response
+        with patch.object(check_pins, 'OPENER', check_pins.make_opener(Transport())):
+            api = GitHub(token='secret', sleep=self.sleeps.append)
+            self.assertEqual(api.get('/repos/storytold/old'), {'ok': True})
+            with self.assertRaisesRegex(ApiError, r'failed 3 times \(a redirect away from https://api\.github\.com was refused\)'):
+                api.get('/repos/storytold/away')
+        self.assertEqual(sent[:2], [('https://api.github.com/repos/storytold/old', 'Bearer secret'),
+                                    ('https://api.github.com/repositories/1', 'Bearer secret')])
+        self.assertFalse([url for url, _ in sent if 'evil.example' in url], sent)
+
+    def test_a_token_with_a_line_break_is_refused_without_being_printed(self):
+        self.write('Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "{MERGED}" }}\n')
+        output = io.StringIO()
+        with patch.dict(os.environ, {'GITHUB_TOKEN': 'ghs_secret\nvalue'}), patch.object(check_pins, 'OPENER', None), \
+                redirect_stdout(output):
+            code = main(['--directory', str(self.root)])
+        self.assertEqual(code, 1, output.getvalue())
+        self.assertIn('GITHUB_TOKEN holds a space, a line break', output.getvalue())
+        self.assertNotIn('secret', output.getvalue())
+        # A checkout with no pins sends no request, so the token is not needed.
+        self.write('Cargo.toml', '[dependencies]\n')
+        output = io.StringIO()
+        with patch.dict(os.environ, {'GITHUB_TOKEN': 'ghs_secret\nvalue'}), patch.object(check_pins, 'OPENER', None), \
+                redirect_stdout(output):
+            code = main(['--directory', str(self.root)])
+        self.assertEqual(code, 0, output.getvalue())
 
     def test_many_rev_constants_are_numbered_in_order(self):
         self.write('src/fork.rs', ''.join(f'#[cfg(feature = "f{n}")]\nconst REV: &str = "{MERGED}";\n' for n in range(3))
