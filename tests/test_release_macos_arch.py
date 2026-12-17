@@ -252,7 +252,10 @@ class MacosArchitecturesTests(unittest.TestCase):
         )
         self.assertEqual(MACOS['outputs']['approved-regression-candidate'], '${{ steps.macos-regression.outputs.approved-candidate }}')
         draft_action = next(s for s in draft['steps'] if s.get('uses') == '$/actions/draft-release')
-        self.assertEqual(draft_action['with']['tested-candidate'], '${{ needs.macos.outputs.approved-regression-candidate }}')
+        self.assertEqual(
+            draft_action['with']['tested-candidate'],
+            '${{ steps.package-regression.outputs.approved-candidate || needs.macos.outputs.approved-regression-candidate }}',
+        )
 
         require_candidate = next(s for s in draft['steps'] if s.get('name') == 'Require approved regression evidence')
         rejected = subprocess.run(
