@@ -1,0 +1,32 @@
+name: "Release codegen units"
+description: >-
+  Checks release.yml's `codegen-units` input and, when it is set, exports
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS for the rest of the job. An empty value exports nothing, so
+  the app's own [profile.release] applies. Any other value that is not a whole number from 1 to
+  4294967295 fails the step. Run it before the Rust cache step: rust-cache keys on CARGO_*
+  variables.
+
+inputs:
+  codegen-units:
+    description: "Codegen units for every crate's release build, or empty to keep the app's setting"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Release codegen units
+      shell: bash
+      env:
+        UNITS: ${{ inputs.codegen-units }}
+      run: |
+        set -euo pipefail
+        if [ -z "$UNITS" ]; then
+          exit 0
+        fi
+        # Cargo reads codegen-units as a u32; a leading zero, a sign or spaces are refused here.
+        if ! [[ "$UNITS" =~ ^[1-9][0-9]{0,9}$ ]] || (( 10#$UNITS > 4294967295 )); then
+          echo "::error::codegen-units must be a whole number from 1 to 4294967295, got '$UNITS'"
+          exit 1
+        fi
+        echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$UNITS" >> "$GITHUB_ENV"

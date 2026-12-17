@@ -1,0 +1,62 @@
+name: FreeBSD native package
+description: Create pkg(8) packages beside the release tarballs in the existing FreeBSD 15.1 guest
+inputs:
+  arch:
+    description: Target architecture (x86_64 or aarch64)
+    required: true
+  package-check:
+    description: Permit validated tarballs without a package version in CI checks
+    default: "false"
+  nightly-app:
+    description: App name for an isolated nightly build
+    default: ""
+  nightly-version:
+    description: Prepared immutable nightly version
+    default: ""
+  nightly-date:
+    description: Prepared build date
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PACKAGE_CHECK: ${{ inputs.package-check }}
+        APP: ${{ inputs.nightly-app }}
+        VERSION: ${{ inputs.nightly-version }}
+        BUILD_DATE: ${{ inputs.nightly-date }}
+        ARCH: ${{ inputs.arch }}
+      run: |
+        set -euo pipefail
+        [[ "$ARCH" == x86_64 || "$ARCH" == aarch64 ]]
+        [[ "$GITHUB_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
+        [[ "$GITHUB_WORKSPACE" =~ ^/[a-zA-Z0-9_./-]+$ ]]
+        if [[ -n "$APP" ]]; then
+          [[ "$GITHUB_REPOSITORY" == "storytold/$APP" && "$APP" =~ ^[a-z0-9-]+$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+\.[0-9]+\.g[0-9a-f]{12}$ ]]
+          tools="$GITHUB_ACTION_PATH/../../scripts"
+          mkdir .craft-nightly
+          python3 -I -B "$tools/nightly_app.py" env --app-name "$APP" --version "$VERSION" \
+            --sha "$GITHUB_SHA" --date "$BUILD_DATE" --with-override --export > .craft-nightly/env
+          python3 -I -B "$tools/nightly_app.py" admit --require --app-name "$APP" --repository "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" > .craft-nightly/admission
+          display=$(sed -n 's/^display-name=//p' .craft-nightly/admission)
+          identity=$(sed -n 's/^identity=//p' .craft-nightly/admission)
+          [[ "$identity" =~ ^[a-zA-Z0-9.-]+\.nightly$ ]]
+          [[ "$display" =~ ^[a-zA-Z0-9\ -]+$ ]]
+          printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' SOURCE_COMMIT='%s'\n" \
+            "$APP" "$ARCH" "$VERSION" "$display" "$GITHUB_SHA" >> .craft-nightly/env
+          sed -e "s|@BINARY@|../libexec/$APP-nightly/gui|" -e "s|@APP_ID@|$identity|" \
+            "$tools/nightly-launcher.sh.in" > .craft-nightly/launcher
+          scp -rq .craft-nightly "freebsd:$GITHUB_WORKSPACE/"
+          ssh freebsd "cd '$GITHUB_WORKSPACE' && sh -s" < "$GITHUB_ACTION_PATH/nightly.sh"
+        fi
+        mode=release
+        if [[ "$PACKAGE_CHECK" == true && -z "$APP" ]]; then mode=check; fi
+        ssh freebsd "cd '$GITHUB_WORKSPACE' && python3 - '$ARCH' '$GITHUB_REPOSITORY' /var/tmp/craft-cross '$mode'" < "$GITHUB_ACTION_PATH/package.py"
+        if [[ -n "$APP" ]]; then
+          mkdir .craft-nightly/output
+          stem="$APP-$VERSION-freebsd-$ARCH"
+          for ext in tar.gz pkg; do
+            scp -q "freebsd:$GITHUB_WORKSPACE/dist/release/$stem.$ext" .craft-nightly/output/
+          done
+        fi

@@ -259,6 +259,102 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         self.assertFalse((self.cache / "target/debug/incremental").exists())
         self.assertEqual((self.cache / "target/debug/build/dependency/incremental/lib.rs").read_text(), "keep")
 
+    def test_save_leaves_out_workspace_artifacts_and_keeps_dependencies(self):
+        metadata = ('{"workspace_members":["a","b","c"],"packages":['
+                    '{"id":"a","name":"my-app","targets":[{"name":"my-app"},{"name":"import_fuzz"},'
+                    '{"name":"libfoo"},{"name":"bar"},{"name":"dev_only"}]},'
+                    '{"id":"b","name":"build","targets":[{"name":"build"}]},'
+                    '{"id":"c","name":"shared-geom","targets":[{"name":"shared-geom"}]}]}')
+        self.tool("cargo", "import os, sys\nassert os.getcwd() == os.environ['GITHUB_WORKSPACE']\n"
+                  "assert sys.argv[1] == 'metadata', sys.argv\n"
+                  "if '--no-deps' not in sys.argv:\n"
+                  "    sys.exit('dev-only dependency sources have not been downloaded')\n"
+                  f"print({metadata!r})\n")
+        self.write(self.root, "Cargo.lock", '\n'.join([
+            'version = 4',
+            '[[package]]', 'name = "my-app"', 'version = "0.1.0"',
+            '[[package]]', 'name = "shared-geom"', 'version = "0.1.0"',
+            'source = "git+https://example.com/shared-geom#abcdef"',
+            '[[package]]', 'name = "serde"', 'version = "1.0.0"',
+            'source = "registry+https://github.com/rust-lang/crates.io-index"',
+            '[[package]]', 'name = "foo"', 'version = "1.0.0"',
+            'source = "registry+https://github.com/rust-lang/crates.io-index"',
+            '[[package]]', 'name = "libbar"', 'version = "1.0.0"',
+            'source = "registry+https://github.com/rust-lang/crates.io-index"',
+            '[[package]]', 'name = "dev-only"', 'version = "1.0.0"',
+            'source = "registry+https://github.com/rust-lang/crates.io-index"',
+        ]))
+        self.transfer("restore", CACHE_PROFILE="release")
+        profile = "var/tmp/craft-target/release/"
+        h = "0123456789abcdef"
+        workspace = (f"deps/my_app-{h}", f"deps/my_app-{h}.d", f"deps/libmy_app-{h}.rlib", f"deps/import_fuzz-{h}",
+                     f".fingerprint/my-app-{h}/lib", f"build/my-app-{h}/output", "my-app", "my-app.d",
+                     "examples/demo", f"deps/build-{h}", f"deps/liblibfoo-{h}.rlib",
+                     f"deps/bar-{h}", "liblibfoo.rlib", "bar")
+        dependencies = (f"deps/libserde-{h}.rlib", f"deps/serde-{h}.d", f".fingerprint/serde-{h}/lib",
+                        f"build/serde-{h}/output", f"deps/libmy_app_sys-{h}.rlib",
+                        f".fingerprint/my-app-sys-{h}/lib", f"build/my-app-sys-{h}/output",
+                        f"deps/libshared_geom-{h}.rlib", f".fingerprint/shared-geom-{h}/lib",
+                        f"build/shared-geom-{h}/output", f"deps/libfoo-{h}.rlib", f"deps/libfoo-{h}.d",
+                        f"deps/libfoo-{h}", f"deps/libbar-{h}.rlib", f"deps/libbar-{h}",
+                        f"deps/liblibbar-{h}.rlib", "libbar.rlib", f"deps/libdev_only-{h}.rlib",
+                        f".fingerprint/dev-only-{h}/lib", f"build/dev-only-{h}/output",
+                        f"deps/my_app-{h}0.d", f"deps/my_app-{h[:-1]}.d")
+        for path in workspace:
+            self.write(self.guest, profile + path, "workspace")
+        for path in dependencies:
+            self.write(self.guest, profile + path, "dependency")
+        self.transfer("save", CACHE_PROFILE="release")
+        saved = self.cache / "target/release"
+        for path in workspace:
+            self.assertFalse((saved / path).exists(), path)
+        for path in dependencies:
+            self.assertEqual((saved / path).read_text(), "dependency", path)
+
+    def test_save_copies_only_what_changed_since_the_restore(self):
+        for path, value in (("target/release/deps/libsame.rlib", "same"), ("target/release/deps/libchanged.rlib", "old"),
+                            ("target/release/deps/libsubsecond.rlib", "old"),
+                            ("target/release/build/dependency/out/generated.rs", "old"), ("target/release/libbundled.so", "old"),
+                            ("target/release/deps/libremoved.rlib", "gone"), ("target/release/incremental/state", "stale"),
+                            ("registry/src/dependency/lib.rs", "source"), ("git/db/repository/objects/pack/data", "object")):
+            self.write(self.cache, path, value)
+        self.transfer("restore", CACHE_PROFILE="release")
+        guest_target = self.guest / "var/tmp/craft-target/release"
+        self.write(guest_target, "deps/libchanged.rlib", "new")
+        later = (guest_target / "deps/libchanged.rlib").stat().st_mtime + 100
+        os.utime(guest_target / "deps/libchanged.rlib", (later, later))
+        # A rewrite with the same size, within the same second as the restored file.
+        restored = (guest_target / "deps/libsubsecond.rlib").stat().st_mtime_ns
+        self.write(guest_target, "deps/libsubsecond.rlib", "new")
+        rewritten = restored - 1 if restored % 10**9 else restored + 1
+        os.utime(guest_target / "deps/libsubsecond.rlib", ns=(rewritten, rewritten))
+        # Build and packaging scripts that extract files with the archive's fixed mtime.
+        for path in ("build/dependency/out/generated.rs", "libbundled.so"):
+            extracted = (guest_target / path).stat().st_mtime_ns
+            (guest_target / path).write_text("new")
+            os.utime(guest_target / path, ns=(extracted, extracted))
+        (guest_target / "deps/libremoved.rlib").unlink()
+        self.write(guest_target, "deps/libadded.rlib", "added")
+        # Same size and mtime as the guest's files, different content: only a full copy rewrites them.
+        untouched = {"target/release/deps/libsame.rlib": "SAME", "registry/src/dependency/lib.rs": "SOURCE",
+                     "git/db/repository/objects/pack/data": "OBJECT"}
+        for path, value in untouched.items():
+            host = self.cache / path
+            stat = host.stat()
+            host.write_text(value)
+            os.utime(host, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.transfer("save", CACHE_PROFILE="release")
+        for path, value in untouched.items():
+            self.assertEqual((self.cache / path).read_text(), value, path)
+        saved = self.cache / "target/release"
+        self.assertEqual((saved / "deps/libchanged.rlib").read_text(), "new")
+        self.assertEqual((saved / "deps/libsubsecond.rlib").read_text(), "new")
+        self.assertEqual((saved / "build/dependency/out/generated.rs").read_text(), "new")
+        self.assertEqual((saved / "libbundled.so").read_text(), "new")
+        self.assertEqual((saved / "deps/libadded.rlib").read_text(), "added")
+        self.assertFalse((saved / "deps/libremoved.rlib").exists())
+        self.assertFalse((saved / "incremental").exists())
+
     def test_untouched_empty_guest_profile_preserves_host_artifacts(self):
         self.write(self.cache, "target/release/app", "cached-release")
         self.transfer("restore")
@@ -305,10 +401,13 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
     # be restored by a later run; dry-run must share the release's entry so a dry run warms it;
     # publish only decides whether the finished draft is published.
     RELEASE_INPUTS_OUTSIDE_THE_KEY = {
-        "app-title", "web-craft-fonts", "version", "contributors-artifact", "has-web", "has-riscv64",
+        "photocraft-024-draft-id",  # Promotion skips the FreeBSD job altogether.
+        "photocraft-024-publish",  # This cannot affect a normal FreeBSD build.
+        "app-title", "web-craft-fonts", "web-defer-wasm-opt", "version", "contributors-artifact", "has-web", "has-riscv64",
         "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
-        "freebsd-architectures", "has-server", "dry-run", "publish", "macos-runner", "macos-split-build",
-        "save-cargo-cache",
+        "freebsd-architectures", "has-server", "dry-run", "publish", "allow-fewer-assets",
+        "macos-runner", "macos-architectures", "macos-split-build", "macos-cargo-features", "macos-regression-manifest",
+        "macos-regression-runner-class", "macos-regression-baseline", "save-cargo-cache", "stage-flatpak-oci",
     }
 
     def test_release_cache_key_names_every_input_that_changes_the_freebsd_build(self):
@@ -375,8 +474,10 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                 index = lambda name: next(i for i, step in enumerate(steps) if step.get("name") == name)
                 vm = next(step for step in steps if step.get("uses", "").startswith("step-security/freebsd-vm@"))
                 self.assertEqual(vm["with"]["copyback"], "false")
-                self.assertEqual(vm["with"]["disable-cache"],
-                                 "${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}")
+                exclusions = "github.event_name == 'pull_request' || github.event_name == 'pull_request_target'"
+                if filename == "freebsd.yml":
+                    exclusions = "inputs.nightly-app != '' || " + exclusions
+                self.assertEqual(vm["with"]["disable-cache"], "${{ " + exclusions + " }}")
                 for variable in ("CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS"):
                     self.assertIn(variable, vm["with"]["envs"].split())
                 cache_steps = [step for step in steps if "/freebsd-cargo-cache@" in step.get("uses", "")]
@@ -391,7 +492,8 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                     self.assertEqual(cache_step["with"]["target"],
                                      "${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}")
                     self.assertEqual(cache_step.get("continue-on-error"), "true")
-                    self.assertEqual(cache_step.get("timeout-minutes"), "10")
+                    expected = "15" if filename == "freebsd.yml" and cache_step is save else "10"
+                    self.assertEqual(cache_step.get("timeout-minutes"), expected)
                 self.assertIn("steps.cargo-cache.outputs.key != ''", save["if"])
                 self.assertIn("steps.cargo-cache.outcome", build["run"])
                 self.assertTrue(save["if"].startswith(

@@ -153,6 +153,26 @@ class SignedFeedTests(unittest.TestCase):
         for name in [self.name, *pkg_names, *aux_files, 'NIGHTLY.json']:
             self.assertIn(n.digest_file(out, name)[1] + '  ' + name + '\n', sums)
 
+    def test_freebsd_assets_stage_with_their_own_target_and_signatures(self):
+        signatures = (self.assets / (self.name + '.asc')).read_bytes()
+        packages = []
+        for arch in ('x86_64', 'aarch64'):
+            for suffix in ('.pkg', '.tar.gz'):
+                name = f'photocraft-{self.version}-freebsd-{arch}{suffix}'
+                (self.assets / name).write_bytes(name.encode())
+                (self.assets / (name + '.asc')).write_bytes(signatures)
+                packages.append(name)
+        feed = n.build_feed_v2(self.registry, self.ident, self.version, self.assets, extra_assets=packages)
+        staged = self.root / 'freebsd'
+        n.stage_feed_v2(self.registry, self.ident, self.version, feed, self.assets, staged)
+        rows = [row for row in feed['artifacts'] if row['target']['os'] == 'freebsd']
+        self.assertEqual({row['asset']['name'] for row in rows}, set(packages))
+        for row in rows:
+            self.assertEqual((staged / row['signature']['name']).read_bytes(), signatures)
+        (self.assets / (packages[0] + '.asc')).unlink()
+        with self.assertRaises(FileNotFoundError):
+            n.build_feed_v2(self.registry, self.ident, self.version, self.assets, extra_assets=packages)
+
     def test_v2_backward_compatible_three_artifacts_when_extra_assets_empty(self):
         full_registry = json.loads((ROOT / 'nightly-apps.json').read_text())
         ident, version = n.identity(full_registry, 'photocraft', 'storytold/photocraft', 'a' * 40, '1.2.3', 123, 1, 1795190400)

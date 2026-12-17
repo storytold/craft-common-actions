@@ -28,6 +28,16 @@ def check(app, kind, value):
 
 
 class NamesScriptTests(unittest.TestCase):
+    def test_intel_opt_in_is_scoped_and_repeatable(self):
+        from nightly_release_platforms import registry_platforms
+        base = registry_platforms(REGISTRY, 'photocraft')
+        self.assertNotIn('macos-x86_64', base)
+        view = names_tool.macos_registry(REGISTRY, 'photocraft', [*base, 'macos-x86_64'])
+        self.assertEqual(registry_platforms(view, 'photocraft'), sorted([*base, 'macos-x86_64']))
+        self.assertEqual(view, names_tool.macos_registry(view, 'photocraft', ['macos-x86_64']))
+        self.assertEqual(registry_platforms(REGISTRY, 'photocraft'), base)
+        self.assertEqual(view['apps']['designcraft'], REGISTRY['apps']['designcraft'])
+
     def test_second_app_accepts_its_own_names_and_refuses_photocraft_ones(self):
         good = {'deb': 'designcraft-nightly', 'rpm': 'designcraft-nightly', 'arch': 'ai.storyteller.designcraft.nightly',
                 'flatpak': 'app/ai.storyteller.designcraft.nightly/x86_64/master'}
@@ -262,7 +272,7 @@ import nightly_release_platforms as _plat
 
 VERSION = '1.2.3-nightly.20261122.100.1.gaaaaaaaaaaaa'
 # Apps admitted beside PhotoCraft: a Linux nightly tar row (canonical launcher) plus Windows and macOS rows.
-LINUX_ROWS = ('anicraft', 'cadcraft', 'craft-anything', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'materialcraft', 'pdfcraft', 'soundcraft', 'stencilcraft', 'texturecraft', 'vectorcraft', 'wordcraft')
+LINUX_ROWS = ('anicraft', 'cadcraft', 'craft-anything', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'loopcraft', 'materialcraft', 'pdfcraft', 'soundcraft', 'stencilcraft', 'texturecraft', 'vectorcraft', 'wordcraft')
 # Each app's merged nightly packaging on its default branch (paths in that app's repository):
 # display name, the flat Windows GUI exe at the ZIP root (packaging/windows/nightly.ps1 Executables), and
 # the macOS GUI inside its bundle (packaging/macos/nightly-lib.sh MAC_NIGHTLY_APP, nightly_plist.py CFBundleExecutable).
@@ -277,6 +287,7 @@ APP_TABLE = {
     'filmcraft': ('FilmCraft', 'filmcraft.exe', 'FilmCraft Nightly.app/Contents/MacOS/FilmCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'gridcraft': ('GridCraft', 'gridcraft.exe', 'GridCraft Nightly.app/Contents/MacOS/GridCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'lightcraft': ('LightCraft', 'lightcraft.exe', 'LightCraft Nightly.app/Contents/MacOS/LightCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
+    'loopcraft': ('LoopCraft', 'loopcraft.exe', 'LoopCraft Nightly.app/Contents/MacOS/LoopCraft'),  # packaging/windows/nightly.ps1, packaging/macos/nightly-lib.sh, packaging/macos/nightly_plist.py
     'materialcraft': ('MaterialCraft', 'materialcraft.exe', 'MaterialCraft Nightly.app/Contents/MacOS/MaterialCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'pdfcraft': ('PdfCraft', 'pdfcraft.exe', 'PdfCraft Nightly.app/Contents/MacOS/PdfCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'soundcraft': ('SoundCraft', 'soundcraft.exe', 'SoundCraft Nightly.app/Contents/MacOS/SoundCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
@@ -682,7 +693,7 @@ class GeneralizedWorkflowTests(unittest.TestCase):
                 self.assertIn("needs.admit-app.outputs.ok == 'true'", job['if'])
                 self.assertIn('admit-app', job['needs'])
         gated = {name for name, job in jobs.items() if "needs.admit-app.outputs.ok == 'true'" in job.get('if', '')}
-        self.assertEqual(gated, {'git-sources', 'select-platforms', 'build', 'build-macos', 'build-linux',
+        self.assertEqual(gated, {'git-sources', 'select-platforms', 'build', 'build-macos', 'build-macos-intel', 'build-linux',
                                  'build-linux-packages', 'build-linux-flatpak', 'build-linux-arch-arm', 'attest-linux-packages'})
 
     def test_release_signer_takes_the_app_name(self):
@@ -730,6 +741,9 @@ class RegistryRowsTests(unittest.TestCase):
                 if app == 'stencilcraft':
                     expected_keys.add('initial_nightly_version')
                     self.assertEqual(row['initial_nightly_version'], '0.1.0')
+                elif app == 'loopcraft':
+                    expected_keys.add('initial_nightly_version')
+                    self.assertEqual(row['initial_nightly_version'], '0.1.1')
                 self.assertEqual(set(row), expected_keys)
 
     def test_every_platform_row_passes_the_plugins_and_renders_its_asset(self):

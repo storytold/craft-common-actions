@@ -35,7 +35,10 @@ class ArchWorkflowTests(unittest.TestCase):
         jobs = self.data["jobs"]
         self.assertIn("arch", jobs)
         arch_job = jobs["arch"]
-        self.assertEqual(arch_job["if"], "inputs.has-arch")
+        self.assertEqual(
+            arch_job["if"],
+            "${{ inputs.photocraft-024-draft-id == '' && (inputs.has-arch) }}",
+        )
         self.assertEqual(arch_job["needs"], ["version", "linux"])
         self.assertEqual(arch_job["runs-on"], "ubuntu-24.04")
         self.assertEqual(arch_job["strategy"]["matrix"]["arch"], ["x86_64", "aarch64"])
@@ -62,6 +65,168 @@ class ArchActionTests(unittest.TestCase):
         self.assertTrue(os.access(ARCH_SCRIPT, os.X_OK))
         res = subprocess.run(["bash", "-n", str(ARCH_SCRIPT)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"Syntax error: {res.stderr}")
+
+    # The archlinux image ships with an empty /var/lib/pacman/sync. makepkg runs `pacman -Qi` for
+    # .BUILDINFO, which warns about every listed repository whose database is missing.
+    OFFLINE_CONF_SCRIPT = ROOT / "actions/arch-package/offline-pacman-conf.sh"
+
+    @staticmethod
+    def _pacman_conf_entries(text):
+        """Returns {section: {key: [values]}}; lines before the first header go under None."""
+        entries = {}
+        section = None
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1].strip()
+                entries.setdefault(section, {})
+                continue
+            key, _, value = line.partition("=")
+            entries.setdefault(section, {}).setdefault(key.strip(), []).extend(value.split())
+        return entries
+
+    def _rewrite_pacman_conf(self, conf, path_env):
+        res = subprocess.run(
+            ["bash", str(self.OFFLINE_CONF_SCRIPT), str(conf)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PATH": path_env},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return self._pacman_conf_entries(conf.read_text(encoding="utf-8"))
+
+    def _expanded_pacman_options(self, conf):
+        """Returns the [options] entries that pacman-conf reports for a file."""
+        res = subprocess.run(["pacman-conf", "--config", str(conf)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return self._pacman_conf_entries(res.stdout)["options"]
+
+    def _write_sample_pacman_conf(self, tmp_path):
+        (tmp_path / "repos.conf").write_text("[community]\nServer = file:///srv/community\n", encoding="utf-8")
+        conf = tmp_path / "pacman.conf"
+        conf.write_text(
+            "#\n# /etc/pacman.conf\n#\n"
+            "[options]\n"
+            "HoldPkg     = pacman glibc\n"
+            "Architecture = auto\n"
+            "NoExtract  = usr/share/help/* !usr/share/help/en*\n"
+            "\n"
+            "#[core-testing]\n"
+            "#Server = file:///srv/core-testing\n"
+            "\n"
+            "[core]\n"
+            "Server = file:///srv/core\n"
+            "\n"
+            "  [extra]  \n"
+            "Server = file:///srv/extra\n"
+            f"Include = {tmp_path / 'repos.conf'}\n",
+            encoding="utf-8",
+        )
+        return conf
+
+    def test_container_pacman_conf_is_left_unchanged_without_pacman_conf(self):
+        self.assertTrue(os.access(self.OFFLINE_CONF_SCRIPT, os.X_OK))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            # A PATH with only bash on it, so pacman-conf is not found.
+            tools = tmp_path / "tools"
+            tools.mkdir()
+            os.symlink(shutil.which("bash"), tools / "bash")
+            conf = self._write_sample_pacman_conf(tmp_path)
+            before = conf.read_text(encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(self.OFFLINE_CONF_SCRIPT), str(conf)],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "PATH": str(tools)},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("pacman-conf not found", res.stderr)
+            self.assertEqual(conf.read_text(encoding="utf-8"), before)
+
+    @unittest.skipUnless(shutil.which("pacman-conf"), "pacman-conf required")
+    def test_container_pacman_conf_drops_repository_sections_with_pacman_conf(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            conf = self._write_sample_pacman_conf(tmp_path)
+            self.assertEqual(
+                subprocess.run(
+                    ["pacman-conf", "--config", str(conf), "--repo-list"], capture_output=True, text=True
+                ).stdout.split(),
+                ["core", "extra", "community"],
+            )
+            before = self._expanded_pacman_options(conf)
+            entries = self._rewrite_pacman_conf(conf, os.environ["PATH"])
+            self.assertEqual(list(entries), ["options"])
+            self.assertEqual(entries["options"]["HoldPkg"], ["pacman", "glibc"])
+            self.assertEqual(entries["options"]["NoExtract"], ["usr/share/help/*", "!usr/share/help/en*"])
+            self.assertIn("Architecture", entries["options"])
+            # The sample sets no path, so none of the built-in default paths is written. pacman 7.1
+            # resolves a path a file sets and fails when the directory does not exist.
+            self.assertEqual(entries["options"]["RootDir"], ["/"])
+            for key in ("DBPath", "CacheDir", "HookDir", "GPGDir", "LogFile"):
+                self.assertNotIn(key, entries["options"])
+            res = subprocess.run(
+                ["pacman-conf", "--config", str(conf), "--repo-list"], capture_output=True, text=True
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.split(), [])
+            self.assertEqual(self._expanded_pacman_options(conf), before)
+
+    @unittest.skipUnless(shutil.which("pacman-conf"), "pacman-conf required")
+    def test_container_pacman_conf_keeps_options_that_differ_from_the_defaults(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            (tmp_path / "cache").mkdir()
+            (tmp_path / "hooks").mkdir()
+            conf = tmp_path / "pacman.conf"
+            conf.write_text(
+                "[options]\n"
+                f"CacheDir = {tmp_path / 'cache'}/\n"
+                f"HookDir = {tmp_path / 'hooks'}/\n"
+                "Color\n"
+                "SigLevel = Never\n"
+                "ParallelDownloads = 1\n"
+                "\n"
+                "[core]\n"
+                "Server = file:///srv/core\n",
+                encoding="utf-8",
+            )
+            before = self._expanded_pacman_options(conf)
+            entries = self._rewrite_pacman_conf(conf, os.environ["PATH"])
+            self.assertEqual(list(entries), ["options"])
+            self.assertEqual(entries["options"]["CacheDir"], before["CacheDir"])
+            self.assertEqual(entries["options"]["HookDir"], before["HookDir"])
+            self.assertEqual(entries["options"]["SigLevel"], before["SigLevel"])
+            self.assertIn("Color", entries["options"])
+            # ParallelDownloads = 1 is the default value, so the rewritten file leaves it out.
+            self.assertNotIn("ParallelDownloads", entries["options"])
+            self.assertNotIn("DBPath", entries["options"])
+            self.assertEqual(self._expanded_pacman_options(conf), before)
+
+    @unittest.skipUnless(shutil.which("pacman-conf"), "pacman-conf required")
+    def test_container_pacman_conf_compares_paths_with_the_defaults_under_its_root(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            root = tmp_path / "root"
+            root.mkdir()
+            conf = tmp_path / "pacman.conf"
+            # Under a RootDir other than /, pacman places the default DBPath and LogFile below the
+            # root, so an explicit LogFile of /var/log/pacman.log is not a default there.
+            conf.write_text(
+                f"[options]\nRootDir = {root}/\nLogFile = /var/log/pacman.log\n\n[core]\nServer = file:///srv/core\n",
+                encoding="utf-8",
+            )
+            before = self._expanded_pacman_options(conf)
+            entries = self._rewrite_pacman_conf(conf, os.environ["PATH"])
+            self.assertEqual(list(entries), ["options"])
+            self.assertEqual(entries["options"]["RootDir"], before["RootDir"])
+            self.assertEqual(entries["options"]["LogFile"], ["/var/log/pacman.log"])
+            # The default DBPath below the root does not exist, so writing it would fail to parse.
+            self.assertNotIn("DBPath", entries["options"])
+            self.assertEqual(self._expanded_pacman_options(conf), before)
 
     def test_arch_script_requires_tarball(self):
         res = subprocess.run([str(ARCH_SCRIPT)], capture_output=True, text=True)
@@ -654,6 +819,52 @@ exit 0
             self.assertEqual(res.returncode, 0, f"arch-package.sh failed: {res.stderr}\n{res.stdout}")
             pkg_file = out_dir / "myapp-1.2.3-linux-x86_64.pkg.tar.zst"
             self.assertTrue(pkg_file.exists())
+
+    @unittest.skipUnless(
+        os.environ.get("RUN_ARCH_CONTAINER_TEST") == "1"
+        and sys.platform == "linux"
+        and platform.machine() == "x86_64"
+        and (shutil.which("docker") or shutil.which("podman")),
+        "Arch container build opt-in (RUN_ARCH_CONTAINER_TEST=1, Linux x86_64, docker or podman)",
+    )
+    def test_container_build_does_not_look_for_sync_databases(self):
+        run_sh = ROOT / "actions" / "arch-package" / "run.sh"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+            tmp_path = Path(tmpdir)
+            src = tmp_path / "src"
+            (src / "bin").mkdir(parents=True)
+            (src / "bin/myapp").write_text("#!/bin/sh\necho hello\n")
+            os.chmod(src / "bin/myapp", 0o755)
+            tarball = tmp_path / "myapp-1.2.3-linux-x86_64.tar.gz"
+            with tarfile.open(tarball, "w:gz") as tar:
+                for item in src.iterdir():
+                    tar.add(item, arcname=item.name)
+            # The container's builder user may have another UID than the test runner.
+            os.chmod(tmp_path, 0o755)
+            os.chmod(tarball, 0o644)
+            res = subprocess.run(
+                ["bash", str(run_sh)],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "ARCH_FORCE_CONTAINER": "1",
+                    "GITHUB_WORKSPACE": str(tmp_path),
+                    "GITHUB_ACTION_PATH": str(run_sh.parent),
+                    "TARBALL": tarball.name,
+                    "TARGET_ARCH": "x86_64",
+                    "OUTPUT_DIR": "dist",
+                    "PKGREL": "1",
+                    "ARCH_LICENSE": "MIT",
+                    "ARCH_EXTRA_DEPENDS": "",
+                },
+            )
+            output = res.stdout + res.stderr
+            self.assertEqual(res.returncode, 0, f"run.sh failed: {output}")
+            self.assertIn("Generating .BUILDINFO file", output)
+            self.assertNotIn("does not exist (use '-Sy' to download)", output)
+            self.assertTrue((tmp_path / "dist/myapp-1.2.3-linux-x86_64.pkg.tar.zst").exists())
 
     @unittest.skipUnless(
         sys.platform == "linux"
