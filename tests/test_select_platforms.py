@@ -1773,31 +1773,33 @@ class RunFromMemberReadTests(unittest.TestCase):
 
     def test_parent_steps_in_named_tables_checked_calls_and_absolute_paths_are_not_reads(self):
         cases = (
-            # A tuple table bound by `let` or `const`, used only by the loop over it.
-            '#[test] fn t() { let cases = [("../", "x"), ("../..", "y")]; '
+            # A tuple table bound by `let` or `const`, used only by the loop over it, whose entries
+            # reach only functions of the file proven not to read.
+            'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { let cases = [("../", "x"), ("../..", "y")]; '
             'for (p, expected) in cases { assert_eq!(check(p), expected, "{p:?}"); } }',
+            'fn check(p: &str) -> bool { p.is_empty() } '
             '#[test] fn t() { { let cases = [("a", "x")]; for (p, expected) in cases { assert_eq!(check(p), expected); } } '
             '{ let cases = [("../", "x")]; for (p, expected) in cases.iter() { assert_eq!(check(p), *expected); } } }',
-            '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; '
-            'for &(p, expected) in ROWS { assert_eq!(check(Some(p)), expected, "{p}"); } }',
+            'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; '
+            'for &(p, expected) in ROWS { assert_eq!(check(p), expected, "{p}"); } }',
             # The whole argument of a function that reads no path, inside an assert.
-            '#[test] fn t() { assert_eq!(a.media("../", 1), None); }',
             'fn has_traversal(p: &str) -> bool { p.contains("..") } #[test] fn t() { assert!(has_traversal(&"../")); }',
             'fn bytes(p: &[u8]) -> bool { p.contains(&0) } '
             'fn has_traversal(p: &str) -> bool { bytes(p.as_bytes()) } '
             '#[test] fn t() { assert!(has_traversal("../")); }',
             'pub fn has_traversal(p: &str) -> bool { p.contains("..") } '
             '#[cfg(test)] mod tests { use super::*; #[test] fn t() { assert!(has_traversal("../")); } }',
-            'fn label(p: &str) -> String { p.to_owned() } #[test] fn t() { assert_eq!(label(Some("../").unwrap()), "x"); }',
+            'fn label(p: &str) -> String { p.to_owned() } #[test] fn t() { assert_eq!(label("../").len(), 3); }',
             # A private table whose uses read only its size or an entry's bytes.
-            'const TOKENS: &[&str] = &["/../", "//"]; '
+            'fn fuzz(t: &[u8]) -> bool { t.is_empty() } const TOKENS: &[&str] = &["/../", "//"]; '
             '#[test] fn t() { let token = TOKENS[stir.below(TOKENS.len())].as_bytes(); fuzz(token); }',
             'static STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(!STEPS.is_empty()); fuzz(STEPS[0].len()); }',
-            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { fuzz(STEPS[0].as_bytes()); '
-            'assert_eq!(STEPS[0].as_bytes(), EXPECTED); }',
+            'fn fuzz(t: &[u8]) -> bool { t.is_empty() } const STEPS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { fuzz(STEPS[0].as_bytes()); assert_eq!(STEPS[0].as_bytes(), EXPECTED); }',
             'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in TOKENS { parse(t); } }',
-            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { parse(t,); } for t in TOKENS { parse(t) } }',
+            'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { for t in TOKENS { parse(t,); } for t in TOKENS { parse(t) } }',
             # A macro qualified with `std` is the standard one even when the file defines its own.
             'macro_rules! assert { ($($t:tt)*) => { std::fs::read_dir(".").ok() }; } '
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
@@ -1809,8 +1811,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::r#assert!(parse("../")); }',
             'mod std {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } fn t() { return ::std::assert!(parse("../")); }',
-            'fn check(p: &str) -> String { std::format!("{}", std::stringify!(p)) } #[test] fn t() { assert_eq!(check("../"), "p"); }',
-            'fn check(p: &str) -> &str { stringify!(checks::assert!(p)) } #[test] fn t() { assert_eq!(check("../"), "x"); }',
+            'fn check(p: &str) -> String { format!("{}", stringify!(p)) } #[test] fn t() { assert_eq!(check("../"), "p"); }',
             'mod other { use crate::scanner::scan as drop; } fn check(p: &str) -> bool { drop(p); true } '
             '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(check(p), true); } }',
             '#[test] fn t() -> impl Sized { const STEPS: [&str; 1] = ["/../"]; assert_eq!(STEPS[0].len(), 4); }',
@@ -1821,15 +1822,13 @@ class RunFromMemberReadTests(unittest.TestCase):
             'assert_eq!(id(p)[..].len(), 3); assert_eq!({ id(p) }, l); } }',
             'fn parse(p: &str) { let _ = p.len(); } mod tests { use super::parse; const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for s in STEPS { parse(s); } } }',
-            'fn parse(p: &str) { let _ = p.len(); } fn check(p: &str) { let f = parse; f(p); } '
-            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { check(s); } }',
             "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } fn make(p: &str) -> bool { p.is_empty() } "
             "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!((data)(make(p)).run(), l); } }",
             "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } fn make(p: &str) -> bool { p.is_empty() } "
             "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!(format!(\"{:?}\", make(p)).run(), l); } }",
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let bytes = STEPS[0].as_bytes(); assert_eq!(bytes.len(), 4); }',
-            '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { '
-            'assert_eq!(check(p), l, "{}", format!("input: {p}")); } }',
+            'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { '
+            'assert_eq!(check(p), l == "", "{}", format!("input: {p}")); } }',
             'use helpers::*; fn parse(p: &str) -> bool { p.is_empty() } '
             '#[cfg(test)] mod tests { use super::parse; #[test] fn t() { assert!(parse("../")); } }',
             # A macro defined in a module that does not hold the invocation is not the one it names.
@@ -1837,10 +1836,12 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(parse("../")); }',
             'mod other { macro_rules! assert_eq { ($a:expr, $b:expr) => { std::fs::read_dir($a).ok() }; } } '
             'fn check(p: &str) -> bool { assert_eq!(p.len(), 3); p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            'fn fuzz(t: &[u8]) -> bool { t.is_empty() } fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { let r#token = TOKENS[0].as_bytes(); fuzz(r#token); '
             'for r#t in TOKENS { parse(r#t); } }',
             'fn inspect(s: &str) { println!("{s}"); } const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in TOKENS { #[cfg(unix)] inspect(t); } }',
+            'fn parse(t: &str) -> bool { t.is_empty() } fn skip(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) } else { skip(t) } } }',
             # A renaming import through a module names that module's function, and a later `let`
             # replaces an earlier alias.
@@ -1860,6 +1861,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A `let` alias in another function does not change which function a name calls.
             'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn probe(p: &str) -> bool { p.is_empty() } '
             'fn other() { let probe = scan; } #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
+            'fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { assert_ne!(t, ""); r#parse(t); } '
             'let b = TOKENS[0].as_bytes(); assert_eq!(b, EXPECTED); }',
             # A renaming import in another module does not change which macro the invocation names.
@@ -1868,47 +1870,20 @@ class RunFromMemberReadTests(unittest.TestCase):
             'use std::mem::drop as assert_eq; fn parse(p: &str) -> bool { p.is_empty() } '
             '#[test] fn t() { assert_eq!(parse("../"), false); }',
             # A block expression statement drops its value.
+            'fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) }; } }',
+            'fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t) } done(); } }',
             # Entry bytes compared inside an assert, and a dropped helper that keeps them in memory.
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert!(STEPS[0].as_bytes() == EXPECTED); '
             'assert!(EXPECTED != STEPS[0].as_bytes()); }',
-            'fn keep(t: &str) { let mut v = Vec::new(); v.push(t); assert_eq!(v.len(), 1); } '
+            'fn keep(t: &str) { let v = [t]; assert_eq!(v.len(), 1); } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { keep(t); } }',
             # A path through another module names another table.
             'mod fixture { const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { assert_eq!(TOKENS[0].len(), 4); fuzz(other::TOKENS); } }',
             # A concat of another array does not append the table's entries.
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = ["a", "b"].concat(); fuzz(STEPS.len()); }',
-            # A local array that shadows the table's name does not append the table's entries.
-            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
-            '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); s.push_str(STEPS[0]); }',
-            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
-            '#[test] fn t() { let STEPS = ["a", "b"]; let _ = STEPS.concat(); }',
-            # An `if` initializer with an `else` still binds the local name.
-            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
-            '#[test] fn t() { let STEPS = if true { ["safe"] } else { ["other"] }; '
-            'let mut s = String::new(); s.push_str(STEPS[0]); }',
-            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
-            '#[test] fn t() { let STEPS = if true { ["a", "b"] } else { ["c", "d"] }; let _ = STEPS.concat(); }',
-            # A method call does not call a free function of the same name.
-            'struct Scanner; impl Scanner { fn scan(&self, p: &str) -> bool { p.is_empty() } } '
-            'fn is_empty(p: &str) -> bool { std::fs::read_dir(p).is_ok() } '
-            '#[test] fn t() { assert!(Scanner.scan("../")); }',
-            # A `let` in a block inside an expression macro still binds the local name.
-            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
-            '#[test] fn t() { assert!({ let STEPS = ["safe"]; let mut s = String::new(); '
-            's.push_str(STEPS[0]); true }); }',
-            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
-            '#[test] fn t() { assert!({ let STEPS = ["a", "b"]; let _ = STEPS.concat(); true }); }',
-            # A `cfg_attr` that adds only a lint attribute keeps the binding on every platform.
-            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
-            '#[test] fn t() { #[cfg_attr(unix, allow(non_snake_case))] let STEPS = ["safe"]; '
-            'let mut s = String::new(); s.push_str(STEPS[0]); }',
-            # A function pointer type in a header does not make the block a function body.
-            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
-            '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); '
-            'if std::mem::size_of::<fn([u8; 1])>() > 0 { s.push_str(STEPS[0]); } }',
         )
         for text in cases:
             with self.subTest(text=text):
@@ -2298,6 +2273,73 @@ class RunFromMemberReadTests(unittest.TestCase):
             workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
             self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
 
+    def test_parent_steps_reaching_a_call_the_step_cannot_prove_are_reads(self):
+        # A function of the file that reads no path keeps the literal data; the same call shape
+        # through a method, which may be implemented in another file or module, is a possible read.
+        data = ('fn has_traversal(p: &str) -> bool { p.contains("..") } '
+                '#[test] fn t() { assert!(has_traversal("../")); }')
+        workspace, sources = self.two_members('a/tests/data.rs', data, kind='test')
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        reads = (
+            '#[test] fn t() { assert!(disk.has_traversal("../")); }',
+            'fn has_traversal(p: &str) -> bool { p.contains("..") } #[test] fn t() { assert!(disk.has_traversal("../")); }',
+            'mod disk { pub struct Disk; impl Disk { pub fn has_traversal(&self, p: &str) -> bool { p.contains("..") } } } '
+            'use disk::Disk; #[test] fn t() { assert!(Disk.has_traversal("../")); }',
+            '#[test] fn t() { assert_eq!(a.media("../", 1), None); }',
+            'struct Scanner; impl Scanner { fn scan(&self, p: &str) -> bool { p.is_empty() } } '
+            '#[test] fn t() { assert!(Scanner.scan("../")); }',
+            # A function of another file, a constructor, and a method chained onto a proven call.
+            '#[test] fn t() { assert!(has_traversal("../")); }',
+            'fn label(p: &str) -> String { p.to_owned() } #[test] fn t() { assert_eq!(label(Some("../").unwrap()), "x"); }',
+            'fn label(p: &str) -> String { p.to_owned() } #[test] fn t() { assert!(label("../").probe()); }',
+            'struct W<\'a>(&\'a str); impl W<\'_> { fn len(&self) -> usize { std::fs::read_dir(self.0).iter().count() } } '
+            'fn id(p: &str) -> W<\'_> { W { 0: p } } #[test] fn t() { assert_eq!(id("../").len(), 1); }',
+            # An import aliased as a constructor's name calls the imported function.
+            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } use self::scan as Ok; '
+            '#[test] fn t() { assert!(Ok("../")); }',
+            # Paths and macros other than the standard value macros in a helper body.
+            'fn check(p: &str) -> String { std::format!("{}", std::stringify!(p)) } #[test] fn t() { assert_eq!(check("../"), "p"); }',
+            'fn check(p: &str) -> &str { stringify!(checks::assert!(p)) } #[test] fn t() { assert_eq!(check("../"), "x"); }',
+            'fn check(p: &str) -> bool { p.split(\'/\').any(helpers::is_parent) } #[test] fn t() { assert!(check("../")); }',
+            'fn keep(t: &str) { let mut v = Vec::new(); v.push(t); } '
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { keep(t); } }',
+            # A function passed as a value, and a callback that a `let` binds or reassigns.
+            'fn is_parent(s: &str) -> bool { std::fs::read_dir(s).is_ok() } '
+            'fn check(p: &str) -> bool { p.split(\'/\').any(is_parent) } '
+            '#[test] fn t() { assert!(check("../")); }',
+            'fn parse(p: &str) { let _ = p.len(); } fn check(p: &str) { let f = parse; f(p); } '
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { check(s); } }',
+            'fn parse(t: &str) { let _ = t.len(); } fn scan(t: &str) { std::fs::read_dir(format!(".{t}")).ok(); } '
+            'fn check(p: &str) { let mut f: fn(&str) = parse; f = scan; f(p); } '
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { for s in STEPS { check(s); } }',
+            # A trait implementation in the file that a standard method calls.
+            'struct T; impl PartialEq<str> for T { fn eq(&self, o: &str) -> bool { std::fs::read_dir(o).is_ok() } } '
+            'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(check("../")); }',
+            # Calls of a bound tuple table's entries that the step cannot prove.
+            '#[test] fn t() { let cases = [("../", "x")]; for (p, e) in cases { assert_eq!(check(p), e); } }',
+            '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; '
+            'for &(p, e) in ROWS { assert_eq!(base.resolve(p).unwrap().as_str(), e, "{p:?}"); } }',
+            'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { let cases = [("../", "x")]; '
+            'for (p, e) in cases { assert_eq!(check(Some(p).unwrap()), e == ""); } }',
+            # A format string whose capture an escape spells.
+            'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { let cases = [("../", "x")]; '
+            'for (p, e) in cases { assert_eq!(check(p), e == ""); std::fs::read_dir(format!("\\x7bp}")).ok(); } }',
+            # A table entry passed to a function of another file.
+            'const TOKENS: &[&str] = &["/../", "//"]; '
+            '#[test] fn t() { let token = TOKENS[stir.below(TOKENS.len())].as_bytes(); fuzz(token); }',
+            'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { parse(t); } }',
+            # A `use` that names the table gives it another name.
+            'const STEPS: [&str; 1] = ["/../"]; mod child { #[test] fn t() { let STEPS = ["x"]; '
+            'use super::{STEPS as PARTS}; let _ = STEPS.len(); std::fs::read_dir(format!(".{}", PARTS[0])).ok(); } }',
+            # A use of the table's name after a `let` of the same name.
+            'mod data { const STEPS: [&str; 1] = ["/../"]; } '
+            '#[test] fn t() { let STEPS = ["safe"]; let mut s = String::new(); s.push_str(STEPS[0]); }',
+        )
+        for text in reads:
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/tests/data.rs', text, kind='test')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/data.rs', '.', 'a')])
+
     def test_a_const_table_entry_that_a_path_call_reads_is_a_read(self):
         # The same `/../` literal read directly is a read, so a table entry that reaches a path call is one too.
         for text in ('const STEPS: [&str; 1] = ["/../"]; fn main() { std::fs::read_dir(STEPS[0]).ok(); }',
@@ -2305,8 +2347,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             with self.subTest(text=text):
                 workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
                 self.assertEqual(workspace.undeclared_reads(sources), [('a/build.rs', '.', 'a')])
-        # A table of fuzz tokens that a parser receives is still data.
-        text = 'const TOKENS: [&str; 1] = ["/../"]; fn main() { for t in TOKENS { let _ = parse(t); } }'
+        # A table of fuzz tokens that a parser of the file receives is still data.
+        text = ('fn parse(t: &str) -> bool { t.is_empty() } '
+                'const TOKENS: [&str; 1] = ["/../"]; fn main() { for t in TOKENS { let _ = parse(t); } }')
         workspace, sources = self.two_members('a/build.rs', text, kind='custom-build')
         self.assertEqual(workspace.undeclared_reads(sources), [])
 

@@ -115,15 +115,17 @@ LOOP_BODY = re.compile(r'\s*\{')
 TUPLE_FOR = re.compile(r'\bfor\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+in\s*\Z')
 # A name is used unless a member access precedes it; a range operator (`..name`) is a use.
 NAME_USE = r'(?:(?<![.\w])|(?<=\.\.))'
-# A `concat` or `join` call on an array, and a `let`, `const` or `static` that binds the array after it.
-ARRAY_JOIN = re.compile(r'\s*\.\s*(?:concat\s*\(\s*\)|join\s*\()')
-ARRAY_BINDING = re.compile(r'\b(?P<kind>let|const|static)\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*'
-                           r'(?::(?:[^\[\]=;{}]|\[[^\]]*\])+)?=\s*&?\s*\Z')
 # A use of a string table that reads only its size: a `len` or `is_empty` call on the table.
 TABLE_SIZE = re.compile(r'\s*\.\s*(?:len|is_empty)\s*\(\s*\)')
 # A call after an index of a string table that reads only the entry's bytes or size, and that no
 # further call, field or index uses. `_entry_bytes_are_data` checks where `as_bytes` bytes go.
 TABLE_ENTRY_DATA = re.compile(r'\s*\.\s*(?P<call>as_bytes|len|is_empty)\s*\(\s*\)(?!\s*[.\[])')
+# The methods of standard strings, slices, iterators and options that a function body proven not to
+# read may call, and that a call proven not to read may have chained onto it without arguments. Any
+# other method counts as a possible read, since its implementation may be in another file.
+DATA_METHODS = frozenset(('len', 'is_empty', 'as_bytes', 'as_str', 'contains', 'starts_with', 'ends_with', 'iter',
+                          'chars', 'bytes', 'position', 'any', 'all', 'unwrap_or', 'is_ascii_alphabetic', 'split',
+                          'trim', 'to_owned'))
 # A `let`, `const` or `static` that binds the tuple table after it to a name.
 TABLE_BINDING = re.compile(r'\b(?P<kind>let|const|static)\s+(?:mut\s+)?(?P<name>\w+)\s*(?::[^=;{}]+)?=\s*&?\s*\Z')
 PATH_CALL = re.compile(r'\b(?:read_dir|read|read_to_string|open|metadata|canonicalize|join|push'
@@ -167,10 +169,8 @@ MACRO_USE = r'#\s*\[\s*(?:cfg_attr\s*\((?:[^\[\]]|\[[^\[\]]*\])*\bmacro_use\b(?:
 MACRO_EXPORT = MACRO_USE.replace('macro_use', 'macro_export')
 # A macro path through `std`, `core` or `alloc`, absolute or not.
 STANDARD_PATH = re.compile(r'\s*(?P<absolute>::\s*)?(?P<crate>std|core|alloc)\s*::\s*\w+\s*\Z')
-# Standard macros whose arguments are expressions that run, so a block among them is code.
-EXPRESSION_MACROS = DATA_MACROS | frozenset(('assert', 'debug_assert', 'dbg', 'format', 'format_args', 'panic',
-                                             'unreachable', 'todo', 'unimplemented', 'vec', 'write', 'writeln',
-                                             'matches'))
+# An escape that spells `{` or `}`.
+FORMAT_BRACE_ESCAPE = re.compile(r'\\(?:x7[bBdD]|u\{[0_]*7_*[bBdD]_*\})')
 # An escape that can spell `.` or `/`, or a line continuation after a dot.
 PATH_ESCAPE = re.compile(r'\\(?:x2[eEfF]|u\{(?:0[0_]*)?2_*[eEfF]_*\})|\.\\\r?\n')
 # TOML strings and comments, for toml_code. A multi-line string may end with one or two quotes of
@@ -1168,11 +1168,15 @@ def tuple_data_literals(code, text):
                             and not _is_data_macro(code, call, VALUE_MACROS, position=start + first))
         helper_reads = {}
 
-        def reads_through_helper(call, position, start=start, helper_reads=helper_reads, bound=bound):
+        def reads_through_helper(call, first, position, start=start, helper_reads=helper_reads, bound=bound):
             # Whether `call` names a function or method of the file whose body may reach the
-            # filesystem. A method the file does not declare is data.
+            # filesystem. In a loop over a bound table, any call that `_proven_data_call` does not
+            # prove may read. In a loop over a table in its header, a method the file does not
+            # declare is data, as before.
             if (call, position) not in helper_reads:
-                if _compact_before(code, start + position).endswith('.'):
+                if bound:
+                    reads = not _proven_data_call(code, call, start + first, start + position)
+                elif _compact_before(code, start + position).endswith('.'):
                     reads = any(_function_body_reads_path(code, function, set(), filesystem_only=True)
                                 for function in _method_declarations(code, call.split('::')[-1].strip()))
                 elif '::' in call:
@@ -1182,16 +1186,15 @@ def tuple_data_literals(code, text):
                     name = call.strip()
                     functions = (_local_function_binds(code, name, start + position)
                                  or _parent_function_binds(code, name, start + position))
-                    # In a loop over a bound table, a name that a `let` or a parameter may bind
-                    # (`let probe = scan;`) may call any reader, and a visible import of it
-                    # (`use io::scan;`, `use self::scan as probe;`) may bring in one.
-                    reads = (bound and (_names_binding(code, name, start + position)
-                                        or _import_reads(code, name, start + position))
-                             or any(_function_body_reads_path(code, function, set(), filesystem_only=True)
-                                    for function in functions))
+                    reads = any(_function_body_reads_path(code, function, set(), filesystem_only=True)
+                                for function in functions)
                 helper_reads[(call, position)] = reads
             return helper_reads[(call, position)]
 
+        # An escape that spells a brace (`"\x7bp}"`) makes a capture that format_captures, which reads
+        # the source spelling, does not see.
+        if any(FORMAT_BRACE_ESCAPE.search(literal[0]) for literal in STRING_LITERAL.finditer(text, start, end - 1)):
+            continue
         captures = list(format_captures(body_code, text[start:end - 1]))
         for call, macro, first, last, _ in arguments:
             if macro and (first, last) not in data_spans:
@@ -1205,7 +1208,7 @@ def tuple_data_literals(code, text):
             if argument and argument['name'] in names:
                 position = first + argument.start('name')
                 if not any(low <= position < high for low, high in unsafe_spans) and not any(
-                        reads_through_helper(around, offset) for around, around_macro, low, high, offset
+                        reads_through_helper(around, low, offset) for around, around_macro, low, high, offset
                         in arguments if not around_macro and low <= position < high):
                     safe_uses.add(position)
         data_names = {name for name in names
@@ -1214,7 +1217,8 @@ def tuple_data_literals(code, text):
                       and all(any(low <= position < high for low, high in data_spans)
                               and not any(low <= position < high for low, high in unsafe_spans)
                               # A call around the capture receives the formatted value.
-                              and not any(reads_through_helper(around, offset) for around, around_macro, low, high, offset
+                              and not any(reads_through_helper(around, low, offset)
+                                          for around, around_macro, low, high, offset
                                           in arguments if not around_macro and low <= position < high)
                               for captured, position in captures if captured == name)}
         array = code[data.start():data.end()]
@@ -1581,22 +1585,111 @@ def _discarded_plain_call(code, call, call_start, tail=None):
         return False
     if _argument_counts(code).get(call_start) != 1:
         return False
-    return not _plain_function_reaches_filesystem(code, call, tuple(_block_scopes(code, call_start)))
+    return _proven_non_reading_function(code, call, call_start)
 
 
-@functools.lru_cache(maxsize=256)
-def _plain_function_reaches_filesystem(code, call, scopes):
-    """Whether a declaration that the plain call `call` inside the blocks `scopes` resolves to has
-    a body that reaches the filesystem or a process. The result of a dropped call is not used, so
-    building a path string does not count. The lookups depend only on the blocks around the call,
-    so they run at the position just inside the innermost block."""
-    position = scopes[-1] + 1 if scopes else 0
-    functions = _local_function_binds(code, call, position) or _parent_function_binds(code, call, position)
-    # A visible import of the name may supply the function, also beside a local one that a `cfg`
-    # may compile out.
-    if _import_reads(code, call, position):
+def _proven_non_reading_function(code, name, position, visited=None):
+    """Whether the unqualified call of `name` at `position` is proven not to reach a path, the
+    filesystem or a process: no `let`, parameter or `use` in the file binds the name (other than
+    `use super::name;` or `use self::name;`), the name resolves to free functions of this file, and
+    `_body_proven_non_reading` proves each of their bodies. Anything else, such as a method, a path,
+    an alias, an import, a constructor or a function of another file, is a possible read. `visited`
+    holds the functions already being proved, which recursion reaches again."""
+    name = name.strip()
+    if (not re.fullmatch(r'[^\W\d]\w*', name) or name in RUST_KEYWORDS or _is_path_call(name)
+            or FILESYSTEM_READ_CALL.search(name) or name in _filesystem_aliases(code)
+            or name in _foreign_bindings(code) or _names_binding(code, name, position)):
+        return False
+    functions = _local_function_binds(code, name, position) or _parent_function_binds(code, name, position)
+    visited = set() if visited is None else visited
+    return bool(functions) and all(_body_proven_non_reading(code, function, visited) for function in functions)
+
+
+@functools.lru_cache(maxsize=64)
+def _foreign_bindings(code):
+    """The names that a `use` in `code` binds to anything but a function of the file itself
+    (`use super::name;`, `use self::name;`), standard paths and renamed imports included."""
+    names = set()
+    for use in re.finditer(r'\buse\b([^;]*);', code):
+        for path, bound in _use_bindings(use[1]):
+            if re.sub(r'\s+', '', path).removeprefix('::') not in ('super::' + bound, 'self::' + bound):
+                names.add(bound)
+    return frozenset(names)
+
+
+@functools.lru_cache(maxsize=64)
+def _function_names(code):
+    """The names of every function that `code` declares."""
+    return frozenset(re.findall(r'\bfn\s+(?:r#)?(\w+)', code))
+
+
+@functools.lru_cache(maxsize=64)
+def _trait_impls_may_read(code):
+    """Whether an `impl ... for` block in `code` may reach a path: its text names a path or
+    filesystem type, or it calls anything but a method of DATA_METHODS. Standard methods and
+    operators call such implementations (`contains` calls `PartialEq`, `format!` calls `Display`)."""
+    for block in re.finditer(r'\bimpl\b[^{};]*\bfor\b[^{};]*\{', code):
+        end = _closing(code, block.end(), '{', '}')
+        if end is None:
+            return True
+        inner = code[block.end():end - 1]
+        if PATH_BODY_NAME.search(inner) or any(
+                not (inner[:call.start()].rstrip().endswith('.') and call['name'] in DATA_METHODS)
+                and not re.search(r'\bfn\s*\Z', inner[:call.start()])
+                and call['name'] not in RUST_KEYWORDS for call in BODY_CALL.finditer(inner)):
+            return True
+    return False
+
+
+def _body_proven_non_reading(code, function, visited):
+    """Whether the body of the declared free function `function` is proven not to reach a path:
+    the function is not an associated function and has no generic, `impl` or `dyn` parameter, the
+    body names no path or filesystem type, no path (`a::b`), no `unsafe` block and no call of an
+    indexed or parenthesized value, every macro is a standard one that only builds a value or
+    asserts, every method is one of DATA_METHODS that the file does not declare, every other call is
+    a function that `_proven_non_reading_function` proves, no function of the file is passed as a
+    value, and no trait implementation in the file may read."""
+    if function.start() in visited:
         return True
-    return any(_function_body_reads_path(code, function, set(), filesystem_only=True) for function in functions)
+    visited.add(function.start())
+    blocks = _block_scopes(code, function.start())
+    if blocks and _block_is(code, blocks[-1], 'impl|trait'):
+        return False
+    body = _function_body_open(code, function.end())
+    if body is None:
+        return False
+    end = _closing(code, body, '{', '}')
+    if end is None:
+        return False
+    signature, inner = code[function.end():body - 1], code[body:end - 1]
+    if (re.match(r'\s*<', signature) or re.search(r'\b(?:impl|dyn|self|where)\b', signature)
+            or PATH_BODY_NAME.search(signature) or _trait_impls_may_read(code)):
+        return False
+    # Generic arguments of a method (`collect::<String>()`) are the only path separators allowed.
+    if (PATH_BODY_NAME.search(inner) or '::' in re.sub(r'::\s*<[^;{}]*?>', '', inner)
+            or re.search(r'\bunsafe\b|[\])]\s*\(', inner)):
+        return False
+    if any(call['macro'] and not _strict_data_macro(code, call['call'], HELPER_MACROS, body + call.start(), False)
+           for call in CALL_ARGUMENTS.finditer(inner)):
+        return False
+    # A parameter or a local binding with a function's name hides the function.
+    lets, parameters = _binding_names(signature + ';' + inner)
+    for word in re.finditer(r'(?<![\w#.])(?:r#)?([^\W\d]\w*)\b', inner):
+        if (word[1] in _function_names(code) and word[1] not in lets and word[1] not in parameters
+                and not re.match(r'\s*[(!]', inner[word.end():])
+                and not re.search(r'\bfn\s*\Z', inner[:word.start()])):
+            return False
+    for call in BODY_CALL.finditer(inner):
+        name = call['name']
+        before = inner[:call.start()].rstrip()
+        if name in RUST_KEYWORDS or name in ('for', 'loop', 'fn') or re.search(r'\bfn\s*\Z', before):
+            continue
+        if before.endswith('.'):
+            if name not in DATA_METHODS or _method_declarations(code, name):
+                return False
+        elif not _proven_non_reading_function(code, name, body + call.start(), visited):
+            return False
+    return True
 
 
 def _import_reads(code, name, position, plain_unknown=True, visited=None):
@@ -1893,187 +1986,27 @@ def _method_declarations(code, name):
                  and _block_is(code, blocks[-1], 'impl|trait'))
 
 
-def _known_non_reading_call(code, call, first, position):
-    """Whether the call at `position` and its method chain can be treated as data.
-    An unqualified function needs a visible body without path operations, or a built-in
-    constructor name. Chained methods must take no arguments and have no known path calls."""
+def _proven_data_call(code, call, first, position):
+    """Whether the call at `position`, whose argument list starts at `first`, is a plain function
+    that `_proven_non_reading_function` proves, outside grouping parentheses, and only methods of
+    DATA_METHODS that the file does not declare follow its result, without arguments. Any other
+    method, an index, a `?` or a field after it counts as a possible read."""
     before = code[:position].rstrip()
     prefix = before.rstrip(' \t\r\n\v\f&')
-    if prefix.endswith('(') and not CALL_PREFIX_END.search(prefix[:-1].rstrip()):
+    if before.endswith(('.', '::', '#')) or (prefix.endswith('(') and not CALL_PREFIX_END.search(prefix[:-1].rstrip())):
         return False
-    name = call.strip()
-    if '::' in name or _is_path_call(name):
-        return False
-    if before.endswith('.'):
-        functions = _method_declarations(code, name)
-    else:
-        if _names_binding(code, name, position) or is_path_reader(code, name, position):
-            return False
-        functions = _local_function_binds(code, name, position) or _parent_function_binds(code, name, position)
-        if not functions and name not in ('Some', 'Ok', 'Err'):
-            return False
-    if any(_function_body_reads_path(code, function, set()) for function in functions):
+    if not _proven_non_reading_function(code, call, position):
         return False
     end = _closing(code, first, '(', ')')
     while end is not None:
         chained = CHAINED_METHOD.match(code, end)
         if chained is None:
-            # An index, `?` or field after the call hides any method that follows it
-            # (`id("../")[..].probe()`).
-            if re.match(r'\s*[\[?.]', code[end:end + 100]):
-                return False
-            break
+            return re.match(r'\s*[\[?.]', code[end:end + 100]) is None
         end = _closing(code, chained.end(), '(', ')')
-        if (end is None or code[chained.end():end - 1].strip()
-                or _is_path_call(chained['name'])
-                or any(_function_body_reads_path(code, function, set())
-                       for function in _method_declarations(code, chained['name']))):
+        if (end is None or '?' in chained[0] or code[chained.end():end - 1].strip()
+                or chained['name'] not in DATA_METHODS or _method_declarations(code, chained['name'])):
             return False
-    return True
-
-
-def is_macro_append(code, start):
-    """Whether the literal follows a macro's format string or first concat! argument."""
-    arguments = _call_argument_spans(code)
-    around = [(last - first, call, macro, first, position) for call, macro, first, last, position in arguments
-              if first <= start < last]
-    if not around:
-        return False
-    _, call, macro, first, position = min(around)
-    if not macro or code[first - 1] != ',':
-        return False
-    name = call.split('::')[-1].strip()
-    if name in ('write', 'writeln'):
-        return any(offset == position and earlier < first and code[earlier - 1] == ','
-                   for _, _, earlier, _, offset in arguments)
-    return name in ('concat', 'format', 'format_args')
-
-
-def _table_shadow_bindings(code, name):
-    """Yield the start, end, and enclosing blocks of each let statement that binds `name`."""
-    pattern_end = {'(': ')', '[': ']', '{': '}'}
-    simple_name = re.compile(r'\s+(?:ref\s+)?(?:mut\s+)?' + name + r'\s*(?=[:=;])')
-    pattern_start = re.compile(r'\s*(?:&\s*)?(?:(?:ref|mut)\s+)*'
-                               r'(?:(?:r#)?\w+(?:\s*::\s*(?:r#)?\w+)*\s*)?([([{])')
-    pattern_name = re.compile(r'(?<![\w#])' + name + r'(?!\w|\s*[:({])')
-    delimiters = re.compile(r'[()\[\]{};]|(?<!#)\belse\b')
-    # A `let` inside the arguments of a macro that may treat them as tokens binds nothing
-    # (`stringify!(let STEPS = ...)`). A block inside a standard expression macro
-    # (`assert!({ let ... })`) runs, so a `let` in that block binds. A macro the file defines itself
-    # may discard its tokens.
-    expression_macros = EXPRESSION_MACROS - _defined_macros(code)
-    macro_spans = []
-    block_spans = []
-    for call, macro, first, last, _ in _call_argument_spans(code):
-        if macro:
-            (block_spans if call.split('::')[-1].strip() in expression_macros else macro_spans).append((first, last))
-
-    def in_token_macro(position):
-        if any(first <= position < last for first, last in macro_spans):
-            return True
-        blocks = _block_scopes(code, position)
-        return any(first <= position < last and not (blocks and first <= blocks[-1])
-                   for first, last in block_spans)
-
-    def binds_name(start, end):
-        # The last segment of a path (`limits :: STEPS`) names a constant, not a new binding.
-        return any(not code[:found.start()].rstrip().endswith('::')
-                   for found in pattern_name.finditer(code, start, end))
-
-    for binding in re.finditer(r'\blet\b', code):
-        if in_token_macro(binding.start()):
-            continue
-        # A `let` with `#[cfg(...)]`, or a `#[cfg_attr(...)]` that applies a `cfg`, anywhere in the
-        # attributes before it may be compiled out, so it does not hide the table.
-        before = code[max(0, binding.start() - 1000):binding.start()]
-        attributes = before.rstrip().endswith(']') and re.search(
-            r'(?:#\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)+\Z', before)
-        if attributes and re.search(r'#\s*\[\s*cfg\b|#\s*\[\s*cfg_attr\b[^\]]*[(,]\s*cfg\s*\(',
-                                    attributes[0]):
-            continue
-        simple = simple_name.match(code, binding.end())
-        if simple:
-            end = simple.end()
-        else:
-            pattern = pattern_start.match(code, binding.end())
-            if pattern is None:
-                continue
-            end = _closing(code, pattern.end(), pattern[1], pattern_end[pattern[1]])
-            if end is None or not binds_name(pattern.end(), end):
-                continue
-        if re.search(r'(?:\b(?:if|while)|&&)\s*\Z', code[:binding.start()]):
-            continue
-        depth = 0
-        for delimiter in delimiters.finditer(code, end):
-            depth += {'(': 1, '[': 1, '{': 1, ')': -1, ']': -1, '}': -1}.get(delimiter[0], 0)
-            # A `let ... else` initializer cannot end with `}`, so an `else` after one belongs to an
-            # `if` expression in the initializer.
-            if depth < 0 or (depth == 0 and delimiter[0] == 'else'
-                             and not code[:delimiter.start()].rstrip().endswith('}')):
-                break
-            if depth == 0 and delimiter[0] == ';':
-                yield binding.start(), delimiter.end(), _block_scopes(code, binding.start())
-                break
-
-
-def _table_uses(code, name, declaration, suffix, local=False):
-    """Yield references to the array bound at `declaration` that match `suffix`. A bare reference
-    after a `let` of the same name in an enclosing block names that binding, not the array. A path
-    reference (`data::STEPS`) and an imported name are kept."""
-    bindings = tuple(_table_shadow_bindings(code, re.escape(name)))
-    for use in re.finditer(NAME_USE + r'(?:r#)?' + re.escape(name) + r'\b' + suffix, code):
-        position = use.start()
-        if local and position <= declaration:
-            continue
-        if not code[:position].rstrip().endswith('::'):
-            use_scope = _block_scopes(code, position)
-            if any(start != declaration and (not local or start > declaration) and end <= position
-                   and blocks == use_scope[:len(blocks)]
-                   and not any(_block_is(code, brace, 'fn') for brace in use_scope[len(blocks):])
-                   for start, end, blocks in bindings):
-                continue
-        yield use
-
-
-@functools.lru_cache(maxsize=4096)
-def _array_join(code, opening):
-    """For an array literal whose `[` ends at `opening`, the offset past its `]` and whether a
-    `concat` or `join` call follows it or a use of a name that binds it; None for an index or a
-    slice type. Every entry of one array shares the answer."""
-    previous = re.search(r'(\w+|[)\]"#!])\s*\Z', _compact_before(code, opening - 1))
-    if previous and previous[1] not in RUST_KEYWORDS:
-        return None
-    closing = _closing(code, opening, '[', ']')
-    if closing is None:
-        return None
-    if ARRAY_JOIN.match(code, closing):
-        return closing, True
-    binding = ARRAY_BINDING.search(code, max(0, opening - 201), opening - 1)
-    return closing, bool(binding and next(_table_uses(code, binding['name'], binding.start(), ARRAY_JOIN.pattern,
-                                                       local=binding['kind'] == 'let'), None))
-
-
-def is_appended(code, start, end):
-    """Whether a macro, `+`, a push or insertion call, or an array operation appends the literal. An
-    array operation is a `concat` or `join` call on the array that holds the literal, or on a name that
-    a `let`, `const` or `static` binds that array to."""
-    brackets = []
-    for bracket in re.finditer(r'[\[\]]', code[:start]):
-        if bracket[0] == '[':
-            brackets.append(bracket.end())
-        elif brackets:
-            brackets.pop()
-    for opening in reversed(brackets):
-        array = _array_join(code, opening)
-        if array is None or end >= array[0]:
-            continue
-        if array[1]:
-            return True
-    return (code[:start].rstrip().endswith('+') or is_macro_append(code, start)
-            or any(not macro and call.split('::')[-1].strip() in ('push_str', 'insert_str', 'push')
-                   and first <= start and end <= last
-                   and ARGUMENT_PREFIX.match(code, first, last).end() == start and not code[end:last].strip()
-                   for call, macro, first, last, _ in _call_argument_spans(code)))
+    return False
 
 
 def _is_pub(code, start):
@@ -2146,12 +2079,12 @@ def table_has_only_data_uses(code, text, table):
     """Whether the `const` or `static` string table is not `pub` and every reference to it reads only
     its size (`len`, `is_empty`), the size of one indexed entry (`len`, `is_empty`), the bytes of
     one indexed entry (`as_bytes`) that go only where `_entry_bytes_are_data` allows, or is a `for`
-    loop that passes each entry whole to dropped plain calls that do not read paths. A `pub` table
+    loop that passes each entry whole to dropped plain calls proven not to read paths. A `pub` table
     can be used from other files, and so can a table outside a function body in a file that declares
     a module in another file (`mod child;`) or includes another file (`include!`), since a child
-    module sees its parent's private items and included code shares the scope.
-    Any other use (a binding, a slice, a method or macro argument, a format capture) may append an
-    entry to a path."""
+    module sees its parent's private items and included code shares the scope. Any other use (a
+    binding, an import, a slice, a method or macro argument, a format capture, a use after a `let` of
+    the same name) may append an entry to a path."""
     name = table['name']
     if _is_pub(code, table.start()):
         return False
@@ -2165,7 +2098,7 @@ def table_has_only_data_uses(code, text, table):
         return False
     if any(captured == name for captured, _ in format_captures(code, text)):
         return False
-    for use in _table_uses(code, name, table.start(), ''):
+    for use in re.finditer(NAME_USE + r'(?:r#)?' + re.escape(name) + r'\b', code):
         position = use.start()
         if position == table.start('name') or re.search(r'\blet\s+(?:ref\s+)?(?:mut\s+)?\Z', code[:position]):
             continue
@@ -2193,8 +2126,8 @@ def table_has_only_data_uses(code, text, table):
 
 def is_call_data(code, start, end):
     """Whether the literal is a whole call argument inside an assert or print macro.
-    Every enclosing call must qualify as data, and the macro argument must contain no block
-    or closure or call with explicit generic arguments."""
+    Every enclosing call must be one that `_proven_data_call` proves, and the macro argument must
+    contain no block or closure or call with explicit generic arguments."""
     around = [(last - first, call, macro, first, last, position)
               for first, last, call, macro, position, _ in _enclosing_arguments(code, start) if end <= last]
     if not around or around[0][2]:
@@ -2211,7 +2144,7 @@ def is_call_data(code, start, end):
             return (_is_data_macro(code, call, STRICT_DATA_MACROS, call_start=position)
                     and '{' not in argument and '|' not in argument and not re.search(r'::\s*<', argument)
                     and not re.search(r'[\])]\s*\(|\]\s*\.', argument))
-        if not _known_non_reading_call(code, call, first, position):
+        if not _proven_data_call(code, call, first, position):
             return False
     return False
 
@@ -2275,10 +2208,9 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False):
         elif literal.startswith('/'):
             # Parent steps alone with a leading slash, listed in a private `const` or `static` table
             # of strings whose every use reads only its size or an entry's bytes, or passes each entry
-            # to plain calls that do not read paths, are data.
+            # to plain calls proven not to read paths, are data.
             table = const_array_literals.get(match.start())
-            if (not uses_manifest_dir and not named and table is not None
-                    and not is_appended(code, match.start(), match.end())):
+            if not uses_manifest_dir and not named and table is not None:
                 # Every entry of one table shares the table's answer.
                 if table.start() not in data_tables:
                     data_tables[table.start()] = table_has_only_data_uses(code, text, table)
