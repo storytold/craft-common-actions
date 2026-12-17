@@ -78,6 +78,17 @@ GITHUB_URL = re.compile(
     r'^(?:https://github\.com(?::443)?|ssh://git@github\.com(?::22)?|ssh://git@ssh\.github\.com:443)/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$',
     re.IGNORECASE)
 LOCK_SOURCE = re.compile(r'^git\+([^?#]+)(?:\?[^#]*)?#(.*)$')
+# A bracket or a brace, a TOML comment, or a string of any of the four kinds (multiline basic,
+# basic, multiline literal, literal), each to its closing delimiter; a multiline string's value may
+# end in one or two quotes before it.
+TOML_TOKEN = re.compile(r'''[\[\]{}]|#[^\n]*|"""(?:[^"\\]|\\.|"(?!""))*"{3,5}|"(?:[^"\\\n]|\\.)*"|'{3}(?:[^']|'(?!''))*'{3,5}|'[^'\n]*\'''', re.S)
+# What a multiline string drops before its value's first character: the newline right after the
+# opening delimiter, and (in a basic string) each line-ending `\` with the whitespace after it.
+ML_BASIC_LEAD = re.compile(r'(?:\r?\n)?(?:\\[ \t]*\r?\n[ \t\r\n]*)*')
+ML_LITERAL_LEAD = re.compile(r'(?:\r?\n)?')
+# The key paths of the sources lock_pins reads, None (which no key is) standing for an item of an
+# array.
+SOURCE_PATHS = {('package', None, 'source'), ('patch', 'unused', None, 'source')}
 CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|.)|[^\\'\n])'")
 # A ref name (a rev, a branch): no whitespace, control characters or the characters git refuses in
 # a ref name (`~ ^ : ? * [ \`). A branch in integration-branches also has no comma or `=`, which
@@ -106,6 +117,12 @@ def repo_of(url):
     """owner/repo, lowercased, for a GitHub https or ssh URL; None for anything else."""
     match = GITHUB_URL.match(re.sub(r'[?#].*$', '', url.strip()))
     return f'{match[1]}/{match[2]}'.lower() if match else None
+
+
+def shown_rev(rev):
+    """rev for a message: a commit hash (7 to 40 hexadecimal digits) cut to 10 characters, any other
+    rev (a tag) whole."""
+    return rev[:10] if re.fullmatch(r'[0-9a-fA-F]{7,40}', rev) else rev
 
 
 def tracked(root, name):
@@ -139,12 +156,92 @@ def shown(url):
     return urllib.parse.urlunsplit((parts.scheme, host + port, parts.path, '', ''))
 
 
-def line_of(text, needle):
-    """The first line number holding needle that is not a `#` comment line, or None."""
-    for number, line in enumerate(text.splitlines(), 1):
-        if needle in line and not line.lstrip().startswith('#'):
-            return number
-    return None
+def toml_path(document):
+    """The key path of the one value in a TOML document of one key (a header line, or a key
+    expression with `= 0`), None standing for the last item of an array; None when it does not
+    parse."""
+    try:
+        node = tomllib.loads(document + '\n')
+    except tomllib.TOMLDecodeError:
+        return None
+    path = []
+    while isinstance(node, dict) and len(node) == 1:
+        key, node = next(iter(node.items()))
+        path.append(key)
+        if isinstance(node, list) and node:
+            path.append(None)
+            node = node[-1]
+    return tuple(path)
+
+
+def key_path(key):
+    """The key path of a TOML key expression (dotted, with quoted parts as TOML reads them): () for
+    None (no key), and ('?',) for text that is not a key."""
+    if key is None:
+        return ()
+    return toml_path(f'{key}= 0') or ('?',)
+
+
+def source_lines(text, sources):
+    """{source: the line its text starts on} for each of sources (git sources) that the TOML string
+    of a package's `source` key holds whole, as TOML reads it, the first such string for each (the
+    key and its `=` on the line the string opens on), from one pass over the brackets, braces,
+    strings and comments of text. A string counts at the key path `package.[].source` or
+    `patch.unused.[].source` (`[]` an item of an array, None in the path), made of its table
+    header, the keys of the inline tables and arrays around it and its own key; a `[` that opens a
+    line outside any array or inline table starts a table header, read to the line's end."""
+    lines, line, counted = {}, 1, 0
+    # table: the key path of the table header the token is under (None for a header that does not
+    # parse); nesting: the key paths the inline tables and arrays open around it add; key_start:
+    # where the key the next `=` closes starts.
+    previous_end, table, nesting, key_start, position = 0, (), [], 0, 0
+    while token := TOML_TOKEN.search(text, position):
+        body, position = token[0], token.end()
+        # The text between this token and the one before it, from the start of its line.
+        newline = text.rfind('\n', previous_end, token.start())
+        base = max(newline + 1, previous_end)
+        before = text[base:token.start()]
+        first = (newline >= 0 or previous_end == 0) and not before.strip()
+        if newline >= 0:
+            key_start = base
+        if ',' in before:
+            key_start = base + before.rindex(',') + 1
+        # The key whose value this token is, or None when no `=` comes right before it (an item of
+        # an array, or a key).
+        equals = before.rfind('=')
+        key = text[key_start:base + equals] if equals >= 0 and not before[equals + 1:].strip() else None
+        previous_end = token.end()
+        if body[0] in '#[]{}':
+            if body[0] == '#':
+                pass
+            elif body in ']}':
+                nesting = nesting[:-1]
+            elif body == '[' and not nesting and first:
+                end = text.find('\n', token.start())
+                position = previous_end = len(text) if end < 0 else end
+                table = toml_path(text[token.start():position])
+            else:
+                # An array adds an item to the path; an inline table that is an item adds nothing.
+                nesting = [*nesting, key_path(key) + ((None,) if body == '[' else ())]
+                key_start = token.end()
+            continue
+        delimiter = 3 if body[:3] in ('"""', "'''") else 1
+        value, lead = body[delimiter:-3 if delimiter == 3 else -1], 0
+        if delimiter == 3:
+            lead = (ML_BASIC_LEAD if body[0] == '"' else ML_LITERAL_LEAD).match(value).end()
+            value = value[lead:]
+        if body[0] == '"' and '\\' in body:
+            try:
+                value = tomllib.loads(f'v = {body}')['v']
+            except tomllib.TOMLDecodeError:
+                continue
+        if (value in sources and value not in lines and table is not None and key is not None
+                and (*table, *(part for keys in nesting for part in keys), *key_path(key)) in SOURCE_PATHS):
+            start = token.start() + delimiter + lead
+            line += text.count('\n', counted, start)
+            counted = start
+            lines[value] = line
+    return lines
 
 
 def rev_lines(text, wanted, budget=None):
@@ -291,12 +388,12 @@ def lock_pins(path, text):
     patch = lock.get('patch')
     unused = patch.get('unused', []) if isinstance(patch, dict) else []
     entries = (packages if isinstance(packages, list) else []) + (unused if isinstance(unused, list) else [])
-    for package in entries:
-        source = package.get('source') if isinstance(package, dict) else None
-        if not isinstance(source, str) or not source.startswith('git+'):
-            continue
+    sources = [package.get('source') if isinstance(package, dict) else None for package in entries]
+    sources = [source for source in sources if isinstance(source, str) and source.startswith('git+')]
+    lines = source_lines(text, set(sources)) if sources else {}
+    for source in sources:
         match = LOCK_SOURCE.match(source)
-        line = line_of(text, source)
+        line = lines.get(source)
         repo = repo_of(match[1]) if match else None
         if repo and re.fullmatch(r'[0-9a-f]{7,40}', match[2]):
             pins.append(Pin(path, line, repo, match[2]))
@@ -349,7 +446,7 @@ def manifest_pins(path, text):
         if not isinstance(rev, str) or not REV_TEXT.fullmatch(rev):
             problems.append((path, line, f'{path}: {where} has a rev that is not a commit: {rev!r}'))
         elif not repo:
-            problems.append((path, line, f'{path}: {where} pins {rev[:10]} from {shown(git)}, which is not a GitHub repository'))
+            problems.append((path, line, f'{path}: {where} pins {shown_rev(rev)} from {shown(git)}, which is not a GitHub repository'))
         else:
             pins.append(Pin(path, line, repo, rev))
     return pins, problems
@@ -756,19 +853,19 @@ def verdict(repo, rev, api, branches):
         if not branch:
             info = api.get(f'/repos/{repo}')
             if not info or not info.get('default_branch'):
-                return f'{repo}@{rev[:10]} cannot be checked: GitHub has no repository {repo}', None
+                return f'{repo}@{shown_rev(rev)} cannot be checked: GitHub has no repository {repo}', None
             branch = info['default_branch']
         tip = ((api.get(f'/repos/{repo}/branches/{quoted(branch, safe="")}') or {}).get('commit') or {}).get('sha')
         if not isinstance(tip, str) or not re.fullmatch(r'[0-9a-f]{40}', tip):
-            return f'{repo}@{rev[:10]} cannot be checked: {repo} has no branch {branch} (set it in integration-branches)', None
+            return f'{repo}@{shown_rev(rev)} cannot be checked: {repo} has no branch {branch} (set it in integration-branches)', None
         compare = api.get(f'/repos/{repo}/compare/{tip}...{quoted(rev, safe="")}?per_page=1')
     except ApiError as error:
-        return f'{repo}@{rev[:10]} cannot be checked against its branch: {error}', None
+        return f'{repo}@{shown_rev(rev)} cannot be checked against its branch: {error}', None
     if compare and compare.get('status') in ('identical', 'behind'):
         return None
     if compare is None:
-        return f'{repo}@{rev[:10]} is not on {branch} (GitHub does not find the commit in {repo})', branch
-    return f'{repo}@{rev[:10]} is not on {branch}', branch
+        return f'{repo}@{shown_rev(rev)} is not on {branch} (GitHub does not find the commit in {repo})', branch
+    return f'{repo}@{shown_rev(rev)} is not on {branch}', branch
 
 
 def hint(repo, rev, api, branch):
@@ -879,20 +976,23 @@ def main(argv=None, api=None):
     api = api or GitHub(token=os.environ.get('GITHUB_TOKEN') or None)
 
     pins, problems = collect(root, extra)
-    failures = problems + [(pin.file, pin.line, message) for pin, message in check(pins, api, branches)]
+    # (file, line, message, the pin's repository and rev, or None for a problem).
+    failures = [(*problem, None) for problem in problems]
+    failures += [(pin.file, pin.line, message, (pin.repo, pin.rev)) for pin, message in check(pins, api, branches)]
     annotate = os.environ.get('GITHUB_ACTIONS') == 'true'
-    # A manifest line is a function that locates it; it is located only for an annotation, and the
-    # lines of one manifest are requested together so they are located in one pass. Each failure
-    # is kept once (a function stands for its pin, so two pins whose messages read the same both
-    # stay).
-    failures = list(dict.fromkeys(failures))
+    # A manifest line is a Line, located only for an annotation, the lines of one manifest together
+    # in one pass. Each failure is then kept once by its file, line, message and pin.
     if annotate:
-        for _, line, _ in failures:
-            if callable(line):
+        for _, line, _, _ in failures:
+            if isinstance(line, Line):
                 line.request()
-    failures = [(file, (line() if annotate else None) if callable(line) else line, message)
-                for file, line, message in failures]
-    for file, line, message in sorted(failures, key=lambda f: (f[0], f[1] or 0, f[2])):
+
+    def located(line):
+        if not isinstance(line, Line):
+            return line
+        return line() if annotate else None
+    failures = list(dict.fromkeys((file, located(line), message, pin) for file, line, message, pin in failures))
+    for file, line, message, _ in sorted(failures, key=lambda f: (f[0], f[1] or 0, f[2], str(f[3]))):
         if annotate:
             where = f'file={escape(file, True)}' + (f',line={line}' if line else '')
             print(f'::error {where}::{escape(message)}')
@@ -902,7 +1002,7 @@ def main(argv=None, api=None):
     if failures:
         return 1
     for repo, rev in distinct:
-        print(f'{repo}@{rev[:10]} is on {branches.get(repo) or "the default branch"}')
+        print(f'{repo}@{shown_rev(rev)} is on {branches.get(repo) or "the default branch"}')
     print(f'Every pinned git dependency commit ({len(distinct)}) is merged into its integration branch')
     return 0
 

@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -411,14 +412,36 @@ class CheckPinsTests(unittest.TestCase):
         located = self.parsed[1:]
         self.assertEqual(len(located), len(set(located)))
 
-    def test_two_failing_tags_that_read_the_same_are_both_reported_outside_ci(self):
+    def test_two_failing_tags_with_a_long_shared_start_are_both_reported(self):
         self.write('Cargo.toml', '[dependencies]\na = { git = "https://github.com/storytold/x", rev = "refs/tags/v1" }\n'
                    'b = { git = "https://github.com/storytold/x", rev = "refs/tags/v2" }\n')
         answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'refs%2Ftags%2Fv1', 'ahead'),
                    **compare('storytold/x', 'main', 'refs%2Ftags%2Fv2', 'ahead'), '/search/issues': {'items': []}}
-        code, output, _ = self.run_check(answers)
+        for annotate in ('true', 'false'):
+            with self.subTest(annotate=annotate), patch.dict(os.environ, {'GITHUB_ACTIONS': annotate}):
+                code, output, _ = self.run_check(answers)
+                self.assertEqual(code, 1, output)
+                # A tag is shown whole; only a commit hash is cut to 10 characters.
+                self.assertIn('storytold/x@refs/tags/v1 is not on main', output)
+                self.assertIn('storytold/x@refs/tags/v2 is not on main', output)
+
+    def test_two_failing_hashes_with_one_shown_start_are_both_reported(self):
+        first, second = 'abcdef0123' + '1' * 30, 'abcdef0123' + '2' * 30
+        # Written with an escape, neither rev's text is in the file, so neither gets a line.
+        self.write('Cargo.toml', f'[dependencies]\na = {{ git = "https://github.com/storytold/x", rev = "\\u0061{first[1:]}" }}\n'
+                   f'b = {{ git = "https://github.com/storytold/x", rev = "\\u0061{second[1:]}" }}\n')
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', first, 'ahead'),
+                   **compare('storytold/x', 'main', second, 'ahead'), '/search/issues': {'items': []}}
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            code, output, _ = self.run_check(answers)
         self.assertEqual(code, 1, output)
-        self.assertEqual(output.count('storytold/x@refs/tags/ is not on main'), 2, output)
+        self.assertEqual(output.count('storytold/x@abcdef0123 is not on main'), 2, output)
+
+    def test_a_hash_is_shown_cut_to_ten_characters_and_a_tag_whole(self):
+        self.assertEqual(check_pins.shown_rev('abcdef012345'), 'abcdef0123')
+        self.assertEqual(check_pins.shown_rev(MERGED), MERGED[:10])
+        self.assertEqual(check_pins.shown_rev(MERGED.upper()), MERGED.upper()[:10])
+        self.assertEqual(check_pins.shown_rev('v1.2.3-beta'), 'v1.2.3-beta')
 
     def test_a_branch_lookup_rate_limited_on_every_attempt_is_not_asked_again_for_another_pin(self):
         self.write('Cargo.lock', lock(*(f'git+https://github.com/storytold/egui.git?rev={sha}#{sha}' for sha in (MERGED, OTHER, OPEN_HEAD))))
@@ -503,6 +526,124 @@ class CheckPinsTests(unittest.TestCase):
             api.get('/repos/storytold/egui/pulls/1', optional=True)
         now[0] += 61
         self.assertEqual(api.get('/repos/storytold/egui/pulls/1', optional=True), {'state': 'open'})
+
+    @unittest.skipIf(os.name == 'nt', 'the step runs in bash on Linux and macOS runners')
+    def test_the_action_passes_inputs_that_start_with_a_hyphen_as_values(self):
+        # The rest of this suite needs only the standard library.
+        try:
+            import yaml
+        except ModuleNotFoundError:
+            self.skipTest('PyYAML reads the action file')
+        step = yaml.load((ACTION_DIR / 'action.yml').read_text(), Loader=yaml.BaseLoader)['runs']['steps'][0]
+        # A stand-in for the script parses the step's arguments the way the script's parser does.
+        stub = self.root / 'stub.py'
+        stub.write_text('import argparse, sys\nparser = argparse.ArgumentParser()\n'
+                        'parser.add_argument("--integration-branches")\nparser.add_argument("--extra-rev-files")\n'
+                        'parser.add_argument("--require-git", action="store_true")\n'
+                        'print(vars(parser.parse_args(sys.argv[1:])))\n')
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'python3').write_text(f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "$@"\n')
+        (bin_dir / 'python3').chmod(0o755)
+        env = {**os.environ, 'SCRIPT': stub.as_posix(), 'GITHUB_TOKEN': '', 'INTEGRATION_BRANCHES': '-a/b=c',
+               'EXTRA_REV_FILES': '-pins.rs:REV=storytold/egui', 'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'}
+        result = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step['run']],
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("'extra_rev_files': '-pins.rs:REV=storytold/egui'", result.stdout)
+        self.assertIn("'integration_branches': '-a/b=c'", result.stdout)
+
+    def test_lockfile_entries_that_share_an_unreadable_source_are_reported_once(self):
+        self.write('Cargo.lock', lock(*['git+https://gitlab.com/x/y.git#abcdef0'] * 3))
+        for annotate in ('true', 'false'):
+            with self.subTest(annotate=annotate), patch.dict(os.environ, {'GITHUB_ACTIONS': annotate}):
+                code, output, _ = self.run_check({})
+                self.assertEqual(code, 1, output)
+                self.assertEqual(output.count('cannot tell which GitHub commit'), 1, output)
+
+    def test_lockfile_sources_that_fail_alike_on_one_line_are_reported_once(self):
+        self.write('Cargo.lock', 'version = 4\npackage = [{ name = "a", version = "1.0.0", source = '
+                   '"git+https://gitlab.com/x/y.git?branch=a#abcdef0" }, { name = "b", version = "1.0.0", source = '
+                   '"git+https://gitlab.com/x/y.git?branch=b#abcdef0" }]\n')
+        for annotate in ('true', 'false'):
+            with self.subTest(annotate=annotate), patch.dict(os.environ, {'GITHUB_ACTIONS': annotate}):
+                code, output, _ = self.run_check({})
+                self.assertEqual(code, 1, output)
+                self.assertEqual(output.count('cannot tell which GitHub commit'), 1, output)
+
+    def test_a_lockfile_source_is_found_on_the_line_that_holds_it(self):
+        sources = ["git+ssh://git@example.com/x.git?branch=o'brien#abcdef0",
+                   'git+https://example.com/y.git?branch=a"b#abcdef0', "git+https://example.com/z.git?branch=o'neil#abcdef0",
+                   "git+https://example.com/w.git?branch=o'hara#abcdef0", 'git+https://example.com/v.git?branch=a#b',
+                   'git+https://example.com/v.git?branch=a#b-invalid']
+        text = (f'version = 4\n# source = "{sources[0]}"\n[[package]]\nsource = "{sources[0]}"\n'
+                f'[[package]]\nsource = \'{sources[1]}\'\n'
+                f'[[package]]\nsource = """\\\n{sources[2]}\\\n"""\n'
+                f"[[package]]\nsource = '''{sources[3]}'''\n[[package]]\nsource = \"{sources[5]}\"\n"
+                f'[[package]]\nsource = "{sources[4]}"\n')
+        self.assertEqual(check_pins.lock_pins('Cargo.lock', text)[0], [])
+        self.assertEqual(check_pins.source_lines(text, sources),
+                         {sources[0]: 4, sources[1]: 6, sources[2]: 9, sources[3]: 12, sources[5]: 14, sources[4]: 16})
+        # A source split by a line continuation starts on its first character's line; a multiline
+        # string that ends in quotes ends at its last three.
+        split = f'[[package]]\nsource = """\\\n  {sources[4][:6]}\\\n  {sources[4][6:]}"""\n'
+        self.assertEqual(check_pins.source_lines(split + f'[[package]]\nsource = "{sources[5]}"\n', sources), {sources[4]: 3, sources[5]: 6})
+        quoted = f'a = """x"""""\npackage = [{{ c = \'\'\'y\'\'\'\', d = """z"""", source = "{sources[4]}" }}]\n'
+        self.assertEqual(check_pins.tomllib.loads(quoted)['package'], [{'c': "y'", 'd': 'z"', 'source': sources[4]}])
+        self.assertEqual(check_pins.source_lines(quoted, sources), {sources[4]: 2})
+        # Only the value of a `source` key counts.
+        other = f'[metadata]\nnote = "{sources[4]}"\n[[package]]\n"source"\t= "{sources[4]}"\n'
+        self.assertEqual(check_pins.source_lines(other, sources), {sources[4]: 4})
+        escaped = f'[metadata]\n"sourc\\u0065s" = "{sources[4]}"\n[[package]]\n"sourc\\u0065" = "{sources[4]}"\n'
+        self.assertEqual(check_pins.tomllib.loads(escaped)['package'][0]['source'], sources[4])
+        self.assertEqual(check_pins.source_lines(escaped, sources), {sources[4]: 4})
+        tables = (f'[metadata]\nsource = "\\u0067{sources[4][1:]}"\n[[patch.unused]]  # x\nname = "a"\n'
+                  f'source = "{sources[4]}"\n')
+        self.assertEqual(check_pins.tomllib.loads(tables)['patch']['unused'][0]['source'], sources[4])
+        self.assertEqual(check_pins.source_lines(tables, sources), {sources[4]: 5})
+        inline = (f'[metadata]\nsource = "{sources[4]}"\n[patch]\nx = [\n  ["a"],\n  ["example"]\n]\n'
+                  f'unused = [{{ name = "a", source = "{sources[4]}" }}]\n')
+        self.assertEqual(check_pins.tomllib.loads(inline)['patch']['unused'][0]['source'], sources[4])
+        self.assertEqual(check_pins.source_lines(inline, sources), {sources[4]: 8})
+        # A dotted key that ends in `source` is not the entry's source.
+        dotted = (f'[[package]]\nmetadata.source = "\\u0067{sources[4][1:]}"\n"meta"."source" = "{sources[4]}"\n'
+                  f'm . source = "{sources[4]}"\nx = {{ y.source = "{sources[4]}" }}\n'
+                  f'info = {{ source = "\\u0067{sources[4][1:]}" }}\nsource = "{sources[4]}"\n')
+        self.assertEqual(check_pins.tomllib.loads(dotted)['package'][0]['source'], sources[4])
+        self.assertEqual(check_pins.source_lines(dotted, sources), {sources[4]: 7})
+        # A table under a key spelled `[]` is not an item of an array.
+        bracket_key = f'[package."[]"]\nsource = "\\u0067{sources[4][1:]}"\n[[package]]\nsource = "{sources[4]}"\n'
+        self.assertEqual(check_pins.source_lines(bracket_key, sources), {sources[4]: 4})
+        # An entry in an array inside the package array is not a package; a dotted key that names
+        # `patch.unused` is.
+        nested = (f'package = [\n  [{{ source = "\\u0067{sources[4][1:]}" }}],\n  {{ name = "a", source = "{sources[4]}" }},\n]\n'
+                  f'patch.unused = [{{ name = "b", source = "{sources[5]}" }}]\n')
+        self.assertEqual(check_pins.tomllib.loads(nested)['patch']['unused'][0]['source'], sources[5])
+        self.assertEqual(check_pins.source_lines(nested, sources), {sources[4]: 3, sources[5]: 5})
+        # A value written with escapes is read as TOML reads it; a value that only starts with a
+        # source is not it.
+        self.assertEqual(check_pins.source_lines(f'source = "{sources[5]}x"\n[[package]]\nsource = "\\u0067{sources[4][1:]}"\n', sources),
+                         {sources[4]: 3})
+
+    def test_the_lines_of_a_lockfile_are_found_in_one_pass(self):
+        sources = [f'git+https://gitlab.com/x/{name}.git#abcdef0' for name in 'abc']
+        self.write('Cargo.lock', '# git+https://gitlab.com/x/a.git#abcdef0\n' + lock(*sources))
+        text = (self.root / 'Cargo.lock').read_text()
+        expected = [text.splitlines().index(f'source = "{source}"') + 1 for source in sources]
+        with patch.dict(os.environ, {'GITHUB_ACTIONS': 'true'}):
+            code, output, _ = self.run_check({})
+        self.assertEqual(code, 1, output)
+        self.assertEqual([int(line) for line in re.findall(r',line=(\d+)::', output)], expected, output)
+
+        # The text read before each value stops at the token before it, so many entries on one
+        # line are read once.
+        many = [f'git+https://gitlab.com/x/{n}.git#abcdef0' for n in range(300)]
+        one_line = 'version = 4\npackage = [' + ', '.join(
+            f'{{ name = "d{n}", version = "1.0.0", source = "{source}" }}' for n, source in enumerate(many)) + ']\n'
+        read, key_path = [], check_pins.key_path
+        with patch.object(check_pins, 'key_path', side_effect=lambda key: read.append(key or '') or key_path(key)):
+            self.assertEqual(check_pins.source_lines(one_line, set(many)), dict.fromkeys(many, 2))
+        self.assertLess(sum(map(len, read)), len(one_line))
 
     def test_a_blank_retry_after_is_missing(self):
         self.assertIsNone(check_pins.retry_after('  ', 1000))

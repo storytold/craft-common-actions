@@ -36,5 +36,5 @@ runs:
         INTEGRATION_BRANCHES: ${{ inputs.integration-branches }}
         EXTRA_REV_FILES: ${{ inputs.extra-rev-files }}
       run: >-
-        python3 "$SCRIPT" --require-git --integration-branches "$INTEGRATION_BRANCHES"
-        --extra-rev-files "$EXTRA_REV_FILES"
+        python3 "$SCRIPT" --require-git --integration-branches="$INTEGRATION_BRANCHES"
+        --extra-rev-files="$EXTRA_REV_FILES"
