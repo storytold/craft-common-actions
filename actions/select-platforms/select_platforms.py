@@ -2596,7 +2596,11 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False, module_
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
     child_module = module_child or CRATE_ROOT.fullmatch(posixpath.relpath(path, directory or '.')) is None
     _CHILD_MODULE[0] = child_module
-    data_literals.update(tuple_data_literals(code, text))
+    # A print macro in a file that prints Cargo directives (`cargo:rustc-link-search=`) may pass the
+    # path to Cargo, so no table or call exemption applies there.
+    directives = 'cargo:' in text
+    if not directives:
+        data_literals.update(tuple_data_literals(code, text))
     const_array_literals = {literal.start(): data for data in CONST_STRING_ARRAY.finditer(code)
                             for literal in STRING_LITERAL.finditer(code, *data.span('array'))}
     joined_literals = set()
@@ -2626,9 +2630,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False, module_
                 PREFIX_TEST_BEFORE.search(code, max(0, match.start() - 100), match.start())
                 or repeated
                 or match.start() in data_literals
-                # A print macro in a file that prints Cargo directives (`cargo:rustc-link-search=`)
-                # may pass the path to Cargo.
-                or ('cargo:' not in text
+                or (not directives
                     and _in_module_scope(child_module, is_call_data, code, match.start(), match.end()))):
             continue
         elif literal.startswith('/'):
@@ -2636,7 +2638,7 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False, module_
             # of strings whose every use reads only its size or an entry's bytes, or passes each entry
             # to plain calls proven not to read paths, are data.
             table = const_array_literals.get(match.start())
-            if not uses_manifest_dir and not named and table is not None:
+            if not uses_manifest_dir and not named and not directives and table is not None:
                 # Every entry of one table shares the table's answer.
                 if table.start() not in data_tables:
                     data_tables[table.start()] = _in_module_scope(child_module, table_has_only_data_uses, code, text, table)

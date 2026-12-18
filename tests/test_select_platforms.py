@@ -2569,6 +2569,10 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(list(relative_paths('a/build.rs', 'fn id(p: &str) -> &str { p } fn main() { '
                                              'println!("cargo:rustc-link-search={}", id("../")); }', 'a', cwd_relative=True)),
                          ['.'])
+        for text in ('fn main() { let rows = [("../", "x")]; for (p, l) in rows { println!("cargo::rerun-if-changed={}{}", p, l); } }',
+                     'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { println!("cargo::rerun-if-changed=.{}", s); } }'):
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
         # The built-in `should_panic` and `ignore` attributes do not change the test.
         self.assertEqual(list(relative_paths('a/tests/data.rs', helper + '#[test] #[should_panic(expected = "x")] #[ignore] '
                                              'fn t() { assert!(has_traversal("../")); }', 'a', cwd_relative=True)), [])
