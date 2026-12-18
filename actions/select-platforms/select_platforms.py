@@ -1175,9 +1175,11 @@ def _standard_iteration(code, loop):
             or (_standard_method(code, 'iter') and _standard_method(code, 'into_iter')))
 
 
-def tuple_data_literals(code, text):
+def tuple_data_literals(code, text, directives=False):
     """Literal positions whose tuple-loop names have only recognized data uses. The loop may iterate
-    the table itself or a name that a `let`, `const` or `static` binds it to."""
+    the table itself or a name that a `let`, `const` or `static` binds it to. With `directives` (the
+    file may print Cargo directives) only a table written inline in its loop's header counts, and
+    only when the loop body prints nothing, calls no function and binds no name."""
     for data in TUPLE_DATA_LIST.finditer(code):
         # Only a table that holds a parent step needs the checks below.
         if '..' not in text[data.start():data.end()] and not PATH_ESCAPE.search(text, data.start(), data.end()):
@@ -1185,6 +1187,8 @@ def tuple_data_literals(code, text):
         loop = TUPLE_FOR.search(code, max(0, data.start() - 200), data.start())
         body = LOOP_BODY.match(code, data.end())
         bound = loop is None or body is None
+        if bound and directives:
+            continue
         if bound:
             loop = body = table_loop(code, text, data)
         # A macro other than the standard assert and print ones receives the table and the loop as
@@ -1199,6 +1203,26 @@ def tuple_data_literals(code, text):
         body_code = code[start:end - 1]
         safe_uses = set()
         arguments = _call_argument_spans(body_code, track_generics=True)
+        # A name that the body binds again (`let expected = Probe;`) may hold a value whose
+        # `PartialEq` reads the entry it is compared with.
+        # A local item (`const l: Probe = Probe;`, `use probe::PROBE as l;`) shadows one too.
+        rebinds = re.search(r'\b(?:let|for|match|while|if\s+let|const|static|use|fn|struct|enum|union|type|mod|impl|trait'
+                            r'|extern|macro_rules)\b', body_code) is not None or any(
+            # A closure binds its parameters; `a || b` binds nothing.
+            closure[1].strip() != '||' for closure in CLOSURE_PARAMETERS.finditer(body_code)) or any(
+            # A macro other than the standard data and value ones may expand to such a binding.
+            macro and call.strip() not in RUST_KEYWORDS
+            and (call.split('::')[-1].strip() not in DATA_MACROS | STRICT_DATA_MACROS | VALUE_MACROS
+                       or ('::' in call and not STANDARD_PATH.match(_without_keyword(call)))
+                       or not _raw_macro_path_standard(body_code, call, offset))
+            for call, macro, _, _, offset in arguments)
+        # The file-wide checks also rule out a macro of the file that shadows a standard one.
+        if (bound and rebinds) or (directives and (not _file_keeps_standard_types(code) or
+                rebinds or re.search(r'\bprint(?:ln)?\s*!', body_code) or any(not macro for _, macro, _, _, _ in arguments))):
+            continue
+        # In such a file an inline table also takes the checks of a bound one: a standard macro and
+        # values compared with an entry whose `PartialEq` is known.
+        bound = bound or directives
         # A loop over a bound table takes only the strict check (`use helpers::assert_eq;` may
         # import a macro that reads), as the other new exemptions do.
         data_spans = [(first, last) for call, macro, first, last, offset in arguments
@@ -2608,11 +2632,10 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False, module_
     # A file that writes to standard output with `print!` or `println!` may print Cargo directives
     # (`cargo::rerun-if-changed=`) from a build script, also ones it builds from pieces, and a file
     # that names `cargo` may print them some other way; either may pass the path to Cargo, so no
-    # table or call exemption applies there. An assertion in such a loop may also run a `PartialEq`
-    # implementation that prints.
+    # table or call exemption applies there, except the earlier one for a tuple table written inline
+    # in a loop that prints nothing, calls no function and binds no name.
     directives = 'cargo' in text.lower() or re.search(r'\bprint(?:ln)?\s*!', code) is not None
-    if not directives:
-        data_literals.update(tuple_data_literals(code, text))
+    data_literals.update(tuple_data_literals(code, text, directives))
     const_array_literals = {literal.start(): data for data in CONST_STRING_ARRAY.finditer(code)
                             for literal in STRING_LITERAL.finditer(code, *data.span('array'))}
     joined_literals = set()

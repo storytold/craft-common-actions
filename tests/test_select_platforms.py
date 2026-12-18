@@ -2515,6 +2515,8 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A `let` table whose loop passes its entries to an `assert_eq!` that an earlier macro
             # invocation may define.
             '#[test] fn t() { support::define_assert!(); let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
+            # A loop over a bound table that binds a compared name again.
+            '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { let l = Probe; assert_eq!(p, l); } }',
             # A tuple table bound by an item, which a macro defined outside the function uses.
             'macro_rules! scan { () => { for (p, _) in ROWS { std::fs::read_dir(p).ok(); } }; } '
             '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; for (p, l) in ROWS { assert_eq!(p, l); } scan!(); }',
@@ -2578,6 +2580,17 @@ class RunFromMemberReadTests(unittest.TestCase):
                          ['.'])
         for text in ('fn main() { let rows = [("../", "x")]; for (p, l) in rows { println!("cargo::rerun-if-changed={}{}", p, l); } }',
                      'fn main() { for (p, l) in [("../", "b/data.txt")] { println!("cargo::rerun-if-changed={}{}", p, l); } }',
+                     'fn main() { println!("cargo::warning=x"); for (p, l) in [("../", "x")] { helpers::assert_eq!(p, l); } }',
+                     'fn main() { println!("cargo::warning=x"); for (p, l) in [("../", "x")] { assert_eq!(p, &PROBE); } }',
+                     'fn main() { println!("cargo::warning=x"); for (p, l) in [("../", "x")] { const l: Probe = Probe; '
+                     'assert_eq!(p, l); } }',
+                     'fn main() { println!("cargo::warning=x"); for (p, l) in [("../", "x")] { assert_ne!(p, l); '
+                     'include!("watch.rs"); } }',
+                     'fn main() { println!("cargo::warning=x"); for (p, l) in [("../", "x")] { shadow!(l); assert_eq!(p, l); } }',
+                     'macro_rules! matches { ($n:ident) => { let $n = Probe; }; } fn main() { println!("cargo::warning=x"); '
+                     'for (p, l) in [("../", "x")] { matches!(l); assert_ne!(p, l); } }',
+                     'fn main() { println!("cargo::warning=x"); for (p, l) in [("../", "x")] { helpers::assert_eq!(); '
+                     'std::assert_eq!(p, l); } }',
                      'fn watch(p: &str) -> bool { println!("cargo::rerun-if-changed={p}"); true } '
                      'fn main() { for (p, l) in [("../", "x")] { assert_eq!(watch(p), l == "x"); } }',
                      'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { println!("cargo::rerun-if-changed=.{}", s); } }',
@@ -2588,6 +2601,12 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'fn main() { for t in TOKENS { inspect(t); } }'):
             with self.subTest(text=text):
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
+        # A logical or in a loop over a bound table binds no name.
+        self.assertEqual(list(relative_paths('a/tests/data.rs', '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { '
+                                             'if true || false { assert_ne!(p, l); } } }', 'a', cwd_relative=True)), [])
+        # An inline tuple table whose loop only compares its entries stays data there.
+        self.assertEqual(list(relative_paths('a/tests/data.rs', '// Cargo runs this test.\n#[test] fn t() { println!("start"); '
+                                             'for (p, l) in [("../", "x")] { assert_ne!(p, l); } }', 'a', cwd_relative=True)), [])
         # The built-in `should_panic` and `ignore` attributes do not change the test.
         self.assertEqual(list(relative_paths('a/tests/data.rs', helper + '#[test] #[should_panic(expected = "x")] #[ignore] '
                                              'fn t() { assert!(has_traversal("../")); }', 'a', cwd_relative=True)), [])
