@@ -103,7 +103,7 @@ _DATA_LITERAL = r'(?:[bc]?r\#*"[^"]*"\#*|[bc]?"[^"]*")'
 _LITERAL_LIST = _DATA_LITERAL + r'(?:\s*,\s*' + _DATA_LITERAL + r')*\s*,?'
 # A `const` or `static` item whose whole initializer is an array of string literals.
 CONST_STRING_ARRAY = re.compile(
-    r'\b(?:const|static)\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*:\s*(?:[^\[\]=;{}]|\[[^\]]*\])+='
+    r'\b(?:const|static)\s+(?:mut\s+)?(?:r#)?(?P<name>\w+)\s*:(?:[^\[\]=;{}]|\[[^\]]*\])+='
     r'\s*&?\s*(?P<array>\[\s*' + _LITERAL_LIST + r'\s*\])\s*;')
 PREFIX_TEST_LIST = re.compile(r'\[\s*' + _LITERAL_LIST + r'\s*\]\s*\.\s*iter\s*\(\s*\)'
                               r'\s*\.\s*any\s*\(\s*\|\s*(?P<parameter>\w+)\s*\|\s*'
@@ -2454,8 +2454,9 @@ def _standard_method(code, name):
     standard one: the file declares no method of that name and imports nothing from another file,
     since a trait for the array, `&str` or `&&str` would be picked before the inherent method, and
     the file holds nothing that `_file_keeps_standard_types` rejects, such as a macro that may
-    generate such a trait."""
-    return not _method_declarations(code, name) and _file_keeps_standard_types(code)
+    generate such a trait. In a file that may be a module of another file or included by one, a
+    trait of that other file may supply the method, so no method counts as the standard one."""
+    return not _CHILD_MODULE[0] and not _method_declarations(code, name) and _file_keeps_standard_types(code)
 
 
 def table_has_only_data_uses(code, text, table):

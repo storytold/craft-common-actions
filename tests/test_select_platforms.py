@@ -2550,6 +2550,10 @@ class RunFromMemberReadTests(unittest.TestCase):
                      '#[test] fn t() { assert_eq!(parse("../"), false); }'):
             with self.subTest(text=text):
                 self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
+        # In a file that another file may declare or include as a module, a trait of that file may
+        # give the table its own `len`.
+        self.assertEqual(list(relative_paths('a/src/checks.rs', '#[test] fn t() { const STEPS: [&str; 1] = ["/../"]; '
+                                             'let _ = STEPS.len(); }', 'a', cwd_relative=True)), ['.'])
         # The built-in `should_panic` and `ignore` attributes do not change the test.
         self.assertEqual(list(relative_paths('a/tests/data.rs', helper + '#[test] #[should_panic(expected = "x")] #[ignore] '
                                              'fn t() { assert!(has_traversal("../")); }', 'a', cwd_relative=True)), [])
