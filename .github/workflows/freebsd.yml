@@ -396,6 +396,8 @@ jobs:
           # release.yml keeps the package versions in every restore key.
           package-fallback: true
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
+          # The aarch64 package archives "Set up the aarch64 cross toolchain" extracts into the sysroot.
+          target-packages: ${{ matrix.arch == 'aarch64' && '/var/tmp/craft-cross/cache' || '' }}
           configuration: ${{ toJSON(inputs) }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
       # Host ENOSPC can kill the runner before it uploads the guest build log.

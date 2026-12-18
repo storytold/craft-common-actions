@@ -7,6 +7,7 @@ actual transfer scripts without needing a FreeBSD host or the Actions service.
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,79 @@ ROOT = Path(__file__).resolve().parents[1]
 ACTION = yaml.load((ROOT / "actions/freebsd-cargo-cache/action.yml").read_text(), Loader=yaml.BaseLoader)
 IDENTITY = next(step["run"] for step in ACTION["runs"]["steps"] if step.get("id") == "identity")
 TRANSFER = next(step["run"] for step in ACTION["runs"]["steps"] if step.get("name") == "Transfer Cargo data across the VM boundary")
+
+
+CONDITION_TOKEN = re.compile(r"\s*(?:('[^']*')|(==|!=|&&|\|\||!|\(|\)|,)|([A-Za-z_][A-Za-z0-9_.-]*))")
+
+
+def github_condition(expression, context):
+    """Evaluates a step condition built from ==, !=, !, &&, ||, parentheses, quoted strings,
+    startsWith and the identifiers in context. Anything else raises."""
+    tokens, position = [], 0
+    while expression[position:].strip():
+        match = CONDITION_TOKEN.match(expression, position)
+        if match is None:
+            raise AssertionError(f"unsupported syntax: {expression[position:]!r}")
+        tokens.append(next(group for group in match.groups() if group is not None))
+        position = match.end()
+    tokens.append(None)
+    index = 0
+
+    def take(expected=None):
+        nonlocal index
+        found = tokens[index]
+        if found is None or (expected is not None and found != expected):
+            raise AssertionError(f"expected {expected!r}, found {found!r}")
+        index += 1
+        return found
+
+    def disjunction():
+        value = conjunction()
+        while tokens[index] == "||":
+            take()
+            value = conjunction() or value
+        return value
+
+    def conjunction():
+        value = unary()
+        while tokens[index] == "&&":
+            take()
+            value = unary() and value
+        return value
+
+    def unary():
+        if tokens[index] == "!":
+            take()
+            return not unary()
+        left = operand()
+        if tokens[index] in ("==", "!="):
+            operator = take()
+            return (left == operand()) == (operator == "==")
+        return left
+
+    def operand():
+        found = take()
+        if found == "(":
+            value = disjunction()
+            take(")")
+            return value
+        if found == "startsWith":
+            take("(")
+            text = operand()
+            take(",")
+            prefix = operand()
+            take(")")
+            return text.lower().startswith(prefix.lower())
+        if found.startswith("'"):
+            return found[1:-1]
+        if found not in context:
+            raise AssertionError(f"unknown identifier {found!r}")
+        return context[found]
+
+    value = disjunction()
+    if tokens[index] is not None:
+        raise AssertionError(f"unexpected {tokens[index]!r}")
+    return bool(value)
 
 
 @unittest.skipUnless(shutil.which("rsync") and shutil.which("sha256sum"), "rsync and sha256sum required")
@@ -38,6 +112,7 @@ class CargoCacheTests(unittest.TestCase):
                         FIXTURE_GUEST=str(self.guest), REAL_RSYNC=shutil.which("rsync"),
                         CACHE_PHASE="restore", CACHE_PROFILE="debug", CACHE_TARGET="", CACHE_CAN_SAVE="true",
                         CACHE_PACKAGE_FALLBACK="false", CACHE_MATCHED_KEY="freebsd-cargo-v3-fixture",
+                        CACHE_TARGET_PACKAGES="/var/tmp/craft-cross/cache",
                         CACHE_CONFIGURATION='{"features":"heif","fonts":"abc"}',
                         CACHE_SOURCE_HASH="lock-and-build-config", GITHUB_SHA="commit1",
                         GITHUB_WORKSPACE=str(self.root),
@@ -72,6 +147,9 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                                ("pkg", "FIXTURE_PACKAGES"), ("freebsd-version", "FIXTURE_FREEBSD")):
             check_cwd = "assert os.getcwd() == os.environ['GITHUB_WORKSPACE']\n" if name == "rustc" else ""
             self.tool(name, f"import os\n{check_cwd}print(os.environ[{variable!r}])\n")
+        # FreeBSD's sha256(1): -q prints only the digest.
+        self.tool("sha256", "import hashlib, sys\nassert sys.argv[1] == '-q'\n"
+                            "print(hashlib.sha256(open(sys.argv[2], 'rb').read()).hexdigest())\n")
 
     def tool(self, name, script):
         path = self.tools / name
@@ -129,6 +207,8 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                 self.assertNotEqual(first["fallback-prefix"], self.identity(**env)["fallback-prefix"])
 
     def test_package_fallback_restores_across_a_package_update(self):
+        # freebsd.yml fetches the cross build's target packages before the restore.
+        self.write(self.guest, "var/tmp/craft-cross/cache/gtk3-1.pkg", "link")
         first = self.identity(CACHE_PACKAGE_FALLBACK="true")
         self.assertTrue(first["prefix"].startswith(first["fallback-prefix"]))
         updated = self.identity(CACHE_PACKAGE_FALLBACK="true", FIXTURE_PACKAGES="gtk3-2\nrust-1\n")
@@ -183,14 +263,93 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         self.assertIn("package-fallback must be true or false", result.stderr)
         self.assertEqual((self.root / "outputs").read_text(), "")
 
+    def test_a_cross_build_keys_its_target_packages(self):
+        cache = self.guest / "var/tmp/craft-cross/cache"
+        self.write(cache, "gtk3-3.24.51.pkg", "link")
+        triple = "aarch64-unknown-freebsd"
+        cross = self.identity(CACHE_PACKAGE_FALLBACK="true", CACHE_TARGET=triple)
+        native = self.identity(CACHE_PACKAGE_FALLBACK="true")
+        strict = self.identity(CACHE_TARGET=triple)
+        (cache / "gtk3-3.24.51.pkg").rename(cache / "gtk3-3.24.52.pkg")
+        updated = self.identity(CACHE_PACKAGE_FALLBACK="true", CACHE_TARGET=triple)
+        # The guest's packages are the same, so only the target's packages moved the key.
+        self.assertEqual(cross["fallback-prefix"], updated["fallback-prefix"])
+        self.assertNotEqual(cross["package-prefix"], updated["package-prefix"])
+        # An archive replaced under the same name moves the key too.
+        self.write(cache, "gtk3-3.24.52.pkg", "rebuilt")
+        rebuilt = self.identity(CACHE_PACKAGE_FALLBACK="true", CACHE_TARGET=triple)
+        self.assertNotEqual(updated["package-prefix"], rebuilt["package-prefix"])
+        self.write(cache, "gtk3-3.24.52.pkg", "link")
+        # freebsd.yml does not extract rust-* archives into the sysroot.
+        # Nor does it extract anything but *.pkg entries, or a link whose file is missing.
+        self.write(cache, "rust-1.99.1.pkg", "toolchain")
+        self.write(cache, "packagesite.yaml", "index")
+        (cache / "gone-1.pkg").symlink_to(cache / "gone-1~0123.pkg")
+        self.assertEqual(updated["prefix"], self.identity(CACHE_PACKAGE_FALLBACK="true", CACHE_TARGET=triple)["prefix"])
+        (cache / "gtk3-3.24.52.pkg").rename(self.root / "gtk3-3.24.52.pkg")
+        (self.root / "outputs").write_text("")
+        result = self.run_script(IDENTITY, CACHE_PACKAGE_FALLBACK="true", CACHE_TARGET=triple)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no target packages", result.stderr)
+        (self.root / "gtk3-3.24.52.pkg").rename(cache / "gtk3-3.24.52.pkg")
+        for name in ("rust-1.99.1.pkg", "packagesite.yaml", "gone-1.pkg"):
+            (cache / name).unlink()
+        for path, message in (("var/tmp/craft-cross/cache", "must be an absolute guest path"),
+                              ("/var/tmp/$(id)", "may hold only letters, digits"),
+                              ("/var/tmp/cross packages", "may hold only letters, digits")):
+            with self.subTest(target_packages=path):
+                (self.root / "outputs").write_text("")
+                result = self.run_script(IDENTITY, CACHE_PACKAGE_FALLBACK="true", CACHE_TARGET=triple,
+                                         CACHE_TARGET_PACKAGES=path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"target-packages {message}", result.stderr)
+        # A caller without target-packages still gets a key; its restores always invalidate.
+        unlisted = self.identity(CACHE_PACKAGE_FALLBACK="true", CACHE_TARGET=triple, CACHE_TARGET_PACKAGES="")
+        self.assertEqual(unlisted["fallback-prefix"], cross["fallback-prefix"])
+        step = next(s for s in ACTION["runs"]["steps"]
+                    if s.get("name") == "Run linking build scripts again after a package update")
+        for target, packages, matched, runs in (
+                ("", "", "P-1", False), ("", "", "L-1", False), ("", "", "F-1", True),
+                (triple, "/var/tmp/craft-cross/cache", "P-1", False),
+                (triple, "/var/tmp/craft-cross/cache", "L-1", True),
+                (triple, "/var/tmp/craft-cross/cache", "F-1", True),
+                (triple, "", "P-1", True), (triple, "", "L-1", True), (triple, "", "F-1", True)):
+            for fallback, phase in (("true", "restore"), ("false", "restore"), ("true", "save")):
+                with self.subTest(target=target, packages=packages, matched=matched, fallback=fallback, phase=phase):
+                    self.assertEqual(github_condition(step["if"], {
+                        "inputs.phase": phase, "inputs.package-fallback": fallback, "inputs.target": target,
+                        "inputs.target-packages": packages, "steps.restore.outputs.cache-matched-key": matched,
+                        "steps.identity.outputs.package-prefix": "P-", "steps.identity.outputs.legacy-prefix": "L-",
+                    }), runs and fallback == "true" and phase == "restore")
+        self.assertFalse(github_condition(step["if"], {
+            "inputs.phase": "restore", "inputs.package-fallback": "true", "inputs.target": "",
+            "inputs.target-packages": "", "steps.restore.outputs.cache-matched-key": "",
+            "steps.identity.outputs.package-prefix": "P-", "steps.identity.outputs.legacy-prefix": "L-"}))
+        workflow = yaml.load((ROOT / ".github/workflows/freebsd.yml").read_text(), Loader=yaml.BaseLoader)
+        restore = next(s for s in workflow["jobs"]["freebsd"]["steps"] if s.get("id") == "cargo-cache")
+        self.assertEqual(restore["with"]["target-packages"],
+                         "${{ matrix.arch == 'aarch64' && '/var/tmp/craft-cross/cache' || '' }}")
+        self.assertEqual(native["package-prefix"], self.identity(CACHE_PACKAGE_FALLBACK="true")["package-prefix"])
+        self.assertEqual(strict["prefix"], self.identity(CACHE_TARGET=triple)["prefix"])
+        # A native build's key hashes the guest's packages alone.
+        sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
+        compatible = sha(f"rustc 1.99.1\n15.1-RELEASE\namd64\n{self.env['CACHE_CONFIGURATION']}\ndebug\n")
+        installed = sha(f"{compatible}\ngtk3-1\nrust-1\n")
+        plain = self.identity(CACHE_PACKAGE_FALLBACK="true", FIXTURE_PACKAGES="gtk3-1\nrust-1")
+        self.assertEqual(plain["package-prefix"], f"freebsd-cargo-v3-{compatible}-{installed}-")
+        # A cross build whose target packages cannot be listed has no key.
+        for broken in (lambda: (cache / "gtk3-3.24.52.pkg").unlink(), lambda: cache.rmdir()):
+            broken()
+            (self.root / "outputs").write_text("")
+            result = self.run_script(IDENTITY, CACHE_PACKAGE_FALLBACK="true", CACHE_TARGET=triple)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((self.root / "outputs").read_text(), "")
+
     def test_a_restore_from_before_a_package_update_reruns_build_scripts_that_link_packages(self):
         step = next(s for s in ACTION["runs"]["steps"]
                     if s.get("name") == "Run linking build scripts again after a package update")
-        self.assertIn("inputs.package-fallback == 'true'", step["if"])
-        for prefix in ("package-prefix", "legacy-prefix"):
-            self.assertIn(f"!startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.{prefix})",
-                          step["if"])
-        names = [s.get("name") for s in ACTION["runs"]["steps"]]
+        # test_a_cross_build_keys_its_target_packages evaluates the step's condition.
+        names =[s.get("name") for s in ACTION["runs"]["steps"]]
         # The host copy is cleaned before the restore or the package checkpoint copies a profile.
         self.assertLess(names.index(step["name"]), names.index("Transfer Cargo data across the VM boundary"))
         outputs = {

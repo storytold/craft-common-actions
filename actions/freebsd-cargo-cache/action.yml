@@ -26,6 +26,13 @@ inputs:
       true to restore an entry saved before the guest's packages were updated (restore phase).
       false keeps the installed package versions in every restore key.
     default: "false"
+  target-packages:
+    description: >-
+      Absolute guest path (letters, digits, /, _, . and -) of the directory that holds the package
+      archives a cross build links against (restore phase), used with target and
+      package-fallback true; archives named rust-*
+      are left out. Without it, a cross build reruns linking build scripts after every restore.
+    default: ""
 outputs:
   key:
     description: Primary cache key for the subsequent save invocation
@@ -54,6 +61,7 @@ runs:
         CACHE_PROFILE: ${{ inputs.profile }}
         CACHE_TARGET: ${{ inputs.target }}
         CACHE_PACKAGE_FALLBACK: ${{ inputs.package-fallback }}
+        CACHE_TARGET_PACKAGES: ${{ inputs.target-packages }}
       run: |
         set -euo pipefail
         # Read the actual guest, including native-library versions. Host Rust and
@@ -73,6 +81,27 @@ runs:
         pkg info -qa | sort
         GUEST
         )
+        # A cross build links against the target's packages, which the caller fetches into the
+        # target-packages directory (one file per package, named by version) apart from the
+        # guest's own. With package-fallback true they are part of the package identity. Without
+        # target-packages, every restore of a cross build runs the invalidation step below.
+        sysroot=
+        if [ "$CACHE_PACKAGE_FALLBACK" = true ] && [ -n "$CACHE_TARGET" ] && [ -n "$CACHE_TARGET_PACKAGES" ]; then
+          case "$CACHE_TARGET_PACKAGES" in
+            /*[!A-Za-z0-9/_.-]*) echo 'target-packages may hold only letters, digits, /, _, . and -' >&2; exit 1 ;;
+            /*) ;;
+            *) echo 'target-packages must be an absolute guest path' >&2; exit 1 ;;
+          esac
+          # The archives freebsd.yml extracts: every *.pkg entry that exists, except rust-*, each
+          # with the SHA-256 of its content. The guest script expands $p, $d and $t itself.
+          # shellcheck disable=SC2016
+          sysroot=$(printf 't=$(mktemp)\nfor p in "%s"/*.pkg; do [ -e "$p" ] || continue; case "${p##*/}" in rust-*) continue ;; esac; d=$(sha256 -q "$p"); echo "${p##*/} $d" >> "$t"; done\nsort "$t"\nrm -f "$t"\n' \
+            "$CACHE_TARGET_PACKAGES" | ssh freebsd 'sh -eu')
+          if [ -z "$sysroot" ]; then
+            echo "no target packages in $CACHE_TARGET_PACKAGES" >&2
+            exit 1
+          fi
+        fi
         # Which artifacts may be reused depends on the guest toolchain, the
         # build configuration and the profile. Which revision produced them
         # only pins an exact match. Keying every entry on the source hash too
@@ -100,7 +129,12 @@ runs:
             # exact revision, then an entry for the same packages (in this layout, then in the
             # package-keyed one), then an entry from before a package update.
             compatible=$(printf '%s\n' "$guest" "$CACHE_CONFIGURATION" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
-            installed=$(printf '%s\n' "$compatible" "$packages" | sha256sum | cut -d ' ' -f 1)
+            # A native build hashes the guest's packages alone.
+            installed_packages=$packages
+            if [ -n "$CACHE_TARGET" ]; then
+              installed_packages=$(printf '%s\n%s' "$packages" "$sysroot")
+            fi
+            installed=$(printf '%s\n' "$compatible" "$installed_packages" | sha256sum | cut -d ' ' -f 1)
             fingerprint=$(printf '%s\n' "$installed" "$CACHE_SOURCE_HASH" | sha256sum | cut -d ' ' -f 1)
             fallback_prefix="freebsd-cargo-v3-$compatible-"
             package_prefix="$fallback_prefix$installed-"
@@ -144,13 +178,16 @@ runs:
     # build scripts again and rebuilds the crates that depend on them. Build scripts that only
     # generate Rust code or set cfg flags keep their output, and the registry, git sources and
     # every other dependency stay restored. A build script that reads a package and prints none
-    # of these lines keeps output from before the update.
+    # of these lines keeps output from before the update. A cross build's entry from the
+    # package-keyed layout does not record the target's packages, so it is treated the same way,
+    # and so is every entry of a cross build that does not pass target-packages.
     - name: Run linking build scripts again after a package update
       if: >-
         inputs.phase == 'restore' && inputs.package-fallback == 'true'
         && steps.restore.outputs.cache-matched-key != ''
-        && !startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.package-prefix)
-        && !startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.legacy-prefix)
+        && !((inputs.target == '' || inputs.target-packages != '')
+             && startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.package-prefix))
+        && !(inputs.target == '' && startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.legacy-prefix))
       shell: bash
       run: |
         set -euo pipefail

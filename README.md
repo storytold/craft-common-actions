@@ -536,7 +536,8 @@ are still valid. Toolchain, configuration and profile changes start a new cache
 without a fallback. In `release.yml` a change to the installed package versions starts a
 new cache too. `freebsd.yml` passes `package-fallback: true`: its restore tries an entry for
 the same packages first, then an entry saved before the FreeBSD package repository updated a
-package. After such a restore, the action deletes the build script output and fingerprint of
+package. For the aarch64 cross build, the package archives fetched into its sysroot (passed as
+`target-packages`, each with its SHA-256) count as installed packages too. After such a restore, the action deletes the build script output and fingerprint of
 every dependency whose build script links anything (C code it compiled included) or prints a
 path under `/usr/local`, so Cargo runs those build scripts again
 and rebuilds the crates that depend on them. A run saves only when no entry for the same exact match was saved that
