@@ -173,10 +173,12 @@ runs:
     # of each build script run that links anything (rustc-link-lib, rustc-link-search,
     # rustc-link-arg and its -bin, -bins, -tests, -examples, -benches and -cdylib forms (and
     # rustc-cdylib-link-arg, the older name of -cdylib), or
-    # rustc-flags, which covers C code it compiled against package headers) or names a path
-    # under usr/local, where packages install (in the cross sysroot too). Cargo then runs those
-    # build scripts again and rebuilds the crates that depend on them. Build scripts that only
-    # generate Rust code or set cfg flags keep their output, and the registry, git sources and
+    # rustc-flags, which covers C code it compiled against package headers), names a path
+    # under usr/local, where packages install (in the cross sysroot too), or asked pkg-config
+    # about a package (the pkg-config crate prints rerun-if-env-changed=PKG_CONFIG... for each
+    # probe, including one that only sets cfg flags). Cargo then runs those build scripts again
+    # and rebuilds the crates that depend on them. Build scripts that only generate Rust code or
+    # set cfg flags without such a probe keep their output, and the registry, git sources and
     # every other dependency stay restored. A build script that reads a package and prints none
     # of these lines keeps output from before the update. A cross build's entry from the
     # package-keyed layout does not record the target's packages, so it is treated the same way,
@@ -198,7 +200,7 @@ runs:
         # profile is target/<profile> or, for a cross build, target/<triple>/<profile>.
         for output in "$cache"/target/*/build/*/output "$cache"/target/*/*/build/*/output; do
           [ -f "$output" ] || continue
-          if grep -Eq '^cargo::?rustc-(link-lib|link-search|link-arg(-[a-z]+)?|cdylib-link-arg|flags)=|/usr/local/' "$output"; then
+          if grep -Eq '^cargo::?rustc-(link-lib|link-search|link-arg(-[a-z]+)?|cdylib-link-arg|flags)=|^cargo::?rerun-if-env-changed=PKG_CONFIG|/usr/local/' "$output"; then
             unit_dir=$(dirname "$output")
             profile=$(dirname "$(dirname "$unit_dir")")
             rm -rf "$unit_dir" "$profile/.fingerprint/$(basename "$unit_dir")"

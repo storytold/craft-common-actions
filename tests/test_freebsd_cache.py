@@ -367,6 +367,10 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
             "linker-aaaaaaaaaaaaaaaa": "cargo::rustc-link-arg-bins=-lfoo\n",
             "harness-bbbbbbbbbbbbbbbb": "cargo:rustc-link-arg-bin=app=-Wl,--as-needed\ncargo:rustc-link-arg-tests=-lbar\n",
             "plugin-cccccccccccccccc": "cargo:rustc-cdylib-link-arg=-lbaz\n",
+            # A pkg-config probe that only selects an API with a cfg flag.
+            "probe-dddddddddddddddd": ("cargo:rerun-if-env-changed=LIBFOO_NO_PKG_CONFIG\n"
+                                       "cargo:rerun-if-env-changed=PKG_CONFIG_PATH\ncargo:rustc-cfg=foo_2_0\n"),
+            "docs-eeeeeeeeeeeeeeee": "cargo:rerun-if-env-changed=DOCS_RS\ncargo:rustc-cfg=docsrs\n",
         }
         profiles = ["target/debug", "target/release", "target/aarch64-unknown-freebsd/debug"]
         for profile in profiles:
@@ -376,10 +380,10 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
             self.write(self.cache, f"{profile}/deps/libgtk_sys-0123456789abcdef.rlib", "rlib")
         result = self.run_script(step["run"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("build script runs to repeat after a package update: 33", result.stdout)
+        self.assertIn("build script runs to repeat after a package update: 36", result.stdout)
         for profile in profiles:
             for unit in outputs:
-                kept = unit.startswith(("serde-", "libc-"))
+                kept = unit.startswith(("serde-", "libc-", "docs-"))
                 self.assertEqual((self.cache / profile / "build" / unit).exists(), kept, unit)
                 self.assertEqual((self.cache / profile / ".fingerprint" / unit).exists(), kept, unit)
             self.assertTrue((self.cache / profile / "deps/libgtk_sys-0123456789abcdef.rlib").exists())
