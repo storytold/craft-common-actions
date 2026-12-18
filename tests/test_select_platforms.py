@@ -3129,6 +3129,141 @@ class RunFromMemberReadTests(unittest.TestCase):
                 self.assertEqual(workspace.undeclared_reads(sources),
                                  [('crates/a/src/lib.rs', 'crates', 'a')])
 
+    def consumer(self, name, sources):
+        """A workspace of the member `name` under `crates/` with `sources`, beside a member whose
+        files a read of `crates` or `.` covers."""
+        sources = {f'crates/{name}/src/lib.rs': '', 'crates/other/src/lib.rs': '', **sources}
+        members = {name: (f'crates/{name}', [('lib', f'crates/{name}/src/lib.rs')]),
+                   'other': ('crates/other', [('lib', 'crates/other/src/lib.rs')])}
+        return self.workspace(sources, members), sources
+
+    # An excerpt of craft-libs' crates/zip/src/entry.rs, which the declaration check reported on
+    # craft-libs `main` at af81ae1: a test module calls a function of the same file, in a module
+    # that the crate root declares.
+    ZIP_LIB = 'pub mod entry;\npub use entry::has_traversal_component;\n'
+    ZIP_ENTRY = ('pub fn has_traversal_component(path: &str) -> bool {\n'
+                 '    has_traversal_component_bytes(path.as_bytes())\n}\n'
+                 'pub fn has_traversal_component_bytes(bytes: &[u8]) -> bool {\n'
+                 '    if bytes.is_empty() {\n        return false;\n    }\n'
+                 '    if bytes.contains(&0) {\n        return true;\n    }\n'
+                 '    if bytes.starts_with(b"/") || bytes.starts_with(b"\\\\") {\n        return true;\n    }\n'
+                 '    let mut rest = bytes;\n    while !rest.is_empty() {\n'
+                 '        let pos = rest.iter().position(|&b| b == b\'/\' || b == b\'\\\\\').unwrap_or(rest.len());\n'
+                 '        let token = &rest[..pos];\n'
+                 '        if token == b".." {\n            return true;\n        }\n'
+                 '        if pos == rest.len() {\n            break;\n        }\n'
+                 '        rest = &rest[pos + 1..];\n    }\n    false\n}\n'
+                 '#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n'
+                 '    fn detects_parent_traversal() {\n        assert!(has_traversal_component(".."));\n'
+                 '        assert!(has_traversal_component("../"));\n    }\n}\n')
+
+    def test_a_module_file_calling_a_helper_of_its_own_file_stays_a_read(self):
+        # A parent file, a macro or derive of the crate, or another target's macro may bring a macro
+        # named `assert` into a module file's scope, which the step does not read, so the module's
+        # `../` literal stays a read; craft-zip's lib.rs derives `thiserror::Error`.
+        for lib in (self.ZIP_LIB,
+                    self.ZIP_LIB + '#[derive(Debug, thiserror::Error)]\npub enum Error {\n    #[error("x")]\n    X,\n}\n'):
+            with self.subTest(lib=lib):
+                workspace, sources = self.consumer('zip', {'crates/zip/src/lib.rs': lib,
+                                                           'crates/zip/src/entry.rs': self.ZIP_ENTRY})
+                self.assertEqual(workspace.undeclared_reads(sources), [('crates/zip/src/entry.rs', 'crates', 'zip')])
+
+    def test_consumer_shapes_with_helpers_of_other_files_stay_reads_and_their_fixtures_do_not(self):
+        # Excerpts of the other craft-libs reports at af81ae1. Each test passes `../` data to a
+        # function the step does not prove from the file alone (a method of another file, a call
+        # under an attribute macro of another crate, a table in a file that imports from other
+        # files), so the literal stays a read. The same test with its data in a fixture of the
+        # member, read with include_str!, reads only that fixture.
+        penpot_lib = ('pub struct Archive;\nimpl Archive {\n'
+                      '    pub fn media(&self, file: &str, media: &str, budget: usize) -> Option<Vec<u8>> { None }\n'
+                      '}\n#[cfg(test)]\nmod tests;\n')
+        jmap_lib = ('pub mod address;\n#[cfg(test)]\nmod hostile_tests;\n')
+        jmap_address = ('pub struct Address;\nimpl Address {\n'
+                        '    pub fn parse(s: &str) -> Result<Address, ()> { Ok(Address) }\n'
+                        '    pub fn resolve(&self, r: &str) -> Result<Address, ()> { Ok(Address) }\n'
+                        '    pub fn as_str(&self) -> &str { "" }\n}\n#[cfg(test)]\nmod tests;\n')
+        timeline_lib = 'pub mod path;\n'
+        timeline_head = ('pub fn resolve_path(reference: &str, folder: Option<&str>) -> String {\n'
+                         '    join(folder.unwrap_or_default(), reference)\n}\n'
+                         'fn join(folder: &str, reference: &str) -> String { format!("{folder}/{reference}") }\n'
+                         '#[cfg(test)]\nmod tests {\n    use super::*;\n    use craft_ui::testing::trial;\n\n'
+                         '    #[trial]\n    fn relative_references_join_their_folder() {\n')
+        cases = (
+            ('penpot', {'crates/penpot/src/lib.rs': penpot_lib},
+             'crates/penpot/src/tests.rs',
+             'use super::*;\n#[test]\nfn media_is_read_through_its_record() {\n    let a = Archive;\n'
+             '    assert_eq!(a.media("../..", "m", 100), None);\n}\n',
+             'use super::*;\n#[test]\nfn media_is_read_through_its_record() {\n    let a = Archive;\n'
+             '    let parent_folders = include_str!("testdata/parent-folders.txt").trim_end();\n'
+             '    assert_eq!(a.media(parent_folders, "m", 100), None);\n}\n',
+             {'crates/penpot/src/testdata/parent-folders.txt': '../..\n'}, ['.']),
+            ('jmap', {'crates/jmap/src/lib.rs': jmap_lib, 'crates/jmap/src/address.rs': jmap_address,
+                      'crates/jmap/src/hostile_tests.rs': ''},
+             'crates/jmap/src/address/tests.rs',
+             'use super::*;\n#[test]\nfn resolves_normal_examples() {\n'
+             '    let base = Address::parse("http://a.example.com/b/c/d;p?q").unwrap();\n'
+             '    let cases = [("../", "http://a.example.com/b/"), ("../..", "http://a.example.com/")];\n'
+             '    for (reference, expected) in cases {\n'
+             '        assert_eq!(base.resolve(reference).unwrap().as_str(), expected, "{reference:?}");\n    }\n}\n',
+             'use super::*;\nfn examples(fixture: &str) -> Vec<(&str, &str)> {\n'
+             '    fixture.lines().map(|line| line.split_once(\'\\t\').unwrap()).collect()\n}\n'
+             '#[test]\nfn resolves_normal_examples() {\n'
+             '    let base = Address::parse("http://a.example.com/b/c/d;p?q").unwrap();\n'
+             '    let cases = examples(include_str!("testdata/rfc3986-normal-examples.tsv"));\n'
+             '    for (reference, expected) in cases {\n'
+             '        assert_eq!(base.resolve(reference).unwrap().as_str(), expected, "{reference:?}");\n    }\n}\n',
+             {'crates/jmap/src/address/testdata/rfc3986-normal-examples.tsv':
+              '../\thttp://a.example.com/b/\n../..\thttp://a.example.com/\n'}, ['.', 'crates']),
+            ('jmap', {'crates/jmap/src/lib.rs': jmap_lib, 'crates/jmap/src/address.rs': jmap_address},
+             'crates/jmap/src/hostile_tests.rs',
+             'use crate::address::Address;\nconst TOKENS: &[&str] = &["%2e", "..", "/../", "//"];\n'
+             '#[test]\nfn templates_survive_hostile_input() {\n    let mut data = Vec::new();\n'
+             '    for i in 0..8 {\n        data.extend_from_slice(TOKENS[i % TOKENS.len()].as_bytes());\n    }\n'
+             '    let _ = Address::parse(std::str::from_utf8(&data).unwrap_or_default());\n}\n',
+             'use crate::address::Address;\n'
+             'const PARENT_STEP: &str = include_str!("testdata/parent-step.txt").trim_ascii_end();\n'
+             'const TOKENS: &[&str] = &["%2e", "..", PARENT_STEP, "//"];\n'
+             '#[test]\nfn templates_survive_hostile_input() {\n    let mut data = Vec::new();\n'
+             '    for i in 0..8 {\n        data.extend_from_slice(TOKENS[i % TOKENS.len()].as_bytes());\n    }\n'
+             '    let _ = Address::parse(std::str::from_utf8(&data).unwrap_or_default());\n}\n',
+             {'crates/jmap/src/testdata/parent-step.txt': '/../\n'}, ['crates']),
+            ('timeline', {'crates/timeline/src/lib.rs': timeline_lib},
+             'crates/timeline/src/path.rs',
+             timeline_head + '        const ROWS: &[(&str, &str, &str, &str)] = &[\n'
+             '            ("/proj", "media/a.mov", "/proj/media/a.mov", "names are appended to the folder"),\n'
+             '            ("../", "clip.mov", "../clip.mov", "a `../` folder"),\n        ];\n'
+             '        for &(folder, reference, expected, rule) in ROWS {\n'
+             '            assert_eq!(resolve_path(reference, Some(folder)), expected, "{rule}");\n'
+             '        }\n    }\n}\n',
+             timeline_head + '        let rows: Vec<Vec<&str>> = include_str!("testdata/join-rows.tsv")'
+             '.lines().map(|line| line.split(\'\\t\').collect()).collect();\n'
+             '        for row in rows {\n'
+             '            let [folder, reference, expected, rule] = row[..] else { panic!("{row:?}") };\n'
+             '            assert_eq!(resolve_path(reference, Some(folder)), expected, "{rule}");\n'
+             '        }\n    }\n}\n',
+             {'crates/timeline/src/testdata/join-rows.tsv':
+              '/proj\tmedia/a.mov\t/proj/media/a.mov\tnames are appended to the folder\n'
+              '../\tclip.mov\t../clip.mov\ta `../` folder\n'}, ['crates']),
+        )
+        for name, files, path, original, fixture_form, fixtures, reads in cases:
+            with self.subTest(path=path):
+                workspace, sources = self.consumer(name, {**files, path: original})
+                self.assertEqual(workspace.undeclared_reads(sources), [(path, read, name) for read in reads])
+                workspace, sources = self.consumer(name, {**files, **fixtures, path: fixture_form})
+                self.assertEqual(workspace.undeclared_reads(sources), [])
+                self.assertEqual(list(include_paths(path, fixture_form)), list(fixtures))
+        # craft-zip's test with its paths in a fixture.
+        entry = self.ZIP_ENTRY.replace(
+            '        assert!(has_traversal_component(".."));\n        assert!(has_traversal_component("../"));\n',
+            '        let paths = include_str!("../tests/fixtures/paths/parent-traversal.txt");\n'
+            '        for path in paths.lines() {\n            assert!(has_traversal_component(path), "{path}");\n'
+            '        }\n')
+        workspace, sources = self.consumer('zip', {'crates/zip/src/lib.rs': self.ZIP_LIB, 'crates/zip/src/entry.rs': entry,
+                                                   'crates/zip/tests/fixtures/paths/parent-traversal.txt': '..\n../\n'})
+        self.assertEqual(workspace.undeclared_reads(sources), [])
+        self.assertEqual(list(include_paths('crates/zip/src/entry.rs', entry)),
+                         ['crates/zip/tests/fixtures/paths/parent-traversal.txt'])
+
 
 class GateSelectJobTests(unittest.TestCase):
     def test_every_job_reads_its_legs_from_the_select_job_or_os(self):
