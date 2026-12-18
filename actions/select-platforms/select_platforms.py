@@ -1154,16 +1154,15 @@ def table_loop(code, text, data):
     # A later `let` of the same name counts as a mention, so a shadowing initializer that reads the
     # table keeps its literals reads.
     start = data.end() if binding['kind'] == 'let' else blocks[-1]
-    uses = [use for use in re.finditer(NAME_USE + re.escape(name) + r'\b', code[:end])
-            if use.start() >= start and use.start() != binding.start('name')]
-    if len(uses) != 1 or any(captured == name and start <= position < end
-                             for captured, position in format_captures(code, text)) or _hidden_captures(
-                                 code, text, name, start, end):
+    uses = [position for position in _name_uses(code).get(name, ())
+            if start <= position < end and position != binding.start('name')]
+    if len(uses) != 1 or any(start <= position < end for position in _capture_positions(code, text).get(name, ())) \
+            or _hidden_captures(code, text, name, start, end):
         return None
     loop = re.compile(r'\bfor\s*&?\s*\(\s*(?P<names>\w+(?:\s*,\s*\w+)+)\s*,?\s*\)\s+in\s+&?\s*' + re.escape(name)
                       + r'(?:\s*\.\s*(?:iter|into_iter)\s*\(\s*\))?\s*\{')
-    for match in loop.finditer(code, max(0, uses[0].start() - 200), end):
-        if match.start() < uses[0].start() < match.end():
+    for match in loop.finditer(code, max(0, uses[0] - 200), end):
+        if match.start() < uses[0] < match.end():
             return match if _standard_iteration(code, match[0]) else None
     return None
 
@@ -2451,9 +2450,17 @@ def _name_uses(code):
 
 
 @functools.lru_cache(maxsize=64)
+def _capture_positions(code, text):
+    """The positions of each name that format_captures finds in `code`, read once per file."""
+    positions = {}
+    for captured, position in format_captures(code, text):
+        positions.setdefault(captured, []).append(position)
+    return positions
+
+
 def _captured_names(code, text):
-    """The names that format_captures finds in `code`, read once per file."""
-    return frozenset(captured for captured, _ in format_captures(code, text))
+    """The names that format_captures finds in `code`."""
+    return _capture_positions(code, text).keys()
 
 
 def _standard_method(code, name):
