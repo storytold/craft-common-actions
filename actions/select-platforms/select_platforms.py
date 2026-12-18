@@ -2596,9 +2596,11 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False, module_
                      for literal in STRING_LITERAL.finditer(code, data.start(), data.end())}
     child_module = module_child or CRATE_ROOT.fullmatch(posixpath.relpath(path, directory or '.')) is None
     _CHILD_MODULE[0] = child_module
-    # A print macro in a file that prints Cargo directives (`cargo:rustc-link-search=`) may pass the
-    # path to Cargo, so no table or call exemption applies there.
-    directives = 'cargo:' in text
+    # A file that writes to standard output with `print!` or `println!` may print Cargo directives
+    # (`cargo::rerun-if-changed=`) from a build script, also ones it builds from pieces, and a file
+    # that names `cargo` may print them some other way; either may pass the path to Cargo, so no
+    # table or call exemption applies there.
+    directives = 'cargo' in text.lower() or re.search(r'\bprint(?:ln)?\s*!', code) is not None
     if not directives:
         data_literals.update(tuple_data_literals(code, text))
     const_array_literals = {literal.start(): data for data in CONST_STRING_ARRAY.finditer(code)

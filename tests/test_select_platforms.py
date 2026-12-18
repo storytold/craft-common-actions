@@ -1833,7 +1833,7 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn fuzz(t: &[u8]) -> bool { t.is_empty() } fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { let r#token = TOKENS[0].as_bytes(); fuzz(r#token); '
             'for r#t in TOKENS { parse(r#t); } }',
-            'fn inspect(s: &str) { println!("{s}"); } const TOKENS: [&str; 1] = ["/../"]; '
+            'fn inspect(s: &str) { eprintln!("{s}"); } const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in TOKENS { #[cfg(unix)] inspect(t); } }',
             'fn parse(t: &str) -> bool { t.is_empty() } fn skip(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t); } else { skip(t); } } }',
@@ -2570,7 +2570,12 @@ class RunFromMemberReadTests(unittest.TestCase):
                                              'println!("cargo:rustc-link-search={}", id("../")); }', 'a', cwd_relative=True)),
                          ['.'])
         for text in ('fn main() { let rows = [("../", "x")]; for (p, l) in rows { println!("cargo::rerun-if-changed={}{}", p, l); } }',
-                     'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { println!("cargo::rerun-if-changed=.{}", s); } }'):
+                     'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { println!("cargo::rerun-if-changed=.{}", s); } }',
+                     # A directive built from pieces, and a print to standard output in a helper.
+                     'fn id(p: &str) -> &str { p } fn main() { '
+                     'println!(concat!("car", "go::rerun-if-changed={}b/data.txt"), id("../")); }',
+                     'fn inspect(s: &str) { println!("{s}"); } const TOKENS: [&str; 1] = ["/../"]; '
+                     'fn main() { for t in TOKENS { inspect(t); } }'):
             with self.subTest(text=text):
                 self.assertEqual(list(relative_paths('a/build.rs', text, 'a', cwd_relative=True)), ['.'])
         # The built-in `should_panic` and `ignore` attributes do not change the test.
