@@ -2509,6 +2509,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
             # A crate root with a module file, which may export an `assert_eq!` to the root's scope.
             'mod support; #[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
+            # A macro named alone beside a module file, which may export it and declare a function
+            # that shadows the helper.
+            'mod support; fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { dbg!(); std::assert!(check("../")); }',
             # A tuple table bound by an item, which a macro defined outside the function uses.
             'macro_rules! scan { () => { for (p, _) in ROWS { std::fs::read_dir(p).ok(); } }; } '
             '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; for (p, l) in ROWS { assert_eq!(p, l); } scan!(); }',
@@ -2562,6 +2565,10 @@ class RunFromMemberReadTests(unittest.TestCase):
         # give the table its own `len`.
         self.assertEqual(list(relative_paths('a/src/checks.rs', '#[test] fn t() { const STEPS: [&str; 1] = ["/../"]; '
                                              'let _ = STEPS.len(); }', 'a', cwd_relative=True)), ['.'])
+        # A build script that prints a Cargo directive may pass the printed path to Cargo.
+        self.assertEqual(list(relative_paths('a/build.rs', 'fn id(p: &str) -> &str { p } fn main() { '
+                                             'println!("cargo:rustc-link-search={}", id("../")); }', 'a', cwd_relative=True)),
+                         ['.'])
         # The built-in `should_panic` and `ignore` attributes do not change the test.
         self.assertEqual(list(relative_paths('a/tests/data.rs', helper + '#[test] #[should_panic(expected = "x")] #[ignore] '
                                              'fn t() { assert!(has_traversal("../")); }', 'a', cwd_relative=True)), [])

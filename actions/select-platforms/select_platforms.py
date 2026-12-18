@@ -1780,7 +1780,9 @@ def _file_keeps_standard_types(code):
                 or any(macro and call.strip() not in RUST_KEYWORDS and (call.split('::')[-1].strip() not in KNOWN_MACROS
                                   or call.split('::')[-1].strip() in _imports(code)
                                   or ('::' in call and not STANDARD_PATH.match(_without_keyword(call)))
-                                  or not _raw_macro_path_standard(code, call, start))
+                                  or not _raw_macro_path_standard(code, call, start)
+                                  # A module file may export a macro under a standard name.
+                                  or ('::' not in call and _declares_module_file(code)))
                        for call, macro, _, _, start in _call_argument_spans(code)))
 
 
@@ -2624,7 +2626,10 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False, module_
                 PREFIX_TEST_BEFORE.search(code, max(0, match.start() - 100), match.start())
                 or repeated
                 or match.start() in data_literals
-                or _in_module_scope(child_module, is_call_data, code, match.start(), match.end())):
+                # A print macro in a file that prints Cargo directives (`cargo:rustc-link-search=`)
+                # may pass the path to Cargo.
+                or ('cargo:' not in text
+                    and _in_module_scope(child_module, is_call_data, code, match.start(), match.end()))):
             continue
         elif literal.startswith('/'):
             # Parent steps alone with a leading slash, listed in a private `const` or `static` table
