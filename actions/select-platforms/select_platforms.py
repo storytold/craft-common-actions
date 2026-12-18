@@ -184,6 +184,9 @@ VALUE_MACROS = frozenset(('format', 'format_args', 'vec', 'matches'))
 MACRO_USE = r'#\s*\[\s*(?:cfg_attr\s*\((?:[^\[\]]|\[[^\[\]]*\])*\bmacro_use\b(?:[^\[\]]|\[[^\[\]]*\])*|macro_use\b[^\]]*)\]'
 # A `#[macro_export]` attribute, also one that `cfg_attr` applies on some platforms.
 MACRO_EXPORT = MACRO_USE.replace('macro_use', 'macro_export')
+# The macros that the `alloc` crate exports; another macro named through `alloc` comes from a crate
+# or module of that name.
+ALLOC_MACROS = frozenset(('format', 'vec'))
 # A macro path through `std`, `core` or `alloc`, absolute or not.
 STANDARD_PATH = re.compile(r'\s*(?P<absolute>::\s*)?(?P<crate>std|core|alloc)\s*::\s*\w+\s*\Z')
 # A hexadecimal or Unicode escape, which can spell a brace or a letter of a format capture, and a
@@ -1520,10 +1523,10 @@ def _macro_defined_at(code, name, position):
 
 def _is_data_macro(code, call, extra=frozenset(), position=None, call_start=None):
     """Whether the macro `call` is one of DATA_MACROS or `extra` and is either qualified with
-    `std`, `core` or `alloc` or is not a macro that the file defines or imports under that name from
-    another (`use scan as dbg;`) where the invocation at `position` can see it, which may pass its
-    arguments to a path call. Without `position`, a definition or import anywhere in the file
-    counts.
+    `std` or `core` (or `alloc`, for the macros of ALLOC_MACROS) or is not a macro that the file
+    defines or imports under that name from another (`use scan as dbg;`) where the invocation at
+    `position` can see it, which may pass its arguments to a path call. Without `position`, a
+    definition or import anywhere in the file counts.
 
     With `call_start`, the offset of the invocation, the check is strict, since the step cannot read
     a macro of another file or crate: the invocation must name the macro alone or through `std`,
@@ -1542,6 +1545,8 @@ def _is_data_macro(code, call, extra=frozenset(), position=None, call_start=None
     if name not in DATA_MACROS | extra:
         return False
     qualifier = STANDARD_PATH.match(call)
+    if qualifier is not None and qualifier['crate'] == 'alloc' and name not in ALLOC_MACROS:
+        return False
     if qualifier is not None and _standard_path(code, qualifier):
         return True
     if '::' in call:
@@ -1611,6 +1616,8 @@ def _strict_data_macro_in(code, call, extra, call_start, enclosing, child_module
     # In a module file the scope of the including or parent file, which the step does not read, may
     # bind the macro's name or `std` itself.
     if child_module:
+        return False
+    if qualifier is not None and qualifier['crate'] == 'alloc' and name not in ALLOC_MACROS:
         return False
     if qualifier is not None and _standard_path(code, qualifier, call_start, strict=True):
         return True
@@ -1754,6 +1761,15 @@ def _includes_code(code):
     return re.search(r'\binclude\s*!', code) is not None or any(
         re.sub(r'\s+', '', path).split('::')[-1].removeprefix('r#') == 'include'
         for use in re.finditer(r'\buse\b([^;]*);', code) for path, _ in _use_bindings(use[1]))
+
+
+@functools.lru_cache(maxsize=64)
+def _renames_include(code):
+    """Whether `code` imports the `include` macro under another name (`use std::include as load;`),
+    whose invocations the module graph does not resolve."""
+    return any(re.sub(r'\s+', '', path).split('::')[-1].removeprefix('r#') == 'include'
+               and bound.removeprefix('r#') != 'include'
+               for use in re.finditer(r'\buse\b([^;]*);', code) for path, bound in _use_bindings(use[1]))
 
 
 @functools.lru_cache(maxsize=64)
@@ -3628,10 +3644,13 @@ class Workspace:
         run_sources = self.run_sources(graph, compiled['nodes'], codes)
         # The files that another file declares or includes as a module, in any context.
         children = {target for targets in graph.values() for target, _ in targets}
+        # An `include` macro imported under another name may include any file, so every file may be
+        # a module of another.
+        renamed_include = any(code is not None and _renames_include(code) for code in codes.values())
         for (path, reader) in sorted(reads):
             text = sources[path]
             code = codes.get(path)
-            child = path in children
+            child = renamed_include or path in children
             found = reads[(path, reader)] | set(include_paths(path, text, code))
             found.update(relative_paths(path, text, self.dirs[reader], code, module_child=child))
             if self.runs_from_member(path, code if code is not None else text, reader, run_sources):

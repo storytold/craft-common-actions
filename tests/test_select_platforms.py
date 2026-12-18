@@ -1577,6 +1577,19 @@ class RunFromMemberReadTests(unittest.TestCase):
         Path('a/helper.rs').write_text(sources['a/helper.rs'])
         self.assertEqual(workspace.undeclared_reads(sources), [('a/helper.rs', 'b/data/x.txt', 'a')])
 
+    def test_a_table_in_a_file_that_a_renamed_include_may_load_stays_a_read(self):
+        # A build script that loads the test file with `include!` under another name sees the table.
+        table = 'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }\n'
+        for build, expected in (('fn main() {}\n', []),
+                                ('use std::include as load; fn main() { load!("tests/table.rs"); }\n',
+                                 [('a/tests/table.rs', '.', 'a')])):
+            with self.subTest(build=build):
+                sources = {'a/src/lib.rs': '', 'a/build.rs': build, 'a/tests/table.rs': table, 'b/src/lib.rs': ''}
+                members = {'a': ('a', [('lib', 'a/src/lib.rs'), ('custom-build', 'a/build.rs'), ('test', 'a/tests/table.rs')]),
+                           'b': ('b', [('lib', 'b/src/lib.rs')])}
+                workspace = self.workspace(sources, members)
+                self.assertEqual(workspace.undeclared_reads(sources), expected)
+
     def test_a_file_shared_with_a_build_script_is_run_code_only_for_the_build_scripts_member(self):
         sources = {'a/src/lib.rs': '', 'a/build.rs': '#[path = "../b/src/shared.rs"]\nmod shared;\nfn main() {}\n',
                    'a/data.txt': 'x\n', 'b/src/lib.rs': 'mod shared;\n',
@@ -1715,6 +1728,8 @@ class RunFromMemberReadTests(unittest.TestCase):
                      'fn main() { let root = "../".repeat(1); std::fs::read_dir(root.as_str()).unwrap(); }\n',
                      'fn main() { std::fs::read_dir(("../".repeat(1))).unwrap(); }\n',
                      'fn main() { consume("../".repeat(1)); }\n',
+                     # The `alloc` crate exports no assert macro, so this one comes from a crate of that name.
+                     'fn main() { let up = "../".repeat(1); alloc::assert_eq!(up, "x"); }\n',
                      # A capture inside a data macro that is also inside a path call reads.
                      'fn main() { for (p, label) in [("../", "root")] { '
                      'assert_eq!(std::fs::read_dir(format!("{p}")).is_ok(), true); } }\n',
@@ -2525,6 +2540,10 @@ class RunFromMemberReadTests(unittest.TestCase):
             # an attribute macro on a neighboring item, which may emit a function of the helper's name.
             'mod core {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
             'mod alloc; fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { alloc::dbg!(); assert!(parse("../")); }',
+            # The `alloc` crate exports no assert or print macro, so such a path names a crate of that name.
+            'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { alloc::assert!(parse("../")); }',
+            'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::alloc::assert!(parse("../")); }',
+            '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { alloc::assert_eq!(p, l); } }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[cfg(test)] mod tests { use super::*; #[emit] struct S; '
             '#[test] fn t() { assert!(parse("../")); } }',
             # A value named like a primitive type, whose comparison may run another type's code, and
