@@ -383,7 +383,8 @@ jobs:
           printf 'fn main() {}\n' > "$X/std-check.rs"
           rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
       # The restore copies the debug profile's dependency artifacts into the guest. A restore that
-      # times out leaves a partial target, which the build deletes before it starts.
+      # times out leaves a partial target, which the build deletes before it starts. After such a
+      # restore the package and save steps copy only the profiles this job exports from the guest.
       - name: Restore FreeBSD Cargo cache
         id: cargo-cache
         if: inputs.nightly-app == ''

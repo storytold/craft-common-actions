@@ -37,7 +37,7 @@ class CargoCacheTests(unittest.TestCase):
                         HOME=str(self.root / "home"), RUNNER_TEMP=str(self.root / "host"),
                         FIXTURE_GUEST=str(self.guest), REAL_RSYNC=shutil.which("rsync"),
                         CACHE_PHASE="restore", CACHE_PROFILE="debug", CACHE_TARGET="", CACHE_CAN_SAVE="true",
-                        CACHE_PACKAGE_FALLBACK="false",
+                        CACHE_PACKAGE_FALLBACK="false", CACHE_MATCHED_KEY="freebsd-cargo-v3-fixture",
                         CACHE_CONFIGURATION='{"features":"heif","fonts":"abc"}',
                         CACHE_SOURCE_HASH="lock-and-build-config", GITHUB_SHA="commit1",
                         GITHUB_WORKSPACE=str(self.root),
@@ -204,6 +204,10 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
             "ring-3333333333333333": "cargo:rustc-link-search=native=/var/tmp/out\ncargo:rustc-link-lib=static=ring_core\n",
             "serde-4444444444444444": "cargo:rerun-if-changed=build.rs\n",
             "libc-8888888888888888": "cargo:rustc-cfg=freebsd14\ncargo::rustc-check-cfg=cfg(freebsd14)\n",
+            "rpath-9999999999999999": "cargo:rustc-link-arg=-Wl,-rpath,/opt/lib\n",
+            "linker-aaaaaaaaaaaaaaaa": "cargo::rustc-link-arg-bins=-lfoo\n",
+            "harness-bbbbbbbbbbbbbbbb": "cargo:rustc-link-arg-bin=app=-Wl,--as-needed\ncargo:rustc-link-arg-tests=-lbar\n",
+            "plugin-cccccccccccccccc": "cargo:rustc-cdylib-link-arg=-lbaz\n",
         }
         profiles = ["target/debug", "target/release", "target/aarch64-unknown-freebsd/debug"]
         for profile in profiles:
@@ -213,7 +217,7 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
             self.write(self.cache, f"{profile}/deps/libgtk_sys-0123456789abcdef.rlib", "rlib")
         result = self.run_script(step["run"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("build script runs to repeat after a package update: 21", result.stdout)
+        self.assertIn("build script runs to repeat after a package update: 33", result.stdout)
         for profile in profiles:
             for unit in outputs:
                 kept = unit.startswith(("serde-", "libc-"))
@@ -456,6 +460,95 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         self.assertFalse(any((self.guest / "var/tmp/craft-target/release").iterdir()))
         self.transfer("save")
         self.assertEqual((self.cache / "target/release/app").read_text(), "cached-release")
+
+    def forget_verified_profiles(self):
+        step = next(s for s in ACTION["runs"]["steps"] if s.get("name") == "Forget the profiles an earlier restore verified")
+        self.assertEqual(step["if"], "inputs.phase == 'restore'")
+        result = self.run_script(step["run"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def interrupted_fallback_restore(self):
+        # actions/cache restored an entry from before a package update, and the restore timed out
+        # before the invalidation step finished, so the transfer never ran.
+        self.forget_verified_profiles()
+        self.write(self.cache, "target/debug/build/gtk-sys-0123456789abcdef/output", "cargo:rustc-link-lib=gtk-3\n")
+        self.write(self.cache, "target/release/build/gtk-sys-0123456789abcdef/output", "cargo:rustc-link-lib=gtk-3\n")
+        self.write(self.cache, "target/release/deps/libgtk_sys-0123456789abcdef.rlib", "stale-release")
+        self.write(self.cache, "registry/src/dependency/lib.rs", "source")
+        # The build step empties the guest after a failed restore and compiles the debug profile again.
+        self.write(self.guest, "var/tmp/craft-target/debug/deps/libdependency.rlib", "fresh-debug")
+
+    def test_interrupted_restore_keeps_the_host_release_profile_out_of_package_and_save(self):
+        self.interrupted_fallback_restore()
+        self.transfer("package")
+        self.assertEqual((self.cache / "target/debug/deps/libdependency.rlib").read_text(), "fresh-debug")
+        self.assertFalse((self.cache / "target/debug/build/gtk-sys-0123456789abcdef").exists())
+        self.assertEqual(list((self.cache / "target/release").rglob("*")), [])
+        self.assertEqual(list((self.guest / "var/tmp/craft-target/release").iterdir()), [])
+        # The package step builds a new release profile; the save keeps it and the fresh debug export.
+        self.write(self.guest, "var/tmp/craft-target/release/deps/librelease.rlib", "fresh-release")
+        self.transfer("save")
+        self.assertEqual((self.cache / "target/debug/deps/libdependency.rlib").read_text(), "fresh-debug")
+        self.assertEqual(sorted(p.name for p in (self.cache / "target/release/deps").iterdir()), ["librelease.rlib"])
+        self.assertEqual((self.cache / "registry/src/dependency/lib.rs").read_text(), "source")
+
+    def test_interrupted_restore_saves_no_host_profile_the_guest_did_not_replace(self):
+        self.interrupted_fallback_restore()
+        # No package check, and the build step removed every guest profile but debug.
+        self.transfer("save")
+        self.assertEqual((self.cache / "target/debug/deps/libdependency.rlib").read_text(), "fresh-debug")
+        self.assertFalse((self.cache / "target/release").exists())
+
+    def test_interrupted_restore_with_an_empty_guest_profile_saves_nothing_for_it(self):
+        self.interrupted_fallback_restore()
+        shutil.rmtree(self.guest / "var/tmp/craft-target/debug")
+        (self.guest / "var/tmp/craft-target/debug").mkdir()
+        (self.guest / "var/tmp/craft-target/release").mkdir()
+        self.transfer("save")
+        self.assertFalse((self.cache / "target/debug").exists())
+        self.assertFalse((self.cache / "target/release").exists())
+
+    def test_failed_transfer_into_the_guest_leaves_the_restore_unverified(self):
+        self.forget_verified_profiles()
+        self.write(self.cache, "target/release/deps/libdependency.rlib", "cached-release")
+        self.write(self.cache, "target/debug/deps/libdependency.rlib", "cached-debug")
+        real = self.tools / "rsync"
+        failing = self.tools / "rsync-failing"
+        failing.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(30)\n")
+        failing.chmod(0o755)
+        real.rename(self.tools / "rsync-real")
+        failing.rename(real)
+        result = self.run_script(TRANSFER, CACHE_PHASE="restore")
+        self.assertEqual(result.returncode, 30, result.stdout + result.stderr)
+        real.unlink()
+        (self.tools / "rsync-real").rename(real)
+        shutil.rmtree(self.guest / "var/tmp/craft-target")
+        self.transfer("save")
+        self.assertFalse((self.cache / "target/release").exists())
+        self.assertFalse((self.cache / "target/debug").exists())
+
+    def test_a_restore_that_matched_nothing_starts_from_an_empty_host_copy(self):
+        # Part of an entry whose download or extraction failed.
+        self.write(self.cache, "target/debug/deps/libpartial.rlib", "partial")
+        self.write(self.cache, "registry/src/partial/lib.rs", "partial")
+        self.transfer("restore", CACHE_MATCHED_KEY="")
+        self.assertEqual(list((self.guest / "var/tmp/craft-target/debug").iterdir()), [])
+        self.assertFalse((self.guest / "var/tmp/craft-cargo/registry/src").exists())
+        self.assertFalse((self.cache / "target/debug/deps").exists())
+
+    def test_the_verified_record_is_cleared_first_and_never_cached(self):
+        self.transfer("restore")
+        self.assertTrue((self.root / "home/.cache/craft-freebsd-cargo-verified/restore").exists())
+        self.forget_verified_profiles()
+        self.assertFalse((self.root / "home/.cache/craft-freebsd-cargo-verified").exists())
+        names = [s.get("name") for s in ACTION["runs"]["steps"]]
+        self.assertLess(names.index("Forget the profiles an earlier restore verified"),
+                        names.index("Restore guest Cargo data on the host"))
+        for step in ACTION["runs"]["steps"]:
+            if step.get("uses", "").startswith("actions/cache/"):
+                self.assertNotIn("verified", step["with"]["path"])
+        transfer = next(s for s in ACTION["runs"]["steps"] if s.get("name") == "Transfer Cargo data across the VM boundary")
+        self.assertEqual(transfer["env"]["CACHE_MATCHED_KEY"], "${{ steps.restore.outputs.cache-matched-key }}")
 
     def test_cross_target_round_trip_keeps_the_triple_directory(self):
         triple = "aarch64-unknown-freebsd"

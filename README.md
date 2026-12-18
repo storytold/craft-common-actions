@@ -561,7 +561,10 @@ nothing. The build step stops when it has run for 260 minutes (the job's limit i
 and `rustc` in the guest, linkers and build scripts included, so the save can copy what the build compiled; the next run continues from it. Restore, checkpoint and save
 failures are non-blocking. In `freebsd.yml` the restore has a 20-minute time budget, the
 checkpoint 10 minutes and the save step 25 minutes; `release.yml` keeps 10 minutes for each. A failed
-restore discards partial guest data before building; a failed checkpoint discards
+restore discards partial guest data before building, and after it the checkpoint and the save
+use only the compiled profiles that job exported from the guest: a restored profile on the
+host is never copied back into the guest or saved unless the restore, including the
+package-update step, finished. A failed checkpoint discards
 the partial release profile before packaging. Required build/package steps reclaim
 debug disk space independently of the optional checkpoint. GitHub's normal repository and branch cache access rules apply.
 The VM's base image cache is separate from this Cargo cache. PR runs turn the VM action's
