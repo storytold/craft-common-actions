@@ -110,6 +110,8 @@ TOML_TOKEN = re.compile(r'''[\[\]{}]|#[^\n]*|"""(?:[^"\\]|\\.|"(?!""))*"{3,5}|"(
 # opening delimiter, and (in a basic string) each line-ending `\` with the whitespace after it.
 ML_BASIC_LEAD = re.compile(r'(?:\r?\n)?(?:\\[ \t]*\r?\n[ \t\r\n]*)*')
 ML_LITERAL_LEAD = re.compile(r'(?:\r?\n)?')
+# The characters Rust reads as white space (Unicode Pattern_White_Space).
+RUST_WHITESPACE = '\t\n\x0b\x0c\r \x85\u200e\u200f\u2028\u2029'
 # The key escaped_keys puts first in a path that is relative to the table its text starts in.
 INHERITED = '\0'
 # A line continuation in a multiline basic string: a `\` at a line's end, white space after it
@@ -158,12 +160,15 @@ def tracked(root, name):
     RuntimeError when the directory is a git work tree and git cannot list its files."""
     if (root / '.git').exists():
         try:
-            result = subprocess.run(['git', 'ls-files', '-z', '--', name, f'*/{name}'], cwd=root,
-                                    capture_output=True, check=True)
+            # Every tracked file is listed and matched by its name here, so pathspec settings
+            # (GIT_GLOB_PATHSPECS, GIT_LITERAL_PATHSPECS and others) do not change the list.
+            result = subprocess.run(['git', 'ls-files', '-z'], cwd=root, capture_output=True, check=True)
         except (OSError, subprocess.CalledProcessError) as error:
             detail = getattr(error, 'stderr', None) or b''
             raise RuntimeError(f'git ls-files failed: {detail.decode(errors="replace").strip() or error}') from error
-        return sorted(path.decode('utf-8', 'surrogateescape') for path in result.stdout.split(b'\0') if path)
+        wanted = os.fsencode(name)
+        return sorted(path.decode('utf-8', 'surrogateescape') for path in result.stdout.split(b'\0')
+                      if path.rsplit(b'/', 1)[-1] == wanted)
     found = []
     for directory, subdirectories, files in os.walk(root):
         subdirectories[:] = sorted(d for d in subdirectories if not d.startswith('.') and d not in SKIP_DIRS)
@@ -660,6 +665,39 @@ def manifest_pins(path, text):
     return pins, problems
 
 
+def without_shebang(text):
+    """text with a leading shebang line replaced by spaces, its newline kept, as rustc skips it: a
+    `#!` at the start that is not followed by a `[` (an inner attribute, which is kept) past white
+    space and comments that are not doc comments."""
+    if not text.startswith('#!'):
+        return text
+    i, n = 2, len(text)
+    while True:
+        while i < n and text[i] in RUST_WHITESPACE:
+            i += 1
+        doc_line = text.startswith(('//!', '///'), i) and not text.startswith('////', i)
+        doc_block = text.startswith(('/*!', '/**'), i) and not text.startswith(('/**/', '/***'), i)
+        if text.startswith('//', i) and not doc_line:
+            end = text.find('\n', i)
+            i = n if end < 0 else end
+        elif text.startswith('/*', i) and not doc_block:
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith('/*', i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith('*/', i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        else:
+            break
+    if text.startswith('[', i):
+        return text
+    end = text.find('\n')
+    end = len(text) if end < 0 else end
+    return ' ' * end + text[end:]
+
+
 def blank_code(code, strings=False):
     """code with every `//` and (nested) `/* */` comment replaced by spaces, newlines kept. With
     strings, the contents of string literals (raw strings included) are blanked too, their quotes
@@ -773,6 +811,7 @@ def rev_constants(text, constant):
     a template is read like one outside a macro."""
     declaration = re.compile(rf'(?<![\w$])const\s+(?:r#)?{re.escape(constant)}\s*:\s*{STR_TYPE.pattern}\s*=\s*')
     literal = re.compile(r'(?:"((?:[^"\\]|\\.)*)"|r(#*)"(.*?)"\2)(?=\s*;)', re.S)
+    text = without_shebang(text)
     code = blank_code(text)
     blanked = blank_code(text, strings=True)
     # The groups are sorted by start and nest without crossing, and the declarations come in order:
@@ -875,8 +914,9 @@ class OutsideCheckout(Exception):
     pass
 
 
-def read_file(root, path):
-    """The UTF-8 text of root/path, its line ends read as `\\n`; raises OutsideCheckout, before
+def read_file(root, path, rust=False):
+    """The UTF-8 text of root/path, its line ends read as `\\n` (with rust, after without_shebang
+    blanks a leading shebang line, which ends at the first `\\n`); raises OutsideCheckout, before
     reading it, when the path (its links followed) leads outside root, OSError or
     UnicodeDecodeError when it cannot be read, and FileTooLarge, before reading it, when it holds
     more than MAX_FILE_BYTES bytes."""
@@ -910,7 +950,10 @@ def read_file(root, path):
     if len(data) > MAX_FILE_BYTES:
         raise FileTooLarge()
     # Cargo and rustc accept a leading byte order mark, and so does the check.
-    return data.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
+    text = data.decode('utf-8-sig')
+    if rust:
+        text = without_shebang(text)
+    return text.replace('\r\n', '\n').replace('\r', '\n')
 
 
 def collect(root, extra):
@@ -942,7 +985,7 @@ def collect(root, extra):
             problems += wrong
     for path, constant, repo in extra:
         try:
-            text = read_file(root, path)
+            text = read_file(root, path, rust=True)
         except FileTooLarge:
             problems.append((path, None, f'{path}: {too_large} for {constant}'))
             continue

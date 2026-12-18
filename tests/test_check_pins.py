@@ -1335,6 +1335,17 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn('crates/x/Cargo.toml: cannot read it', output)
 
+    def test_nested_manifests_are_found_whatever_the_pathspec_settings(self):
+        self.write('Cargo.toml', '[package]\nname = "app"\n')
+        self.write('crates/editor/x/Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "{OPEN_HEAD}" }}\n')
+        self.commit_all()
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', OPEN_HEAD, 'ahead'), '/search/issues': {'items': []}}
+        for setting in ('GIT_GLOB_PATHSPECS', 'GIT_LITERAL_PATHSPECS', 'GIT_ICASE_PATHSPECS'):
+            with self.subTest(setting=setting), patch.dict(os.environ, {setting: '1'}):
+                code, output, _ = self.run_check(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(f'crates/editor/x/Cargo.toml: storytold/x@{OPEN_HEAD[:10]} is not on main', output)
+
     def test_a_tracked_manifest_under_a_non_ascii_directory_is_read(self):
         self.write('crates/café/Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com:443/storytold/x", rev = "{MERGED}" }}\n')
         self.commit_all()
@@ -2001,6 +2012,27 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
         self.assertNotIn('head of open', output)
+
+    def test_a_rev_constant_after_a_shebang_line_is_checked(self):
+        answers = {**compare('storytold/egui', 'next', OTHER, 'diverged'), '/search/issues': {'items': []}}
+        for first in ('#!/usr/bin/env -S cargo +nightly -Zscript \'say "hi\'\n', '#!/bin/x\r\'a"b\'\n', '#![allow(dead_code)]\n',
+                      '#!\n[allow(dead_code)]\n'):
+            with self.subTest(first=first):
+                self.write('src/fork.rs', first + 'pub const REV: &str = "' + OTHER + '";\n')
+                code, output, _ = self.run_check(answers, '--extra-rev-files', 'src/fork.rs:REV=storytold/egui')
+                self.assertEqual(code, 1, output)
+                self.assertIn(f'src/fork.rs: storytold/egui@{OTHER[:10]} is not on next', output)
+        self.assertEqual(check_pins.without_shebang('#! /* x */ [a]\n'), '#! /* x */ [a]\n')
+        # Rust's white space includes U+200E and leaves out U+00A0.
+        self.assertEqual(check_pins.without_shebang('#!\u200e[a]\n'), '#!\u200e[a]\n')
+        self.assertEqual(check_pins.without_shebang('#!\u00a0[a]\nx'), '      \nx')
+        # Doc comments are not skipped; ordinary ones, nested ones included, are.
+        for kept in ('#! // x\n[a]\n', '#! /* a /* b */ c */ [a]\n', '#!/**/[a]\n', '#!/*** x */[a]\n', '#!////x\n[a]\n'):
+            self.assertEqual(check_pins.without_shebang(kept), kept, kept)
+        for doc in ('#!/** x */[a]\n', '#!/*! x */[a]\n', '#!/// x\n[a]\n', '#!//! x\n[a]\n'):
+            line = doc.split('\n')[0]
+            self.assertEqual(check_pins.without_shebang(doc), ' ' * len(line) + doc[len(line):], doc)
+        self.assertEqual(check_pins.without_shebang('#!/bin/sh "\nx'), '           \nx')
 
     def test_a_named_constant_missing_from_its_file_fails(self):
         self.write('src/fork.rs', 'pub const GIT: &str = "https://github.com/storytold/egui.git";\n')
