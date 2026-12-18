@@ -127,16 +127,19 @@ CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|.)|[^
 # A branch in integration-branches: no whitespace, control characters or the characters git refuses
 # in a ref name (`~ ^ : ? * [ \`), and no comma or `=`, which separate the input's items.
 BRANCH_NAME = re.compile(r'^[^\s\x00-\x1f\x7f~^:?*\[\\,=]{1,255}$')
-REPO_NAME = re.compile(r'^[\w.-]+/[\w.-]+$')
+REPO_NAME = re.compile(r'^[\w.-]+/[\w.-]+$', re.ASCII)
 SKIP_DIRS = {'target', 'node_modules'}
 # The manifest tables whose entries are dependencies, at the top level and under [target.<cfg>].
 DEPENDENCY_TABLES = ('dependencies', 'dev-dependencies', 'dev_dependencies', 'build-dependencies',
                      'build_dependencies')
 RAW_STRING = re.compile(r'[bc]?r(#*)"')
+# White space in a Rust declaration: Python's \s, and the two marks rustc also reads as white space.
+RS = r'[\s\u200e\u200f]'
 # The type of a string slice constant: `&str` or `&'static str`, with str optionally spelled by its
 # path in core or std, and either the whole type or str in parentheses.
-STR_TYPE = re.compile(r"(?:\(\s*)*&\s*(?:'static(?:\s+|(?=::|\()))?(?:\(\s*)*"
-                      r"(?:(?:::\s*)?(?:r#)?(?:core|std)\s*::\s*(?:r#)?primitive\s*::\s*)?(?:r#)?str(?![\w$])(?:\s*\))*")
+STR_TYPE = re.compile(rf"(?:\({RS}*)*&{RS}*(?:'static(?:{RS}+|(?=::|\()))?(?:\({RS}*)*"
+                      rf"(?:(?:::{RS}*)?(?:r#)?(?:core|std){RS}*::{RS}*(?:r#)?primitive{RS}*::{RS}*)?(?:r#)?str(?![\w$])"
+                      rf"(?:{RS}*\))*")
 
 
 class Pin:
@@ -766,11 +769,11 @@ def blank_code(code, strings=False):
 
 # A `macro_rules!` definition's start: its name (any run of characters that are not whitespace,
 # brackets or punctuation that ends a name) and the bracket that opens its body.
-MACRO_RULES = re.compile(r'(?<![\w$])macro_rules\s*!\s*[^\s(){}\[\]!;,=]+\s*([({\[])')
+MACRO_RULES = re.compile(rf'(?<![\w$])macro_rules{RS}*!{RS}*[^\s\u200e\u200f(){{}}\[\]!;,=]+{RS}*([({{\[])')
 CLOSING = {'(': ')', '{': '}', '[': ']'}
 # A macro template's value that is one metavariable and nothing else: `$` and a name (any run of
 # characters that are not whitespace or punctuation), then `;`, in code whose comments are blanked.
-METAVARIABLE = re.compile(r'\$\s*(?:r#)?[^\s;:.,+\-*/%&|^!<>=?@#$"\'`~(){}\[\]]+\s*;')
+METAVARIABLE = re.compile(rf'\${RS}*(?:r#)?[^\s\u200e\u200f;:.,+\-*/%&|^!<>=?@#$"\'`~(){{}}\[\]]+{RS}*;')
 
 
 def macro_spans(code):
@@ -820,8 +823,8 @@ def rev_constants(text, constant):
     no value (in a trait) are not read, and neither are declarations in a `macro_rules!` rule's
     matcher or in its template when the value is a metavariable (`$rev`); any other declaration in
     a template is read like one outside a macro."""
-    declaration = re.compile(rf'(?<![\w$])const\s+(?:r#)?{re.escape(constant)}\s*:\s*{STR_TYPE.pattern}\s*=\s*')
-    literal = re.compile(r'(?:"((?:[^"\\]|\\.)*)"|r(#*)"(.*?)"\2)(?=\s*;)', re.S)
+    declaration = re.compile(rf'(?<![\w$])const{RS}+(?:r#)?{re.escape(constant)}{RS}*:{RS}*{STR_TYPE.pattern}{RS}*={RS}*')
+    literal = re.compile(rf'(?:"((?:[^"\\]|\\.)*)"|r(#*)"(.*?)"\2)(?={RS}*;)', re.S)
     text = without_shebang(text)
     code = blank_code(text)
     blanked = blank_code(text, strings=True)
@@ -883,6 +886,12 @@ def unescape(body):
     return None if invalid else value
 
 
+def valid_repo(name):
+    """Whether name is owner/repo in ASCII word characters, dots and hyphens, neither part `.` or
+    `..`, before any change of case."""
+    return bool(REPO_NAME.fullmatch(name)) and not {'.', '..'} & set(name.split('/'))
+
+
 def parse_extra(lines):
     """[(path, constant, owner/repo)] from `path:CONSTANT=owner/repo` lines; raises ValueError."""
     entries = []
@@ -891,8 +900,8 @@ def parse_extra(lines):
         if not line:
             continue
         # The path is everything before the last `:`, so a path may hold a colon.
-        match = re.fullmatch(r'(.+):([A-Za-z_][A-Za-z0-9_]*)=([\w.-]+/[\w.-]+)', line)
-        if not match:
+        match = re.fullmatch(r'(.+):([A-Za-z_][A-Za-z0-9_]*)=([^=]+)', line)
+        if not match or not valid_repo(match[3]):
             raise ValueError(f'extra-rev-files line is not path:CONSTANT=owner/repo: {line}')
         entries.append((match[1].strip(), match[2], match[3].lower()))
     return entries
@@ -908,9 +917,10 @@ def parse_branches(text):
         if not item:
             continue
         repo, _, branch = item.partition('=')
-        repo, branch = repo.strip().lower(), branch.strip()
-        if not REPO_NAME.fullmatch(repo) or not BRANCH_NAME.fullmatch(branch):
+        repo, branch = repo.strip(), branch.strip()
+        if not valid_repo(repo) or not BRANCH_NAME.fullmatch(branch):
             raise ValueError(f'integration-branches item is not owner/repo=branch: {item}')
+        repo = repo.lower()
         if branches.get(repo, branch) != branch:
             raise ValueError(f'integration-branches names two branches for {repo}: {branches[repo]} and {branch}')
         branches[repo] = branch

@@ -1185,6 +1185,15 @@ class CheckPinsTests(unittest.TestCase):
     def test_an_extra_rev_file_path_may_hold_a_colon(self):
         self.assertEqual(check_pins.parse_extra('src/a:b.rs:REV=storytold/egui'), [('src/a:b.rs', 'REV', 'storytold/egui')])
 
+    def test_input_repository_names_are_checked_as_ascii_before_their_case_changes(self):
+        self.assertEqual(check_pins.parse_extra('a=b.rs:REV=StoryTold/Egui'), [('a=b.rs', 'REV', 'storytold/egui')])
+        self.assertEqual(check_pins.parse_branches('StoryTold/Egui=next'), {'storytold/egui': 'next'})
+        for repo in ('storytold/\u212aegui', 'st\u0131rytold/egui', 'storytold/..', './egui', 'storytold/egui/x'):
+            with self.assertRaises(ValueError, msg=repo):
+                check_pins.parse_extra(f'fork.rs:REV={repo}')
+            with self.assertRaises(ValueError, msg=repo):
+                check_pins.parse_branches(f'{repo}=main')
+
     def test_requests_and_the_token_go_only_to_github_coms_api(self):
         sent = []
 
@@ -2059,6 +2068,13 @@ class CheckPinsTests(unittest.TestCase):
             line = doc.split('\n')[0]
             self.assertEqual(check_pins.without_shebang(doc), ' ' * len(line) + doc[len(line):], doc)
         self.assertEqual(check_pins.without_shebang('#!/bin/sh "\nx'), '           \nx')
+
+    def test_rust_white_space_marks_separate_the_parts_of_a_rev_constant(self):
+        # rustc reads U+200E and U+200F as white space.
+        text = 'pub const\u200eREV\u200f: &\u200e\'static\u200estr =\u200e"' + OTHER + '"\u200f;\n'
+        self.assertEqual(check_pins.rev_constants(text, 'REV'), [(1, OTHER)])
+        text = 'macro_rules!\u200em { ($rev:expr) => { const REV: &str = $\u200erev\u200e; } }\n'
+        self.assertEqual(check_pins.rev_constants(text, 'REV'), [])
 
     def test_a_named_constant_missing_from_its_file_fails(self):
         self.write('src/fork.rs', 'pub const GIT: &str = "https://github.com/storytold/egui.git";\n')
