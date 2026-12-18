@@ -95,7 +95,7 @@ RATE_LIMIT_BODY_SECONDS = 5
 GITHUB_URL = re.compile(
     r'^(?:https://(?:[^@/?#\\]*@)?github\.com(?::443)?|ssh://git@github\.com(?::22)?|ssh://git@ssh\.github\.com:443)'
     r'/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$',
-    re.IGNORECASE)
+    re.IGNORECASE | re.ASCII)
 # A lockfile's git source: the URL, an optional query and the commit, with no line break in the URL
 # or the query (matched against the whole value).
 LOCK_SOURCE = re.compile(r'git\+([^?#\r\n]+)(?:\?[^#\r\n]*)?#(.*)', re.S)

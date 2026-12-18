@@ -274,6 +274,9 @@ class CheckPinsTests(unittest.TestCase):
         self.write('Cargo.toml', f'[dependencies]\negui = {{ git = "HTTPS://GitHub.com/storytold/egui", rev = "{MERGED}" }}\n')
         code, output, _ = self.run_check(compare('storytold/egui', 'next', MERGED, 'identical'))
         self.assertEqual(code, 0, output)
+        # Only ASCII letters fold: a dotless i or a Kelvin sign is another host.
+        for url in ('https://g\u0131thub.com/storytold/egui', 'ssh://git@github.com/storytold/\u212aegui'):
+            self.assertIsNone(check_pins.repo_of(url), url)
 
     def test_a_pull_request_that_only_mentions_the_commit_is_not_named(self):
         self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
