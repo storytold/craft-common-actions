@@ -382,14 +382,22 @@ jobs:
           # Compile and link a program against the installed standard library.
           printf 'fn main() {}\n' > "$X/std-check.rs"
           rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
+      # The restore copies the debug profile's dependency artifacts into the guest. A restore that
+      # times out leaves a partial target, which the build deletes before it starts. After such a
+      # restore the package and save steps copy only the profiles this job exports from the guest.
       - name: Restore FreeBSD Cargo cache
         id: cargo-cache
         if: inputs.nightly-app == ''
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 20
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
         with:
+          # Test builds restore the previous entry after a FreeBSD package update.
+          # release.yml keeps the package versions in every restore key.
+          package-fallback: true
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
+          # The aarch64 package archives "Set up the aarch64 cross toolchain" extracts into the sysroot.
+          target-packages: ${{ matrix.arch == 'aarch64' && '/var/tmp/craft-cross/cache' || '' }}
           configuration: ${{ toJSON(inputs) }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
       # Host ENOSPC can kill the runner before it uploads the guest build log.
@@ -638,7 +646,10 @@ jobs:
             fi
           fi
       # package.sh builds for the guest's own architecture, so the cross-compiled aarch64
-      # leg stops after the build.
+      # leg stops after the build. The package step deletes the debug profile, so only this step
+      # can copy it to the cache. The copy updates the restored host copy in place; without a
+      # restored debug profile it can take longer than 10 minutes (VectorCraft, 2026-12-13 and
+      # 2026-12-16), and the save after a failed or timed-out build copies it instead.
       - name: Checkpoint tests and restore the release profile
         id: package-cache
         continue-on-error: true
@@ -995,12 +1006,14 @@ jobs:
           GUEST
       # Saves after a failed or timed-out build too, so the next run continues from the units
       # this one compiled. A build that failed after its restore failed started from an empty
-      # target and is not saved. With the 10-minute restore, the 260-minute build, 2 minutes to
-      # stop it and 2 for the final report, 15 minutes keeps 70 of the 360 for VM setup.
+      # target and is not saved. After a timed-out build on 2026-12-14, 12-16, 12-17 and 12-18,
+      # the save copied the registry and git sources and was still copying the debug profile at
+      # 15 minutes. With the 20-minute restore, the 260-minute build, 2 minutes to stop it and 2
+      # for the final report, 25 minutes keeps 51 of the 360 for VM setup.
       - name: Save FreeBSD Cargo cache
         if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && !cancelled() && !(failure() && steps.cargo-cache.outcome != 'success') && steps.cargo-cache.outputs.key != '' && steps.cargo-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        timeout-minutes: 15
+        timeout-minutes: 25
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
         with:
           phase: save

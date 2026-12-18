@@ -533,7 +533,14 @@ same toolchain, configuration and profile, so a release that only bumps a versio
 or a PR that touches a manifest, still restores compiled dependencies instead of
 rebuilding them cold; Cargo's own fingerprints decide which of those artifacts
 are still valid. Toolchain, configuration and profile changes start a new cache
-without a fallback. A run saves only when no entry for the same exact match was saved that
+without a fallback. In `release.yml` a change to the installed package versions starts a
+new cache too. `freebsd.yml` passes `package-fallback: true`: its restore tries an entry for
+the same packages first, then an entry saved before the FreeBSD package repository updated a
+package. For the aarch64 cross build, the package archives fetched into its sysroot (passed as
+`target-packages`, each with its SHA-256) count as installed packages too. After such a restore, the action deletes the build script output and fingerprint of
+every dependency whose build script links anything (C code it compiled included) or prints a
+path under `/usr/local`, so Cargo runs those build scripts again
+and rebuilds the crates that depend on them. A run saves only when no entry for the same exact match was saved that
 day (UTC), so a busy main keeps one entry per dependency fingerprint and day instead of one
 per commit; later runs restore that entry and Cargo rebuilds only what changed since. The test and release workflows use separate profile
 namespaces. The workflow-file pattern fingerprints the caller's configuration;
@@ -553,9 +560,12 @@ the release's entry, so a dry run restores the cache a release saved and saves n
 best-effort basis, after a failed build too; PRs only restore. A run whose restore failed and whose build then failed saves
 nothing. The build step stops when it has run for 260 minutes (the job's limit is 300 minutes in `release.yml` and 360 in `freebsd.yml`), and a step then kills the process groups of `cargo`
 and `rustc` in the guest, linkers and build scripts included, so the save can copy what the build compiled; the next run continues from it. Restore, checkpoint and save
-failures are non-blocking. Restore and checkpoint each have a 10-minute time budget.
-The save step in `freebsd.yml` has 15 minutes; `release.yml` keeps 10 minutes. A failed
-restore discards partial guest data before building; a failed checkpoint discards
+failures are non-blocking. In `freebsd.yml` the restore has a 20-minute time budget, the
+checkpoint 10 minutes and the save step 25 minutes; `release.yml` keeps 10 minutes for each. A failed
+restore discards partial guest data before building, and after it the checkpoint and the save
+use only the compiled profiles that job exported from the guest: a restored profile on the
+host is never copied back into the guest or saved unless the restore, including the
+package-update step, finished. A failed checkpoint discards
 the partial release profile before packaging. Required build/package steps reclaim
 debug disk space independently of the optional checkpoint. GitHub's normal repository and branch cache access rules apply.
 The VM's base image cache is separate from this Cargo cache. PR runs turn the VM action's
