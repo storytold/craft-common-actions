@@ -4,6 +4,7 @@ SSH and remote rsync paths are mapped to temporary directories. This checks the
 actual transfer scripts without needing a FreeBSD host or the Actions service.
 """
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -36,6 +37,7 @@ class CargoCacheTests(unittest.TestCase):
                         HOME=str(self.root / "home"), RUNNER_TEMP=str(self.root / "host"),
                         FIXTURE_GUEST=str(self.guest), REAL_RSYNC=shutil.which("rsync"),
                         CACHE_PHASE="restore", CACHE_PROFILE="debug", CACHE_TARGET="", CACHE_CAN_SAVE="true",
+                        CACHE_PACKAGE_FALLBACK="false",
                         CACHE_CONFIGURATION='{"features":"heif","fonts":"abc"}',
                         CACHE_SOURCE_HASH="lock-and-build-config", GITHUB_SHA="commit1",
                         GITHUB_WORKSPACE=str(self.root),
@@ -125,6 +127,99 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                     {"CACHE_PROFILE": "release"}, {"CACHE_TARGET": "aarch64-unknown-freebsd"}):
             with self.subTest(env=env):
                 self.assertNotEqual(first["fallback-prefix"], self.identity(**env)["fallback-prefix"])
+
+    def test_package_fallback_restores_across_a_package_update(self):
+        first = self.identity(CACHE_PACKAGE_FALLBACK="true")
+        self.assertTrue(first["prefix"].startswith(first["fallback-prefix"]))
+        updated = self.identity(CACHE_PACKAGE_FALLBACK="true", FIXTURE_PACKAGES="gtk3-2\nrust-1\n")
+        # The run after the repository updated a package pins the new versions exactly and still
+        # restores the earlier entry through the fallback prefix.
+        self.assertEqual(first["fallback-prefix"], updated["fallback-prefix"])
+        self.assertNotEqual(first["package-prefix"], updated["package-prefix"])
+        self.assertNotEqual(first["prefix"], updated["prefix"])
+        # A revision whose manifests moved restores an entry for the same packages before one
+        # from before a package update.
+        moved = self.identity(CACHE_PACKAGE_FALLBACK="true", CACHE_SOURCE_HASH="different-lock-or-build-script")
+        self.assertEqual(first["package-prefix"], moved["package-prefix"])
+        self.assertNotEqual(first["prefix"], moved["prefix"])
+        for identity in (first, updated, moved):
+            self.assertTrue(identity["prefix"].startswith(identity["package-prefix"]))
+            self.assertTrue(identity["package-prefix"].startswith(identity["fallback-prefix"]))
+            self.assertNotEqual(identity["package-prefix"], identity["fallback-prefix"])
+        for env in ({"FIXTURE_COMPILER": "rustc 1.98.1"}, {"FIXTURE_ARCH": "aarch64"},
+                    {"FIXTURE_FREEBSD": "15.0-RELEASE"},
+                    {"CACHE_CONFIGURATION": '{"features":"heif","fonts":"def"}'},
+                    {"CACHE_PROFILE": "release"}, {"CACHE_TARGET": "aarch64-unknown-freebsd"}):
+            with self.subTest(env=env):
+                self.assertNotEqual(first["fallback-prefix"],
+                                    self.identity(CACHE_PACKAGE_FALLBACK="true", **env)["fallback-prefix"])
+        # Neither mode can restore the other's entries.
+        self.assertNotEqual(first["fallback-prefix"], self.identity()["fallback-prefix"])
+
+    def test_strict_keys_match_the_entries_saved_before_the_package_fallback(self):
+        sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
+        config = self.env["CACHE_CONFIGURATION"]
+        guest = "rustc 1.99.1\n15.1-RELEASE\namd64\ngtk3-1\nrust-1"
+        compatible = sha(f"{guest}\n{config}\ndebug\n")
+        fingerprint = sha(f"{compatible}\nlock-and-build-config\n")
+        # One combined read of rustc -vV, freebsd-version, uname -m and the sorted package list.
+        identity = self.identity(FIXTURE_PACKAGES="gtk3-1\nrust-1")
+        self.assertEqual(identity["fallback-prefix"], f"freebsd-cargo-v3-{compatible}-")
+        self.assertEqual(identity["prefix"], f"freebsd-cargo-v3-{compatible}-{fingerprint}-")
+        self.assertEqual(identity["package-prefix"], identity["fallback-prefix"])
+        self.assertEqual(identity["legacy-prefix"], identity["fallback-prefix"])
+        # With package-fallback, an entry saved in the package-keyed layout for the same packages
+        # is still restored, before any entry from before a package update.
+        fallback = self.identity(CACHE_PACKAGE_FALLBACK="true", FIXTURE_PACKAGES="gtk3-1\nrust-1")
+        self.assertEqual(fallback["legacy-prefix"], f"freebsd-cargo-v3-{compatible}-")
+        self.assertNotEqual(fallback["fallback-prefix"], fallback["legacy-prefix"])
+        updated = self.identity(CACHE_PACKAGE_FALLBACK="true", FIXTURE_PACKAGES="gtk3-2\nrust-1")
+        self.assertNotEqual(fallback["legacy-prefix"], updated["legacy-prefix"])
+
+    def test_package_fallback_must_be_true_or_false(self):
+        (self.root / "outputs").write_text("")
+        result = self.run_script(IDENTITY, CACHE_PACKAGE_FALLBACK="yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("package-fallback must be true or false", result.stderr)
+        self.assertEqual((self.root / "outputs").read_text(), "")
+
+    def test_a_restore_from_before_a_package_update_reruns_build_scripts_that_link_packages(self):
+        step = next(s for s in ACTION["runs"]["steps"]
+                    if s.get("name") == "Run linking build scripts again after a package update")
+        self.assertIn("inputs.package-fallback == 'true'", step["if"])
+        for prefix in ("package-prefix", "legacy-prefix"):
+            self.assertIn(f"!startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.{prefix})",
+                          step["if"])
+        names = [s.get("name") for s in ACTION["runs"]["steps"]]
+        # The host copy is cleaned before the restore or the package checkpoint copies a profile.
+        self.assertLess(names.index(step["name"]), names.index("Transfer Cargo data across the VM boundary"))
+        outputs = {
+            "gtk-sys-0123456789abcdef": "cargo:rustc-link-search=native=/usr/local/lib\ncargo:rustc-link-lib=gtk-3\n",
+            "glib-sys-1111111111111111": "cargo::rustc-link-lib=dylib=glib-2.0\n",
+            "fontconfig-sys-2222222222222222": "cargo:rustc-link-search=/usr/local/lib\n",
+            "zstd-sys-5555555555555555": ("cargo:rustc-link-search=native=/var/tmp/craft-cross/sysroot/usr/local/lib\n"
+                                          "cargo:rustc-link-lib=static=zstd\n"),
+            "bindings-6666666666666666": "cargo:rerun-if-changed=/usr/local/include/foo.h\n",
+            "flags-7777777777777777": "cargo::rustc-flags=-L native=lib -lfoo\n",
+            "ring-3333333333333333": "cargo:rustc-link-search=native=/var/tmp/out\ncargo:rustc-link-lib=static=ring_core\n",
+            "serde-4444444444444444": "cargo:rerun-if-changed=build.rs\n",
+            "libc-8888888888888888": "cargo:rustc-cfg=freebsd14\ncargo::rustc-check-cfg=cfg(freebsd14)\n",
+        }
+        profiles = ["target/debug", "target/release", "target/aarch64-unknown-freebsd/debug"]
+        for profile in profiles:
+            for unit, text in outputs.items():
+                self.write(self.cache, f"{profile}/build/{unit}/output", text)
+                self.write(self.cache, f"{profile}/.fingerprint/{unit}/run-build-script", "fingerprint")
+            self.write(self.cache, f"{profile}/deps/libgtk_sys-0123456789abcdef.rlib", "rlib")
+        result = self.run_script(step["run"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("build script runs to repeat after a package update: 21", result.stdout)
+        for profile in profiles:
+            for unit in outputs:
+                kept = unit.startswith(("serde-", "libc-"))
+                self.assertEqual((self.cache / profile / "build" / unit).exists(), kept, unit)
+                self.assertEqual((self.cache / profile / ".fingerprint" / unit).exists(), kept, unit)
+            self.assertTrue((self.cache / profile / "deps/libgtk_sys-0123456789abcdef.rlib").exists())
 
     def test_cross_target_keys_cannot_restore_native_or_other_targets(self):
         native = self.identity()
@@ -432,6 +527,8 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                        if step.get("uses", "").startswith("actions/cache/restore@"))
         keys = [line.strip() for line in restore["with"]["restore-keys"].splitlines() if line.strip()]
         self.assertEqual(keys, ["${{ steps.identity.outputs.prefix }}",
+                                "${{ steps.identity.outputs.package-prefix }}",
+                                "${{ steps.identity.outputs.legacy-prefix }}",
                                 "${{ steps.identity.outputs.fallback-prefix }}"])
         save = next(step for step in ACTION["runs"]["steps"]
                     if step.get("uses", "").startswith("actions/cache/save@"))
@@ -492,8 +589,16 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                     self.assertEqual(cache_step["with"]["target"],
                                      "${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}")
                     self.assertEqual(cache_step.get("continue-on-error"), "true")
-                    expected = "15" if filename == "freebsd.yml" and cache_step is save else "10"
+                    expected = "10"
+                    if filename == "freebsd.yml" and cache_step is save:
+                        expected = "25"
+                    elif filename == "freebsd.yml" and cache_step is restore:
+                        # A restored debug profile takes more than 10 minutes to copy into the guest.
+                        expected = "20"
                     self.assertEqual(cache_step.get("timeout-minutes"), expected)
+                # Release packages never restore artifacts from before a package update.
+                self.assertEqual(restore["with"].get("package-fallback"),
+                                 "true" if filename == "freebsd.yml" else None)
                 self.assertIn("steps.cargo-cache.outputs.key != ''", save["if"])
                 self.assertIn("steps.cargo-cache.outcome", build["run"])
                 self.assertTrue(save["if"].startswith(

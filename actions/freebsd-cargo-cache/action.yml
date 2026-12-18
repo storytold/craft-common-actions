@@ -21,6 +21,11 @@ inputs:
       Rust target triple of a cross build (e.g. aarch64-unknown-freebsd), whose output Cargo
       writes to target/<triple>/<profile> rather than target/<profile>. Empty for a native build.
     default: ""
+  package-fallback:
+    description: >-
+      true to restore an entry saved before the guest's packages were updated (restore phase).
+      false keeps the installed package versions in every restore key.
+    default: "false"
 outputs:
   key:
     description: Primary cache key for the subsequent save invocation
@@ -40,10 +45,13 @@ runs:
         CACHE_SOURCE_HASH: ${{ inputs.source-hash }}
         CACHE_PROFILE: ${{ inputs.profile }}
         CACHE_TARGET: ${{ inputs.target }}
+        CACHE_PACKAGE_FALLBACK: ${{ inputs.package-fallback }}
       run: |
         set -euo pipefail
         # Read the actual guest, including native-library versions. Host Rust and
         # runner.os do not describe the compiler/ABI used for these artifacts.
+        # The toolchain and the package list are read separately, and with
+        # package-fallback false they hash to the same keys as one combined read.
         guest=$(ssh freebsd 'sh -eu' <<'GUEST'
         [ ! -f "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
         # Honor the application's rust-toolchain override, just as the build does.
@@ -51,6 +59,9 @@ runs:
         rustc -vV
         freebsd-version -ku
         uname -m
+        GUEST
+        )
+        packages=$(ssh freebsd 'sh -eu' <<'GUEST'
         pkg info -qa | sort
         GUEST
         )
@@ -67,11 +78,36 @@ runs:
         if [ -n "$CACHE_TARGET" ]; then
           profile_identity="$CACHE_PROFILE|target=$CACHE_TARGET"
         fi
-        compatible=$(printf '%s\n' "$guest" "$CACHE_CONFIGURATION" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
-        fingerprint=$(printf '%s\n' "$compatible" "$CACHE_SOURCE_HASH" | sha256sum | cut -d ' ' -f 1)
-        fallback_prefix="freebsd-cargo-v3-$compatible-"
-        prefix="$fallback_prefix$fingerprint-"
+        # The prefix of entries keyed on the installed packages, as package-fallback false keys
+        # them and as every entry was keyed before package-fallback existed.
+        legacy=$(printf '%s\n' "$guest" "$packages" "$CACHE_CONFIGURATION" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
+        legacy_prefix="freebsd-cargo-v3-$legacy-"
+        case "$CACHE_PACKAGE_FALLBACK" in
+          true)
+            # The guest installs its packages from the FreeBSD package repository at the start
+            # of every job, and the repository updates some of them (hwdata, libgcrypt, pango,
+            # mesa-libs) almost every day. With the package list in the fallback prefix, no
+            # scheduled VectorCraft run from 2026-12-13 to 2026-12-18 found the previous
+            # day's entry, and each one compiled every dependency. Here the restore tries the
+            # exact revision, then an entry for the same packages (in this layout, then in the
+            # package-keyed one), then an entry from before a package update.
+            compatible=$(printf '%s\n' "$guest" "$CACHE_CONFIGURATION" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
+            installed=$(printf '%s\n' "$compatible" "$packages" | sha256sum | cut -d ' ' -f 1)
+            fingerprint=$(printf '%s\n' "$installed" "$CACHE_SOURCE_HASH" | sha256sum | cut -d ' ' -f 1)
+            fallback_prefix="freebsd-cargo-v3-$compatible-"
+            package_prefix="$fallback_prefix$installed-"
+            ;;
+          false)
+            fingerprint=$(printf '%s\n' "$legacy" "$CACHE_SOURCE_HASH" | sha256sum | cut -d ' ' -f 1)
+            fallback_prefix=$legacy_prefix
+            package_prefix=$legacy_prefix
+            ;;
+          *) echo 'package-fallback must be true or false' >&2; exit 1 ;;
+        esac
+        prefix="$package_prefix$fingerprint-"
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "package-prefix=$package_prefix" >> "$GITHUB_OUTPUT"
+        echo "legacy-prefix=$legacy_prefix" >> "$GITHUB_OUTPUT"
         echo "fallback-prefix=$fallback_prefix" >> "$GITHUB_OUTPUT"
         # The day in the key lets the save step keep one entry per compatible build and
         # day, rather than one per commit: each entry is 1-7 GB, and a save per push to main
@@ -86,7 +122,43 @@ runs:
         key: ${{ steps.identity.outputs.key }}
         restore-keys: |
           ${{ steps.identity.outputs.prefix }}
+          ${{ steps.identity.outputs.package-prefix }}
+          ${{ steps.identity.outputs.legacy-prefix }}
           ${{ steps.identity.outputs.fallback-prefix }}
+    # An entry restored through the fallback prefix was saved before the FreeBSD package
+    # repository updated a package. Cargo does not track system libraries, so before any profile
+    # reaches the guest the step deletes, in every restored profile, the output and fingerprint
+    # of each build script run that links anything (rustc-link-lib, rustc-link-search or
+    # rustc-flags, which covers C code it compiled against package headers) or names a path
+    # under usr/local, where packages install (in the cross sysroot too). Cargo then runs those
+    # build scripts again and rebuilds the crates that depend on them. Build scripts that only
+    # generate Rust code or set cfg flags keep their output, and the registry, git sources and
+    # every other dependency stay restored. A build script that reads a package and prints none
+    # of these lines keeps output from before the update.
+    - name: Run linking build scripts again after a package update
+      if: >-
+        inputs.phase == 'restore' && inputs.package-fallback == 'true'
+        && steps.restore.outputs.cache-matched-key != ''
+        && !startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.package-prefix)
+        && !startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.legacy-prefix)
+      shell: bash
+      run: |
+        set -euo pipefail
+        cache="$HOME/.cache/craft-freebsd-cargo"
+        removed=0
+        # Cargo names a build script run's output folder <profile>/build/<package>-<hash> and its
+        # fingerprint folder <profile>/.fingerprint/<package>-<hash>, with the same name. A
+        # profile is target/<profile> or, for a cross build, target/<triple>/<profile>.
+        for output in "$cache"/target/*/build/*/output "$cache"/target/*/*/build/*/output; do
+          [ -f "$output" ] || continue
+          if grep -Eq '^cargo::?rustc-(link-lib|link-search|flags)=|/usr/local/' "$output"; then
+            unit_dir=$(dirname "$output")
+            profile=$(dirname "$(dirname "$unit_dir")")
+            rm -rf "$unit_dir" "$profile/.fingerprint/$(basename "$unit_dir")"
+            removed=$((removed + 1))
+          fi
+        done
+        echo "build script runs to repeat after a package update: $removed"
     # Skip the export and the save when today already has an entry for this exact
     # dependency fingerprint: the next run restores that one by prefix, and Cargo
     # rebuilds only the workspace crates that changed since. A key from before the day
