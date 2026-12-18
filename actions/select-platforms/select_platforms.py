@@ -1126,8 +1126,13 @@ def table_loop(code, text, data):
     mention of the name in the rest of the block (for a `let`) or the whole block (for an item): a
     match whose `names` group holds the loop's names and that ends after the `{` of the loop body,
     or None. A `const` or `static` outside a function body can be used from other files, and code
-    that a file includes (`include!`) can use any table in scope where it is included."""
+    that a file includes (`include!`) can use any table in scope where it is included. A macro or an
+    attribute macro of the file may also use a `const` or `static` table where it expands, so a
+    table bound by an item needs a file that passes the file-wide checks of the helper proof."""
     binding = TABLE_BINDING.search(code, max(0, data.start() - 200), data.start())
+    if binding is not None and binding['kind'] != 'let' and not (
+            _file_keeps_standard_types(code) and _file_attributes_builtin(code)):
+        return None
     # A declared type other than an array or slice of `&str` tuples (`&dyn Rows`) may iterate
     # through another file's code.
     declared = re.search(r':(.*)=\s*&?\s*\Z', binding[0], re.S) if binding is not None else None

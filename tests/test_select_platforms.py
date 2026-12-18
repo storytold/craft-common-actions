@@ -2494,6 +2494,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A trait method that a macro of the file may generate for the array.
             'macro_rules! sized { () => {}; } sized!(); const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { let _ = STEPS.len(); }',
+            # A tuple table bound by an item, which a macro defined outside the function uses.
+            'macro_rules! scan { () => { for (p, _) in ROWS { std::fs::read_dir(p).ok(); } }; } '
+            '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; for (p, l) in ROWS { assert_eq!(p, l); } scan!(); }',
             # A table that included code in the same function can see.
             '#[test] fn t() { const STEPS: [&str; 1] = ["/../"]; assert_eq!(STEPS[0].len(), 4); include!("read.rs"); }',
             # A use of the table's name after a `let` of the same name.
