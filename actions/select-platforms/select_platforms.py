@@ -1841,7 +1841,7 @@ def _builtin_attributes(text):
     attribute that the pattern cannot read whole (deeper brackets) is not."""
     attributes = list(re.finditer(r'#\s*!?\s*\[(?:[^\[\]]|\[[^\[\]]*\])*\]', text))
     return len(attributes) == len(re.findall(r'#\s*!?\s*\[', text)) and all(
-        re.fullmatch(r'#\s*!?\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test)\s*'
+        re.fullmatch(r'#\s*!?\s*\[\s*(?:allow|warn|deny|forbid|expect|inline|must_use|cold|doc|cfg|test|should_panic|ignore|repr)\s*'
                      r'(?:[(=](?:[^\[\]]|\[[^\[\]]*\])*)?\]', attribute[0]) for attribute in attributes)
 
 
@@ -1954,6 +1954,18 @@ def _path_declarations(code, path, start):
                  and re.search(r'\bmod\s+(?:r#)?' + re.escape(segments[0]) + r'\s*\Z', _compact_before(code, scopes[-1], 200)))
 
 
+@functools.lru_cache(maxsize=64)
+def _literal_braces(code, text):
+    """Whether a string literal of the file that is not raw holds an escape of FORMAT_ESCAPE, and
+    the names that follow a `{` in any literal, read once per file."""
+    escapes, names = False, set()
+    for literal in STRING_LITERAL.finditer(code):
+        token = text[literal.start():literal.end()]
+        escapes = escapes or (not re.match(r'[bc]?r', token) and FORMAT_ESCAPE.search(token) is not None)
+        names.update(re.findall(r'\{\s*(?:r#)?(\w+)', token))
+    return escapes, frozenset(names)
+
+
 def _hidden_captures(code, text, name, start, end, strict=True):
     """Whether a string literal between `start` and `end` may capture `name` where format_captures
     does not look: a literal that is not raw and spells a character with a hexadecimal or Unicode
@@ -1964,6 +1976,9 @@ def _hidden_captures(code, text, name, start, end, strict=True):
     `_is_data_macro` accepts; without it, as for a loop over a table in its header, one named alone
     that the file neither defines nor imports under another name where the literal is, or one named
     through `std`, `core` or `alloc`."""
+    escapes, braced = _literal_braces(code, text)
+    if not escapes and name not in braced:
+        return False
     # A brace before the capture may close an escaped pair (`"{{{name}}}"`), so it is not skipped.
     capture = re.compile(r'\{\s*(?:r#)?' + re.escape(name) + r'\s*[:}]')
     spaced = re.compile(r'\{(?:\s+(?:r#)?' + re.escape(name) + r'\b\s*|(?:r#)?' + re.escape(name) + r'\s+)[:}]')
@@ -2337,11 +2352,13 @@ def _proven_data_call(code, call, first, position):
 
 def _is_pub(code, start):
     """Whether a `pub` visibility, with any restriction, comes right before the item at `start`."""
-    before = code[:start].rstrip()
+    before = _compact_before(code, start, 200)
     if before.endswith(')'):
         opening = before.rfind('(')
-        if opening < 0:
-            return False
+        # A restriction that reaches the start of the shortened text may follow a `pub` the text
+        # cuts off, so the item counts as public.
+        if opening < 0 or len(before) >= 200:
+            return True
         before = before[:opening].rstrip()
     return re.search(r'(?<!\w)pub\Z', before) is not None
 
@@ -2401,6 +2418,34 @@ def _entry_bytes_are_data(code, text, start, end):
     return _only_passed_to_plain_calls(code, text, binding['name'], end + statement.end(), block_end - 1)
 
 
+@functools.lru_cache(maxsize=64)
+def _declares_module_file(code):
+    """Whether `code` declares a module in another file (`mod child;`)."""
+    return re.search(r'\bmod\s+(?:r#)?\w+\s*;', code) is not None
+
+
+@functools.lru_cache(maxsize=64)
+def _name_uses(code):
+    """The offsets of the uses of each name in `code` (see NAME_USE), a raw prefix included, read
+    once per file."""
+    uses = {}
+    for use in re.finditer(NAME_USE + r'(?:r#)?(\w+)\b', code):
+        uses.setdefault(use[1], []).append(use.start())
+    return uses
+
+
+@functools.lru_cache(maxsize=64)
+def _captured_names(code, text):
+    """The names that format_captures finds in `code`, read once per file."""
+    return frozenset(captured for captured, _ in format_captures(code, text))
+
+
+@functools.lru_cache(maxsize=64)
+def _file_attributes_builtin(code):
+    """Whether every attribute in `code` is a built-in one that does not change its item."""
+    return _builtin_attributes(code)
+
+
 def _standard_method(code, name):
     """Whether a call of the method `name` on a table, an entry or a reference to one is the
     standard one: the file declares no method of that name and imports nothing from another file,
@@ -2432,24 +2477,27 @@ def table_has_only_data_uses(code, text, table):
                                 declared[1])):
         return False
     scopes = _block_scopes(code, table.start())
-    if (_includes_code(code) or _inside_other_macro(code, table.start())
-            or not _only_builtin_attributes(code, table.start())
+    # A macro or an attribute macro anywhere in the file may generate a reference to the table
+    # that the file does not spell out.
+    if (not _file_keeps_standard_types(code) or not _file_attributes_builtin(code)
+            or _inside_other_macro(code, table.start()) or not _only_builtin_attributes(code, table.start())
             # A table outside a function body is visible to a module in another file (`mod child;`),
             # and to the scope of a file that includes this one, which a module file may be.
             or (not any(_block_is(code, brace, 'fn') for brace in scopes)
-                and (_CHILD_MODULE[0] or re.search(r'\bmod\s+(?:r#)?\w+\s*;', code)))):
+                and (_CHILD_MODULE[0] or _declares_module_file(code)))):
         return False
     # An associated constant is used through its type (`Paths::STEPS`, `Self::STEPS`).
     if scopes and not _block_is(code, scopes[-1], 'fn') and _block_is(code, scopes[-1], 'impl|trait'):
         return False
-    if (any(captured == name for captured, _ in format_captures(code, text))
-            or _hidden_captures(code, text, name, 0, len(code))):
+    if name in _captured_names(code, text) or _hidden_captures(code, text, name, 0, len(code)):
         return False
     # Every reference of the name counts, a path through another module (`other::TOKENS`, which a
     # glob or an alias may make the same table) included.
-    for use in re.finditer(NAME_USE + r'(?:r#)?' + re.escape(name) + r'\b', code):
-        position = use.start()
-        if position == table.start('name') or re.search(r'\blet\s+(?:ref\s+)?(?:mut\s+)?\Z', code[:position]):
+    reference = re.compile(r'(?:r#)?' + re.escape(name) + r'\b')
+    for position in _name_uses(code).get(name, ()):
+        use = reference.match(code, position)
+        # The shortened text ends without the space before the name.
+        if position == table.start('name') or re.search(r'\blet(?:\s+(?:ref|mut))*\Z', _compact_before(code, position, 40)):
             continue
         # A macro other than the standard assert and print ones receives the reference as a token.
         if _inside_other_macro(code, position):

@@ -1864,6 +1864,10 @@ class RunFromMemberReadTests(unittest.TestCase):
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { keep(t); } }',
             # A concat of another array does not append the table's entries.
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = ["a", "b"].concat(); fuzz(STEPS.len()); }',
+            # A built-in attribute on another item of the file.
+            '#[repr(C)] struct P(u8); const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = STEPS.len(); }',
+            # A `let` of the table's name binds a new name; only its later uses count.
+            'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = STEPS.len(); } mod m { fn u() { let STEPS = 1; } }',
         )
         for text in cases:
             with self.subTest(text=text):
@@ -2480,6 +2484,13 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A path through an alias of the current crate.
             'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',
+            # An attribute macro elsewhere in the file, which may generate a reference to the table.
+            '#[fixture] fn other() {} const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let _ = STEPS.len(); }',
+            # A visibility restriction longer than the scan reads before the table.
+            'pub(in crate::' + '::'.join(['m'] * 120) + ') const STEPS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { let _ = STEPS.len(); }',
+            'pub(in crate::' + '::'.join(['m'] * 64) + ') const STEPS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { let _ = STEPS.len(); }',
             # A trait method that a macro of the file may generate for the array.
             'macro_rules! sized { () => {}; } sized!(); const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { let _ = STEPS.len(); }',
@@ -2529,6 +2540,9 @@ class RunFromMemberReadTests(unittest.TestCase):
                      '#[test] fn t() { assert_eq!(parse("../"), false); }'):
             with self.subTest(text=text):
                 self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), ['.'])
+        # The built-in `should_panic` and `ignore` attributes do not change the test.
+        self.assertEqual(list(relative_paths('a/tests/data.rs', helper + '#[test] #[should_panic(expected = "x")] #[ignore] '
+                                             'fn t() { assert!(has_traversal("../")); }', 'a', cwd_relative=True)), [])
         # A keyword before a negation is not a macro invocation.
         self.assertEqual(list(relative_paths('a/tests/data.rs', helper + '#[test] fn t() { if !(true) {} '
                                              'assert!(has_traversal("../")); }', 'a', cwd_relative=True)), [])
