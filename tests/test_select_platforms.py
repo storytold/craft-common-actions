@@ -2515,6 +2515,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A `let` table whose loop passes its entries to an `assert_eq!` that an earlier macro
             # invocation may define.
             '#[test] fn t() { support::define_assert!(); let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
+            # A helper whose local of a function's name ends before the function is passed as a value.
+            'fn visit(c: &str) -> bool { std::fs::read_dir(c).is_ok() } '
+            'fn check(p: &str) -> bool { { let visit = 0; } p.split(\'x\').any(visit) } #[test] fn t() { assert!(check("../")); }',
             # A loop over a bound table that binds a compared name again.
             '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { let l = Probe; assert_eq!(p, l); } }',
             # A tuple table bound by an item, which a macro defined outside the function uses.

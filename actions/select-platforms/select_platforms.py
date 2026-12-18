@@ -1928,6 +1928,10 @@ def _body_proven_non_reading(code, function, visited):
     # A pattern name that a `const` or `static` of the file, or an import, also binds names that
     # item (`if let policy = policy` with a constant `policy`), not a new local.
     local -= _item_names(code)
+    # A `let` or loop binding of a function's name may end with its block
+    # (`{ let visit = 0; } p.split('x').any(visit)`), after which the name is the function again, so
+    # such a name counts as a value of the file. A parameter is in scope in the whole body.
+    local -= set(re.findall(r'\bfn\s+(?:r#)?(\w+)', code)) - parameters
     # A string prefix (`b"..."`, `r#"..."#`) is not a name.
     for word in re.finditer(r'(?<![\w#.\'])(?:r#)?([^\W\d]\w*)\b(?!["#])', inner):
         if (word[1] not in local and word[1] not in BODY_KEYWORDS and not re.fullmatch(STANDARD_TYPE_NAMES, word[1])
