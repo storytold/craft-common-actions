@@ -2432,7 +2432,8 @@ def _entry_bytes_are_data(code, text, start, end):
     reach any other call can be decoded back into a path."""
     prefix = re.compile(r'[\s&]*(?:(?:r#)?\w+\s*::\s*)*\Z')
     compared_prefix = re.compile(r'[=!]=[\s&]*(?:(?:r#)?\w+\s*::\s*)*\Z')
-    for call, macro, first, last, call_start in _call_argument_spans(code):
+    # Only the arguments that hold the entry count, read from the file's argument index.
+    for first, last, call, macro, call_start, _ in sorted(_enclosing_arguments(code, start)):
         if not (first <= start and end <= last):
             continue
         before, after = code[first:start], code[end:last]
