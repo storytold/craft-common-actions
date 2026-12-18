@@ -9,11 +9,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_ref
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION = yaml.load((ROOT / 'actions/rust-cache/action.yml').read_text(), Loader=yaml.BaseLoader)
@@ -268,7 +272,14 @@ class DefinitionTests(unittest.TestCase):
         self.assertTrue(uses)
         for path, line in uses:
             with self.subTest(path=str(path), line=line):
-                self.assertIn(f'uses: {pinned} # v2.9.3', line)
+                rel = path.as_posix()
+                if rel.startswith('.github/workflows/'):
+                    match = re.search(r'uses:\s*(\S+)', line)
+                    self.assertIsNotNone(match)
+                    self.assertEqual(match.group(1), 'Swatinem/rust-cache@v2.9.3')
+                    self.assertEqual(resolve_pinned_ref(match.group(1), workflow=rel), pinned)
+                else:
+                    self.assertIn(f'uses: {pinned} # v2.9.3', line)
 
     def test_restore_only_unless_the_caller_saves(self):
         # rust-cache trims this input and reads what is left as "true" when empty, so the action

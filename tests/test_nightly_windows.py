@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 import tempfile
@@ -18,6 +19,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_ref
 spec = importlib.util.spec_from_file_location("nightly_feed", ROOT / "scripts/nightly_feed.py")
 n = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(n)
@@ -201,9 +204,13 @@ class WorkflowSourceTests(unittest.TestCase):
     # These do not substitute for actionlint, hosted execution or Windows checks.
     def test_windows_setup_is_bounded_extraction(self):
         source = (ROOT / ".github/workflows/nightly-windows.yml").read_text()
+        resolved = {
+            resolve_pinned_ref(uses, workflow=".github/workflows/nightly-windows.yml")
+            for uses in re.findall(r"uses:\s*(\S+)", source)
+        }
         for action in ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
                        "step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f"):
-            self.assertIn(action, source)
+            self.assertIn(action, resolved)
         for action in ("checkout-craft-fonts","checkout-craft-i18n","rust-channel"):
             self.assertIn("actions/"+action+"@main",source)
         self.assertIn("cargo metadata --locked", source)

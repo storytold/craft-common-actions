@@ -4,10 +4,14 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_commit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -273,19 +277,23 @@ class SonarCloudTests(unittest.TestCase):
     def test_coverage_actions_track_main_and_pin_external_actions(self):
         workflow = yaml.load(
             (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
-        step_groups = [job.get('steps', []) for job in workflow['jobs'].values()]
+        step_groups = [('.github/workflows/sonarcloud.yml', job.get('steps', []))
+                       for job in workflow['jobs'].values()]
         for helper in ('checkout-craft-fonts', 'install-apt-packages'):
             action = yaml.load(
                 (ROOT / 'actions' / helper / 'action.yml').read_text(), Loader=yaml.BaseLoader)
-            step_groups.append(action['runs']['steps'])
-        for steps in step_groups:
+            step_groups.append((None, action['runs']['steps']))
+        for workflow_path, steps in step_groups:
             for step in steps:
                 if 'uses' in step:
                     with self.subTest(action=step['uses']):
                         if step['uses'].startswith('storytold/craft-common-actions/'):
                             self.assertTrue(step['uses'].endswith('@main'))
                         else:
-                            self.assertRegex(step['uses'], r'^[^@]+@[0-9a-f]{40}$')
+                            self.assertIsNotNone(
+                                resolve_pinned_commit(step['uses'], workflow=workflow_path),
+                                step['uses'],
+                            )
 
     def test_caller_i18n_is_available_before_each_coverage_run(self):
         workflow = yaml.load(
