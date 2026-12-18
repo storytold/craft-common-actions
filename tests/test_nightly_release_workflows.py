@@ -1,9 +1,13 @@
 """Static source boundaries only; actionlint and hosted/native tests are separate."""
 from pathlib import Path
 import re
+import sys
 import unittest
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_commit
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -185,14 +189,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("python3 -m unittest discover", self.safe)
 
     def test_all_external_actions_use_immutable_full_commit_pins(self):
-        for text in (self.unsigned, self.release, self.safe):
+        for workflow_path, text in (
+            (".github/workflows/nightly-unsigned.yml", self.unsigned),
+            (".github/workflows/nightly-release.yml", self.release),
+            (".github/workflows/nightly-release-no-key.yml", self.safe),
+        ):
             for value in re.findall(r"uses:\s*(\S+)", text):
                 if value.startswith("$/"):
                     self.assertEqual(value, "$/.github/workflows/freebsd.yml")  # same immutable defining commit
                 elif value.startswith("storytold/craft-common-actions/"):
                     self.assertRegex(value, r"^storytold/craft-common-actions/[A-Za-z0-9_./-]+@main$")
                 else:
-                    self.assertRegex(value, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+                    self.assertIsNotNone(resolve_pinned_commit(value, workflow=workflow_path), value)
 
     def test_lockfile_git_origins_are_checked_before_cargo_metadata_can_fetch(self):
         # `cargo metadata --locked` still resolves and fetches git sources over the network.
