@@ -12,12 +12,12 @@ permissions:
 
 jobs:
   smoke:
-    # The two hosted labels that sonarcloud.yml's `runner` input accepts.
+    # The two hosted labels that sonarcloud.yml's `runner` input accepts. Each leg pins the
+    # MySQL major.minor its runner image ships.
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Each leg pins the MySQL major.minor its runner image ships.
           - runner: ubuntu-latest
             mysql: '8.4'
           - runner: ubuntu-24.04
@@ -48,6 +48,36 @@ jobs:
       - uses: ./actions/mysql-test-fixture
         with:
           expected-mysql-version: ${{ matrix.mysql }}
+      - name: Exercise the socket with no database network listener
+        shell: bash
+        run: |
+          set -euo pipefail
+          mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot <<'SQL'
+          CREATE DATABASE ci_socket_smoke;
+          USE ci_socket_smoke;
+          CREATE TABLE proof (x INT NOT NULL);
+          INSERT INTO proof VALUES (1);
+          SQL
+          mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot -NB \
+            -e 'SELECT x FROM ci_socket_smoke.proof' | grep -Fxq 1
+          mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot -NB \
+            -e 'SELECT @@skip_networking' | grep -Fxq 1
+          mysqladmin --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot shutdown
+
+  # Omits expected-mysql-version, so the fixture uses whatever MySQL the image installs. This is
+  # the path a caller takes when it does not pin a version.
+  smoke-default:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./actions/mysql-test-fixture
       - name: Exercise the socket with no database network listener
         shell: bash
         run: |

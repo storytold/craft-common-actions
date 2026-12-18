@@ -15,23 +15,27 @@ if [[ -z "$mysqld" ]] || ! command -v mysql >/dev/null; then
   echo "::error::The selected hosted Ubuntu runner does not provide MySQL server and client"
   exit 1
 fi
-expected="${EXPECTED_MYSQL_VERSION:-8.4}"
-if [[ ! "$expected" =~ ^[0-9]+\.[0-9]+$ ]]; then
+expected="${EXPECTED_MYSQL_VERSION:-}"
+if [[ -n "$expected" && ! "$expected" =~ ^[0-9]+\.[0-9]+$ ]]; then
   echo "::error::expected-mysql-version must be major.minor, such as 8.4; got '$expected'"
   exit 1
 fi
 version_line="$("$mysqld" --version)"
 echo "mysqld reports: $version_line"
-if [[ ! "$version_line" =~ Ver\ ([0-9]+\.[0-9]+)\. ]]; then
-  echo "::error::Could not read a MySQL major.minor version from '$version_line'; expected $expected"
-  exit 1
+if [[ -z "$expected" ]]; then
+  echo "expected-mysql-version is not set; using the runner's installed MySQL without a version check"
+else
+  if [[ ! "$version_line" =~ Ver\ ([0-9]+\.[0-9]+)\. ]]; then
+    echo "::error::Could not read a MySQL major.minor version from '$version_line'; expected $expected"
+    exit 1
+  fi
+  found="${BASH_REMATCH[1]}"
+  if [[ "$found" != "$expected" ]]; then
+    echo "::error::MySQL version mismatch: the runner image ships MySQL $found, but this fixture expects $expected (set expected-mysql-version to match the image, or leave it unset)"
+    exit 1
+  fi
+  echo "MySQL $found matches the expected $expected"
 fi
-found="${BASH_REMATCH[1]}"
-if [[ "$found" != "$expected" ]]; then
-  echo "::error::MySQL version mismatch: the runner image ships MySQL $found, but this fixture expects $expected (set expected-mysql-version to match the image)"
-  exit 1
-fi
-echo "MySQL $found matches the expected $expected"
 # Keep the data under /tmp: Ubuntu's mysqld AppArmor profile allows writes there, but not
 # under the runner's work tree (RUNNER_TEMP), where it fails with EACCES (errno 13).
 root="$(mktemp -d /tmp/mysql-fixture.XXXXXXXX)"

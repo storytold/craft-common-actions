@@ -2,9 +2,9 @@ name: Start socket-only test MySQL
 description: Use the hosted Ubuntu runner MySQL binary with fresh test data and no TCP listeners
 inputs:
   expected-mysql-version:
-    description: MySQL major.minor version the runner image must ship (for example 8.4). The fixture fails when mysqld reports a different one.
+    description: Optional MySQL major.minor version the runner image must ship (for example 8.4). When omitted, the fixture uses whatever mysqld the runner image installs and does not check its version. When set, the fixture fails if mysqld reports a different one.
     required: false
-    default: '8.4'
+    default: ''
 runs:
   using: composite
   steps:
