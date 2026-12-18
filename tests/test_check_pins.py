@@ -278,6 +278,32 @@ class CheckPinsTests(unittest.TestCase):
         for url in ('https://g\u0131thub.com/storytold/egui', 'ssh://git@github.com/storytold/\u212aegui'):
             self.assertIsNone(check_pins.repo_of(url), url)
 
+    def test_percent_encoded_github_names_are_decoded(self):
+        self.assertEqual(check_pins.repo_of('https://github.com/rust-lang/%63argo.git'), 'rust-lang/cargo')
+        self.assertEqual(check_pins.repo_of('ssh://git@github.com/%53torytold/egui'), 'storytold/egui')
+        for url in ('ssh://git@github.com/rust-lang/cargo%2Egit', 'https://github.com/rust-lang/cargo.GIT/'):
+            self.assertEqual(check_pins.repo_of(url), 'rust-lang/cargo', url)
+        for url in ('https://github.com/a/b%2Fc', 'https://github.com/a/%2E%2E', 'https://github.com/./x',
+                    'https://github.com/a/b%C3%A9', 'https://github.com/a/b%2'):
+            self.assertIsNone(check_pins.repo_of(url), url)
+
+    def test_an_integer_longer_than_python_reads_fails_only_its_file(self):
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(4300)
+        long_number = '1' * 5000
+        self.write('Cargo.toml', f'[package.metadata]\nn = {long_number}\n')
+        self.write('Cargo.lock', f'version = 3\nn = {long_number}\n')
+        self.write('crates/x/Cargo.toml', f'[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "{OPEN_HEAD}" }}\n')
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', OPEN_HEAD, 'ahead'), '/search/issues': {'items': []}}
+        code, output, _ = self.run_check(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn('Cargo.toml is not valid TOML', output)
+        self.assertIn('Cargo.lock is not valid TOML', output)
+        self.assertIn(f'crates/x/Cargo.toml: storytold/x@{OPEN_HEAD[:10]} is not on main', output)
+        # Locating a rev's line reads past such an integer without failing.
+        text = f'[package.metadata]\nn = {long_number}\n\n[dependencies]\nx = {{ git = "https://github.com/storytold/x", rev = "v1" }}\n'
+        self.assertEqual(check_pins.rev_lines(text, {('dependencies', 'x'): 'v1'}), {('dependencies', 'x'): 5})
+
     def test_a_pull_request_that_only_mentions_the_commit_is_not_named(self):
         self.write('Cargo.lock', lock(f'git+https://github.com/storytold/egui.git?rev={OPEN_HEAD}#{OPEN_HEAD}'))
         answers = {**compare('storytold/egui', 'next', OPEN_HEAD, 'ahead'), **open_pull('storytold/egui', 130, OTHER)}

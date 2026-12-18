@@ -91,11 +91,14 @@ RETRY_DELAYS = 15
 RATE_LIMIT_BODY = 4096
 RATE_LIMIT_BODY_SECONDS = 5
 # A GitHub repository URL as Cargo takes it (https, with or without user information, ssh, or ssh
-# over port 443), with an optional .git and trailing slash.
+# over port 443), with an optional trailing slash; repo_of decodes and checks the owner and
+# repository segments.
 GITHUB_URL = re.compile(
     r'^(?:https://(?:[^@/?#\\]*@)?github\.com(?::443)?|ssh://git@github\.com(?::22)?|ssh://git@ssh\.github\.com:443)'
-    r'/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$',
+    r'/([^/]+)/([^/]+)/?$',
     re.IGNORECASE | re.ASCII)
+# An owner or repository name, after percent-decoding (and, for a repository, after its .git).
+GITHUB_NAME = re.compile(r'[\w.-]+', re.ASCII)
 # A lockfile's git source: the URL, an optional query and the commit, with no line break in the URL
 # or the query (matched against the whole value).
 LOCK_SOURCE = re.compile(r'git\+([^?#\r\n]+)(?:\?[^#\r\n]*)?#(.*)', re.S)
@@ -144,9 +147,17 @@ class Pin:
 
 
 def repo_of(url):
-    """owner/repo, lowercased, for a GitHub https or ssh URL; None for anything else."""
+    """owner/repo, percent-decoded and lowercased, for a GitHub https or ssh URL; None for anything
+    else."""
     match = GITHUB_URL.match(re.sub(r'[?#].*$', '', url.strip()))
-    return f'{match[1]}/{match[2]}'.lower() if match else None
+    if not match:
+        return None
+    owner, repo = urllib.parse.unquote(match[1]), urllib.parse.unquote(match[2])
+    if repo[-4:].lower() == '.git':
+        repo = repo[:-4]
+    if not all(GITHUB_NAME.fullmatch(name) and name not in ('.', '..') for name in (owner, repo)):
+        return None
+    return f'{owner}/{repo}'.lower()
 
 
 def shown_rev(rev):
@@ -254,7 +265,7 @@ def escaped_keys(text, start, end, marked, depth, budget):
     budget[0] -= len(document)
     try:
         data = tomllib.loads(document)
-    except tomllib.TOMLDecodeError:
+    except ValueError:  # TOMLDecodeError, or an integer longer than Python converts
         return unknown
     # Each node's path is a link (its key, its parent's link), made into a tuple only for a marker.
     keys, stack, seen = {value: set() for value in unknown}, [(None, data)], {}
@@ -414,7 +425,7 @@ def rev_lines(text, wanted, budget=None):
         parse."""
         try:
             data = tomllib.loads(''.join(lines[:count]))
-        except tomllib.TOMLDecodeError:
+        except ValueError:  # TOMLDecodeError, or an integer longer than Python converts
             return None
         result = set()
         for path, rev in wanted.items():
@@ -584,7 +595,7 @@ def lock_pins(path, text):
     pins, problems = [], []
     try:
         lock = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
+    except ValueError as error:  # TOMLDecodeError, or an integer longer than Python converts
         return [], [(path, None, f'{path} is not valid TOML: {error}')]
     packages = lock.get('package', [])
     patch = lock.get('patch')
@@ -611,7 +622,7 @@ def manifest_pins(path, text):
     pins, problems = [], []
     try:
         manifest = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
+    except ValueError as error:  # TOMLDecodeError, or an integer longer than Python converts
         return [], [(path, None, f'{path} is not valid TOML: {error}')]
 
     entries = []
