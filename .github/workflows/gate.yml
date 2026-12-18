@@ -102,10 +102,15 @@ on:
         required: false
         default: false
       after-archive-command:
-        description: "With archive-command: a command the build job runs after it has uploaded the archive, for checks that need the build directory (doctests, say). The shards wait for the whole build job, so its time adds to the gate's. `gate (<os>)` passes only when it passed too. Empty runs none"
+        description: "With archive-command: a command the build job runs after it has uploaded the archive, for checks that may reuse the build directory (doctests, say). Unless parallel-after-archive is enabled for the pull request, the shards wait for the whole build job, so its time adds to the gate's. `gate (<os>)` passes only when it passed too. Empty runs none"
         type: string
         required: false
         default: ""
+      parallel-after-archive:
+        description: "Opt-in for pull requests only: run after-archive-command in a separate required leg alongside the archive and shards. The command must work from a fresh checkout with the same read-only cache and selection, without any files produced by archive-command. Default false keeps it in the build job"
+        type: boolean
+        required: false
+        default: false
       windows-shard-command:
         description: "shard-command on Windows legs; empty runs `shard-command`"
         type: string
@@ -648,7 +653,8 @@ jobs:
 
       # Default-branch writes remain the default. Maintainers can explicitly opt manual branch runs
       # into branch-scoped writes; pull-request runs never save a cache.
-      - name: Setup
+      - &archive-build-setup
+        name: Setup
         uses: storytold/craft-common-actions/actions/gate-setup@main
         with:
           craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
@@ -854,7 +860,7 @@ jobs:
           retention-days: 1
 
       - name: After the archive
-        if: inputs.after-archive-command != ''
+        if: inputs.after-archive-command != '' && !(inputs.parallel-after-archive && github.event_name == 'pull_request')
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
           command: ${{ inputs.after-archive-command }}
@@ -887,6 +893,58 @@ jobs:
         with:
           name: gate-build-${{ matrix.os }}
           path: ${{ runner.temp }}/gate-result/gate-build-${{ matrix.os }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  # Opt-in PR leg: restore the same cache without writing it, then run the checks independently.
+  # Only archive production stays on the shards' critical path. The final gate waits for both.
+  after-archive:
+    permissions:
+      contents: read
+    needs: [main-ci-turn, select]
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && needs.select.result != 'failure' && needs.select.outputs.markdown-only != 'true' && inputs.test-shards != 0 && inputs.archive-command != '' && needs.select.outputs.shards != '[]' && inputs.parallel-after-archive && github.event_name == 'pull_request' && inputs.after-archive-command != '' }}
+    name: after archive (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    steps:
+      - *harden-runner
+      - *checkout
+      - *archive-build-setup
+      - *test-selection
+      - name: After the archive
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ inputs.after-archive-command }}
+          timeout-minutes: ${{ inputs.gate-timeout-minutes }}
+
+      - name: Lockfile unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+      - name: Record the after-archive result
+        if: always()
+        shell: bash
+        env:
+          RESULT: ${{ runner.temp }}/gate-result/gate-after-archive-${{ matrix.os }}
+          STATUS: ${{ job.status }}
+        run: mkdir -p "$(dirname "$RESULT")" && echo "$STATUS" > "$RESULT"
+
+      - name: Upload the after-archive result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-after-archive-${{ matrix.os }}
+          path: ${{ runner.temp }}/gate-result/gate-after-archive-${{ matrix.os }}
           if-no-files-found: error
           overwrite: true
           retention-days: 1
@@ -1604,12 +1662,13 @@ jobs:
 
   # With test-shards, the gate's result per runner under the `gate (<os>)` name the unsharded leg
   # has, so required checks stay as they are: it passes only when every one of that runner's shards
-  # passed, and with archive-command its build job too. It waits for every gate leg, since a matrix
+  # passed, and with archive-command its build job and any separate after-archive leg too.
+  # It waits for every gate leg, since a matrix
   # job's `needs` cannot pick one runner's legs.
   result:
     permissions:
       contents: read
-    needs: [main-ci-turn, select, build, gate]
+    needs: [main-ci-turn, select, build, gate, after-archive]
     if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && inputs.test-shards != 0 }}
     name: gate (${{ matrix.os }})
     runs-on: ubuntu-24.04
@@ -1639,6 +1698,13 @@ jobs:
           pattern: gate-build-${{ matrix.os }}
           path: ${{ runner.temp }}/gate-result
           merge-multiple: true
+      - name: Download the after-archive result
+        if: inputs.parallel-after-archive && github.event_name == 'pull_request' && inputs.after-archive-command != '' && inputs.archive-command != '' && (needs.select.outputs.markdown-only != 'true' || needs.select.result != 'success')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gate-after-archive-${{ matrix.os }}
+          path: ${{ runner.temp }}/gate-result
+          merge-multiple: true
       - name: Every leg passed
         shell: bash
         env:
@@ -1647,6 +1713,8 @@ jobs:
           SHARDS: ${{ inputs.test-shards }}
           RAN: ${{ needs.select.outputs.shards }}
           BUILD: ${{ inputs.archive-command != '' }}
+          AFTER_ARCHIVE_RESULT: ${{ needs.after-archive.result }}
+          AFTER_ARCHIVE: ${{ inputs.parallel-after-archive && github.event_name == 'pull_request' && inputs.after-archive-command != '' && inputs.archive-command != '' }}
           MARKDOWN_ONLY: ${{ needs.select.outputs.markdown-only }}
           SELECT_RESULT: ${{ needs.select.result }}
         run: |
@@ -1664,6 +1732,10 @@ jobs:
           fi
           if [[ "$ran" = *[0-9]* ]] && [ "${BUILD:-false}" = true ] && [ "$(cat "$RESULT/gate-build-$OS" 2>/dev/null)" != success ]; then
             echo "::error::build ($OS) did not pass"
+            status=1
+          fi
+          if [[ "$ran" = *[0-9]* ]] && [ "${AFTER_ARCHIVE:-false}" = true ] && { [ "${AFTER_ARCHIVE_RESULT:-}" != success ] || [ "$(cat "$RESULT/gate-after-archive-$OS" 2>/dev/null)" != success ]; }; then
+            echo "::error::after archive ($OS) did not pass"
             status=1
           fi
           for shard in $(seq 1 "$SHARDS"); do
