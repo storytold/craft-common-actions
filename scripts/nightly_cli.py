@@ -29,11 +29,27 @@ def build_cli(app, target):
     command = ['cargo', 'build', '--release', '--locked', '--package', package['name'], '--bin', name]
     if target:
         command.extend(['--target', target])
-    if features := binary.get('required-features'):
-        command.extend(['--features', ','.join(features)])
+    if features := binary.get('required-features', []) + release_features(package):
+        command.extend(['--features', ','.join(dict.fromkeys(features))])
     subprocess.run(command, check=True)
     filename = name + ('.exe' if target.endswith('-windows-msvc') else '')
     return Path(metadata['target_directory']) / target / 'release' / filename, package['version']
+
+
+def release_features(package):
+    # Optional features the app's official builds enable, declared on the CLI package as
+    # [package.metadata.craft] release-features = [...], so the nightly CLI matches them.
+    features = ((package.get('metadata') or {}).get('craft') or {}).get('release-features', [])
+    if not isinstance(features, list) or not all(
+            isinstance(feature, str) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_/-]*', feature) for feature in features):
+        raise ValueError(f"{package['name']} has invalid release-features metadata")
+    return features
+
+
+def enabled():
+    # Off unless the caller opts in with the nightly-cli input: Launchers before CLI support
+    # refuse an archive with an extra executable.
+    return os.environ.get('NIGHTLY_CLI') == 'true'
 
 
 def update_zip(archive, binary, member_name, cli_version=None):
@@ -87,7 +103,7 @@ def main():
                                               'macos-x86_64', 'windows-x86_64'))
     args = parser.parse_args()
     if args.platform == 'freebsd':
-        built = build_cli(os.environ['APP'], os.environ.get('CARGO_BUILD_TARGET', ''))
+        built = enabled() and build_cli(os.environ['APP'], os.environ.get('CARGO_BUILD_TARGET', ''))
         if built:
             binary, _ = built
             destination = Path('.craft-nightly/stage/bin') / (os.environ['APP'] + '-nightly-cli')
@@ -110,7 +126,7 @@ def main():
         target = unix.pending_contract(None, args.platform, app.app)['rust_target']
         if 'CARGO_TARGET_DIR' in os.environ:
             os.environ['CARGO_TARGET_DIR'] = str(Path(os.environ['CARGO_TARGET_DIR']) / 'nightly-v1' / args.platform)
-    built = build_cli(app.app, target)
+    built = build_cli(app.app, target) if enabled() else None
     if built is None:
         if args.platform != 'windows-x86_64':
             unix.verify_archive(None, args.platform, archive, version, app=app.app)

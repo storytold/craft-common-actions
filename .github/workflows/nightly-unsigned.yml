@@ -35,6 +35,10 @@ on:
         description: "Trunk version used by this caller's web packager"
         type: string
         default: "0.21.14"
+      nightly-cli:
+        description: "Add the app's <app>-cli to the nightly packages. Off until the released Launcher installs CLI-bearing nightlies"
+        type: boolean
+        default: false
     outputs:
       unsigned-artifact-id:
         value: ${{ jobs.build.outputs.artifact-id }}
@@ -48,6 +52,7 @@ env:
   NIGHTLY_MANUAL_ACTORS: ${{ inputs.manual-actors }}
   # Every shared script derives the app's names from its reviewed registry row (scripts/nightly_app.py).
   NIGHTLY_APP: ${{ inputs.app-name }}
+  NIGHTLY_CLI: ${{ inputs.nightly-cli }}
   # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
   # actions/checkout runs does not print the default branch name hint.
   GIT_CONFIG_COUNT: 1
@@ -1427,6 +1432,7 @@ jobs:
       nightly-version: ${{ needs.build-linux.outputs.version }}
       nightly-date: ${{ needs.build-linux.outputs.build-date }}
       craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
+      nightly-cli: ${{ inputs.nightly-cli }}
       architectures: '["x86_64","aarch64"]'
       skip-tests: true
 
