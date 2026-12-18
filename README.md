@@ -1457,6 +1457,19 @@ The release includes the ZIP’s detached `.asc` signature and its digest in
 `SHA256SUMS.txt`. Each app supplies `packaging/web/package.sh`, the same
 packager used for stable web releases.
 
+## Add the CLI to nightly packages
+
+Callers that set `nightly-cli: true` on the unsigned or signed nightly caller
+get the workspace's `<app>-cli` binary built from the same checkout and added
+beside the GUI in the Windows ZIP, macOS bundle and Linux tarball, and as
+`<app>-nightly-cli` in the FreeBSD packages. It is off by default because
+Launchers released before CLI support refuse an archive with an extra
+executable; enable it only once a compatible Launcher has been released.
+Optional features the app's official builds enable go on the CLI package in
+`Cargo.toml`, for example `[package.metadata.craft] release-features = ["heif"]`,
+and the nightly CLI is built with them in addition to the binary's
+`required-features`.
+
 ## Composite Actions
 
 Individual actions are also available for composing custom pipelines:

@@ -86,8 +86,9 @@ fails closed. A partially configured PFX must not silently select Azure instead.
 ## macOS aarch64: admitted, behind production signing
 
 The native Arm build job runs the app’s `packaging/macos/nightly.sh --arch aarch64`
-and adds its matching CLI when the workspace provides one. The protected source
-checkout must supply `packaging/macos/entitlements.plist` for the GUI and bundle.
+and, when the caller sets `nightly-cli`, adds the matching CLI the workspace
+provides. The protected source checkout must supply
+`packaging/macos/entitlements.plist` for the GUI and bundle.
 
 The shared signer imports the certificate into a temporary keychain, signs the
 CLI and GUI before the enclosing bundle with hardened runtime and secure

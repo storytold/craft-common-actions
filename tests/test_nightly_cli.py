@@ -18,15 +18,35 @@ import nightly_cli as cli
 class NightlyCliTests(unittest.TestCase):
     def test_builds_the_workspace_target_for_the_requested_architecture(self):
         package = {'id': 'tools', 'name': 'command-tools', 'version': '1.2.3',
+                   'metadata': {'craft': {'release-features': ['heif', 'commands']}},
                    'targets': [{'name': 'studio-cli', 'kind': ['bin'], 'required-features': ['commands']}]}
         metadata = {'workspace_members': ['tools'], 'packages': [package], 'target_directory': '/build'}
         target = 'aarch64-apple-darwin'
-        with patch.object(cli.subprocess, 'check_output', return_value=json.dumps(metadata)), patch.object(cli.subprocess, 'run') as run:
+        with patch.object(cli.subprocess, 'check_output', side_effect=lambda *_: json.dumps(metadata)), \
+                patch.object(cli.subprocess, 'run') as run:
             self.assertIsNone(cli.build_cli('unrelated', target))
             run.assert_not_called()
             self.assertEqual(cli.build_cli('studio', target), (Path('/build') / target / 'release/studio-cli', '1.2.3'))
             run.assert_called_once_with(['cargo', 'build', '--release', '--locked', '--package', 'command-tools',
-                                         '--bin', 'studio-cli', '--target', target, '--features', 'commands'], check=True)
+                                         '--bin', 'studio-cli', '--target', target, '--features', 'commands,heif'],
+                                        check=True)
+            package['metadata']['craft']['release-features'] = 'heif --all-features'
+            with self.assertRaisesRegex(ValueError, 'release-features'):
+                cli.build_cli('studio', target)
+
+    def test_cli_is_added_only_when_the_caller_opts_in(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(sys, 'argv', ['nightly_cli.py', 'freebsd']), \
+                patch.object(cli, 'build_cli', return_value=(Path(temporary) / 'studio-cli', '1.2.3')) as build:
+            for value in (None, 'false'):
+                environment = {'APP': 'studio'} | ({'NIGHTLY_CLI': value} if value else {})
+                with patch.dict(os.environ, environment, clear=True):
+                    cli.main()
+            build.assert_not_called()
+            with patch.dict(os.environ, {'APP': 'studio', 'NIGHTLY_CLI': 'true'}, clear=True), \
+                    patch.object(cli.shutil, 'copy2') as copy:
+                cli.main()
+            build.assert_called_once_with('studio', '')
+            copy.assert_called_once()
 
     def test_ordinary_archives_keep_the_gui_and_one_current_cli_across_rebuilds(self):
         for suffix, location in (('.tar.gz', ''), ('.zip', ''), ('.zip', 'Studio Nightly.app/Contents/MacOS/')):
