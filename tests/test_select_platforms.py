@@ -2480,6 +2480,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A path through an alias of the current crate.
             'extern crate self as root; const STEPS: [&str; 1] = ["/../"]; '
             'fn main() { std::fs::read_dir(format!(".{}", root::STEPS[0])).ok(); }',
+            # A trait method that a macro of the file may generate for the array.
+            'macro_rules! sized { () => {}; } sized!(); const STEPS: [&str; 1] = ["/../"]; '
+            '#[test] fn t() { let _ = STEPS.len(); }',
             # A table that included code in the same function can see.
             '#[test] fn t() { const STEPS: [&str; 1] = ["/../"]; assert_eq!(STEPS[0].len(), 4); include!("read.rs"); }',
             # A use of the table's name after a `let` of the same name.

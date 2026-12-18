@@ -1165,17 +1165,19 @@ def table_loop(code, text, data):
 
 def _standard_iteration(code, loop):
     """Whether the `for` loop header `loop` iterates a table with the standard methods: it calls no
-    `iter` or `into_iter`, or the file declares no method of those names and imports nothing from
-    another file. A trait can give an array its own `iter`, which Rust picks before the slice's."""
+    `iter` or `into_iter`, or `_standard_method` holds for both names. A trait can give an array
+    its own `iter`, which Rust picks before the slice's."""
     return (re.search(r'\.\s*(?:iter|into_iter)\s*\(', loop) is None
-            or not (_method_declarations(code, 'iter') or _method_declarations(code, 'into_iter')
-                    or _imports_from_other_files(code)))
+            or (_standard_method(code, 'iter') and _standard_method(code, 'into_iter')))
 
 
 def tuple_data_literals(code, text):
     """Literal positions whose tuple-loop names have only recognized data uses. The loop may iterate
     the table itself or a name that a `let`, `const` or `static` binds it to."""
     for data in TUPLE_DATA_LIST.finditer(code):
+        # Only a table that holds a parent step needs the checks below.
+        if '..' not in text[data.start():data.end()] and not PATH_ESCAPE.search(text, data.start(), data.end()):
+            continue
         loop = TUPLE_FOR.search(code, max(0, data.start() - 200), data.start())
         body = LOOP_BODY.match(code, data.end())
         bound = loop is None or body is None
@@ -2402,8 +2404,10 @@ def _entry_bytes_are_data(code, text, start, end):
 def _standard_method(code, name):
     """Whether a call of the method `name` on a table, an entry or a reference to one is the
     standard one: the file declares no method of that name and imports nothing from another file,
-    since a trait for the array, `&str` or `&&str` would be picked before the inherent method."""
-    return not _method_declarations(code, name) and not _imports_from_other_files(code)
+    since a trait for the array, `&str` or `&&str` would be picked before the inherent method, and
+    the file holds nothing that `_file_keeps_standard_types` rejects, such as a macro that may
+    generate such a trait."""
+    return not _method_declarations(code, name) and _file_keeps_standard_types(code)
 
 
 def table_has_only_data_uses(code, text, table):
