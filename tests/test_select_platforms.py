@@ -2568,11 +2568,18 @@ class RunFromMemberReadTests(unittest.TestCase):
         # give the table its own `len`.
         self.assertEqual(list(relative_paths('a/src/checks.rs', '#[test] fn t() { const STEPS: [&str; 1] = ["/../"]; '
                                              'let _ = STEPS.len(); }', 'a', cwd_relative=True)), ['.'])
+        # The same holds for a method that the table's helper calls.
+        self.assertEqual(list(relative_paths('a/src/checks.rs', 'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { '
+                                             'const STEPS: [&str; 1] = ["/../"]; for s in STEPS { check(s); } }', 'a',
+                                             cwd_relative=True)), ['.'])
         # A build script that prints a Cargo directive may pass the printed path to Cargo.
         self.assertEqual(list(relative_paths('a/build.rs', 'fn id(p: &str) -> &str { p } fn main() { '
                                              'println!("cargo:rustc-link-search={}", id("../")); }', 'a', cwd_relative=True)),
                          ['.'])
         for text in ('fn main() { let rows = [("../", "x")]; for (p, l) in rows { println!("cargo::rerun-if-changed={}{}", p, l); } }',
+                     'fn main() { for (p, l) in [("../", "b/data.txt")] { println!("cargo::rerun-if-changed={}{}", p, l); } }',
+                     'fn watch(p: &str) -> bool { println!("cargo::rerun-if-changed={p}"); true } '
+                     'fn main() { for (p, l) in [("../", "x")] { assert_eq!(watch(p), l == "x"); } }',
                      'const STEPS: [&str; 1] = ["/../"]; fn main() { for s in STEPS { println!("cargo::rerun-if-changed=.{}", s); } }',
                      # A directive built from pieces, and a print to standard output in a helper.
                      'fn id(p: &str) -> &str { p } fn main() { '

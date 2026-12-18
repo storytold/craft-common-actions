@@ -1916,7 +1916,9 @@ def _body_proven_non_reading(code, function, visited):
         if name in RUST_KEYWORDS or name in ('for', 'loop', 'fn') or re.search(r'\bfn\s*\Z', before):
             continue
         if before.endswith('.'):
-            if name not in DATA_METHODS or _method_declarations(code, name):
+            # In a file that another file may declare or include as a module, a trait of that file
+            # may supply the method.
+            if name not in DATA_METHODS or _method_declarations(code, name) or _CHILD_MODULE[0]:
                 return False
         elif not _proven_non_reading_function(code, name, body + call.start(), visited):
             return False
@@ -2606,7 +2608,8 @@ def relative_paths(path, text, directory, code=None, cwd_relative=False, module_
     # A file that writes to standard output with `print!` or `println!` may print Cargo directives
     # (`cargo::rerun-if-changed=`) from a build script, also ones it builds from pieces, and a file
     # that names `cargo` may print them some other way; either may pass the path to Cargo, so no
-    # table or call exemption applies there.
+    # table or call exemption applies there. An assertion in such a loop may also run a `PartialEq`
+    # implementation that prints.
     directives = 'cargo' in text.lower() or re.search(r'\bprint(?:ln)?\s*!', code) is not None
     if not directives:
         data_literals.update(tuple_data_literals(code, text))
