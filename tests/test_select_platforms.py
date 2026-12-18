@@ -1806,8 +1806,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[test] fn t() { for t in TOKENS { parse(t); } }',
             'fn parse(t: &str) -> bool { t.is_empty() } const TOKENS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for t in TOKENS { parse(t,); } for t in TOKENS { let _ = parse(t); } }',
-            'mod core {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { ::std::assert!(parse("../")); }',
+            # The standard crate under its own name.
+            'extern crate alloc; fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { r#assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::r#assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } fn t() { return ::std::assert!(parse("../")); }',
@@ -2494,6 +2495,12 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A trait method that a macro of the file may generate for the array.
             'macro_rules! sized { () => {}; } sized!(); const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { let _ = STEPS.len(); }',
+            # A module named like a standard crate, which a macro path may name (`alloc::dbg!`), and
+            # an attribute macro on a neighboring item, which may emit a function of the helper's name.
+            'mod core {} fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::assert!(parse("../")); }',
+            'mod alloc; fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { alloc::dbg!(); assert!(parse("../")); }',
+            'fn parse(p: &str) -> bool { p.is_empty() } #[cfg(test)] mod tests { use super::*; #[emit] struct S; '
+            '#[test] fn t() { assert!(parse("../")); } }',
             # A tuple table bound by an item, which a macro defined outside the function uses.
             'macro_rules! scan { () => { for (p, _) in ROWS { std::fs::read_dir(p).ok(); } }; } '
             '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; for (p, l) in ROWS { assert_eq!(p, l); } scan!(); }',

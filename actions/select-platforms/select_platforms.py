@@ -1131,7 +1131,7 @@ def table_loop(code, text, data):
     table bound by an item needs a file that passes the file-wide checks of the helper proof."""
     binding = TABLE_BINDING.search(code, max(0, data.start() - 200), data.start())
     if binding is not None and binding['kind'] != 'let' and not (
-            _file_keeps_standard_types(code) and _file_attributes_builtin(code)):
+            _file_keeps_standard_types(code)):
         return None
     # A declared type other than an array or slice of `&str` tuples (`&dyn Rows`) may iterate
     # through another file's code.
@@ -1756,11 +1756,15 @@ def _includes_code(code):
 @functools.lru_cache(maxsize=64)
 def _file_keeps_standard_types(code):
     """The file-wide part of `_standard_types`: `code` declares and imports nothing under a standard
-    type's name, imports nothing that `_imports_from_other_files` flags and uses no `include!`."""
-    return not (re.search(r'\b(?:struct|enum|union|type|trait|mod|crate)\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b'
-                          r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + STANDARD_TYPE_NAMES + r'\b', code)
+    type's name or under `std`, `core` or `alloc` (`mod alloc;`, which a standard macro's path
+    then names), imports nothing that `_imports_from_other_files` flags and uses no `include!`."""
+    names = r'(?:' + STANDARD_TYPE_NAMES + r'|std|core|alloc)'
+    return not (re.search(r'\b(?:struct|enum|union|type|trait|mod|(?<!extern\s)crate)\s+(?:r#)?' + names + r'\b'
+                          r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + names + r'\b', code)
                 or _includes_code(code)
-                or any(re.fullmatch(STANDARD_TYPE_NAMES, bound) for use in re.finditer(r'\buse\b([^;]*);', code)
+                # An attribute macro on any item may emit a function that shadows the helper.
+                or not _builtin_attributes(code)
+                or any(re.fullmatch(names, bound) for use in re.finditer(r'\buse\b([^;]*);', code)
                        for _, bound in _use_bindings(use[1]))
                 or _imports_from_other_files(code)
                 # A macro other than a standard one may declare a function in the caller's scope that
@@ -2445,12 +2449,6 @@ def _captured_names(code, text):
     return frozenset(captured for captured, _ in format_captures(code, text))
 
 
-@functools.lru_cache(maxsize=64)
-def _file_attributes_builtin(code):
-    """Whether every attribute in `code` is a built-in one that does not change its item."""
-    return _builtin_attributes(code)
-
-
 def _standard_method(code, name):
     """Whether a call of the method `name` on a table, an entry or a reference to one is the
     standard one: the file declares no method of that name and imports nothing from another file,
@@ -2484,7 +2482,7 @@ def table_has_only_data_uses(code, text, table):
     scopes = _block_scopes(code, table.start())
     # A macro or an attribute macro anywhere in the file may generate a reference to the table
     # that the file does not spell out.
-    if (not _file_keeps_standard_types(code) or not _file_attributes_builtin(code)
+    if (not _file_keeps_standard_types(code)
             or _inside_other_macro(code, table.start()) or not _only_builtin_attributes(code, table.start())
             # A table outside a function body is visible to a module in another file (`mod child;`),
             # and to the scope of a file that includes this one, which a module file may be.
