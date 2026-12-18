@@ -1463,11 +1463,11 @@ def _macro_rules_bodies(code):
 
 @functools.lru_cache(maxsize=64)
 def _macro_use_elsewhere(code):
-    """Whether the file takes macros with `#[macro_use]` from a module file or an external crate,
-    which the step does not read, or has an inner `#![macro_use]`, which brings an inline module's
-    macros into the scope around it."""
-    return re.search(MACRO_USE + r'\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?'
-                     r'(?:mod\s+(?:r#)?\w+\s*;|extern\s+crate\b)|#\s*!\s*\[\s*macro_use\b', code) is not None
+    """Whether the file has any `#[macro_use]` or inner `#![macro_use]`, which may take macros from
+    a module file or an external crate, which the step does not read, or bring an inline module's
+    macros into the scope around it. The attribute counts wherever it is, since attributes with
+    nested brackets between it and its item hide which item it is on."""
+    return re.search(r'\bmacro_use\b', code) is not None
 
 
 def _import_visible(code, name, position, strict):
@@ -1760,7 +1760,10 @@ def _file_keeps_standard_types(code):
     then names), imports nothing that `_imports_from_other_files` flags and uses no `include!`."""
     names = r'(?:' + STANDARD_TYPE_NAMES + r'|std|core|alloc)'
     return not (re.search(r'\b(?:struct|enum|union|type|trait|mod|(?<!extern\s)crate)\s+(?:r#)?' + names + r'\b'
-                          r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + names + r'\b', code)
+                          r'|\bextern\s+crate\s+\w+\s+as\s+(?:r#)?' + names + r'\b'
+                          # A value may take a primitive type's name (`static u8: Probe`).
+                          r'|\b(?:static|const|fn|let)\s+(?:(?:mut|ref)\s+)*(?:r#)?' + STANDARD_TYPE_NAMES + r'\b'
+                          r'|[(,|]\s*(?:mut\s+)?(?:r#)?' + STANDARD_TYPE_NAMES + r'\s*:(?!:)', code)
                 or _includes_code(code)
                 # An attribute macro on any item may emit a function that shadows the helper.
                 or not _builtin_attributes(code)

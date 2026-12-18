@@ -2501,6 +2501,12 @@ class RunFromMemberReadTests(unittest.TestCase):
             'mod alloc; fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { alloc::dbg!(); assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } #[cfg(test)] mod tests { use super::*; #[emit] struct S; '
             '#[test] fn t() { assert!(parse("../")); } }',
+            # A value named like a primitive type, whose comparison may run another type's code, and
+            # a `#[macro_use]` that an attribute with nested brackets separates from its module.
+            'static u8: Probe = Probe; fn check(p: &str) -> bool { p.len() == u8 } #[test] fn t() { assert!(check("../")); }',
+            'fn check(p: &str, u8: &str) -> bool { p == u8 } #[test] fn t() { assert!(check("../", "x")); }',
+            '#[macro_use] #[doc = stringify!([x])] mod support; '
+            '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
             # A tuple table bound by an item, which a macro defined outside the function uses.
             'macro_rules! scan { () => { for (p, _) in ROWS { std::fs::read_dir(p).ok(); } }; } '
             '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; for (p, l) in ROWS { assert_eq!(p, l); } scan!(); }',
