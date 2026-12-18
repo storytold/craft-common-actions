@@ -2507,6 +2507,8 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn check(p: &str, u8: &str) -> bool { p == u8 } #[test] fn t() { assert!(check("../", "x")); }',
             '#[macro_use] #[doc = stringify!([x])] mod support; '
             '#[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
+            # A crate root with a module file, which may export an `assert_eq!` to the root's scope.
+            'mod support; #[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
             # A tuple table bound by an item, which a macro defined outside the function uses.
             'macro_rules! scan { () => { for (p, _) in ROWS { std::fs::read_dir(p).ok(); } }; } '
             '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; for (p, l) in ROWS { assert_eq!(p, l); } scan!(); }',

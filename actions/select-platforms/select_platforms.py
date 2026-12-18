@@ -1613,7 +1613,9 @@ def _strict_data_macro_in(code, call, extra, call_start, enclosing, child_module
         return False
     if qualifier is not None and _standard_path(code, qualifier, call_start, strict=True):
         return True
-    if ('::' in call or qualifier is not None or _macro_use_elsewhere(code)
+    # A `#[macro_export]` macro of a module file (`mod child;`) sits in the crate root's scope,
+    # where it shadows the standard macro of the same name.
+    if ('::' in call or qualifier is not None or _macro_use_elsewhere(code) or _declares_module_file(code)
             or _import_visible(code, name, call_start, True)):
         return False
     return _is_data_macro(code, call, extra, call_start)
