@@ -1619,6 +1619,91 @@ class CheckPinsTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn('::error file=Cargo.toml,line=5::', output)
 
+    def test_a_rev_split_by_a_line_continuation_is_annotated_on_its_line_not_on_a_url_holding_its_text(self):
+        answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1234', 'ahead'),
+                   '/repos/storytold/x/commits/v1234': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}
+        for key in ('rev', '"rev"', "'rev'", '"r\\u0065v"'):
+            with self.subTest(key=key):
+                code, output, _ = self.parses('[dependencies]\nx = { git = """https://github.com/storytold/x?v1234\n'
+                                              f'""", {key} = """v12\\\n    34""" }}\n', answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn('::error file=Cargo.toml,line=3::', output)
+
+    def test_a_line_continuation_in_another_string_does_not_drop_a_rev_line_without_budget_for_a_scan(self):
+        text = '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = "v1", features = ["""v\\\n  1"""] }\n'
+        self.assertEqual(check_pins.tomllib.loads(text)['dependencies']['x']['features'], ['v1'])
+        # The line is known without a scan of the whole text, which a tight budget may not allow.
+        with patch.object(check_pins, 'string_lines', side_effect=AssertionError('scanned')):
+            self.assertEqual(check_pins.rev_lines(text, {('dependencies', 'x'): 'v1'}), {('dependencies', 'x'): 2})
+
+    def test_a_rev_whose_text_follows_a_line_continuation_keeps_the_line_holding_it_without_a_scan(self):
+        text = '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = """\\\n    v1""" }\n'
+        self.assertEqual(check_pins.tomllib.loads(text)['dependencies']['x']['rev'], 'v1')
+        with patch.object(check_pins, 'string_lines', side_effect=AssertionError('scanned')):
+            self.assertEqual(check_pins.rev_lines(text, {('dependencies', 'x'): 'v1'}), {('dependencies', 'x'): 3})
+        # Text inside another escape is not the rev's text: the rev starts on line 2.
+        text = '[dependencies]\nx = { git = "https://github.com/storytold/x", rev = """\\u0033\\\n    \\u0031""" }\n'
+        self.assertEqual(check_pins.tomllib.loads(text)['dependencies']['x']['rev'], '31')
+        self.assertEqual(check_pins.rev_lines(text, {('dependencies', 'x'): '31'}), {('dependencies', 'x'): 2})
+        # The search for the revs' text skips a line that starts with `#`, so the rev's value is found
+        # on line 4, not on the URL's line 2.
+        for rev in ('"""\\\n#v1"""', '"""\n#v1"""', "'''\n#v1'''"):
+            with self.subTest(rev=rev):
+                text = f'[dependencies]\nx = {{ git = """https://github.com/storytold/x?#v1\n""", rev = {rev} }}\n'
+                self.assertEqual(check_pins.tomllib.loads(text)['dependencies']['x']['rev'], '#v1')
+                self.assertEqual(check_pins.rev_lines(text, {('dependencies', 'x'): '#v1'}), {('dependencies', 'x'): 4})
+
+    def test_an_escaped_rev_does_not_send_another_pin_with_the_same_rev_to_a_scan_of_the_whole_text(self):
+        text = ('cargo-features = []\n\ndependencies = { x = { git = "https://github.com/storytold/x", rev = "v1" }, '
+                'y = { git = "https://github.com/storytold/y", rev = """v\\\n  1""" } }\n\n[package]\nname = "app"\n')
+        self.assertEqual(check_pins.tomllib.loads(text)['dependencies']['y']['rev'], 'v1')
+        real_string_lines, parts = check_pins.string_lines, []
+
+        def lines_of_part(part, wanted):
+            parts.append(part)
+            return real_string_lines(part, wanted)
+        wanted = {('dependencies', 'x'): 'v1', ('dependencies', 'y'): 'v1'}
+        with patch.object(check_pins, 'string_lines', side_effect=lines_of_part):
+            self.assertEqual(check_pins.rev_lines(text, wanted), {('dependencies', 'x'): 3, ('dependencies', 'y'): 3})
+        # A tight budget may not allow a scan of the whole text; the lines the parse read are enough.
+        self.assertEqual(parts, [text[:text.index('\n\n[package]') + 1]])
+        # Without room for that scan, only y's rev is escaped, so x keeps its line.
+        budget = [10 ** 6]
+        check_pins.rev_lines(text, wanted, budget)
+        needed = 10 ** 6 - budget[0]
+        self.assertEqual(check_pins.rev_lines(text, wanted, [needed - 1]), {('dependencies', 'x'): 3})
+        y_first = text.replace('x = {', 'z = {').replace('y = {', 'x = {').replace('z = {', 'y = {')
+        self.assertEqual(check_pins.rev_lines(y_first, wanted, [needed - 1]), {('dependencies', 'y'): 3})
+
+    def test_escaped_rev_key_paths_are_kept_only_up_to_the_deepest_wanted_path(self):
+        text = '[package.metadata.a.b.c]\nrev = "v\\u0031"\n'
+        marked = [(text.index('"v'), text.index('"\n') + 1, 'v1')]
+        budget = [10 ** 6]
+        self.assertEqual(check_pins.escaped_keys(text, 0, len(text), marked, 6, budget),
+                         {'v1': {('package', 'metadata', 'a', 'b', 'c', 'rev')}})
+        # The parse takes the length of the text it reads, with the marker and the table its keys
+        # start in, from the budget.
+        self.assertEqual(budget, [10 ** 6 - len('["\\u0000"]\n' + text.replace('"v\\u0031"', '"\\u00000"'))])
+        # Keys before the first table header get their path in the table the text starts in.
+        inherited = 'x.rev = "v\\u0031"\n'
+        token = [(inherited.index('"'), len(inherited) - 1, 'v1')]
+        self.assertEqual(check_pins.escaped_keys(inherited, 0, len(inherited), token, 2, [10 ** 6]),
+                         {'v1': {(check_pins.INHERITED, 'x', 'rev')}})
+        self.assertEqual(check_pins.escaped_keys(text, 0, len(text), marked, 3, [10 ** 6]), {'v1': set()})
+        # Without room in the budget, text that does not parse, or a string that reads as the marker,
+        # the value's paths are unknown.
+        self.assertEqual(check_pins.escaped_keys(text, 0, len(text), marked, 6, [len(text) - 1]), {'v1': {None}})
+        self.assertEqual(check_pins.escaped_keys(text + '[', 0, len(text) + 1, marked, 6, [10 ** 6]), {'v1': {None}})
+        text += 'other = "\\u00000"\n'
+        self.assertEqual(check_pins.escaped_keys(text, 0, len(text), marked, 6, [10 ** 6]),
+                         {'v1': {('package', 'metadata', 'a', 'b', 'c', 'rev'), ('package', 'metadata', 'a', 'b', 'c', 'other'), None}})
+
+    def test_escaped_revs_in_two_tables_are_each_annotated_on_their_own_line(self):
+        text = ('[workspace.dependencies.x]\ngit = "https://github.com/storytold/x"\nrev = "v\\u0031"\n\n'
+                '[dependencies.x]\ngit = "https://github.com/storytold/x"\nrev = """v\\\n  1"""\n\n[package]\nname = "app"\n')
+        wanted = {('workspace', 'dependencies', 'x'): 'v1', ('dependencies', 'x'): 'v1'}
+        self.assertEqual(check_pins.rev_lines(text, wanted), {('workspace', 'dependencies', 'x'): 3, ('dependencies', 'x'): 7})
+
     def test_a_rev_after_a_multiline_url_holding_its_text_is_annotated_on_its_line(self):
         answers = {**default_branch('storytold/x'), **compare('storytold/x', 'main', 'v1', 'ahead'),
                    '/repos/storytold/x/commits/v1': {'sha': OPEN_HEAD}, '/search/issues': {'items': []}}

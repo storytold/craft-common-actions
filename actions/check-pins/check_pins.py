@@ -110,6 +110,11 @@ TOML_TOKEN = re.compile(r'''[\[\]{}]|#[^\n]*|"""(?:[^"\\]|\\.|"(?!""))*"{3,5}|"(
 # opening delimiter, and (in a basic string) each line-ending `\` with the whitespace after it.
 ML_BASIC_LEAD = re.compile(r'(?:\r?\n)?(?:\\[ \t]*\r?\n[ \t\r\n]*)*')
 ML_LITERAL_LEAD = re.compile(r'(?:\r?\n)?')
+# The key escaped_keys puts first in a path that is relative to the table its text starts in.
+INHERITED = '\0'
+# A line continuation in a multiline basic string: a `\` at a line's end, white space after it
+# included.
+LINE_CONTINUATION = re.compile(r'\\[ \t]*\r?\n[ \t\r\n]*')
 # The key paths of the sources lock_pins reads, None (which no key is) standing for an item of an
 # array.
 SOURCE_PATHS = {('package', None, 'source'), ('patch', 'unused', None, 'source')}
@@ -204,6 +209,74 @@ def key_path(key):
     return toml_path(f'{key}= 0') or ('?',)
 
 
+def rev_value(gap, last):
+    """Whether a TOML value is at a key whose last part is `rev`, from gap (the text between the
+    value and the token before it) and last (that token, None at the start)."""
+    if '=' not in gap:
+        return False
+    key = gap[:gap.rindex('=')].rstrip()
+    part = re.split(r'[\s,{.]', key)[-1]
+    if part:
+        return part == 'rev'
+    # The key's last part is a quoted string, the token before the value.
+    return last is not None and last[:1] in '"\'' and key_path(last) == ('rev',)
+
+
+def escaped_keys(text, start, end, marked, depth, budget):
+    """{value: the set of key paths, of depth keys at most, of the strings in marked ((start, end,
+    value) for each, in order)}, the paths read from text[start:end] (TOML from its start) with each
+    of those strings replaced by a marker (None in a path standing for an item of an array). A
+    string under a table header in that text gets its whole path; a string before the first one
+    gets its path in the table that text starts in, after INHERITED. The parse takes the length of
+    the text it reads from the budget. A value's set holds None when the budget has no room for the
+    parse, when the text does not parse, or when one of its markers is not found once; it is empty
+    when each of its strings' paths is longer than depth."""
+    if not marked:
+        return {}
+    unknown = {value: {None} for *_, value in marked}
+    markers, pieces, position = {}, [], start
+    for number, (first, last, value) in enumerate(marked):
+        # A NUL character starts each marker, so only a string written with a `\u0000` escape can
+        # read as one.
+        markers[f'\0{number}'] = value
+        pieces += [text[position:first], f'"\\u0000{number}"']
+        position = last
+    pieces.append(text[position:end])
+    # The keys before the first table header go into the INHERITED table.
+    document = '["\\u0000"]\n' + ''.join(pieces)
+    if budget[0] < len(document):
+        return unknown
+    budget[0] -= len(document)
+    try:
+        data = tomllib.loads(document)
+    except tomllib.TOMLDecodeError:
+        return unknown
+    # Each node's path is a link (its key, its parent's link), made into a tuple only for a marker.
+    keys, stack, seen = {value: set() for value in unknown}, [(None, data)], {}
+    while stack:
+        link, node = stack.pop()
+        if isinstance(node, dict):
+            stack += [((key, link), item) for key, item in node.items()]
+        elif isinstance(node, list):
+            stack += [((None, link), item) for item in node]
+        elif isinstance(node, str) and node in markers:
+            seen[node] = seen.get(node, 0) + 1
+            path = []
+            while link is not None and len(path) <= depth + 1:
+                key, link = link
+                path.append(key)
+            path.reverse()
+            # A path longer than depth (after INHERITED) is the end of no wanted path's `rev` key.
+            if len(path) - (path[:1] == [INHERITED]) <= depth:
+                keys[markers[node]].add(tuple(path))
+    # A marker the parse did not return once (another string with the same value, say) leaves its
+    # value unknown.
+    for marker, value in markers.items():
+        if seen.get(marker) != 1:
+            keys[value].add(None)
+    return keys
+
+
 def source_lines(text, sources):
     """{source: the line its text starts on} for each of sources (git sources) that the TOML string
     of a package's `source` key holds whole, as TOML reads it, the first such string for each (the
@@ -283,9 +356,13 @@ def rev_lines(text, wanted, budget=None):
     path a parse places for the first time gets the line holding the text after the previous
     successful parse when there is exactly one; when there are several (a multiline string in the
     same table holds the text too), the one where the string at its `rev` key starts, from one scan
-    of the text after every other path is located that takes the text's length from the budget, or
-    the first of them when the budget has no room for the scan; no line when there is none (a rev
-    written with escapes) or the scan does not find it among them. A path no parse places gets the
+    of the text after every other path is located that takes the text's length from the budget (or,
+    when every path is placed, the length of the text up to the end of the last parse that placed
+    one), or the first of them when the budget has no room for the scan; no line when there is none
+    (a rev written with escapes) or the scan does not find it among them. Without room for the scan,
+    a path whose rev text is on one line, beside an escaped string with the same value, gets that
+    line when a parse of the lines since the previous one (taking their length from the budget)
+    shows that no such string is at its `rev` key. A path no parse places gets the
     line where the string at its `rev` key starts, from the same scan, unless the budget ran out
     first, when it gets no line. Finding the lines that hold the revs' text is one scan, which
     takes the text's length for each rev from the budget too; a rev it has no room for is not located. Only the paths each
@@ -343,21 +420,25 @@ def rev_lines(text, wanted, budget=None):
                 result.add(path)
         return result
 
-    assigned = []
+    # spans: the escaped strings at `rev` keys in the lines a parse read since the previous one,
+    # by the offsets of those lines, for the paths in rescue.
+    assigned, scope, placed_by, rescue, spans, rescued = [], [len(text)], {}, {}, {}, {}
+    # The most keys a wanted path's `rev` key has.
+    depth = max((len(path) + 1 for path in wanted), default=1)
 
     def assignment(path, unscanned):
-        """The line where the string at path's `rev` key starts, from one scan of the text for every
-        wanted path (taking the text's length from the budget); None when there is no such string,
-        and unscanned when the budget has no room for the scan."""
+        """The line where the string at path's `rev` key starts, from one scan of the first scope
+        characters of the text for every wanted path (taking their number from the budget); None
+        when there is no such string, and unscanned when the budget has no room for the scan."""
         if not assigned:
-            if budget[0] < len(text):
+            if budget[0] < scope[0]:
                 assigned.append(None)
             else:
-                budget[0] -= len(text)
+                budget[0] -= scope[0]
                 by_value = {}
                 for each, rev in wanted.items():
                     by_value.setdefault(rev, {})[(*each, 'rev')] = each
-                assigned.append(string_lines(text, by_value))
+                assigned.append(string_lines(text[:scope[0]], by_value))
         return unscanned if assigned[0] is None else assigned[0].get(path)
 
     previous, done, unparsed, spent, ambiguous = 0, set(), set(), False, {}
@@ -384,13 +465,30 @@ def rev_lines(text, wanted, budget=None):
             # its `rev` key starts, found once every other path is located; without room for that
             # scan, the first such line, or no line for an escaped rev. The lines since then parse
             # as TOML from their start, so their tokens are whole.
-            escaped = set()
+            marked, gap_start, last = [], ends[previous], None
             for token in TOML_TOKEN.finditer(text, ends[previous], ends[end]):
-                if token[0].startswith('"') and re.search(r'\\\S', token[0]):
+                gap, gap_start = text[gap_start:token.start()], token.end()
+                # A string at a `rev` key that holds a backslash (a line continuation included) or a
+                # line break counts, unless its value is in its text as written (in a basic string,
+                # with line continuations as its only escapes) on a line the search for the revs'
+                # text read (one starting with `#` inside a multiline string is not).
+                body = token[0]
+                if body[0] in '"\'' and ('\\' in body or '\n' in body) and rev_value(gap, last):
                     try:
-                        escaped.add(tomllib.loads(f'v = {token[0]}')['v'])
+                        value = tomllib.loads(f'v = {body}')['v']
                     except tomllib.TOMLDecodeError:
-                        pass
+                        value = None
+                    unescaped = body[0] == "'" or '\\' not in LINE_CONTINUATION.sub('', body)
+                    literal = value is not None and unescaped and value in body
+                    if literal:
+                        holder = bisect.bisect_right(ends, token.start() + body.index(value))
+                        numbers = by_rev.get(value, [])
+                        index = bisect.bisect_left(numbers, holder)
+                        literal = index < len(numbers) and numbers[index] == holder
+                    if value is not None and not literal:
+                        marked.append((token.start(), token.end(), value))
+                last = token[0]
+            escaped = {value for *_, value in marked}
             for path in paths - done:
                 numbers = holding[path]
                 after = bisect.bisect_right(numbers, previous)
@@ -401,21 +499,42 @@ def rev_lines(text, wanted, budget=None):
                     found[path] = numbers[after]
                 elif stop > after or escapes:
                     ambiguous[path] = None if escapes or stop == after else numbers[after]
+                    # The string at its `rev` key is in the text this parse read.
+                    placed_by[path] = ends[end]
+                    if escapes and stop - after == 1:
+                        # The one line holding the text is path's when no escaped string there can
+                        # be at its `rev` key.
+                        rescue[path] = numbers[after], (ends[previous], ends[end])
+                        spans[ends[previous], ends[end]] = marked
                 done.add(path)
             previous = end
             if end >= number:
                 break
     # A path no parse placed (its rev written with escapes, say, whether or not its text is also
     # elsewhere) gets the line where the string at its `rev` key starts, when the scan has room in
-    # the budget.
+    # the budget. When every path left was placed by a parse, the scan reads only the text the last
+    # of those parses read.
+    if spent or all(path in done for path in holding):
+        scope[0] = max(placed_by.values(), default=len(text))
     for path in holding:
         if path not in done and not spent:
             line = assignment(path, None)
             if line is not None:
                 found[path] = line
-    # The scan reads each string at its key, so the line it finds is the rev's own.
+    # The scan reads each string at its key, so the line it finds is the rev's own. Without room
+    # for it, the key paths of the escaped strings in the lines a parse read can still show that
+    # the one line holding a rev's text is its own.
     for path, unscanned in ambiguous.items():
         line = assignment(path, unscanned)
+        if line is None and assigned[0] is None and path in rescue:
+            line, span = rescue[path]
+            if span not in rescued:
+                rescued[span] = escaped_keys(text, *span, spans[span], depth, budget)
+            keys, own = rescued[span].get(wanted[path], {None}), (*path, 'rev')
+            # A whole path is path's when it is equal; a path in the table the lines start in can
+            # be path's when it is an end of path's.
+            if None in keys or own in keys or any((INHERITED, *own[start:]) in keys for start in range(len(own))):
+                line = None
         if line is not None:
             found[path] = line
     return found
