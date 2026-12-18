@@ -2512,6 +2512,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             # A macro named alone beside a module file, which may export it and declare a function
             # that shadows the helper.
             'mod support; fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { dbg!(); std::assert!(check("../")); }',
+            # A `let` table whose loop passes its entries to an `assert_eq!` that an earlier macro
+            # invocation may define.
+            '#[test] fn t() { support::define_assert!(); let rows = [("../", "x")]; for (p, l) in rows { assert_eq!(p, l); } }',
             # A tuple table bound by an item, which a macro defined outside the function uses.
             'macro_rules! scan { () => { for (p, _) in ROWS { std::fs::read_dir(p).ok(); } }; } '
             '#[test] fn t() { const ROWS: &[(&str, &str)] = &[("../", "x")]; for (p, l) in ROWS { assert_eq!(p, l); } scan!(); }',
