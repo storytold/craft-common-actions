@@ -1,0 +1,57 @@
+name: Lockfile
+
+# Fails when .github/workflows/actions.lock is out of sync with the workflows, or when a locked pin
+# no longer verifies upstream, so a moved tag cannot slip a different commit into a run.
+# Docs: https://gh.io/actions-lockfile and docs/actions-lock.md.
+#
+# It checks this repository on its own pull requests and pushes. App repositories call it beside
+# their gate, and it then checks the caller's lockfile:
+#
+#   lockfile:
+#     permissions:
+#       contents: read
+#     uses: storytold/craft-common-actions/.github/workflows/lockfile.yml@main
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  lockfile:
+    name: Lockfile is in sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # This repository's actions.lock pins these steps, also when an app calls this workflow: a
+      # reusable workflow's steps are locked by the repository that defines it, not by the caller.
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.24.0
+        with:
+          egress-policy: audit
+      # The caller's repository when called; this one otherwise.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the pinned gh-actions-lock
+        id: tool
+        uses: $/actions/verified-tool-download
+        with:
+          tool: gh-actions-lock
+          version: v0.5.1
+          asset: linux-amd64
+          url: https://github.com/github/gh-actions-lock/releases/download/v0.5.1/linux-amd64
+          sha256: 94009f287cfcc046ff371824824c203a8a44c981ca2dac344052744897c29c3a
+          retry-http-618: 'true'
+      - name: Verify the lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.tool.outputs.archive }}
+        run: |
+          install -m 0755 "$ARCHIVE" "$RUNNER_TEMP/gh-actions-lock"
+          "$RUNNER_TEMP/gh-actions-lock" --version
+          "$RUNNER_TEMP/gh-actions-lock" --verify

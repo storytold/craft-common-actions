@@ -21,6 +21,9 @@ from unittest.mock import patch
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_commit, resolve_pinned_ref
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.load((ROOT / '.github/workflows/gate.yml').read_text(), Loader=yaml.BaseLoader)
 INPUTS = WORKFLOW['on']['workflow_call']['inputs']
@@ -373,7 +376,10 @@ class GateWorkflowTests(unittest.TestCase):
                     if s['uses'].startswith('storytold/craft-common-actions/'):
                         self.assertTrue(s['uses'].endswith('@main'))
                     else:
-                        self.assertRegex(s['uses'], r'@[0-9a-f]{40}$')
+                        self.assertIsNotNone(
+                            resolve_pinned_commit(s['uses'], workflow='.github/workflows/gate.yml'),
+                            s['uses'],
+                        )
 
     def test_a_saving_leg_trims_its_entry_after_its_last_build_command(self):
         # The trim must follow every command that builds, and it runs only where actions/rust-cache
@@ -453,7 +459,7 @@ class GateWorkflowTests(unittest.TestCase):
         upload = step('Upload artifact')
         self.assertEqual(STEPS.index(upload), STEPS.index(step('Lockfile unchanged')) + 1)
         self.assertEqual(upload['if'], "inputs.artifact-name != '' && matrix.part == 'test'")
-        self.assertEqual(upload['uses'],
+        self.assertEqual(resolve_pinned_ref(upload['uses'], workflow='.github/workflows/gate.yml'),
                          'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9')
         self.assertEqual(upload['with'], {
             'name': '${{ inputs.artifact-name }}-${{ matrix.os }}',

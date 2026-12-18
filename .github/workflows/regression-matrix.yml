@@ -37,20 +37,20 @@ jobs:
       report_artifact_prefix: ${{ steps.plan.outputs.report_artifact_prefix }}
       source_ref: ${{ steps.plan.outputs.source_ref }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           path: app
           ref: ${{ inputs.source_ref || github.sha }}
           fetch-depth: ${{ inputs.base != '' && '0' || '1' }}
           filter: ${{ inputs.base != '' && 'blob:none' || '' }}
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: regression-tooling
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.13'
       - name: Plan the regression matrix
