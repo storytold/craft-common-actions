@@ -1177,9 +1177,9 @@ def _standard_iteration(code, loop):
 
 def tuple_data_literals(code, text, directives=False):
     """Literal positions whose tuple-loop names have only recognized data uses. The loop may iterate
-    the table itself or a name that a `let`, `const` or `static` binds it to. With `directives` (the
-    file may print Cargo directives) only a table written inline in its loop's header counts, and
-    only when the loop body prints nothing, calls no function and binds no name."""
+    the table itself or a name that a `let`, `const` or `static` binds it to; both forms take the
+    same checks. With `directives` (the file may print Cargo directives) only a table written inline
+    in its loop's header counts, and only when the loop body prints nothing and calls no function."""
     for data in TUPLE_DATA_LIST.finditer(code):
         # Only a table that holds a parent step needs the checks below.
         if '..' not in text[data.start():data.end()] and not PATH_ESCAPE.search(text, data.start(), data.end()):
@@ -1217,27 +1217,23 @@ def tuple_data_literals(code, text, directives=False):
                        or not _raw_macro_path_standard(body_code, call, offset))
             for call, macro, _, _, offset in arguments)
         # The file-wide checks also rule out a macro of the file that shadows a standard one.
-        if (bound and rebinds) or (directives and (not _file_keeps_standard_types(code) or
-                rebinds or re.search(r'\bprint(?:ln)?\s*!', body_code) or any(not macro for _, macro, _, _, _ in arguments))):
+        if rebinds or (directives and (not _file_keeps_standard_types(code) or
+                re.search(r'\bprint(?:ln)?\s*!', body_code) or any(not macro for _, macro, _, _, _ in arguments))):
             continue
-        # In such a file an inline table also takes the checks of a bound one: a standard macro and
-        # values compared with an entry whose `PartialEq` is known.
-        bound = bound or directives
-        # A loop over a bound table takes only the strict check (`use helpers::assert_eq;` may
-        # import a macro that reads), as the other new exemptions do.
+        # A table written in the loop's header takes the same checks as a bound one. Only the strict
+        # macro check counts (`use helpers::assert_eq;` may import a macro that reads), as the other
+        # new exemptions do.
         data_spans = [(first, last) for call, macro, first, last, offset in arguments
-                      if macro and (_is_data_macro(code, call, call_start=start + offset) if bound
-                                    else _is_data_macro(code, call, position=start + first))]
+                      if macro and _is_data_macro(code, call, call_start=start + offset)]
         # The argument scanner does not include calls with explicit generic arguments, or a call of
         # an indexed or parenthesized value (`(checker)(id(p))`). Nor does it follow values through
         # statements or a closure inside an assertion (`assert_eq!({ let q = format!("{p}"); read(q) }, true)`).
         unsafe_spans = {(first, last) for first, last in data_spans
                         if re.search(r'::\s*<|;|\blet\b|(?:\A|[(,=]|\bmove)\s*\||[\])]\s*\(', body_code[first:last])}
-        # In a loop over a bound table, a value compared with an entry must have a known `PartialEq`.
-        if bound:
-            unsafe_spans.update((first, last) for call, macro, first, last, offset in arguments
-                                if (first, last) in data_spans and not _data_macro_argument(
-                                    code, call, start + offset, start + first, start + last, frozenset(names)))
+        # A value compared with an entry must have a known `PartialEq`.
+        unsafe_spans.update((first, last) for call, macro, first, last, offset in arguments
+                            if (first, last) in data_spans and not _data_macro_argument(
+                                code, call, start + offset, start + first, start + last, frozenset(names)))
         # A path call or a path method on its result can read even inside a data macro.
         unsafe_spans.update((first, last) for call, macro, first, last, _ in arguments
                             if not macro and (_is_path_call(call) or is_path_reader(code, call, start + first)
@@ -1249,31 +1245,15 @@ def tuple_data_literals(code, text, directives=False):
                             and not _is_data_macro(code, call, VALUE_MACROS, position=start + first))
         helper_reads = {}
 
-        def reads_through_helper(call, first, position, start=start, helper_reads=helper_reads, bound=bound):
-            # Whether `call` names a function or method of the file whose body may reach the
-            # filesystem. In a loop over a bound table, any call that `_proven_data_call` does not
-            # prove may read. In a loop over a table in its header, a method the file does not
-            # declare is data, as before.
+        def reads_through_helper(call, first, position, start=start, helper_reads=helper_reads):
+            # Whether `call` may reach the filesystem: any call that `_proven_data_call` does not
+            # prove may read, whether the table is bound or written in the loop's header.
             if (call, position) not in helper_reads:
-                if bound:
-                    reads = not _proven_data_call(code, call, start + first, start + position)
-                elif _compact_before(code, start + position).endswith('.'):
-                    reads = any(_function_body_reads_path(code, function, set(), filesystem_only=True)
-                                for function in _method_declarations(code, call.split('::')[-1].strip()))
-                elif '::' in call:
-                    reads = any(_function_body_reads_path(code, function, set(), filesystem_only=True)
-                                for function in _function_declarations(code, call.split('::')[-1].strip()))
-                else:
-                    name = call.strip()
-                    functions = (_local_function_binds(code, name, start + position)
-                                 or _parent_function_binds(code, name, start + position))
-                    reads = any(_function_body_reads_path(code, function, set(), filesystem_only=True)
-                                for function in functions)
-                helper_reads[(call, position)] = reads
+                helper_reads[(call, position)] = not _proven_data_call(code, call, start + first, start + position)
             return helper_reads[(call, position)]
 
         captures = list(format_captures(body_code, text[start:end - 1]))
-        hidden = {name for name in names if _hidden_captures(code, text, name, start, end - 1, strict=bound)}
+        hidden = {name for name in names if _hidden_captures(code, text, name, start, end - 1)}
         for call, macro, first, last, _ in arguments:
             if macro and (first, last) not in data_spans:
                 continue
@@ -1299,15 +1279,13 @@ def tuple_data_literals(code, text, directives=False):
                                           for around, around_macro, low, high, offset
                                           in arguments if not around_macro and low <= position < high)
                               for captured, position in captures if captured == name)}
-        if bound:
-            # In a loop over a bound table, nothing but proven calls and a data macro may take an
-            # entry (`Probe == id(p)` runs `Probe`'s `PartialEq`), and a capture is data only in a
-            # data macro's own format string.
-            data_names = {name for name in data_names
-                          if all(_bound_entry_is_data(code, start + use.start(), start + use.end(), frozenset(names))
-                                 for use in re.finditer(r'(?<![\w#])(?:r#)?' + re.escape(name) + r'\b', body_code))
-                          and all(_capture_in_data_macro(code, start + position)
-                                  for captured, position in captures if captured == name)}
+        # Nothing but proven calls and a data macro may take an entry (`Probe == id(p)` runs
+        # `Probe`'s `PartialEq`), and a capture is data only in a data macro's own format string.
+        data_names = {name for name in data_names
+                      if all(_bound_entry_is_data(code, start + use.start(), start + use.end(), frozenset(names))
+                             for use in re.finditer(r'(?<![\w#])(?:r#)?' + re.escape(name) + r'\b', body_code))
+                      and all(_capture_in_data_macro(code, start + position)
+                              for captured, position in captures if captured == name)}
         array = code[data.start():data.end()]
         rows = [list(STRING_LITERAL.finditer(array, row.start(), row.end()))
                 for row in re.finditer(r'\([^)]*\)', array)]
@@ -2011,16 +1989,14 @@ def _literal_braces(code, text):
     return escapes, frozenset(names)
 
 
-def _hidden_captures(code, text, name, start, end, strict=True):
+def _hidden_captures(code, text, name, start, end):
     """Whether a string literal between `start` and `end` may capture `name` where format_captures
     does not look: a literal that is not raw and spells a character with a hexadecimal or Unicode
     escape (`"\\x7bname}"`, `"{\\x74}"`), whose captures the step does not decode, a capture of
     `name` with spaces in it (`{name }`), or a capture of `name` (`{name}`, `{name:?}`) inside the
     arguments of a macro other than the standard assert, print and value macros, which may pass the
-    literal on to `format!`. With `strict`, a standard macro is one that the strict check of
-    `_is_data_macro` accepts; without it, as for a loop over a table in its header, one named alone
-    that the file neither defines nor imports under another name where the literal is, or one named
-    through `std`, `core` or `alloc`."""
+    literal on to `format!`. A standard macro is one that the strict check of `_is_data_macro`
+    accepts."""
     escapes, braced = _literal_braces(code, text)
     if not escapes and name not in braced:
         return False
@@ -2034,9 +2010,7 @@ def _hidden_captures(code, text, name, start, end, strict=True):
         if spaced.search(text, literal.start(), literal.end()):
             return True
         if capture.search(text, literal.start(), literal.end()) and any(
-                not _is_data_macro(code, call, HELPER_MACROS | STRICT_DATA_MACROS, call_start=position) if strict
-                else ('::' in call and not STANDARD_PATH.match(call))
-                or not _is_data_macro(code, call, HELPER_MACROS | STRICT_DATA_MACROS, position=literal.start())
+                not _is_data_macro(code, call, HELPER_MACROS | STRICT_DATA_MACROS, call_start=position)
                 for _, _, call, _, position, _ in _enclosing_arguments(code, literal.start(), macros_only=True)):
             return True
     return False

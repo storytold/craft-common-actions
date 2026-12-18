@@ -1628,58 +1628,56 @@ class RunFromMemberReadTests(unittest.TestCase):
     def test_literals_of_parent_steps_alone_are_not_reads(self):
         # Bare parent paths can cover every member's files.
         cases = (('a/tests/parse.rs', 'test', '#[test]\nfn t() { assert!(specifier.starts_with("../")); }\n'),
-                 ('a/tests/names.rs', 'test', '#[test]\nfn t() { for (n, w) in [("a", "a"), ("../.", "x")] { assert_eq!(check(n), w); } }\n'),
                  ('a/tests/list.rs', 'test', '#[test]\nfn t() { assert!(["./", "../"].iter().any(|p| s.starts_with(p))); }\n'),
                  ('a/tests/list.rs', 'test',
                   r'#[test] fn t() { ["~/", "./", "../", "..\\"].iter().any(|p| t.starts_with(p)); }'),
-                 ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { for (n, w) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { assert_ne!(check(n), w); } }'),
-                 ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { for (title, name) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] { assert_eq!(preview(title), name, "{title}"); } }'),
-                 ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { for (title, p) in [("../", "local")] { std::fs::read(p); assert_eq!(preview(title), "x"); } }'),
                  ('a/build.rs', 'custom-build',
                   'fn main() { let root = "../".repeat(2); assert_eq!(root.len(), 6); std::fs::read(config.root()).ok(); }\n'),
-                 ('a/tests/names.rs', 'test',
-                  'use crate::normalize as check; #[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }'),
-                 ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { for (p, expected) in [("../", "x")] { let template = "{p}"; assert_eq!(check(p), expected); } }'),
-                 ('a/tests/names.rs', 'test',
-                  'fn check(p: &str) -> String { let mut result = String::new(); for c in p.chars() { result.push(c); } result } '
-                  '#[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }'),
                  ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(2); }\n'),
                  ('a/build.rs', 'custom-build', 'fn main() { let up = "../".repeat(n); }\n'),
                  ('a/build.rs', 'custom-build',
                   'fn main() { let scan = |p: &str| std::fs::read_dir(p).is_ok(); '
-                  'let up = "../".repeat(2); assert_eq!(up.len(), 6); }\n'),
-                 ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { for (p, label) in [("../", "root")] { assert_eq!(check(p), label, "{p}"); } }'),
-                 ('a/tests/names.rs', 'test',
-                  'fn other() { let scan = |p| std::fs::read_dir(p); } '
-                  '#[test] fn t() { let scan = |p: &str| p.len(); '
-                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
-                 ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } '
-                  'let scan = |p| std::fs::read_dir(p); }'),
-                 ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { { let scan = |p| std::fs::read_dir(p); } '
-                  'let scan = |p: &str| p.len(); '
-                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
-                 ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { let scan = |p: &str| { std::fs::read_dir(".").ok(); p.len() }; '
-                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
-                 ('a/tests/names.rs', 'test',
-                  '#[test] fn t() { let scan = |p| std::fs::read_dir(p); let scan = str::len; '
-                  'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }'),
-                 ('a/tests/names.rs', 'test',
-                  'mod labels { pub fn scan(p: &str) -> usize { p.len() } } '
-                  '#[test] fn t() { let scan = |p| std::fs::read_dir(p); '
-                  'for (p, label) in [("../", "root")] { assert_eq!(labels::scan(p), 3); } }'))
+                  'let up = "../".repeat(2); assert_eq!(up.len(), 6); }\n'))
         for path, kind, text in cases:
             with self.subTest(path=path):
                 workspace, sources = self.two_members(path, text, kind=kind)
                 self.assertEqual(workspace.undeclared_reads(sources), [])
                 self.assertEqual(list(relative_paths(path, text, 'crates/a', cwd_relative=True)), [])
+        # A tuple table written in its loop's header takes the checks of a bound one: a call that the
+        # step does not prove, such as a helper of another file, an alias or a closure, may read.
+        for text in ('#[test]\nfn t() { for (n, w) in [("a", "a"), ("../.", "x")] { assert_eq!(check(n), w); } }\n',
+                     '#[test] fn t() { for (title, p) in [("../", "local")] { std::fs::read(p); assert_eq!(preview(title), "x"); } }',
+                     'use crate::normalize as check; #[test] fn t() { for (p, expected) in [("../", "x")] '
+                     '{ assert_eq!(check(p), expected); } }',
+                     '#[test] fn t() { for (p, expected) in [("../", "x")] { let template = "{p}"; assert_eq!(check(p), expected); } }',
+                     'fn check(p: &str) -> String { let mut result = String::new(); for c in p.chars() { result.push(c); } result } '
+                     '#[test] fn t() { for (p, expected) in [("../", "x")] { assert_eq!(check(p), expected); } }',
+                     '#[test] fn t() { for (p, label) in [("../", "root")] { assert_eq!(check(p), label, "{p}"); } }',
+                     'fn other() { let scan = |p| std::fs::read_dir(p); } '
+                     '#[test] fn t() { let scan = |p: &str| p.len(); '
+                     'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }',
+                     '#[test] fn t() { for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } '
+                     'let scan = |p| std::fs::read_dir(p); }',
+                     '#[test] fn t() { { let scan = |p| std::fs::read_dir(p); } '
+                     'let scan = |p: &str| p.len(); '
+                     'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }',
+                     '#[test] fn t() { let scan = |p: &str| { std::fs::read_dir(".").ok(); p.len() }; '
+                     'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }',
+                     '#[test] fn t() { let scan = |p| std::fs::read_dir(p); let scan = str::len; '
+                     'for (p, label) in [("../", "root")] { assert_eq!(scan(p), 3); } }',
+                     'mod labels { pub fn scan(p: &str) -> usize { p.len() } } '
+                     '#[test] fn t() { let scan = |p| std::fs::read_dir(p); '
+                     'for (p, label) in [("../", "root")] { assert_eq!(labels::scan(p), 3); } }'):
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/tests/names.rs', text, kind='test')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/names.rs', '.', 'a')])
+        # In a member one directory deeper, `../..` names the repository root.
+        for text in ('#[test] fn t() { for (n, w) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] '
+                     '{ assert_ne!(check(n), w); } }',
+                     '#[test] fn t() { for (title, name) in [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled")] '
+                     '{ assert_eq!(preview(title), name, "{title}"); } }'):
+            with self.subTest(text=text):
+                self.assertEqual(list(relative_paths('a/tests/names.rs', text, 'crates/a', cwd_relative=True)), ['.'])
         # A literal that names a file, or ends the path of a path call, is still a read.
         workspace, sources = self.two_members('a/tests/parse.rs', '#[test]\nfn t() { read("../b/data/x.txt"); }\n',
                                               kind='test')
@@ -1813,18 +1811,9 @@ class RunFromMemberReadTests(unittest.TestCase):
             'fn parse(p: &str) -> bool { p.is_empty() } #[test] fn t() { std::r#assert!(parse("../")); }',
             'fn parse(p: &str) -> bool { p.is_empty() } fn t() { return ::std::assert!(parse("../")); }',
             'fn check(p: &str) -> String { format!("{}", stringify!(p)) } #[test] fn t() { assert_eq!(check("../"), "p"); }',
-            'mod other { use crate::scanner::scan as drop; } fn check(p: &str) -> bool { drop(p); true } '
-            '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(check(p), true); } }',
             '#[test] fn t() -> impl Sized { const STEPS: [&str; 1] = ["/../"]; assert_eq!(STEPS[0].len(), 4); }',
-            'fn is_valid(p: &str) -> bool { !p.is_empty() } '
-            '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(is_valid(p) || is_valid(l), true); } }',
-            'fn wrap(p: &str) -> (&str,) { (p,) } #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(wrap(p).0, l); } }',
-            'fn id(p: &str) -> &str { p } #[test] fn t() { for (p, l) in [("../", "x")] { '
-            'assert_eq!(id(p)[..].len(), 3); assert_eq!({ id(p) }, l); } }',
             'fn parse(p: &str) { let _ = p.len(); } mod tests { use super::parse; const STEPS: [&str; 1] = ["/../"]; '
             '#[test] fn t() { for s in STEPS { parse(s); } } }',
-            "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } fn make(p: &str) -> bool { p.is_empty() } "
-            "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!(format!(\"{:?}\", make(p)).run(), l); } }",
             'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { let bytes = STEPS[0].as_bytes(); assert_eq!(bytes.len(), 4); }',
             'fn check(p: &str) -> bool { p.is_empty() } #[test] fn t() { let rows = [("../", "x")]; for (p, l) in rows { '
             'assert_eq!(check(p), l == "", "input: {p}"); } }',
@@ -1837,24 +1826,6 @@ class RunFromMemberReadTests(unittest.TestCase):
             '#[test] fn t() { for t in TOKENS { #[cfg(unix)] inspect(t); } }',
             'fn parse(t: &str) -> bool { t.is_empty() } fn skip(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { if enabled { parse(t); } else { skip(t); } } }',
-            # A renaming import through a module names that module's function, and a later `let`
-            # replaces an earlier alias.
-            'mod a { pub fn scan(p: &str) -> bool { p.is_empty() } } mod b { pub fn scan(p: &str) -> bool { '
-            'std::fs::read_dir(p).is_ok() } } use a::scan as probe; '
-            '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
-            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn check(p: &str) -> bool { p.is_empty() } '
-            '#[test] fn t() { let probe = scan; let probe = check; for (p, l) in [("../", "x")] { assert_eq!(probe(p), false); } }',
-            'mod m { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } fn scan(p: &str) -> bool { p.is_empty() } '
-            '#[test] fn t() { let probe = scan; for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
-            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn check(p: &str) -> bool { p.is_empty() } '
-            'use self::scan as probe; #[test] fn t() { let probe = check; for (p, l) in [("../", "x")] { assert_eq!(probe(p), false); } }',
-            'mod m { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } fn scan(p: &str) -> bool { p.is_empty() } '
-            'use self::scan as probe; #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
-            'mod a { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } use a::scan as probe; '
-            '#[test] fn t() { fn probe(p: &str) -> bool { p.is_empty() } for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
-            # A `let` alias in another function does not change which function a name calls.
-            'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn probe(p: &str) -> bool { p.is_empty() } '
-            'fn other() { let probe = scan; } #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
             'fn parse(t: &str) -> bool { t.is_empty() } '
             'const TOKENS: [&str; 1] = ["/../"]; #[test] fn t() { for t in TOKENS { assert_ne!(t, ""); r#parse(t); } '
             'let bytes = TOKENS[0].as_bytes(); assert_eq!(bytes, b"/x/"); }',
@@ -1875,6 +1846,61 @@ class RunFromMemberReadTests(unittest.TestCase):
                 workspace, sources = self.two_members('a/tests/data.rs', text, kind='test')
                 self.assertEqual(workspace.undeclared_reads(sources), [])
                 self.assertEqual(list(relative_paths('a/tests/data.rs', text, 'a', cwd_relative=True)), [])
+        # A tuple table written in its loop's header takes the checks of a bound one, so a call that
+        # the step does not prove, such as an alias, a nested function or a tuple-returning helper,
+        # keeps its entries reads.
+        for text in ('mod other { use crate::scanner::scan as drop; } fn check(p: &str) -> bool { drop(p); true } '
+                     '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(check(p), true); } }',
+                     'fn is_valid(p: &str) -> bool { !p.is_empty() } '
+                     '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(is_valid(p) || is_valid(l), true); } }',
+                     'fn wrap(p: &str) -> (&str,) { (p,) } #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(wrap(p).0, l); } }',
+                     'fn id(p: &str) -> &str { p } #[test] fn t() { for (p, l) in [("../", "x")] { '
+                     'assert_eq!(id(p)[..].len(), 3); assert_eq!({ id(p) }, l); } }',
+                     "struct R; impl R { fn run(&self) -> bool { std::fs::read_dir(\".\").is_ok() } } "
+                     "fn make(p: &str) -> bool { p.is_empty() } "
+                     "#[test] fn t() { for (p, l) in [(\"../\", \"x\")] { assert_eq!(format!(\"{:?}\", make(p)).run(), l); } }",
+                     'mod a { pub fn scan(p: &str) -> bool { p.is_empty() } } mod b { pub fn scan(p: &str) -> bool { '
+                     'std::fs::read_dir(p).is_ok() } } use a::scan as probe; '
+                     '#[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
+                     'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn check(p: &str) -> bool { p.is_empty() } '
+                     '#[test] fn t() { let probe = scan; let probe = check; for (p, l) in [("../", "x")] { assert_eq!(probe(p), false); } }',
+                     'mod m { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } fn scan(p: &str) -> bool { p.is_empty() } '
+                     '#[test] fn t() { let probe = scan; for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
+                     'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn check(p: &str) -> bool { p.is_empty() } '
+                     'use self::scan as probe; #[test] fn t() { let probe = check; for (p, l) in [("../", "x")] { assert_eq!(probe(p), false); } }',
+                     'mod m { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } fn scan(p: &str) -> bool { p.is_empty() } '
+                     'use self::scan as probe; #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
+                     'mod a { pub fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } } use a::scan as probe; '
+                     '#[test] fn t() { fn probe(p: &str) -> bool { p.is_empty() } for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }',
+                     'fn scan(p: &str) -> bool { std::fs::read_dir(p).is_ok() } fn probe(p: &str) -> bool { p.is_empty() } '
+                     'fn other() { let probe = scan; } #[test] fn t() { for (p, l) in [("../", "x")] { assert_eq!(probe(p), true); } }'):
+            with self.subTest(text=text):
+                workspace, sources = self.two_members('a/tests/data.rs', text, kind='test')
+                self.assertEqual(workspace.undeclared_reads(sources), [('a/tests/data.rs', '.', 'a')])
+        # A table written in its loop's header and the same table bound by `let` select the same
+        # tests: a helper of another file, an alias or a closure may read either one, and a proven
+        # helper of the same file reads neither.
+        for prelude, body, expected in (
+                ('', 'assert_eq!(check(p), l);', [('a/tests/data.rs', '.', 'a')]),
+                ('use crate::support::check; ', 'assert_eq!(check(p), l);', [('a/tests/data.rs', '.', 'a')]),
+                ('use crate::normalize as check; ', 'assert_eq!(check(p), l);', [('a/tests/data.rs', '.', 'a')]),
+                ('', 'assert_eq!(support::check(p), l);', [('a/tests/data.rs', '.', 'a')]),
+                ('', 'assert_eq!(disk.list(p).is_ok(), true);', [('a/tests/data.rs', '.', 'a')]),
+                ('fn check(p: &str) -> bool { std::fs::read_dir(p).is_ok() } ', 'assert_eq!(check(p), true);',
+                 [('a/tests/data.rs', '.', 'a')]),
+                ('', 'let l = Probe; assert_ne!(p, l);', [('a/tests/data.rs', '.', 'a')]),
+                ('use helpers::assert_ne; ', 'assert_ne!(p, l);', [('a/tests/data.rs', '.', 'a')]),
+                ('', 'assert_ne!(p, Probe);', [('a/tests/data.rs', '.', 'a')]),
+                ('fn check(p: &str) -> bool { p.is_empty() } ', 'assert_eq!(check(p), false, "{l}");', []),
+                ('', 'assert_ne!(p, l, "{l}");', [])):
+            inline = f'{prelude}#[test] fn t() {{ for (p, l) in [("../", "x")] {{ {body} }} }}'
+            bound = f'{prelude}#[test] fn t() {{ let rows = [("../", "x")]; for (p, l) in rows {{ {body} }} }}'
+            with self.subTest(prelude=prelude, body=body):
+                selected = []
+                for text in (inline, bound):
+                    workspace, sources = self.two_members('a/tests/data.rs', text, kind='test')
+                    selected.append(workspace.undeclared_reads(sources))
+                self.assertEqual(selected, [expected, expected])
         # The same literals still read when the loop, the function or the path reads them.
         reads = (
             'fn main() { let rows = [("../", "x")]; for (p, l) in rows { std::fs::read_dir(p).unwrap(); } }',
