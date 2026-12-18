@@ -1099,14 +1099,14 @@ class CheckPinsTests(unittest.TestCase):
     def test_a_named_pipe_is_not_opened(self):
         self.write('Cargo.toml', '[dependencies]\n')
         os.mkfifo(self.root / 'fork.rs')
-        real_open = open
+        real_open = os.open
 
-        def guarded_open(file, *args, **kwargs):
-            # Opening the pipe with no writer would block the test instead of failing it.
-            if Path(file).name == 'fork.rs':
+        def guarded_open(path, *args, **kwargs):
+            # read_file opens every file with os.open; the pipe must be refused before that.
+            if Path(path).name == 'fork.rs':
                 raise AssertionError('the named pipe was opened')
-            return real_open(file, *args, **kwargs)
-        with patch('builtins.open', guarded_open):
+            return real_open(path, *args, **kwargs)
+        with patch('os.open', guarded_open):
             code, output, _ = self.run_check({}, '--extra-rev-files', 'fork.rs:REV=storytold/egui')
         self.assertEqual(code, 1, output)
         self.assertIn('fork.rs: cannot read it for REV (fork.rs is not a regular file)', output)
