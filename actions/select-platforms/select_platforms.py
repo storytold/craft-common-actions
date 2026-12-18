@@ -1763,10 +1763,33 @@ def _includes_code(code):
         for use in re.finditer(r'\buse\b([^;]*);', code) for path, _ in _use_bindings(use[1]))
 
 
+# An `include!` argument that is one string literal, and one under `OUT_DIR`, from after the opening
+# delimiter.
+LITERAL_INCLUDE_ARGUMENT = re.compile(r'\s*' + _LITERAL + r'\s*,?\s*[)\]}]')
+OUT_DIR_INCLUDE_ARGUMENT = re.compile(r'\s*concat\s*!\s*\(\s*env\s*!\s*\(\s*(?P<variable>"[^"]*")\s*\)\s*,\s*'
+                                      r'(?P<rest>"[^"]*")\s*,?\s*\)\s*,?\s*[)\]}]')
+
+
 @functools.lru_cache(maxsize=64)
-def _renames_include(code):
-    """Whether `code` imports the `include` macro under another name (`use std::include as load;`),
-    whose invocations the module graph does not resolve."""
+def _includes_unresolved(code, text):
+    """Whether `code` (the blanked `text`) may include a file that the module graph does not
+    resolve: it imports the `include` macro under another name (`use std::include as load;`), or
+    invokes the standard `include!` with anything but one string literal
+    (`include!(concat!("tests/", "table.rs"))`) or a path under `OUT_DIR`, which holds no tracked
+    file."""
+    for call in re.finditer(r'(?<![\w#])(?:r#)?include\s*!\s*[(\[{]', code):
+        before = _compact_before(code, call.start(), 200)
+        # Another path names another macro (`fixtures::include!`), as for the module graph.
+        if before.endswith('::') and not re.search(r'(?<![\w:])(?:::\s*)?(?:r#)?(?:std|core)\s*::\Z', before):
+            continue
+        if LITERAL_INCLUDE_ARGUMENT.match(code, call.end()):
+            continue
+        # `concat!(env!("OUT_DIR"), "/gen.rs")` with no parent step or escape in the second literal.
+        generated = OUT_DIR_INCLUDE_ARGUMENT.match(code, call.end())
+        if (generated and text[generated.start('variable'):generated.end('variable')] == '"OUT_DIR"'
+                and not re.search(r'\.\.|\\', text[generated.start('rest'):generated.end('rest')])):
+            continue
+        return True
     return any(re.sub(r'\s+', '', path).split('::')[-1].removeprefix('r#') == 'include'
                and bound.removeprefix('r#') != 'include'
                for use in re.finditer(r'\buse\b([^;]*);', code) for path, bound in _use_bindings(use[1]))
@@ -3644,13 +3667,16 @@ class Workspace:
         run_sources = self.run_sources(graph, compiled['nodes'], codes)
         # The files that another file declares or includes as a module, in any context.
         children = {target for targets in graph.values() for target, _ in targets}
-        # An `include` macro imported under another name may include any file, so every file may be
-        # a module of another.
-        renamed_include = any(code is not None and _renames_include(code) for code in codes.values())
+        # An `include` macro imported under another name, or one whose path is not a single literal,
+        # in a file that a member compiles may include any file, so every file may be a module of
+        # another.
+        compiled_paths = {node[0] for node, readers in compiled['nodes'].items() if readers}
+        unresolved_include = any(code is not None and path in compiled_paths
+                                 and _includes_unresolved(code, sources[path]) for path, code in codes.items())
         for (path, reader) in sorted(reads):
             text = sources[path]
             code = codes.get(path)
-            child = renamed_include or path in children
+            child = unresolved_include or path in children
             found = reads[(path, reader)] | set(include_paths(path, text, code))
             found.update(relative_paths(path, text, self.dirs[reader], code, module_child=child))
             if self.runs_from_member(path, code if code is not None else text, reader, run_sources):

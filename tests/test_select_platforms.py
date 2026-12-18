@@ -1578,13 +1578,33 @@ class RunFromMemberReadTests(unittest.TestCase):
         self.assertEqual(workspace.undeclared_reads(sources), [('a/helper.rs', 'b/data/x.txt', 'a')])
 
     def test_a_table_in_a_file_that_a_renamed_include_may_load_stays_a_read(self):
-        # A build script that loads the test file with `include!` under another name sees the table.
+        # A build script that loads the test file with `include!` under another name, or with a path
+        # that is not one literal, sees the table.
         table = 'const STEPS: [&str; 1] = ["/../"]; #[test] fn t() { assert_eq!(STEPS.len(), 1); }\n'
         for build, expected in (('fn main() {}\n', []),
+                                ('fn main() { include!("gen.rs"); }\n', []),
                                 ('use std::include as load; fn main() { load!("tests/table.rs"); }\n',
-                                 [('a/tests/table.rs', '.', 'a')])):
+                                 [('a/tests/table.rs', '.', 'a')]),
+                                ('fn main() { include!(concat!("tests/", "table.rs")); }\n',
+                                 [('a/tests/table.rs', '.', 'a')]),
+                                ('fn main() { std::include!(concat!("tests/", "table.rs")); }\n',
+                                 [('a/tests/table.rs', '.', 'a')]),
+                                ('fn main() { std::r#include!(concat!("tests/", "table.rs")); }\n',
+                                 [('a/tests/table.rs', '.', 'a')]),
+                                # A generated file under `OUT_DIR`, a literal path after a long comment
+                                # and another crate's macro of the same name do not load the table.
+                                ('fn main() { include!(concat!(env!("OUT_DIR"), "/gen.rs")); }\n', []),
+                                ('fn main() { include!(/* generated */ concat!(env!("OUT_DIR"), "/gen.rs")); }\n', []),
+                                ('fn main() { include!(concat!(env!("OUT_DIR"), "/../../../../a/tests/table.rs")); }\n',
+                                 [('a/tests/table.rs', '.', 'a')]),
+                                ('fn main() { include!(concat!(env!("OUT_DIR"), "/gen.rs", "x")); }\n',
+                                 [('a/tests/table.rs', '.', 'a')]),
+                                ('fn main() { std:: /* ' + 'x' * 40 + ' */ include!("gen.rs"); }\n', []),
+                                ('fn main() { fixtures::include!(concat!("a", "b")); }\n', [])):
             with self.subTest(build=build):
-                sources = {'a/src/lib.rs': '', 'a/build.rs': build, 'a/tests/table.rs': table, 'b/src/lib.rs': ''}
+                # A fixture that no member compiles includes nothing.
+                sources = {'a/src/lib.rs': '', 'a/build.rs': build, 'a/gen.rs': '', 'a/tests/table.rs': table,
+                           'b/src/lib.rs': '', 'fixtures/load.rs': 'fn f() { include!(concat!("a", "b")); }\n'}
                 members = {'a': ('a', [('lib', 'a/src/lib.rs'), ('custom-build', 'a/build.rs'), ('test', 'a/tests/table.rs')]),
                            'b': ('b', [('lib', 'b/src/lib.rs')])}
                 workspace = self.workspace(sources, members)
