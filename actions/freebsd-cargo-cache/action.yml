@@ -243,17 +243,22 @@ runs:
         # The VM shell rsyncs all of ~/work, including RUNNER_TEMP. Keep the
         # host archive outside that tree to avoid a second copy inside the VM.
         cache="$HOME/.cache/craft-freebsd-cargo"
-        # restore names a finished restore; target_<profile> names a profile this job exported.
+        # target_<profile> names a profile that a finished restore or this job's own export left
+        # complete on the host.
         verified="$HOME/.cache/craft-freebsd-cargo-verified"
+        marker() {
+          printf '%s' "$verified/$(printf '%s' "$1" | tr / _)"
+        }
         mark_verified() {
           mkdir -p "$verified"
-          : > "$verified/$1"
+          : > "$(marker "$1")"
         }
         # A host profile may reach the guest or a saved entry only after a finished restore or
         # this job's own export. A restore that failed or timed out, before or during the
-        # package-update invalidation, leaves neither.
+        # package-update invalidation, leaves neither. An export clears the profile's marker
+        # before it writes, so an export that was killed part way leaves none either.
         profile_verified() {
-          [ -e "$verified/restore" ] || [ -e "$verified/$(printf '%s' "$1" | tr / _)" ]
+          [ -e "$(marker "$1")" ]
         }
         drop_unverified() {
           if ! profile_verified "$1"; then
@@ -290,6 +295,7 @@ runs:
           # changed. Cargo gives every file it compiles a new mtime, and registry and git
           # sources sit under paths named by version and revision. --delete and
           # --delete-excluded leave the host copy equal to a fresh export.
+          case "$1" in target/*) rm -f "$(marker "$1")" ;; esac
           mkdir -p "$cache/$1"
           local filters=() status=0
           # Dependency source directories named incremental must survive intact.
@@ -304,7 +310,7 @@ runs:
               -e "$ssh_args" --rsync-path="$remote_rsync" "freebsd:$2/" "$cache/$1/" || status=$?
           fi
           if [ "$status" = 0 ]; then
-            case "$1" in target/*) mark_verified "$(printf '%s' "$1" | tr / _)" ;; esac
+            case "$1" in target/*) mark_verified "$1" ;; esac
             du -sh "$cache/$1" || true
             return 0
           fi
@@ -388,7 +394,9 @@ runs:
               ssh freebsd "mkdir -p /var/tmp/craft-target/$CACHE_TARGET/$CACHE_PROFILE"
               push "target/$CACHE_TARGET/$CACHE_PROFILE" "/var/tmp/craft-target/$CACHE_TARGET/$CACHE_PROFILE"
             fi
-            mark_verified restore
+            for profile in debug release ${CACHE_TARGET:+"$CACHE_TARGET/debug" "$CACHE_TARGET/release"}; do
+              mark_verified "target/$profile"
+            done
             ;;
           package)
             if [ "$CACHE_CAN_SAVE" = true ]; then

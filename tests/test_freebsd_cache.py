@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -671,6 +672,26 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         self.assertFalse((self.cache / "target/debug").exists())
         self.assertFalse((self.cache / "target/release").exists())
 
+    def test_a_checkpoint_killed_during_its_copy_saves_no_partial_debug_profile(self):
+        self.write(self.cache, "target/debug/deps/libold.rlib", "cached-debug")
+        self.write(self.cache, "target/release/deps/libdependency.rlib", "cached-release")
+        self.transfer("restore")
+        self.write(self.guest, "var/tmp/craft-target/debug/deps/libnew.rlib", "fresh-debug")
+        rsync = (self.tools / "rsync").read_text()
+        # The step's timeout kills the transfer while the copy into the host profile runs.
+        self.tool("rsync", "import os, pathlib, signal, sys\np = pathlib.Path(sys.argv[-1])\n"
+                           "p.mkdir(parents=True, exist_ok=True)\n(p / 'partial').write_text('incomplete')\n"
+                           "os.kill(os.getppid(), signal.SIGKILL)\n")
+        result = self.run_script(TRANSFER, CACHE_PHASE="package")
+        self.assertEqual(result.returncode, -signal.SIGKILL, result)
+        self.assertTrue((self.cache / "target/debug/partial").exists())
+        (self.tools / "rsync").write_text(rsync)
+        # The package build removes the guest's debug profile.
+        shutil.rmtree(self.guest / "var/tmp/craft-target/debug")
+        self.transfer("save")
+        self.assertFalse((self.cache / "target/debug").exists())
+        self.assertEqual((self.cache / "target/release/deps/libdependency.rlib").read_text(), "cached-release")
+
     def test_failed_transfer_into_the_guest_leaves_the_restore_unverified(self):
         self.forget_verified_profiles()
         self.write(self.cache, "target/release/deps/libdependency.rlib", "cached-release")
@@ -701,7 +722,8 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
 
     def test_the_verified_record_is_cleared_first_and_never_cached(self):
         self.transfer("restore")
-        self.assertTrue((self.root / "home/.cache/craft-freebsd-cargo-verified/restore").exists())
+        for profile in ("debug", "release"):
+            self.assertTrue((self.root / f"home/.cache/craft-freebsd-cargo-verified/target_{profile}").exists())
         self.forget_verified_profiles()
         self.assertFalse((self.root / "home/.cache/craft-freebsd-cargo-verified").exists())
         names = [s.get("name") for s in ACTION["runs"]["steps"]]
