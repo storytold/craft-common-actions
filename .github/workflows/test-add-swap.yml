@@ -27,7 +27,13 @@ jobs:
     name: more memory than the runner has
     # The image the release web jobs use.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        sysctls: ['', 'vm.swappiness=150 vm.page-cluster=0 vm.watermark_scale_factor=125']
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -37,6 +43,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./actions/add-swap
+      - name: Set memory parameters
+        env:
+          SYSCTLS: ${{ matrix.sysctls }}
+        run: |
+          sysctl vm.swappiness vm.page-cluster vm.watermark_scale_factor vm.min_free_kbytes
+          cat /sys/kernel/mm/lru_gen/enabled; uname -r; modinfo -n zram || true
+          for s in $SYSCTLS; do sudo sysctl -w "$s"; done
       # Holds 1.3 times the runner's memory, which is what wasm-bindgen needs for VectorCraft's web
       # build, in pages that compress about as well, and reads all of it several times. It also fails
       # on a runner image without zswap: the release web job is then back to swapping to the disk.
