@@ -42,7 +42,7 @@ FreeBSD Cargo cache keeps a separate entry for each value. A value that is not a
 - **WebAssembly** (wasm32-unknown-unknown with Trunk). The `web` job compiles the app and uploads
   `dist/` with the unoptimized wasm; the `web-optimize` job runs Trunk's `wasm-opt` calls with the
   same Binaryen release, updates the page's integrity values and runs `packaging/web/package.sh
-  --skip-build`. Both jobs add up to 16 GiB of swap. The `web` job keeps `wasm-opt` when the app
+  --skip-build`. Both jobs add swap, compressed in RAM (`actions/add-swap`). The `web` job keeps `wasm-opt` when the app
   does not build with Trunk, when its `wasm-opt` version is not known, when the build with
   `wasm-opt` deferred fails (a size check on the unoptimized wasm), or when a `post_build` hook
   renames, rewrites or precompresses the wasm; pass `web-defer-wasm-opt: false` to keep it there
@@ -1506,6 +1506,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/configure-apt-mirrors`: Points the runner's Ubuntu archive sources at a mirror list that reaches beyond ubuntu.com, with the mirrors that answer first: the image's own mirrors (azure.archive, archive and security.ubuntu.com, or ports.ubuntu.com on arm), then `mirrors.edge.kernel.org` and `mirrors.dotsrc.org` (amd64) or `mirrors.dotsrc.org` and `ftp.tu-chemnitz.de` (arm). `install-apt-packages` runs it before every download attempt; run it before a plain `apt-get update`. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
 - `actions/install-riscv64-cross`: Installs Ubuntu ports RISC-V multiarch and cross-compilers. amd64 and riscv64 come from one pair of mirrors serving the same snapshot: Ubuntu's own (archive, security and ports.ubuntu.com), then `mirrors.dotsrc.org` for both, then `mirrors.edge.kernel.org` with `ftp.tu-chemnitz.de` (ports); the image's own Ubuntu sources are disabled in that job. Each Multi-Arch: same package installed on the runner is pinned to the newest version both architectures have when an upload has reached only one of them, which can move an installed package back a version. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
 - `actions/install-trunk`: Installs Trunk for WebAssembly builds.
+- `actions/add-swap`: For a Linux job that needs more memory than the runner has. Adds a swap file of up to 16 GiB, leaving 20 GiB free on `/`, and turns on zswap with a pool of up to 40% of RAM, so that swapped memory stays compressed in RAM. It warns and adds the plain swap file where the kernel has no zswap. Use it once per job, on a runner that is discarded after the job: it does not remove the swap file or restore the zswap settings. `release.yml`'s `web` and `web-optimize` jobs run it.
 - `actions/defer-wasm-opt`: Moves a Trunk build's `wasm-opt` from `release.yml`'s `web` job to its `web-optimize` job. `mode: prepare` exports `DEFER_WASM_OPT_BUILD`, a command that runs the packaging command with a `wasm-opt` stand-in on `PATH` and runs it again with Trunk's own `wasm-opt` when deferral cannot be used; `finish` hands `dist/` over for upload; `replay` runs the recorded calls with the Binaryen release Trunk would have downloaded (checked against its published SHA-256) and updates the integrity values; `check-names` checks the packaged file names.
 - `actions/draft-release`: Collects artifacts, signs the Linux packages when given `signing-key`, calculates (and signs) SHA256 checksums, and publishes/updates draft GitHub release.
 - `actions/import-signing-key`: Imports an ASCII-armored OpenPGP signing key into a private `GNUPGHOME` and exports `GNUPGHOME`, `SIGNING_FPR` and `SIGNING_PUBKEY`; an empty key does nothing.
@@ -1717,7 +1718,8 @@ using `uses` cannot set `timeout-minutes`.
 | Packaging lint | 15 |
 | Windows installation policy | 10 |
 | Release version / draft publication | 10 |
-| Release macOS, Windows, Linux, Flatpak, web, RISC-V and server builds | 90 |
+| Release macOS, Windows, Linux, Flatpak, RISC-V and server builds | 90 |
+| Release web build (cargo and wasm-bindgen) | 120 |
 | Release web-optimize (wasm-opt and packaging) | 45 |
 | Release FreeBSD | 300 |
 | Standalone FreeBSD build, test and optional package | 360 |

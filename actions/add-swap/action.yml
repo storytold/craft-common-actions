@@ -1,0 +1,17 @@
+name: "Add compressed swap"
+description: >-
+  Adds a swap file of up to 16 GiB to a Linux runner, leaving 20 GiB of the free space on /, and
+  turns on zswap, so that memory a build swaps out stays compressed in RAM and goes to the disk
+  only when the compressed pool is full. Where the kernel has no zswap it warns and adds the plain
+  swap file. On other systems it does nothing. Use it once per job, on a runner that is discarded
+  after the job: it does not remove the swap file or restore the zswap settings.
+
+runs:
+  using: "composite"
+  steps:
+    - name: Add swap and turn on zswap
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/add-swap.sh
+      run: bash "$SCRIPT"
