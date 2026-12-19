@@ -141,9 +141,9 @@ class WorkflowTextTests(unittest.TestCase):
 STUBS = {
     # Each fixture file holds the metadata the real tool would print; FAIL-AFTER makes the tool
     # print it and then fail, like a decompression error after partial output.
-    'dpkg-deb': '#!/bin/sh\n[ "$1" = -f ] && [ "$3" = Package ] || exit 64\nsed -n "s/^Package: //p" "$2"\n! grep -q FAIL-AFTER "$2"\n',
-    'rpm': '#!/bin/sh\nfor last; do :; done\nsed -n "s/^Name: //p" "$last"\n! grep -q FAIL-AFTER "$last"\n',
-    'tar': '#!/bin/sh\n[ "$1" = --zstd ] && [ "$2" = -xOf ] && [ "$4" = .PKGINFO ] || exit 64\ngrep "^pkgname = " "$3"\n! grep -q FAIL-AFTER "$3"\n',
+    'dpkg-deb': '#!/bin/sh\nif [ "$1" = --fsys-tarfile ]; then cat "$2"; exit; fi\n[ "$1" = -f ] && [ "$3" = Package ] || exit 64\nsed -n "s/^Package: //p" "$2"\n! grep -q FAIL-AFTER "$2"\n',
+    'rpm': '#!/bin/sh\nfor last; do :; done\nif [ "$1" = -qpl ]; then cat "$last"; exit; fi\nsed -n "s/^Name: //p" "$last"\n! grep -q FAIL-AFTER "$last"\n',
+    'tar': '#!/bin/sh\nif [ "$1" = -tf ]; then cat; exit; fi\nif [ "$2" = -tf ]; then cat "$3"; exit; fi\n[ "$1" = --zstd ] && [ "$2" = -xOf ] && [ "$4" = .PKGINFO ] || exit 64\ngrep "^pkgname = " "$3"\n! grep -q FAIL-AFTER "$3"\n',
 }
 
 
@@ -206,6 +206,15 @@ class PackageCheckBehaviourTests(unittest.TestCase):
                 code, output = self.verify('designcraft', bad)
                 self.assertEqual(code, 1, output)
                 self.assertIn('::error::', output)
+
+    def test_system_packages_cannot_claim_the_stable_cli_command(self):
+        packages = self.fixtures('designcraft-nightly', 'designcraft-nightly', 'ai.storyteller.designcraft.nightly')
+        for name, contents in packages.items():
+            if not name.endswith('.AppImage'):
+                with self.subTest(package=name):
+                    code, output = self.verify('designcraft', {name: contents + '/usr/bin/designcraft-cli\n'})
+                    self.assertNotEqual(code, 0)
+                    self.assertIn('would overwrite the regular CLI', output)
 
     def test_extraction_failure_after_correct_partial_output_refuses(self):
         # The tools print the right name, then fail: the check must not pass on the partial read.
@@ -496,7 +505,7 @@ class SecondAppTests(unittest.TestCase):
         for label, kwargs in (('launcher not executable', {'launcher_mode': 0o644}),
                               ('binary not executable', {'binary_mode': 0o644}),
                               ('binary not an ELF', {'binary': b'#!/bin/sh\nexec true\n' + b' ' * 64}),
-                              ('banned CLI member', {'extra': [('designcraft-cli', ELF, 0o755)]})):
+                              ('misplaced CLI member', {'extra': [('extras/designcraft-cli', ELF, 0o755)]})):
             with self.subTest(case=label), self.assertRaises(_n.InvalidNightly):
                 self.linux(**kwargs)
         with self.subTest(case='missing binary'), self.assertRaises(_n.InvalidNightly):

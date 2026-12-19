@@ -46,6 +46,10 @@ on:
         required: false
         type: string
         default: bfcbf714e45a3ea8e98f88ab2b7971372a576414
+      nightly-cli:
+        description: "Add the app's <app>-cli to the nightly packages. Off until the released Launcher installs CLI-bearing nightlies"
+        type: boolean
+        default: false
       production-signing:
         description: "Opt in to production-signed nightly artifacts (and their publication). Off unless the caller sets true; a caller existing is not consent to sign."
         type: boolean
@@ -78,6 +82,7 @@ permissions:
 
 env:
   TOOLING_REVISION: ${{ inputs.tooling-revision }}
+  NIGHTLY_CLI: ${{ inputs.nightly-cli }}
   NIGHTLY_REVIEWED_POLICY_SHA256: ${{ vars.NIGHTLY_REVIEWED_POLICY_SHA256 }}
   # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
   # actions/checkout runs does not print the default branch name hint.
@@ -312,6 +317,8 @@ jobs:
           "asset=$asset" >> $env:GITHUB_OUTPUT
           pwsh -File packaging/windows/package.ps1 -Arch x64 -Nightly -BuildOnly
           if ($LASTEXITCODE -ne 0) { throw 'app-owned nightly build/package failed' }
+          python -I -B .nightly-tools/scripts/nightly_cli.py windows-x86_64
+          if ($LASTEXITCODE -ne 0) { throw 'nightly CLI packaging failed' }
       # Exact packaged GUI bytes, a fresh temp profile and no build-version env.
       # This is quality coverage, not E3 profile/IPC/updater qualification.
       - name: Smoke packaged GUI version and nightly flavor

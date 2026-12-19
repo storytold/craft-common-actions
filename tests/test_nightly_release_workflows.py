@@ -226,12 +226,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("EXPECTED_BUNDLE_SHA256: ${{ needs.sign-macos.outputs.bundle-sha256 }}", verify)
         self.assertIn("needs: [validate, sign-macos, verify-macos]", smoke)
         self.assertIn("    permissions:\n      contents: read\n    steps:", smoke)
-        for forbidden in ("GH_TOKEN", "github.token", "secrets.", "environment:", "nightly-tools", "id-token"):
+        for forbidden in ("GH_TOKEN", "github.token", "secrets.", "environment:", "id-token"):
             self.assertNotIn(forbidden, smoke)
         # The signed app runs only after its bytes equal the keyless verifier's exact digest.
-        self.assertLess(smoke.index('test "$(shasum -a 256 "$final"'), smoke.index("nightly-verify.sh --input"))
+        self.assertLess(smoke.index('test "$(shasum -a 256 "$final"'), smoke.index("nightly_macos_smoke.py --platform"))
         self.assertIn("FINAL_SHA256: ${{ needs.verify-macos.outputs.final-sha256 }}", smoke)
-        self.assertIn("bash .release-source/packaging/macos/nightly-verify.sh --input \"$final\" --expect signed --team \"$team\"", smoke)
+        self.assertIn("ref: ${{ job.workflow_sha }}", smoke)
+        self.assertIn("persist-credentials: false", smoke)
+        self.assertIn('nightly_macos_smoke.py --platform macos-aarch64 --input "$final" --team "$team"', smoke)
         self.assertIn("HEAD:.github/nightly-signing-policy.json", smoke)
 
     def test_publish_requires_every_admitted_platform_and_binds_each_digest(self):

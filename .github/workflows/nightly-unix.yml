@@ -47,6 +47,10 @@ on:
         required: false
         type: string
         default: bfcbf714e45a3ea8e98f88ab2b7971372a576414
+      nightly-cli:
+        description: "Add the app's <app>-cli to the nightly packages. Off until the released Launcher installs CLI-bearing nightlies"
+        type: boolean
+        default: false
       linux-signing-fingerprint:
         description: "Reviewed full uppercase primary fingerprint of the stable Linux key, committed in caller source; never a repository variable"
         type: string
@@ -82,6 +86,7 @@ permissions:
 
 env:
   TOOLING_REVISION: ${{ inputs.tooling-revision }}
+  NIGHTLY_CLI: ${{ inputs.nightly-cli }}
   NIGHTLY_REVIEWED_POLICY_SHA256: ${{ vars.NIGHTLY_REVIEWED_POLICY_SHA256 }}
   # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
   # actions/checkout runs does not print the default branch name hint.
@@ -294,7 +299,10 @@ jobs:
           DIST: ${{ runner.temp }}/nightly-dist/linux-x86_64
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: bash packaging/linux/nightly.sh --arch x86_64
+        run: |
+          set -euo pipefail
+          bash packaging/linux/nightly.sh --arch x86_64
+          python3 -I -B .nightly-tools/scripts/nightly_cli.py linux-x86_64
       - name: Verify private inventory and the built literal version without startup
         shell: bash
         env:
@@ -436,7 +444,7 @@ jobs:
           test "$REQUESTED_PLATFORM" = macos-aarch64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -m)" = arm64
-          python3 -B .nightly-tools/scripts/nightly_signing.py adapter --platform macos-aarch64 --source .
+          python3 -B .nightly-tools/scripts/nightly_signing.py producer-adapter --platform macos-aarch64 --source .
           python3 -B .nightly-tools/scripts/nightly_unix.py check \
             --registry .nightly-tools/nightly-apps.json --pending .nightly-tools/nightly-unix-pending.json \
             --platform macos-aarch64 --identity .nightly-input/nightly-identity.json --policy .nightly-input/nightly-producer-policy.json \
@@ -468,7 +476,10 @@ jobs:
           DIST: ${{ runner.temp }}/nightly-dist/macos-aarch64
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: bash packaging/macos/nightly.sh --arch aarch64
+        run: |
+          set -euo pipefail
+          bash packaging/macos/nightly.sh --arch aarch64
+          python3 -I -B .nightly-tools/scripts/nightly_cli.py macos-aarch64
       # Inventory and the ad-hoc --version smoke are never signature proof; Developer ID,
       # notarization and stapling happen only in the separate protected signing job.
       - name: Inspect the exact full-version Mac bundle inventory and smoke without secrets

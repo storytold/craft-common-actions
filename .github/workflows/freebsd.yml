@@ -15,6 +15,10 @@ on:
         description: Original nightly build date in UTC
         type: string
         default: ""
+      nightly-cli:
+        description: "Add the app's <app>-cli to the nightly packages. Off until the released Launcher installs CLI-bearing nightlies"
+        type: boolean
+        default: false
       architectures:
         description: 'JSON architecture array; empty selects x86_64 for PRs and both architectures otherwise'
         type: string
@@ -975,6 +979,7 @@ jobs:
           nightly-app: ${{ inputs.nightly-app }}
           nightly-date: ${{ inputs.nightly-date }}
           nightly-version: ${{ inputs.nightly-version }}
+          nightly-cli: ${{ inputs.nightly-cli }}
       - name: Upload unsigned FreeBSD nightly assets
         if: inputs.nightly-app != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
