@@ -17,7 +17,8 @@ runner, then downloads both binaries into the universal signing job. This requir
 packages named after `app-name` and `app-name-cli`, and a macOS packaging script accepting
 `--skip-build`. Pass the Cargo features that script builds with as `macos-cargo-features`
 (for example `heif`); the compile jobs do not read the script. When `app-name-cli` has a
-`man-and-completions` example (RFC-0018 rule 1.9), the aarch64 compile job also builds it and
+`man-and-completions` example (RFC-0018 rule 1.9), the aarch64 compile job also builds it, with
+only those of `macos-cargo-features` that `app-name-cli` declares, and
 the signing job receives it in `target/aarch64-apple-darwin/release/examples/`, so the script
 can put the CLI's man pages and completions in its zip; other apps build and receive only the
 two binaries, as before. The release profile, embedded fonts, contributor snapshot and build identity

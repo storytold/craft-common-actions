@@ -407,13 +407,26 @@ jobs:
           CRAFT_FONTS_REQUIRED: "1"
           FEATURES: ${{ inputs.macos-cargo-features }}
         run: |
-          if cargo metadata --no-deps --format-version 1 --locked \
-            | jq -e --arg p "$APP_NAME-cli" '.packages[] | select(.name == $p) | .targets[]
-                | select(.name == "man-and-completions" and (.kind | index("example")))' >/dev/null; then
-            cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME-cli" ${FEATURES:+--features "$FEATURES"} --example man-and-completions
-          else
+          cli=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -c --arg p "$APP_NAME-cli" '.packages[] | select(.name == $p)')
+          if ! jq -e '.targets[] | select(.name == "man-and-completions" and (.kind | index("example")))' \
+            <<<"$cli" >/dev/null; then
             echo "$APP_NAME-cli has no man-and-completions example; the CLI zip gets no man pages or completions."
+            exit 0
           fi
+          # Only the features $APP_NAME-cli declares: this build selects that package alone, and cargo
+          # rejects a feature only the app has.
+          pick() {
+            jq -r --arg f "$FEATURES" --argjson keep "$1" '[.features | keys[]] as $have
+              | [$f | splits("[ ,]+") | select(. != "") | select((. as $x | any($have[]; . == $x)) == $keep)]
+              | join(",")' <<<"$cli"
+          }
+          cli_features=$(pick true)
+          dropped=$(pick false)
+          if [ -n "$dropped" ]; then
+            echo "$APP_NAME-cli doesn't declare '$dropped'; building the generator without it."
+          fi
+          cargo build --release --locked --target "$BUILD_TARGET" -p "$APP_NAME-cli" ${cli_features:+--features "$cli_features"} --example man-and-completions
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-binaries-${{ matrix.target }}
