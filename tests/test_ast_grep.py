@@ -38,6 +38,17 @@ class AstGrepTests(unittest.TestCase):
         self.assertEqual(set(step['with']), set(ACTION['inputs']))
         self.assertEqual(set(WORKFLOW['on']['workflow_call']['inputs']), set(ACTION['inputs']))
 
+    def test_download_retries_before_checksum_and_extraction(self):
+        run = ACTION['runs']['steps'][0]['run']
+        helper = 'source "$GITHUB_ACTION_PATH/../download-release-asset.sh"'
+        fetch = 'fetch_release_asset "https://github.com/ast-grep/ast-grep/releases/download/'
+        verify = 'sha256sum -c -'
+        self.assertIn(helper, run)
+        self.assertIn(fetch, run)
+        self.assertLess(run.index(helper), run.index(fetch))
+        self.assertLess(run.index(fetch), run.index(verify))
+        self.assertLess(run.index(verify), run.index('unzip -q'))
+
     def test_scan_paths_follow_the_end_of_options_marker(self):
         # A path the action checked must reach ast-grep as a path, never as an option.
         run = ACTION['runs']['steps'][1]['run']
