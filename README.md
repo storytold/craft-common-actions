@@ -1764,10 +1764,11 @@ failing tests also produce a warning annotation pointing to the test log. A gree
 therefore does not mean all tests passed. If a shard produces no profiles, its summary records
 that the scan cannot include it and the shard fails. Runner errors also fail the shard.
 
-The sharded test archive holds the whole `OUT_DIR` of each workspace package with a build script.
-Nextest alone archives only the files directly in it. The workflow sets
+The sharded test archive holds the whole `OUT_DIR` of each workspace package that has a build
+script and a test binary. Nextest alone archives only the files directly in it, and neither archives
+the `OUT_DIR` of a package without a test binary. The workflow sets
 `profile.default.archive.include` for this, so a caller that sets that key in `.config/nextest.toml`
-keeps its own list and must add the `OUT_DIR` folders its tests read.
+keeps its own list, and the folders inside an `OUT_DIR` are then archived only if that list names them.
 
 Callers with Python tooling can pass both `python-coverage-source` (a source directory)
 and `python-coverage-script` (the test script). The scan job runs that script under

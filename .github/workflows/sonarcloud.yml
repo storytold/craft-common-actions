@@ -367,7 +367,8 @@ jobs:
           CARGO_BUILD_BUILD_DIR="$(cat target-dir.txt)"
           export CARGO_BUILD_BUILD_DIR
           # nextest archives only the files directly in a build script's OUT_DIR. List the OUT_DIR of
-          # each workspace package as an extra path, so tests also find the folders written there.
+          # each workspace package with a test binary as an extra path, so tests also find the folders
+          # written there.
           # A `profile.default.archive.include` in the caller's own nextest config replaces this list.
           nextest_config="$RUNNER_TEMP/nextest-out-dirs.toml"
           cargo nextest list --workspace "${features[@]}" --list-type binaries-only --message-format json > "$RUNNER_TEMP/test-binaries.json"
