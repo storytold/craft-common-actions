@@ -955,6 +955,25 @@ jobs:
         shell: bash
         run: git diff --exit-code -- Cargo.lock
 
+      # The `result` job reads it: a matrix job's result covers every runner.
+      - name: Record the lint's result
+        if: always() && inputs.test-shards != 0
+        shell: bash
+        env:
+          RESULT: ${{ runner.temp }}/gate-result/gate-lint-${{ matrix.os }}
+          STATUS: ${{ job.status }}
+        run: mkdir -p "$(dirname "$RESULT")" && echo "$STATUS" > "$RESULT"
+
+      - name: Upload the lint's result
+        if: always() && inputs.test-shards != 0
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-lint-${{ matrix.os }}
+          path: ${{ runner.temp }}/gate-result/gate-lint-${{ matrix.os }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   gate:
     permissions:
       contents: read
@@ -1620,12 +1639,12 @@ jobs:
 
   # With test-shards, the gate's result per runner under the `gate (<os>)` name the unsharded leg
   # has, so required checks stay as they are: it passes only when every one of that runner's shards
-  # passed, and with archive-command its build job too. It waits for every gate leg, since a matrix
-  # job's `needs` cannot pick one runner's legs.
+  # passed, and with archive-command or lint-command its build and lint legs too. It waits for every
+  # gate and lint leg, since a matrix job's `needs` cannot pick one runner's legs.
   result:
     permissions:
       contents: read
-    needs: [main-ci-turn, select, build, gate]
+    needs: [main-ci-turn, select, build, lint, gate]
     if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && inputs.test-shards != 0 }}
     name: gate (${{ matrix.os }})
     runs-on: ubuntu-24.04
@@ -1655,6 +1674,13 @@ jobs:
           pattern: gate-build-${{ matrix.os }}
           path: ${{ runner.temp }}/gate-result
           merge-multiple: true
+      - name: Download the lint's result
+        if: inputs.lint-command != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gate-lint-${{ matrix.os }}
+          path: ${{ runner.temp }}/gate-result
+          merge-multiple: true
       - name: Every leg passed
         shell: bash
         env:
@@ -1663,15 +1689,20 @@ jobs:
           SHARDS: ${{ inputs.test-shards }}
           RAN: ${{ needs.select.outputs.shards }}
           BUILD: ${{ inputs.archive-command != '' }}
+          LINT: ${{ inputs.lint-command != '' }}
           MARKDOWN_ONLY: ${{ needs.select.outputs.markdown-only }}
           SELECT_RESULT: ${{ needs.select.result }}
         run: |
           set -uo pipefail
+          status=0
+          if [ "${LINT:-false}" = true ] && [ "$(cat "$RESULT/gate-lint-$OS" 2>/dev/null)" != success ]; then
+            echo "::error::lint ($OS) did not pass"
+            status=1
+          fi
           if [ "${MARKDOWN_ONLY:-}" = true ] && [ "${SELECT_RESULT:-}" = success ]; then
             echo "Only Markdown files changed; no test shard ran."
-            exit 0
+            exit "$status"
           fi
-          status=0
           # The shards the select job ran (every one without shard-members).
           if [ -n "${RAN:-}" ]; then
             ran=" $(tr -d '[] ' <<< "$RAN" | tr ',' ' ') "

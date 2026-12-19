@@ -2691,7 +2691,7 @@ class ShardTests(unittest.TestCase):
             ('result', 'gate (ubuntu-24.04)'), ('result', 'gate (windows-latest)')])
         # Without archive-command the build job is skipped, so the shards wait only for `select`.
         self.assertEqual(waits_for('gate'), ['select', 'build'])
-        self.assertEqual(waits_for('result'), ['select', 'build', 'gate'])
+        self.assertEqual(waits_for('result'), ['select', 'build', 'lint', 'gate'])
 
     def test_every_shard_restores_the_gate_entry_and_only_shard_1_saves_it(self):
         legs = graph(**SHARDED)
@@ -3315,12 +3315,12 @@ class ShardEnvironmentTests(unittest.TestCase):
 class ResultTests(unittest.TestCase):
     STEP = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
 
-    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', ran='', log=False):
+    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', lint='false', ran='', log=False):
         with tempfile.TemporaryDirectory() as directory:
             for marker, leg_status in markers.items():
                 Path(directory, marker).write_text(leg_status + '\n')
             status, out, _, _ = run_script(self.STEP['run'], {'RESULT': directory, 'OS': os, 'SHARDS': shards,
-                                                              'BUILD': build, 'RAN': ran})
+                                                              'BUILD': build, 'LINT': lint, 'RAN': ran})
             return (status, re.findall(r'::error::(.*)', out)) + ((out,) if log else ())
 
     def test_passes_when_every_shard_passed(self):
@@ -3359,30 +3359,48 @@ class ResultTests(unittest.TestCase):
                          (1, ['build (ubuntu-24.04) did not pass']))
         self.assertEqual(self.run_step({**shards, 'gate-build-ubuntu-24.04': 'success'}, build='true'), (0, []))
 
+    def test_with_a_lint_command_the_lint_leg_must_have_passed_too(self):
+        shards = {f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)}
+        self.assertEqual(self.run_step(shards, lint='true'), (1, ['lint (ubuntu-24.04) did not pass']))
+        self.assertEqual(self.run_step({**shards, 'gate-lint-ubuntu-24.04': 'failure'}, lint='true'),
+                         (1, ['lint (ubuntu-24.04) did not pass']))
+        self.assertEqual(self.run_step({**shards, 'gate-lint-ubuntu-24.04': 'success'}, lint='true'), (0, []))
+        # Even on a markdown-only run, a failed lint leg fails the gate check.
+        status, out, _, _ = run_script(self.STEP['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
+                                                          'LINT': 'true', 'MARKDOWN_ONLY': 'true',
+                                                          'SELECT_RESULT': 'success'})
+        self.assertEqual(status, 1, out)
+        self.assertIn('::error::lint (ubuntu-24.04) did not pass', out)
+
     def test_every_shard_leg_records_its_status_even_when_it_fails(self):
         for name in ("Record the leg's result", "Upload the leg's result"):
             self.assertTrue(step(name)['if'].startswith('always()'), name)
         for s in JOBS['build']['steps']:
             if s.get('name') in ("Record the build's result", "Upload the build's result"):
                 self.assertEqual(s['if'], 'always()')
+        for s in JOBS['lint']['steps']:
+            if s.get('name') in ("Record the lint's result", "Upload the lint's result"):
+                self.assertTrue(s['if'].startswith('always()'), s['name'])
 
     def test_every_marker_lands_where_the_check_reads_it(self):
         # Each marker is one file named after its leg, and the downloads merge them into one
         # directory: with one shard, or one build, a pattern matching a single artifact would
         # otherwise drop it into `path` without the directory named after it.
         result = '${{ runner.temp }}/gate-result'
-        uploads = {s['with']['name']: s['with']['path'] for job in ('build', 'gate') for s in JOBS[job]['steps']
-                   if s.get('name') in ("Upload the build's result", "Upload the leg's result")}
+        uploads = {s['with']['name']: s['with']['path'] for job in ('build', 'lint', 'gate') for s in JOBS[job]['steps']
+                   if s.get('name') in ("Upload the build's result", "Upload the lint's result", "Upload the leg's result")}
         self.assertEqual(uploads, {
             'gate-build-${{ matrix.os }}': f'{result}/gate-build-${{{{ matrix.os }}}}',
+            'gate-lint-${{ matrix.os }}': f'{result}/gate-lint-${{{{ matrix.os }}}}',
             'gate-shard-${{ matrix.os }}-${{ matrix.shard }}': f'{result}/gate-shard-${{{{ matrix.os }}}}-${{{{ matrix.shard }}}}'})
         downloads = [s for s in JOBS['result']['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
         self.assertEqual({s['with']['pattern'] for s in downloads},
-                         {'gate-shard-${{ matrix.os }}-*', 'gate-build-${{ matrix.os }}'})
+                         {'gate-shard-${{ matrix.os }}-*', 'gate-build-${{ matrix.os }}', 'gate-lint-${{ matrix.os }}'})
         for s in downloads:
             self.assertEqual((s['with']['path'], s['with']['merge-multiple']), (result, 'true'))
         self.assertEqual(JOBS['result']['steps'][-1]['env']['RESULT'], result)
         self.assertIn('"$RESULT/gate-build-$OS"', self.STEP['run'])
+        self.assertIn('"$RESULT/gate-lint-$OS"', self.STEP['run'])
         self.assertIn('"$RESULT/gate-shard-$OS-$shard"', self.STEP['run'])
 
     def test_the_result_job_keeps_the_gate_check_name_and_runs_after_failures(self):

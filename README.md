@@ -859,8 +859,9 @@ above.
 - Shard 1 saves the cache by the gate leg's rules; with `warm-command` the `cache warm (<os>)` leg
   saves instead. The other shards only restore.
 - `lint (<os>)` and `cache warm (<os>)` still run once per runner.
-- A `gate (<os>)` job passes only when every shard of that runner passed, so required checks keep
-  their names. It waits for every shard leg; the shards themselves start at once.
+- A `gate (<os>)` job passes only when every shard of that runner passed (and with `lint-command`,
+  its `lint (<os>)` leg too), so required checks keep their names. It waits for every shard and lint
+  leg; the shards themselves start at once.
 - Each shard leg records its status in an artifact and a file named after the runner label
   (`gate-shard-<os>-<k>`), so a workflow run can hold one sharded gate call per runner label. A
   re-run replaces the status of every leg it runs.
