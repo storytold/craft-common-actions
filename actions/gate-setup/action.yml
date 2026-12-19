@@ -111,6 +111,18 @@ inputs:
     description: "gate.yml's setup-command"
     required: false
     default: ""
+  runtime-only:
+    description: "Skip build-only setup (fonts, i18n, rustup, -dev packages, rust-cache, sccache) for archive test shards"
+    required: false
+    default: "false"
+  runtime-packages:
+    description: "gate.yml's runtime-packages (used when runtime-only is true)"
+    required: false
+    default: ""
+  runtime-tools:
+    description: "gate.yml's runtime-tools (used when runtime-only is true)"
+    required: false
+    default: "cargo-nextest@0.9.150"
 
 runs:
   using: "composite"
@@ -118,7 +130,7 @@ runs:
   # rust-cache's parent-named entry and unit record: a commit cannot name itself.
   steps:
     - name: Check out craft-fonts
-      if: inputs.craft-fonts-ref != ''
+      if: inputs.runtime-only != 'true' && inputs.craft-fonts-ref != ''
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: storytold/craft-fonts
@@ -127,7 +139,7 @@ runs:
         persist-credentials: false
 
     - name: Build with craft-fonts
-      if: inputs.craft-fonts-ref != ''
+      if: inputs.runtime-only != 'true' && inputs.craft-fonts-ref != ''
       shell: bash
       env:
         CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
@@ -138,6 +150,7 @@ runs:
 
     # Does nothing unless the repository has craft-i18n.rev; then builds require the translations.
     - name: Check out craft-i18n
+      if: inputs.runtime-only != 'true'
       uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
 
     # Before the cache step: rust-cache keys on CARGO_* and RUST* variables.
@@ -173,21 +186,28 @@ runs:
 
     # Nothing waits on it: the space is free before the build needs it.
     - name: Free disk space
-      if: runner.os == 'Linux' && inputs.free-disk-space == 'true'
+      if: inputs.runtime-only != 'true' && runner.os == 'Linux' && inputs.free-disk-space == 'true'
       shell: bash
       run: |
         nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
           /opt/hostedtoolcache/CodeQL </dev/null >/dev/null 2>&1 &
 
     - name: Install Linux build dependencies
-      if: runner.os == 'Linux' && inputs.packages != ''
+      if: inputs.runtime-only != 'true' && runner.os == 'Linux' && inputs.packages != ''
       uses: storytold/craft-common-actions/actions/install-apt-packages@main
       with:
         packages: ${{ inputs.packages }}
 
     # The channel in rust-toolchain.toml wins over `toolchain`, so the gate builds with the
     # toolchain contributors use and a new Rust release does not invalidate the cache.
+    - name: Install Linux runtime dependencies
+      if: inputs.runtime-only == 'true' && runner.os == 'Linux' && inputs.runtime-packages != ''
+      uses: storytold/craft-common-actions/actions/install-apt-packages@main
+      with:
+        packages: ${{ inputs.runtime-packages }}
+
     - name: Install Rust
+      if: inputs.runtime-only != 'true'
       shell: bash
       env:
         TOOLCHAIN: ${{ inputs.toolchain }}
@@ -205,10 +225,10 @@ runs:
         rustc --version
 
     - name: Install cargo tools
-      if: inputs.tools != ''
+      if: (inputs.runtime-only == 'true' && inputs.runtime-tools != '') || (inputs.runtime-only != 'true' && inputs.tools != '')
       uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
       with:
-        tool: ${{ inputs.tools }}
+        tool: ${{ inputs.runtime-only == 'true' && inputs.runtime-tools || inputs.tools }}
 
     # The key (the canonical root [profile] table included) lives in the shared action, so an app
     # job that builds the same workspace restores this entry instead of copying the formula.
@@ -216,7 +236,7 @@ runs:
     # rust-cache never replaces an exact-key entry, so that half-filled entry would be restored by
     # every run until Cargo.lock changes.
     - uses: storytold/craft-common-actions/actions/rust-cache@main
-      if: inputs.rust-cache == 'true'
+      if: inputs.runtime-only != 'true' && inputs.rust-cache == 'true'
       with:
         cache-version: ${{ inputs.cache-version }}
         job: ${{ inputs.cache-job }}
@@ -228,20 +248,20 @@ runs:
 
     # A cold build leaves every source newer than the (absent) outputs, so it builds everything.
     - name: Restore mtimes
-      if: inputs.rust-cache == 'true' && inputs.cache-workspace-crates == 'true' && inputs.cold-build != 'true'
+      if: inputs.runtime-only != 'true' && inputs.rust-cache == 'true' && inputs.cache-workspace-crates == 'true' && inputs.cold-build != 'true'
       uses: storytold/craft-common-actions/actions/restore-mtimes@main
       with:
         mode: restore
 
     # After rust-cache, so its key does not depend on RUSTC_WRAPPER.
     - name: Install sccache
-      if: inputs.sccache == 'true'
+      if: inputs.runtime-only != 'true' && inputs.sccache == 'true'
       uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       with:
         version: v0.21.0
 
     - name: Use sccache
-      if: inputs.sccache == 'true'
+      if: inputs.runtime-only != 'true' && inputs.sccache == 'true'
       shell: bash
       env:
         WRITES: ${{ inputs.writes }}

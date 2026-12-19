@@ -59,9 +59,22 @@ class CacheTests(unittest.TestCase):
     def test_mtimes_are_restored_only_for_a_restored_workspace_entry(self):
         restore = next(s for s in STEPS if s.get('uses', '').startswith(f'{OWN}restore-mtimes@'))
         self.assertEqual(restore['with'], {'mode': 'restore'})
-        self.assertEqual(restore['if'], "inputs.rust-cache == 'true' && inputs.cache-workspace-crates == 'true' "
+        self.assertEqual(restore['if'], "inputs.runtime-only != 'true' && inputs.rust-cache == 'true' "
+                                        "&& inputs.cache-workspace-crates == 'true' "
                                         "&& inputs.cold-build != 'true'")
         self.assertGreater(STEPS.index(restore), next(i for i, s in enumerate(STEPS) if s.get('uses') == CACHE))
+
+    def test_runtime_only_skips_build_steps_and_uses_runtime_inputs(self):
+        self.assertEqual(SETUP['inputs']['runtime-only']['default'], 'false')
+        for step_name in ('Check out craft-fonts', 'Check out craft-i18n', 'Free disk space',
+                          'Install Linux build dependencies', 'Install Rust', 'Install sccache', 'Use sccache'):
+            step = next(s for s in STEPS if s.get('name') == step_name)
+            self.assertIn("inputs.runtime-only != 'true'", step['if'], step_name)
+        rt_deps = next(s for s in STEPS if s.get('name') == 'Install Linux runtime dependencies')
+        self.assertIn("inputs.runtime-only == 'true'", rt_deps['if'])
+        self.assertEqual(rt_deps['with']['packages'], '${{ inputs.runtime-packages }}')
+        tools_step = next(s for s in STEPS if s.get('name') == 'Install cargo tools')
+        self.assertIn("inputs.runtime-only == 'true'", tools_step['with']['tool'])
 
 
 if __name__ == '__main__':
