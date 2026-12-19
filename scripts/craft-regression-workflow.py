@@ -47,10 +47,14 @@ def preflight_packaged_release():
                 f"{target} needs a catalog path")
 
     app = os.environ["APP_NAME"]
+    dry_run = os.environ.get("CRAFT_RELEASE_DRY_RUN") == "true"
     if catalogs:
         require(os.environ["GITHUB_REPOSITORY"].lower() == f"storytold/{app}".lower()
-                and os.environ["GITHUB_EVENT_NAME"] in {"push", "workflow_dispatch"},
+                and (dry_run or os.environ["GITHUB_EVENT_NAME"] in {"push", "workflow_dispatch"}),
                 "release-regression-manifests requires a Craft app release push or manual run")
+        if not dry_run and os.access("packaging/linux/flatpak-oci.sh", os.X_OK):
+            require(os.environ.get("CRAFT_STAGE_FLATPAK_OCI") == "true",
+                    "set stage-flatpak-oci for a regression-gated release with a Flatpak OCI publisher")
     require(not ("macos-arm64" in catalogs and os.environ.get("LEGACY_MACOS_MANIFEST")),
             "configure macos-arm64 in release-regression-manifests or macos-regression-manifest once")
 
@@ -67,7 +71,7 @@ def preflight_packaged_release():
 
     append_github_file("GITHUB_OUTPUT", [
         "package-manifests=" + json.dumps(catalogs, separators=(",", ":")),
-        "package-matrix=" + (json.dumps({"include": jobs}, separators=(",", ":")) if jobs else ""),
+        "package-matrix=" + (json.dumps({"include": jobs}, separators=(",", ":")) if jobs and not dry_run else ""),
     ])
     return 0
 

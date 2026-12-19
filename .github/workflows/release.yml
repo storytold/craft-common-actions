@@ -360,7 +360,7 @@ jobs:
           [[ "$REQUEST_WORKFLOW" == 'storytold/photocraft/.github/workflows/release.yml@refs/heads/release' ]]
           [[ "$REQUEST_ACTOR" == 'FredApps' && "$REQUEST_TRIGGER" == 'FredApps' ]]
       - name: Check out release regression preflight
-        if: inputs.photocraft-024-draft-id == '' && (inputs.macos-regression-manifest != '' || (!inputs.dry-run && inputs.release-regression-manifests != ''))
+        if: inputs.photocraft-024-draft-id == '' && (inputs.macos-regression-manifest != '' || inputs.release-regression-manifests != '')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: &release-regression-tooling
           repository: ${{ job.workflow_repository }}
@@ -369,11 +369,13 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
       - name: Validate release regression configuration
-        if: inputs.photocraft-024-draft-id == '' && !inputs.dry-run && inputs.release-regression-manifests != ''
+        if: inputs.photocraft-024-draft-id == '' && inputs.release-regression-manifests != ''
         id: release-regression
         env:
           APP_NAME: ${{ inputs.app-name }}
           CRAFT_RELEASE_MANIFESTS: ${{ inputs.release-regression-manifests }}
+          CRAFT_RELEASE_DRY_RUN: ${{ inputs.dry-run }}
+          CRAFT_STAGE_FLATPAK_OCI: ${{ inputs.stage-flatpak-oci }}
           LEGACY_MACOS_MANIFEST: ${{ inputs.macos-regression-manifest }}
           REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
           REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
@@ -1036,7 +1038,7 @@ jobs:
   package-regression:
     name: Release regression (${{ matrix.target }})
     # Use fresh GitHub-hosted runners with no release environment or signing credentials.
-    if: needs.version.outputs.package-regression-matrix != '' && !inputs.dry-run
+    if: inputs.photocraft-024-draft-id == '' && !inputs.dry-run && needs.version.outputs.package-regression-matrix != ''
     needs: [version, macos, windows, linux]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120

@@ -304,6 +304,38 @@ sys.exit(int(not passed))
             self.assertEqual(preflight.returncode, 0, preflight.stderr)
             self.assertFalse((root / 'dist').exists())
 
+            configure = next(s for s in version_steps if s.get('name') == 'Validate release regression configuration')
+            oci = root / 'packaging/linux/flatpak-oci.sh'
+            oci.parent.mkdir(parents=True)
+            oci.touch(mode=0o755)
+            config_output = root / 'config-output'
+            config_env = dict(os.environ, APP_NAME='demo', GITHUB_REPOSITORY='storytold/demo',
+                              RUNNER_TEMP=str(root), GITHUB_OUTPUT=str(config_output),
+                              CRAFT_RELEASE_MANIFESTS='{"macos-arm64": "catalog.json"}',
+                              LEGACY_MACOS_MANIFEST='', REGRESSION_RUNNER_CLASS='fixture', REGRESSION_BASELINE='')
+            for event, dry_run, staged, allowed in (
+                ('schedule', 'true', 'false', True),
+                ('workflow_dispatch', 'false', 'false', False),
+                ('workflow_dispatch', 'false', 'true', True),
+            ):
+                with self.subTest(event=event, dry_run=dry_run, staged=staged):
+                    config_output.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ['bash', '-euo', 'pipefail', '-c', configure['run']], cwd=root,
+                        env=dict(config_env, GITHUB_EVENT_NAME=event, CRAFT_RELEASE_DRY_RUN=dry_run,
+                                 CRAFT_STAGE_FLATPAK_OCI=staged),
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if allowed:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        plan = dict(line.split('=', 1) for line in config_output.read_text().splitlines())
+                        self.assertEqual(json.loads(plan['package-manifests']), {'macos-arm64': 'catalog.json'})
+                        self.assertEqual(bool(plan['package-matrix']), dry_run == 'false')
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('set stage-flatpak-oci', result.stderr)
+                        self.assertFalse(config_output.exists())
+
             catalog['targets']['macos-arm64'] = {'host_os': host, 'host_arch': arch}
             catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
             stage = root / 'dist/release'

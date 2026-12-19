@@ -124,9 +124,11 @@ On a release push or manual run on `release`, a Craft app can set `release-regre
 
 Existing callers can continue setting `macos-regression-manifest` for the universal macOS job. Choose one input for that target. A packaging job with no catalog reports **0 scenarios configured** with the source commit and package checksum when available. With no catalogs configured, draft creation proceeds after the usual package jobs.
 
-The version job runs `preflight-release` before building. It checks that each catalog resolves inside the app checkout and matches the release app, host, artifact ID, and required coverage. It also checks required fixtures and adapter files. The existing macOS input retains its preflight on scheduled dry runs. Scenario execution runs only in the real release packaging jobs.
+The version job runs `preflight-release` before building, including on scheduled dry runs. It checks that each catalog resolves inside the app checkout and matches the release app, host, artifact ID, and required coverage. It also checks required fixtures and adapter files. Scenario execution runs only during real releases.
 
 Targets in `release-regression-manifests` download the staged packages to fresh GitHub-hosted test runners with read-only repository access and no release environment. Declare an AppImage that the adapter executes in the scenario's `executables` array to restore its execute bit after download. Flatpak and Arch can consume the regular Linux build artifacts independently of these checks. The regression job uploads evidence even when a check fails. The draft job requires all configured approvals and matches the approved package digests against its `SHA256SUMS.txt` before creating or updating the draft.
+
+Apps with an executable `packaging/linux/flatpak-oci.sh` set `stage-flatpak-oci: true` when opting into these catalogs. Their OCI assets then follow the app's publication workflow after the signed draft, so a failed test can't expose an unsigned registry update.
 
 Run the same preflight locally without a package.
 
