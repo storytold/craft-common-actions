@@ -22,16 +22,26 @@ from craft_regression.summary import append_github_file, append_summary, suite_s
 
 
 RELEASE_PACKAGES = {
-    "windows-x64": ("windows-x64-msi", "*.msi"),
-    "windows-arm64": ("windows-arm64-msi", "*.msi"),
-    "linux-x64": ("linux-x64-appimage", "*.AppImage"),
-    "linux-arm64": ("linux-arm64-appimage", "*.AppImage"),
+    "macos-arm64": ("macos-15", "release-macos-universal", "macos-universal-dmg", "*.dmg"),
+    "windows-x64": ("windows-latest", "release-windows-x64", "windows-x64-msi", "*.msi"),
+    "windows-arm64": ("windows-11-arm", "release-windows-arm64", "windows-arm64-msi", "*.msi"),
+    "linux-x64": ("ubuntu-22.04", "release-linux-x86_64", "linux-x64-appimage", "*.AppImage"),
+    "linux-arm64": ("ubuntu-22.04-arm", "release-linux-aarch64", "linux-arm64-appimage", "*.AppImage"),
 }
+
+
+def macos_release_options(target):
+    if target != "macos-arm64":
+        return []
+    return [
+        "--checkout-baseline=" + os.environ.get("REGRESSION_BASELINE", ""),
+        "--runner-class=" + os.environ.get("REGRESSION_RUNNER_CLASS", ""),
+    ]
 
 
 def preflight_packaged_release():
     catalogs = parse_json(os.environ["CRAFT_RELEASE_MANIFESTS"], "release-regression-manifests")
-    object_fields(catalogs, (), (*RELEASE_PACKAGES, "macos-arm64"), label="release-regression-manifests")
+    object_fields(catalogs, (), RELEASE_PACKAGES, label="release-regression-manifests")
     for target, catalog in catalogs.items():
         require(isinstance(catalog, str) and catalog.strip() and catalog.isprintable(),
                 f"{target} needs a catalog path")
@@ -41,35 +51,38 @@ def preflight_packaged_release():
         require(os.environ["GITHUB_REPOSITORY"].lower() == f"storytold/{app}".lower()
                 and os.environ["GITHUB_EVENT_NAME"] in {"push", "workflow_dispatch"},
                 "release-regression-manifests requires a Craft app release push or manual run")
-    macos = catalogs.pop("macos-arm64", "")
-    require(not (macos and os.environ.get("LEGACY_MACOS_MANIFEST")),
+    require(not ("macos-arm64" in catalogs and os.environ.get("LEGACY_MACOS_MANIFEST")),
             "configure macos-arm64 in release-regression-manifests or macos-regression-manifest once")
 
+    jobs = []
     for target, catalog in catalogs.items():
+        runner, package, artifact, _ = RELEASE_PACKAGES[target]
         code = cli.main([
             "preflight-release", f"--manifest={catalog}", f"--app={app}", f"--target={target}",
-            "--host", *target.split("-"), "--artifact-id", RELEASE_PACKAGES[target][0],
+            "--host", *target.split("-"), "--artifact-id", artifact, *macos_release_options(target),
         ])
         if code:
             return code
+        jobs.append({"target": target, "manifest": catalog, "runner": runner, "package": package})
 
     append_github_file("GITHUB_OUTPUT", [
-        f"macos-manifest={macos}",
-        "package-manifests=" + (json.dumps(catalogs, separators=(",", ":")) if catalogs else ""),
+        "package-manifests=" + json.dumps(catalogs, separators=(",", ":")),
+        "package-matrix=" + (json.dumps({"include": jobs}, separators=(",", ":")) if jobs else ""),
     ])
     return 0
 
 
 def check_packaged_release():
     target = os.environ["CRAFT_TARGET"]
-    artifact, pattern = RELEASE_PACKAGES[target]
+    _, _, artifact, pattern = RELEASE_PACKAGES[target]
     work = Path(tempfile.mkdtemp(prefix="release-regression-", dir=os.environ["RUNNER_TEMP"]))
     results = work / "results"
     append_github_file("GITHUB_OUTPUT", [f"evidence-path={results}"])
     return cli.main([
         "check-release", "--manifest=" + os.environ["REGRESSION_MANIFEST"], f"--target={target}",
-        "--artifacts-dir", "dist/release", "--artifact-glob", artifact, pattern,
-        "--output", str(results), "--github-output",
+        "--artifacts-dir", os.environ["CRAFT_ARTIFACTS_DIR"], "--artifact-glob", artifact, pattern,
+        "--output", str(results), "--github-output", "--restore-executable-modes",
+        *macos_release_options(target),
     ])
 
 
@@ -78,14 +91,18 @@ def collect_packaged_release_evidence():
     app = os.environ["APP_NAME"]
     source = os.environ["GITHUB_SHA"]
     artifacts = {}
-    package_ids = {target: RELEASE_PACKAGES[target][0] for target in catalogs if target in RELEASE_PACKAGES}
-    if "macos-arm64" in catalogs or os.environ.get("APPROVED_MACOS_ARM64"):
-        package_ids["macos-arm64"] = "macos-universal-dmg"
-    if not package_ids:
+    legacy_macos = bool(os.environ.get("LEGACY_MACOS_MANIFEST"))
+    targets = list(catalogs)
+    if legacy_macos:
+        targets.append("macos-arm64")
+    if not targets:
         return 0
 
-    for target, artifact in package_ids.items():
+    for target in targets:
+        artifact = RELEASE_PACKAGES[target][2]
         key = "APPROVED_" + target.replace("-", "_").upper()
+        if target == "macos-arm64" and legacy_macos:
+            key = "APPROVED_LEGACY_MACOS"
         raw = os.environ[key]
         require(raw, f"{target} produced no approved candidate")
         inventory = validate_candidate(parse_json(raw, target), app=app)

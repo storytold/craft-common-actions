@@ -313,8 +313,8 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       date: ${{ steps.v.outputs.date }}
       prerelease: ${{ steps.v.outputs.prerelease }}
-      macos-regression-manifest: ${{ steps.release-regression.outputs.macos-manifest }}
       package-regression-manifests: ${{ steps.release-regression.outputs.package-manifests }}
+      package-regression-matrix: ${{ steps.release-regression.outputs.package-matrix }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -375,11 +375,13 @@ jobs:
           APP_NAME: ${{ inputs.app-name }}
           CRAFT_RELEASE_MANIFESTS: ${{ inputs.release-regression-manifests }}
           LEGACY_MACOS_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
         run: python3 -B release-regression-tooling/scripts/craft-regression-workflow.py preflight-packaged-release
       - name: Validate macos-architectures
         env:
           MACOS_ARCHITECTURES: ${{ inputs.macos-architectures }}
-          REGRESSION_MANIFEST: ${{ steps.release-regression.outputs.macos-manifest || inputs.macos-regression-manifest }}
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest || fromJSON(steps.release-regression.outputs.package-manifests || '{}')['macos-arm64'] || '' }}
           REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
           REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
         run: |
@@ -410,10 +412,10 @@ jobs:
               sys.exit(1)
           PY
       - name: Validate macOS regression catalog
-        if: inputs.photocraft-024-draft-id == '' && (steps.release-regression.outputs.macos-manifest != '' || inputs.macos-regression-manifest != '')
+        if: inputs.photocraft-024-draft-id == '' && inputs.macos-regression-manifest != ''
         env:
           APP_NAME: ${{ inputs.app-name }}
-          REGRESSION_MANIFEST: ${{ steps.release-regression.outputs.macos-manifest || inputs.macos-regression-manifest }}
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
           REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
           REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
         run: |
@@ -529,7 +531,7 @@ jobs:
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
       INPUT_VERSION: ${{ inputs.version }}
-      REGRESSION_MANIFEST: ${{ matrix.arch == 'universal' && (needs.version.outputs.macos-regression-manifest || inputs.macos-regression-manifest) || '' }}
+      REGRESSION_MANIFEST: ${{ matrix.arch == 'universal' && (inputs.macos-regression-manifest || fromJSON(needs.version.outputs.package-regression-manifests || '{}')['macos-arm64']) || '' }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -749,11 +751,11 @@ jobs:
                   summary.write(f"- Package checksum unavailable. Expected one staged `{pattern}` file.\n")
           PY
       - name: Check out release regression tooling
-        if: matrix.arch == 'universal' && env.REGRESSION_MANIFEST != ''
+        if: matrix.arch == 'universal' && inputs.macos-regression-manifest != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: *release-regression-tooling
       - name: Check the staged macOS release
-        if: matrix.arch == 'universal' && env.REGRESSION_MANIFEST != ''
+        if: matrix.arch == 'universal' && inputs.macos-regression-manifest != ''
         id: macos-regression
         shell: bash
         env:
@@ -781,8 +783,7 @@ jobs:
           name: release-macos-${{ matrix.arch }}
           path: dist/release/*
           if-no-files-found: error
-          # Replace a prior upload only after a retry approves the new package.
-          overwrite: ${{ github.run_attempt > 1 && matrix.arch == 'universal' && steps.macos-regression.outputs.approved-candidate != '' }}
+          overwrite: ${{ github.run_attempt > 1 && env.REGRESSION_MANIFEST != '' }}
 
   windows:
     if: inputs.photocraft-024-draft-id == ''
@@ -794,9 +795,6 @@ jobs:
     # on x64 it was the slowest job of the 11 Nov 2026 releases (30 to 39 minutes).
     runs-on: ${{ matrix.runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
-    outputs:
-      approved-x64: ${{ matrix.arch == 'x64' && steps.package-regression.outputs.approved-candidate || '' }}
-      approved-arm64: ${{ matrix.arch == 'arm64' && steps.package-regression.outputs.approved-candidate || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -811,7 +809,6 @@ jobs:
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
       INPUT_VERSION: ${{ inputs.version }}
-      CRAFT_TARGET: ${{ format('windows-{0}', matrix.arch) }}
       REGRESSION_MANIFEST: ${{ fromJSON(needs.version.outputs.package-regression-manifests || '{}')[format('windows-{0}', matrix.arch)] || '' }}
     steps:
       - name: Harden runner
@@ -918,34 +915,12 @@ jobs:
         # (PdfCraft 0.23.0's did, and Defender blocked it).
         uses: $/actions/msi-lint
       - *record-release-regression
-      - &checkout-package-regression
-        name: Check out release regression tooling
-        if: env.REGRESSION_MANIFEST != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: *release-regression-tooling
-      - &check-package-regression
-        name: Check the staged package
-        if: env.REGRESSION_MANIFEST != ''
-        id: package-regression
-        shell: bash
-        run: |
-          python_command=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then python_command=python; fi
-          exec "$python_command" -B release-regression-tooling/scripts/craft-regression-workflow.py check-packaged-release
-      - &upload-package-regression
-        name: Upload package regression evidence
-        if: always() && steps.package-regression.outputs.evidence-path != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: package-regression-results-${{ env.CRAFT_TARGET }}-${{ github.run_attempt }}
-          path: ${{ steps.package-regression.outputs.evidence-path }}
-          if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-${{ matrix.arch }}
           path: dist/release/*
           if-no-files-found: error
-          overwrite: ${{ github.run_attempt > 1 && steps.package-regression.outputs.approved-candidate != '' }}
+          overwrite: ${{ github.run_attempt > 1 && env.REGRESSION_MANIFEST != '' }}
 
   linux:
     if: inputs.photocraft-024-draft-id == ''
@@ -955,9 +930,6 @@ jobs:
     # The signing key lives in the release environment, as it does for the macOS, Windows and
     # flatpak jobs; without this the Linux packages are built unsigned.
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
-    outputs:
-      approved-x64: ${{ matrix.arch == 'x86_64' && steps.package-regression.outputs.approved-candidate || '' }}
-      approved-arm64: ${{ matrix.arch == 'aarch64' && steps.package-regression.outputs.approved-candidate || '' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -973,7 +945,6 @@ jobs:
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
       INPUT_VERSION: ${{ inputs.version }}
-      CRAFT_TARGET: ${{ matrix.arch == 'x86_64' && 'linux-x64' || 'linux-arm64' }}
       REGRESSION_MANIFEST: ${{ fromJSON(needs.version.outputs.package-regression-manifests || '{}')[matrix.arch == 'x86_64' && 'linux-x64' || 'linux-arm64'] || '' }}
     steps:
       - name: Harden runner
@@ -1055,15 +1026,68 @@ jobs:
             fi
           done
       - *record-release-regression
-      - *checkout-package-regression
-      - *check-package-regression
-      - *upload-package-regression
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/release/*
           if-no-files-found: error
-          overwrite: ${{ github.run_attempt > 1 && steps.package-regression.outputs.approved-candidate != '' }}
+          overwrite: ${{ github.run_attempt > 1 && env.REGRESSION_MANIFEST != '' }}
+
+  package-regression:
+    name: Release regression (${{ matrix.target }})
+    # Use fresh GitHub-hosted runners with no release environment or signing credentials.
+    if: needs.version.outputs.package-regression-matrix != '' && !inputs.dry-run
+    needs: [version, macos, windows, linux]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.version.outputs.package-regression-matrix) }}
+    outputs:
+      macos-arm64: ${{ matrix.target == 'macos-arm64' && steps.check.outputs.approved-candidate || '' }}
+      windows-x64: ${{ matrix.target == 'windows-x64' && steps.check.outputs.approved-candidate || '' }}
+      windows-arm64: ${{ matrix.target == 'windows-arm64' && steps.check.outputs.approved-candidate || '' }}
+      linux-x64: ${{ matrix.target == 'linux-x64' && steps.check.outputs.approved-candidate || '' }}
+      linux-arm64: ${{ matrix.target == 'linux-arm64' && steps.check.outputs.approved-candidate || '' }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check out release regression tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: *release-regression-tooling
+      - name: Download packaged release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.package }}
+          path: ${{ runner.temp }}/release-regression-packages
+      - name: Check the staged package
+        id: check
+        shell: bash
+        env:
+          CRAFT_TARGET: ${{ matrix.target }}
+          REGRESSION_MANIFEST: ${{ matrix.manifest }}
+          CRAFT_ARTIFACTS_DIR: ${{ runner.temp }}/release-regression-packages
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
+        run: |
+          python_command=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python_command=python; fi
+          exec "$python_command" -B release-regression-tooling/scripts/craft-regression-workflow.py check-packaged-release
+      - name: Upload package regression evidence
+        if: always() && steps.check.outputs.evidence-path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-regression-results-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ steps.check.outputs.evidence-path }}
+          if-no-files-found: warn
 
   flatpak:
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.linux.result == 'success' || (inputs.photocraft-024-draft-id != '' && needs.linux.result == 'skipped')) }}
@@ -2169,7 +2193,7 @@ jobs:
     timeout-minutes: 10
     name: Draft GitHub Release
     if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}
-    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, web-optimize, server]
+    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, web-optimize, server, package-regression]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     permissions:
@@ -2179,30 +2203,23 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - name: Require approved regression evidence
-        if: inputs.macos-regression-manifest != ''
-        env:
-          APPROVED_CANDIDATE: ${{ needs.macos.outputs.approved-regression-candidate }}
-        run: |
-          if [ -z "$APPROVED_CANDIDATE" ]; then
-            echo "::error::The macOS release check produced no approved candidate." >&2
-            exit 1
-          fi
       - name: Check out tooling to collect approved package evidence
-        if: inputs.release-regression-manifests != ''
+        if: inputs.release-regression-manifests != '' || inputs.macos-regression-manifest != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: *release-regression-tooling
-      - name: Collect approved package regression evidence
-        if: inputs.release-regression-manifests != ''
+      - name: Require approved regression evidence
+        if: inputs.release-regression-manifests != '' || inputs.macos-regression-manifest != ''
         id: package-regression
         env:
           APP_NAME: ${{ inputs.app-name }}
-          CRAFT_RELEASE_MANIFESTS: ${{ inputs.release-regression-manifests }}
-          APPROVED_MACOS_ARM64: ${{ needs.macos.outputs.approved-regression-candidate }}
-          APPROVED_WINDOWS_X64: ${{ needs.windows.outputs.approved-x64 }}
-          APPROVED_WINDOWS_ARM64: ${{ needs.windows.outputs.approved-arm64 }}
-          APPROVED_LINUX_X64: ${{ needs.linux.outputs.approved-x64 }}
-          APPROVED_LINUX_ARM64: ${{ needs.linux.outputs.approved-arm64 }}
+          CRAFT_RELEASE_MANIFESTS: ${{ inputs.release-regression-manifests || '{}' }}
+          LEGACY_MACOS_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          APPROVED_LEGACY_MACOS: ${{ needs.macos.outputs.approved-regression-candidate }}
+          APPROVED_MACOS_ARM64: ${{ needs.package-regression.outputs.macos-arm64 }}
+          APPROVED_WINDOWS_X64: ${{ needs.package-regression.outputs.windows-x64 }}
+          APPROVED_WINDOWS_ARM64: ${{ needs.package-regression.outputs.windows-arm64 }}
+          APPROVED_LINUX_X64: ${{ needs.package-regression.outputs.linux-x64 }}
+          APPROVED_LINUX_ARM64: ${{ needs.package-regression.outputs.linux-arm64 }}
         run: python3 -B release-regression-tooling/scripts/craft-regression-workflow.py collect-packaged-release-evidence
       - uses: $/actions/draft-release
         with:
@@ -2211,7 +2228,7 @@ jobs:
           prerelease: ${{ needs.version.outputs.prerelease }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           signing-key: ${{ github.ref == 'refs/heads/release' && secrets.LINUX_SIGNING_KEY || '' }}
-          tested-candidate: ${{ steps.package-regression.outputs.approved-candidate || needs.macos.outputs.approved-regression-candidate }}
+          tested-candidate: ${{ steps.package-regression.outputs.approved-candidate }}
       - name: Publish the release
         if: inputs.publish && !inputs.dry-run && github.ref == 'refs/heads/release'
         env:

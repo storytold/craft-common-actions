@@ -238,12 +238,12 @@ class MacosArchitecturesTests(unittest.TestCase):
         self.assertNotIn('if', upload)
         self.assertEqual(
             upload['with']['overwrite'],
-            "${{ github.run_attempt > 1 && matrix.arch == 'universal' && "
-            "steps.macos-regression.outputs.approved-candidate != '' }}",
+            "${{ github.run_attempt > 1 && env.REGRESSION_MANIFEST != '' }}",
         )
         self.assertIn("matrix.arch == 'universal'", check['if'])
         self.assertIn('exec python3 -B', check['run'])
         self.assertIn('macos', draft['needs'])
+        self.assertIn('package-regression', draft['needs'])
         self.assertIn('web-optimize', draft['needs'])
         self.assertEqual(
             draft['if'],
@@ -251,19 +251,6 @@ class MacosArchitecturesTests(unittest.TestCase):
             "!contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}",
         )
         self.assertEqual(MACOS['outputs']['approved-regression-candidate'], '${{ steps.macos-regression.outputs.approved-candidate }}')
-        draft_action = next(s for s in draft['steps'] if s.get('uses') == '$/actions/draft-release')
-        self.assertEqual(
-            draft_action['with']['tested-candidate'],
-            '${{ steps.package-regression.outputs.approved-candidate || needs.macos.outputs.approved-regression-candidate }}',
-        )
-
-        require_candidate = next(s for s in draft['steps'] if s.get('name') == 'Require approved regression evidence')
-        rejected = subprocess.run(
-            ['bash', '-euo', 'pipefail', '-c', require_candidate['run']],
-            env=dict(os.environ, APPROVED_CANDIDATE=''), capture_output=True, text=True, timeout=10,
-        )
-        self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn('no approved candidate', rejected.stderr)
 
         system = platform.system()
         host = 'macos' if system == 'Darwin' else system.lower()
@@ -387,6 +374,42 @@ sys.exit(int(not passed))
             decision = json.loads((Path(outputs['evidence-path']) / 'release-decision.json').read_bytes())
             budget = decision['required_cases'][0]['evidence']['budgets'][0]
             self.assertEqual((budget['status'], budget['baseline'], budget['actual']), ('passed', 10, 10))
+
+            mac = json.loads(outputs['approved-candidate'])
+            linux_artifact = {
+                'linux-x64-appimage': {'path': 'demo.AppImage', 'sha256': hashlib.sha256(b'linux').hexdigest()},
+            }
+            linux = dict(mac, artifacts=linux_artifact)
+            require_candidate = next(s for s in draft['steps'] if s.get('name') == 'Require approved regression evidence')
+            for legacy, catalogs, mac_output, linux_output, expected in (
+                ('catalog.json', {}, '', '', mac['artifacts']),
+                ('catalog.json', {'linux-x64': 'linux.json'}, '', json.dumps(linux),
+                 {**mac['artifacts'], **linux_artifact}),
+                ('', {'macos-arm64': 'catalog.json', 'linux-x64': 'linux.json'}, json.dumps(mac), json.dumps(linux),
+                 {**mac['artifacts'], **linux_artifact}),
+                ('', {'macos-arm64': 'catalog.json'}, '', '', None),
+                ('catalog.json', {'linux-x64': 'linux.json'}, '', '', None),
+            ):
+                with self.subTest(legacy=legacy, catalogs=catalogs, expected=expected):
+                    step_output = runner_temp / 'draft-step-output'
+                    step_output.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ['bash', '-euo', 'pipefail', '-c', require_candidate['run']], cwd=root,
+                        env=dict(env, APP_NAME='demo', GITHUB_SHA=mac['revision'], GITHUB_OUTPUT=str(step_output),
+                                 CRAFT_RELEASE_MANIFESTS=json.dumps(catalogs), LEGACY_MACOS_MANIFEST=legacy,
+                                 APPROVED_LEGACY_MACOS=json.dumps(mac), APPROVED_MACOS_ARM64=mac_output,
+                                 APPROVED_LINUX_X64=linux_output),
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if expected is None:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('produced no approved candidate', result.stderr)
+                        self.assertFalse(step_output.exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        key, value = step_output.read_text(encoding='utf-8').split('=', 1)
+                        self.assertEqual(key, 'approved-candidate')
+                        self.assertEqual(json.loads(value), dict(mac, artifacts=expected))
 
     def test_draft_checksum_step_requires_the_tested_revision_and_downloaded_bytes(self):
         action_dir = ROOT / 'actions/draft-release'
