@@ -33,7 +33,7 @@ jobs:
       max-parallel: 12
       matrix:
         sysctls: ['', 'vm.swappiness=150 vm.page-cluster=0 vm.watermark_scale_factor=125']
-        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -85,4 +85,7 @@ jobs:
               raise SystemExit('::error::most of the swapped memory is on the disk, not in zswap')
       - name: Swap counters
         if: always()
-        run: grep -E 'pswp|zswp' /proc/vmstat
+        run: |
+          grep -E 'pswp|zswp|workingset_refault|pgmajfault|allocstall|compact_stall|pgpgin|oom' /proc/vmstat
+          head /proc/pressure/{cpu,io,memory}; grep -E '^cpu ' /proc/stat; lscpu | grep 'Model name'
+          cat /sys/kernel/debug/zswap/* 2>/dev/null || sudo grep -r . /sys/kernel/debug/zswap || true
