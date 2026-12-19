@@ -515,6 +515,10 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Require signing configuration before secret-free compilation
         env:
           LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY != '' }}
@@ -541,6 +545,10 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Require signing configuration before secret-free compilation
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
