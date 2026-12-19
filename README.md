@@ -1734,6 +1734,16 @@ below `timeout-minutes` (for example 70 with `timeout-minutes: 85`), and the gat
 stopped at that time instead (GNU `timeout`, then killed 30 s later). The leg fails with a
 `Gate timed out` error, and a log group lists the processes still running one minute before the
 deadline. The default, 0, sets no limit of its own. Windows legs use Git Bash's `timeout`.
+With `test-shards`, `shard-gate-timeout-minutes` sets a lower limit for the test shards only, so a
+hung shard ends early while the build job keeps the time a cold build needs. Its default, 0, uses
+`gate-timeout-minutes`.
+
+The gate commands and the caller's `setup-command` run with `HTTP_TIMEOUT=60` unless the caller's
+`env` sets another value. Cargo's default transport for git dependencies has no timeout, so a
+stalled connection would leave cargo at `Updating git repository` until the job timeout. With this
+setting cargo ends a transfer that receives under 10 bytes per second for 60 seconds and retries
+it, up to `CARGO_NET_RETRY` (10) times. `CARGO_HTTP_TIMEOUT` and `http.timeout` in a Cargo config
+file take precedence over it.
 
 SonarCloud callers whose instrumented workspace tests exceed the 90-minute
 default can pass `timeout-minutes: 120` under the calling job's `with`. This

@@ -5,6 +5,8 @@ on:
       - scripts/cargo_runner_fixture.py
       - tests/test_cargo_runner_fixture.py
       - .github/workflows/cargo-runner-fixtures.yml
+      - actions/gate-run/action.yml
+      - tests/test_gate.py
 permissions:
   contents: read
 env:
@@ -16,7 +18,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
@@ -29,6 +31,8 @@ jobs:
           timeout 180s rustup toolchain install 1.100.0 --profile minimal
           export RUSTUP_TOOLCHAIN=1.100.0
           RUN_NATIVE_CARGO_FIXTURE=1 FIXTURE_EXPECTED_RUST_VERSION=1.100.0 python3 -m unittest discover -s tests -p test_cargo_runner_fixture.py -v
+      - name: End a stalled git fetch
+        run: RUSTUP_TOOLCHAIN=1.100.0 RUN_NATIVE_CARGO_FIXTURE=1 /usr/bin/python3 -m unittest discover -s tests -p test_gate.py -k NativeCargoStall -v
   freebsd:
     runs-on: ubuntu-latest
     timeout-minutes: 10

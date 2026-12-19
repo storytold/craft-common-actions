@@ -7,15 +7,18 @@ from unittest import mock
 import ast
 import contextlib
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -497,7 +500,12 @@ class GateTimeoutTests(unittest.TestCase):
         for job_id, s in all_steps():
             if s.get('uses') == 'storytold/craft-common-actions/actions/gate-run@' + OWN_ACTION_REV:
                 with self.subTest(job=job_id, step=s['name']):
-                    self.assertEqual(s['with']['timeout-minutes'], '${{ inputs.gate-timeout-minutes }}')
+                    for part in ('test', 'warm', 'shard'):
+                        for shard_minutes, expected in ((0, '140'), (-1, '140'), (90, '90' if part == 'shard' else '140')):
+                            context = {'matrix': {'part': part}, 'inputs': {
+                                'gate-timeout-minutes': 140, 'shard-gate-timeout-minutes': shard_minutes}}
+                            self.assertEqual(str(Expression(context)(s['with']['timeout-minutes'])),
+                                             expected if JOBS[job_id]['steps'] == STEPS else '140')
 
     def test_no_limit_runs_the_command_as_before(self):
         self.assertEqual(self.run_gate('echo ran; exit 3', '0'), (3, 'ran\n'))
@@ -529,6 +537,83 @@ class GateTimeoutTests(unittest.TestCase):
         status, out = self.run_gate('echo ran', '1.5')
         self.assertEqual(status, 0)
         self.assertIn('Gate timeout not set', out)
+
+
+class CargoStallTests(unittest.TestCase):
+    """Cargo fetches git dependencies through curl, which ends a stalled transfer, only when its HTTP
+    settings are not the defaults. Every command that may run cargo needs such a setting."""
+
+    def seconds(self, run, **env):
+        """What the command sees in HTTP_TIMEOUT."""
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run],
+                cwd=directory, capture_output=True, text=True, timeout=60,
+                env={**{k: v for k, v in os.environ.items() if k != 'HTTP_TIMEOUT'}, 'RUNNER_TEMP': directory,
+                     'RUNNER_OS': 'Linux', **env})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+    def test_commands_run_with_a_cargo_network_timeout(self):
+        show = 'echo "${HTTP_TIMEOUT-unset}"'
+        for name, run, env in [
+            ('gate', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '0'}),
+            ('gate with a limit', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '5'}),
+            ('caller setup', step('Caller setup')['run'], {'SETUP': show}),
+        ]:
+            with self.subTest(name):
+                self.assertRegex(self.seconds(run, **env), r'^[1-9][0-9]*$')
+                self.assertEqual(self.seconds(run, HTTP_TIMEOUT='7', **env), '7')
+
+
+@unittest.skipUnless(os.environ.get('RUN_NATIVE_CARGO_FIXTURE') == '1', 'native Cargo fixture opt-in')
+class NativeCargoStallTests(unittest.TestCase):
+    def test_a_stalled_git_fetch_ends_and_is_retried(self):
+        requests = []
+        release = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                if len(requests) > 1:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/x-git-upload-pack-advertisement')
+                self.end_headers()
+                self.wfile.write(b'001e# service=git-upload-pack\n')
+                self.wfile.flush()
+                release.wait()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'src').mkdir()
+            Path(directory, 'src/lib.rs').write_text('')
+            Path(directory, 'Cargo.toml').write_text(
+                '[package]\nname = "stall"\nversion = "0.1.0"\nedition = "2021"\n'
+                f'[dependencies]\ndep = {{ git = "http://127.0.0.1:{server.server_port}/dep.git" }}\n')
+            env = {k: v for k, v in os.environ.items() if k not in ('CARGO_HTTP_TIMEOUT', 'HTTP_TIMEOUT')}
+            gate = subprocess.Popen(
+                ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', RUN_STEP['run']],
+                cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+                env={**env, 'GATE': 'cargo fetch', 'GATE_TIMEOUT': '0', 'CARGO_NET_RETRY': '1',
+                     'CARGO_HOME': f'{directory}/cargo-home', 'RUNNER_TEMP': directory, 'RUNNER_OS': 'Linux'})
+            try:
+                # The step's own limit on a stall is 60 s.
+                out, _ = gate.communicate(timeout=150)
+            except subprocess.TimeoutExpired:
+                os.killpg(gate.pid, signal.SIGKILL)
+                out, _ = gate.communicate()
+                self.fail(f'cargo still waits on the stalled connection:\n{out}')
+        self.assertNotEqual(gate.returncode, 0, out)
+        self.assertGreater(len(requests), 1, out)
 
 
 class CallerEnvironmentTests(unittest.TestCase):
