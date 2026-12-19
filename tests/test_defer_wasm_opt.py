@@ -28,11 +28,12 @@ deferred = bool(tool) and tool.startswith(os.environ['STATE_DIR'])
 with open(root / 'runs.txt', 'a') as f:
     f.write(('deferred' if deferred else 'here') + '\n')
 site = root / 'dist' / 'web'
-if mode == 'linked' and not site.is_symlink():
+link = {'linked': site, 'linked-dist': site.parent}.get(mode)
+if link and not link.is_symlink():
     # A packaging script that keeps the site outside dist/ and links to it.
-    (root / 'target' / 'web').mkdir(parents=True)
-    site.parent.mkdir()
-    site.symlink_to(root / 'target' / 'web', target_is_directory=True)
+    (root / 'target' / mode).mkdir(parents=True)
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(root / 'target' / mode, target_is_directory=True)
 stage = site / '.stage'
 stage.mkdir(parents=True, exist_ok=True)
 wasm = stage / 'app-1a2b_bg.wasm'
@@ -224,12 +225,16 @@ class DeferWasmOptTests(unittest.TestCase):
                 self.assertEqual(self.finish()['deferred'], 'false')
 
     def test_a_site_linked_into_dist_runs_again_with_wasm_opt_in_the_job(self):
-        self.trunk_toml()
-        self.prepare()
-        result, runs = self.build('linked')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(runs, ['deferred', 'here'])
-        self.assertEqual(self.finish()['deferred'], 'false')
+        for mode in ('linked', 'linked-dist'):
+            with self.subTest(mode=mode):
+                self.trunk_toml()
+                (self.root / 'runs.txt').unlink(missing_ok=True)
+                shutil.rmtree(self.root / 'dist', ignore_errors=True)
+                self.prepare()
+                result, runs = self.build(mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(runs, ['deferred', 'here'])
+                self.assertEqual(self.finish()['deferred'], 'false')
 
     def test_a_recorded_path_that_is_a_link_to_itself_is_not_in_the_site(self):
         loop = self.root.resolve() / 'dist/app.wasm'
