@@ -34,6 +34,10 @@ inputs:
     description: "gate.yml's dev-strip"
     required: false
     default: "false"
+  dev-codegen-units:
+    description: "gate.yml's dev-codegen-units (CARGO_PROFILE_DEV_CODEGEN_UNITS; overridden if set again in env/linux-env/windows-env)"
+    required: false
+    default: ""
   free-disk-space:
     description: "gate.yml's free-disk-space"
     required: false
@@ -142,7 +146,7 @@ runs:
 
     # Before the cache step: rust-cache keys on CARGO_* and RUST* variables.
     - name: Caller environment
-      if: inputs.env != '' || inputs.linux-env != '' || inputs.windows-env != '' || inputs.dev-debug != '' || inputs.dev-strip == 'true'
+      if: inputs.env != '' || inputs.linux-env != '' || inputs.windows-env != '' || inputs.dev-debug != '' || inputs.dev-strip == 'true' || inputs.dev-codegen-units != ''
       shell: bash
       env:
         ALL: ${{ inputs.env }}
@@ -150,6 +154,7 @@ runs:
         WINDOWS: ${{ inputs.windows-env }}
         DEV_DEBUG: ${{ inputs.dev-debug }}
         DEV_STRIP: ${{ inputs.dev-strip }}
+        DEV_CGU: ${{ inputs.dev-codegen-units }}
       run: |
         set -euo pipefail
         case "$RUNNER_OS" in
@@ -161,6 +166,16 @@ runs:
         if [ "$DEV_STRIP" = true ]; then
           echo "CARGO_PROFILE_TEST_DEBUG=0" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_TEST_STRIP=symbols" >> "$GITHUB_ENV"
+        fi
+        # Any nonempty value runs the build, so it must be a positive integer: fail closed on a
+        # typo instead of exporting a value Cargo would reject (or silently treat as its default).
+        # Appended before `env` / `linux-env` / `windows-env`, so explicit caller lines take precedence.
+        if [ -n "${DEV_CGU:-}" ]; then
+          if ! [[ "$DEV_CGU" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::dev-codegen-units must be a positive integer (e.g. 32), got '$DEV_CGU'"
+            exit 1
+          fi
+          echo "CARGO_PROFILE_DEV_CODEGEN_UNITS=$DEV_CGU" >> "$GITHUB_ENV"
         fi
         printf '%s\n%s\n' "$ALL" "$extra" | while IFS= read -r line; do
           [ -n "$line" ] || continue
