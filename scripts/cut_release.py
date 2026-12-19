@@ -226,6 +226,21 @@ def cargo_check(root: Path) -> None:
     sh("cargo", "metadata", "--locked", "--format-version", "1", cwd=root)
 
 
+def sync_contributor_credits(root: Path, repo: str) -> str:
+    """Refresh an existing offline fallback for the sync PR, after the release tree is prepared."""
+    if not (root / "contributors/contributors.json").is_file():
+        return ""
+    generator = Path(__file__).resolve().parents[1] / "actions/refresh-contributors/refresh_contributors.py"
+    result = subprocess.run([sys.executable, str(generator), "--repo", repo, "--directory", str(root)],
+                            env={**os.environ, "GITHUB_REF_NAME": "main"})
+    if result.returncode:
+        # The generator writes atomically. A failed metadata lookup cannot stop a release or erase the previous credits.
+        message = "Contributor refresh failed. The sync PR retains the previous offline credits."
+        say(message)
+        return message
+    return "The sync PR also refreshes the offline contributor credits from its main base."
+
+
 def commit(root: Path, message: str) -> str:
     sh("git", "commit", "-q", "-am", message, cwd=root)
     return sh("git", "rev-parse", "HEAD", cwd=root)
@@ -317,12 +332,14 @@ def main(argv: list[str] | None = None) -> int:
         head = sh("git", "rev-parse", "HEAD", cwd=work)
 
         sync = None
+        credits_note = ""
         if not a.no_sync:
             sh("git", "checkout", "-q", "-B", f"release-sync-{version}", "origin/main", cwd=work)
             on_main = workspace_version(work)
             if version_key(on_main) >= version_key(version):
                 say(f"main is at {on_main}, not behind {version}: no sync pull request")
             else:
+                credits_note = sync_contributor_credits(work, a.repo)
                 bump(work, version, members=workspace_members(work))
                 cargo_check(work)
                 sync = commit(work, f"Release: {title} {tag} on main")
@@ -337,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
             url = sh("gh", "pr", "create", "-R", a.repo, "--base", "main", "--head", f"release-sync-{version}",
                      "--title", f"Release: {title} {tag} on main", "--body",
                      f"Brings the {tag} version bump to main. The release was cut from {sha} with "
-                     f"`scripts/cut_release.py` (storytold/craft-common-actions); this changes only version strings.")
+                     f"`scripts/cut_release.py` (storytold/craft-common-actions). {credits_note}".rstrip())
             say(f"sync PR {url}")
             merge = subprocess.run(["gh", "pr", "merge", url, "--auto", "--squash"], capture_output=True, text=True)
             if merge.returncode == 0:
