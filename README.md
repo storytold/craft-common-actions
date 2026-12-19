@@ -1466,6 +1466,25 @@ owner's permissions. Tags default to the branch name, the semver tag and `latest
 branch, and the `tags` input replaces those metadata-action rules. `timeout-minutes` (default 60)
 bounds each platform build; the manifest merge has its own 15-minute limit.
 
+### 12. `lockfile.yml`
+
+Fails when `.github/workflows/actions.lock` disagrees with the workflows, or when a locked pin no
+longer resolves upstream. It runs `gh actions-lock --verify` from a release binary pinned by version
+and SHA-256, with read-only permissions. It checks this repository on its own pull requests and
+pushes, and the caller's checkout when called; it takes no inputs or secrets. Dependabot regenerates
+the lockfile in its own action-update pull requests. See
+[Keeping `actions.lock` current](docs/actions-lock.md) for the local command, the pinning rules and
+what the lockfile does and does not cover.
+
+#### Caller Example:
+```yaml
+jobs:
+  lockfile:
+    permissions:
+      contents: read
+    uses: storytold/craft-common-actions/.github/workflows/lockfile.yml@main
+```
+
 ## Download a nightly web build
 
 Apps with a working web packager can opt in by setting `web-packages: true` on
