@@ -212,6 +212,10 @@ def site_path(root, record):
     dist = (Path(root) / 'dist').absolute()
     if not path.is_relative_to(dist) or path.is_relative_to(dist / 'release') or not unchanged(path, record):
         return None
+    # A `..` or a link (dist/ itself, or one in it) can lead to a file that the upload does not place
+    # at this path.
+    if path.resolve() != Path(root).resolve() / 'dist' / path.relative_to(dist):
+        return None
     return path.relative_to(Path(root).absolute()).as_posix()
 
 
