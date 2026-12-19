@@ -2,6 +2,7 @@
 
 test-add-swap.yml runs the action on a runner and swaps real memory."""
 from pathlib import Path
+import math
 import os
 import shutil
 import subprocess
@@ -35,7 +36,9 @@ class AddSwapTests(unittest.TestCase):
             self.zswap.mkdir()
             for name, value in parameters.items():
                 (self.zswap / name).write_text(value + '\n', encoding='utf-8')
-        self.stub('df', f'printf "Avail\\n{free_gb}\\n"')
+        # GNU df rounds up to the block size.
+        self.stub('df', f'case "$*" in *-B1G*) n={math.ceil(free_gb)} ;; *) n={int(free_gb * 2**30)} ;; esac\n'
+                        'printf "Avail\\n%s\\n" "$n"')
         env = dict(os.environ, PATH=f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
                    CALLS=str(self.calls), ZSWAP_PARAMETERS=str(self.zswap))
         result = subprocess.run([BASH, str(SCRIPT)], env=env, text=True, capture_output=True, check=False)
@@ -72,8 +75,8 @@ class AddSwapTests(unittest.TestCase):
         self.assertEqual(self.zswap_value('enabled'), 'Y')
 
     def test_the_file_leaves_free_space_for_the_build(self):
-        _, files = self.run_script(30, {'enabled': 'N', 'max_pool_percent': '20'})
-        self.assertEqual(files, ['10G'])
+        _, files = self.run_script(35.5, {'enabled': 'N', 'max_pool_percent': '20'})
+        self.assertEqual(files, ['15G'])
 
 
 if __name__ == '__main__':

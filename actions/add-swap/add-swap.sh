@@ -6,7 +6,8 @@ zswap="${ZSWAP_PARAMETERS:-/sys/module/zswap/parameters}"
 file=/craft-swap
 
 df -h /
-size=$(( $(df --output=avail -B1G / | tail -n 1 | tr -dc '0-9') - 20 ))
+# In bytes: df rounds -B1G up.
+size=$(( $(df --output=avail -B1 / | tail -n 1 | tr -dc '0-9') / 1073741824 - 20 ))
 if [ "$size" -gt 16 ]; then size=16; fi
 if [ "$size" -lt 2 ]; then
   echo "::warning::too little free space on / for a swap file; continuing without one"
