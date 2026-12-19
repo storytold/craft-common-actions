@@ -318,6 +318,24 @@ class TrimTests(unittest.TestCase):
             self.assertEqual(trim.main(), 1)
         self.assertIn("::warning::cache-trim stopped: PermissionError('denied')", out.getvalue())
 
+    def test_broken_symlink_in_unit_and_non_utf8_record_bytes_do_not_crash(self):
+        used = unit(self.target, 'a', '1111111111111111')
+        stale = unit(self.target, 'a', '2222222222222222')
+        (stale / 'out' / 'dangling').symlink_to(self.root / 'missing-target')
+        valid_line = json.dumps({'reason': 'compiler-artifact', 'filenames': [str(used / 'out' / 'liba.rlib')]})
+        self.record.write_bytes(b'\xff\xfe{"reason":"compiler-artifact"}\n' + valid_line.encode('utf-8') + b'\n')
+        removed, _ = self.run_trim()
+        self.assertEqual(removed, 1)
+        self.assertTrue(used.is_dir())
+        self.assertFalse(stale.exists())
+
+    def test_missing_target_directory_is_a_no_op(self):
+        self.write({'reason': 'compiler-artifact', 'filenames': ['/nonexistent/liba.rlib']})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            removed = trim.trim(self.root / 'no-such-target', str(self.record))
+        self.assertEqual(removed, 0)
+        self.assertIn('no target directory', out.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()
