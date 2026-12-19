@@ -158,6 +158,7 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
             for step in settings.get('steps', []):
                 if step.get('uses', '').startswith('actions/upload-artifact@'):
                     name = (step['with']['name'].replace('${{ matrix.arch }}', 'x86_64')
+                            .replace('${{ env.CRAFT_TARGET }}', f'{job}-x64')
                             .replace('${{ github.run_attempt }}', '1'))
                     # One file per artifact name: the web and web-optimize jobs both upload
                     # release-web, and only one of them does in a run.
@@ -170,10 +171,13 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
                     # download fixture so the checksum/upload assertions prove that only
                     # distributable packages enter a release.
                     if (job != 'macos-build' and name != 'web-site-unoptimized'
-                            and not name.startswith(('staged-flatpak-oci-', 'macos-regression-results-'))):
+                            and not name.startswith(('staged-flatpak-oci-', 'macos-regression-results-',
+                                                     'package-regression-results-'))):
                         packages[filename] = data
         self.assertTrue(any(name.startswith('macos-binaries-') for name in artifacts))
         self.assertIn('macos-regression-results-1', artifacts)
+        self.assertIn('package-regression-results-windows-x64-1', artifacts)
+        self.assertIn('package-regression-results-linux-x64-1', artifacts)
         self.assertTrue(packages, 'The fixture must include real release artifact producers')
 
         action = yaml.load((ROOT / 'actions/draft-release/action.yml').read_text(),

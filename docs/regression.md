@@ -112,9 +112,23 @@ Use `--artifact-glob ID PATTERN` when the staged filename varies by release. Quo
 
 `check-release` records elapsed time for catalog validation and package inventory, the test suite, and evidence verification in `release-decision.json` and the job summary. Use Actions step timings to include the tooling checkout and evidence upload.
 
-The reusable `release.yml` runs this command in the universal macOS packaging job when the caller sets `macos-regression-manifest`. The catalog uses the `macos-arm64` target and `macos-universal-dmg` artifact ID. Each attempt writes to a fresh runner directory and uploads its own evidence even when the check fails. After a passing check and evidence upload, the job uploads the DMG for draft creation. A successful retry can replace the previous package upload. A passing `check-release --github-output` passes the approved inventory to the draft job. That job compares the downloaded asset's checksum with the tested digest using the `SHA256SUMS.txt` it already generates. Its summary lists any other checksummed files outside the regression gate, such as a separately packaged CLI zip.
+On a release push or manual run on `release`, a Craft app can set `release-regression-manifests` to a JSON object mapping release targets to catalog paths in its checkout. Each catalog is single-target and declares at least one required release scenario for the staged package.
 
-The version job runs `preflight-release` before build jobs start, including on scheduled dry runs. Both packaging checks require the catalog to resolve inside the app checkout. Preflight validates the catalog against the release job's app, host, artifact IDs, and required coverage, then checks the required fixtures and adapter files. Run the same check locally without a package.
+| Release target | Catalog artifact ID | Staged package |
+| --- | --- | --- |
+| `macos-arm64` | `macos-universal-dmg` | Universal DMG |
+| `windows-x64` | `windows-x64-msi` | x64 MSI |
+| `windows-arm64` | `windows-arm64-msi` | Arm64 MSI |
+| `linux-x64` | `linux-x64-appimage` | x64 AppImage |
+| `linux-arm64` | `linux-arm64-appimage` | Arm64 AppImage |
+
+Existing callers can continue setting `macos-regression-manifest` for the universal macOS job. Choose one input for that target. A packaging job with no catalog reports **0 scenarios configured** with the source commit and package checksum when available. With no catalogs configured, draft creation proceeds after the usual package jobs.
+
+The version job runs `preflight-release` before building. It checks that each catalog resolves inside the app checkout and matches the release app, host, artifact ID, and required coverage. It also checks required fixtures and adapter files. The existing macOS input retains its preflight on scheduled dry runs. Scenario execution runs only in the real release packaging jobs.
+
+Each configured runner tests the staged package before uploading it for draft creation. Evidence is uploaded even when a check fails. A successful retry can replace its prior package upload. The draft job requires all configured approvals and matches the approved package digests against its `SHA256SUMS.txt` before creating or updating the draft.
+
+Run the same preflight locally without a package.
 
 ```sh
 python3 -B "$RUNNER" preflight-release --manifest tests/regression/brush-pressure.json \
