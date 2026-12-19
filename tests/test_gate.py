@@ -556,14 +556,43 @@ class CargoStallTests(unittest.TestCase):
 
     def test_commands_run_with_a_cargo_network_timeout(self):
         show = 'echo "${HTTP_TIMEOUT-unset}"'
+        git_sources = yaml.load((ROOT / 'actions/check-git-sources/action.yml').read_text(),
+                                Loader=yaml.BaseLoader)['runs']['steps'][0]
         for name, run, env in [
             ('gate', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '0'}),
             ('gate with a limit', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '5'}),
             ('caller setup', step('Caller setup')['run'], {'SETUP': show}),
+            # `python3 "$CHECK_PATH"` runs this in place of the check, whose `cargo metadata` fetches.
+            ('git sources', git_sources['run'], {
+                'CHECK_PATH': '-cimport os; print(os.environ.get("HTTP_TIMEOUT", "unset"))',
+                'WORKSPACE_DIR': '.', 'ALLOWED_PREFIX': ''}),
         ]:
             with self.subTest(name):
                 self.assertRegex(self.seconds(run, **env), r'^[1-9][0-9]*$')
                 self.assertEqual(self.seconds(run, HTTP_TIMEOUT='7', **env), '7')
+
+    def test_every_other_job_that_runs_cargo_has_a_network_timeout(self):
+        # cargo at the start of a command, so not under `timeout`, or an app's build script.
+        cargo = re.compile(r'''(?m)(?:^|[;|&({]|\b(?:if|then|do)\b)\s*(?:\w+=\S*\s+)*cargo(?:\s+\+\S+)?\s+[a-z]'''
+                           r'''|["']cargo["'],|packaging/\S*(?:package|nightly)\.(?:sh|ps1)''')
+        found = 0
+        for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
+            if path.name == 'gate.yml':  # Its commands go through gate-run and gate-setup.
+                continue
+            workflow = yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+            for job_id, job in workflow['jobs'].items():
+                env = {**workflow.get('env', {}), **job.get('env', {})}
+                runs = '\n'.join(re.sub(r'(?m)^\s*#.*$', '', s.get('run', '')) for s in job.get('steps', []))
+                if not cargo.search(runs) and not any(name.startswith('CARGO_') for name in env):
+                    continue
+                found += 1
+                with self.subTest(workflow=path.name, job=job_id):
+                    self.assertRegex(env.get('HTTP_TIMEOUT', ''), r'^[1-9][0-9]*$')
+                    # A virtual machine's guest sees only the variables its step forwards.
+                    for s in job.get('steps', []):
+                        if 'envs' in s.get('with', {}):
+                            self.assertIn('HTTP_TIMEOUT', s['with']['envs'].split())
+        self.assertGreater(found, 0)
 
 
 @unittest.skipUnless(os.environ.get('RUN_NATIVE_CARGO_FIXTURE') == '1', 'native Cargo fixture opt-in')

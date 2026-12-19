@@ -1738,12 +1738,14 @@ With `test-shards`, `shard-gate-timeout-minutes` sets a lower limit for the test
 hung shard ends early while the build job keeps the time a cold build needs. Its default, 0, uses
 `gate-timeout-minutes`.
 
-The gate commands and the caller's `setup-command` run with `HTTP_TIMEOUT=60` unless the caller's
-`env` sets another value. Cargo's default transport for git dependencies has no timeout, so a
-stalled connection would leave cargo at `Updating git repository` until the job timeout. With this
-setting cargo ends a transfer that receives under 10 bytes per second for 60 seconds and retries
-it, up to `CARGO_NET_RETRY` (10) times. `CARGO_HTTP_TIMEOUT` and `http.timeout` in a Cargo config
-file take precedence over it.
+The gate commands, the caller's `setup-command` and the `check-git-sources` action run with
+`HTTP_TIMEOUT=60` unless the caller's `env` sets another value. Cargo's default transport for git
+dependencies has no timeout, so a stalled connection would leave cargo at
+`Updating git repository` until the job timeout. With this setting cargo ends a transfer that
+receives under 10 bytes per second for 60 seconds and retries it, up to `CARGO_NET_RETRY` (10)
+times. `CARGO_HTTP_TIMEOUT` and `http.timeout` in a Cargo config file take precedence over it. The
+SonarCloud, release, nightly, FreeBSD and Windows workflows set `HTTP_TIMEOUT: 60` for all their
+jobs and keep cargo's default number of retries.
 
 SonarCloud callers whose instrumented workspace tests exceed the 90-minute
 default can pass `timeout-minutes: 120` under the calling job's `with`. This
