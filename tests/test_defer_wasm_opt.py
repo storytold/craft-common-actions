@@ -28,6 +28,11 @@ deferred = bool(tool) and tool.startswith(os.environ['STATE_DIR'])
 with open(root / 'runs.txt', 'a') as f:
     f.write(('deferred' if deferred else 'here') + '\n')
 site = root / 'dist' / 'web'
+if mode == 'linked' and not site.is_symlink():
+    # A packaging script that keeps the site outside dist/ and links to it.
+    (root / 'target' / 'web').mkdir(parents=True)
+    site.parent.mkdir()
+    site.symlink_to(root / 'target' / 'web', target_is_directory=True)
 stage = site / '.stage'
 stage.mkdir(parents=True, exist_ok=True)
 wasm = stage / 'app-1a2b_bg.wasm'
@@ -217,6 +222,32 @@ class DeferWasmOptTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(runs, ['deferred', 'here'])
                 self.assertEqual(self.finish()['deferred'], 'false')
+
+    def test_a_site_linked_into_dist_runs_again_with_wasm_opt_in_the_job(self):
+        self.trunk_toml()
+        self.prepare()
+        result, runs = self.build('linked')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runs, ['deferred', 'here'])
+        self.assertEqual(self.finish()['deferred'], 'false')
+
+    def test_a_recorded_path_that_is_a_link_to_itself_is_not_in_the_site(self):
+        loop = self.root.resolve() / 'dist/app.wasm'
+        loop.parent.mkdir()
+        loop.symlink_to(loop)
+        record = {'size': 4, 'sha256': hashlib.sha256(b'\0asm').hexdigest(), 'site_path': str(loop)}
+        self.assertIsNone(defer_wasm_opt.site_path(self.root.resolve(), record))
+
+    def test_a_recorded_path_that_leaves_dist_is_not_in_the_site(self):
+        root = self.root.resolve()
+        for folder in ('dist/web', 'dist/release', 'target/web'):
+            (root / folder).mkdir(parents=True)
+            (root / folder / 'app.wasm').write_bytes(b'\0asm')
+        record = {'size': 4, 'sha256': hashlib.sha256(b'\0asm').hexdigest()}
+        for path, expected in (('dist/web/app.wasm', 'dist/web/app.wasm'), ('dist/../target/web/app.wasm', None),
+                               ('dist/web/../release/app.wasm', None)):
+            with self.subTest(path=path):
+                self.assertEqual(defer_wasm_opt.site_path(root, dict(record, site_path=f'{root}/{path}')), expected)
 
     def test_without_a_known_version_or_when_turned_off_wasm_opt_stays_in_the_job(self):
         for enabled, trunk in (('false', '0.21.14'), ('true', '0.22.2')):
