@@ -91,6 +91,8 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
+  HTTP_TIMEOUT: 60
 
 jobs:
   freebsd:
@@ -228,7 +230,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ inputs.nightly-app != '' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
+          envs: "HTTP_TIMEOUT CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR

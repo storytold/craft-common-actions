@@ -288,6 +288,11 @@ on:
         type: number
         required: false
         default: 0
+      shard-gate-timeout-minutes:
+        description: "gate-timeout-minutes for the test shards only, which finish long before a cold build needs the whole limit; 0 (default) uses gate-timeout-minutes"
+        type: number
+        required: false
+        default: 0
       main-ci-interval-minutes:
         description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits end cancelled. The wait happens on a GitHub-hosted runner. 0 runs every push at once, as before"
         type: number
@@ -1081,7 +1086,7 @@ jobs:
             ${{ matrix.part == 'warm' && inputs.warm-command
             || matrix.part == 'shard' && (runner.os == 'Windows' && inputs.windows-shard-command != '' && inputs.windows-shard-command || inputs.shard-command)
             || runner.os == 'Windows' && inputs.windows-command != '' && inputs.windows-command || inputs.command }}
-          timeout-minutes: ${{ inputs.gate-timeout-minutes }}
+          timeout-minutes: ${{ matrix.part == 'shard' && inputs.shard-gate-timeout-minutes > 0 && inputs.shard-gate-timeout-minutes || inputs.gate-timeout-minutes }}
 
       # The marker is saved with the cache entry in rust-cache's post step, where the leg saves.
       - name: Record the cache commit
