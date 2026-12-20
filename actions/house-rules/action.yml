@@ -33,3 +33,12 @@ runs:
           args+=(--require-rust)
         fi
         "${args[@]}"
+    - name: Accessibility block matches craft-contrib
+      shell: bash
+      env:
+        CHECK_PATH: ${{ github.action_path }}/accessibility_block.py
+        WORKSPACE_DIR: ${{ inputs.working-directory }}
+        SOURCE_DIR: ${{ inputs.source }}
+      run: |
+        set -euo pipefail
+        python3 "$CHECK_PATH" check --directory "$WORKSPACE_DIR" --source "$SOURCE_DIR"
