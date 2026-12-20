@@ -256,8 +256,29 @@ jobs:
                                                check=True, capture_output=True, text=True).stdout)
           excluded = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--exclude=")]
           excluded += [value for option, value in zip(arguments, arguments[1:]) if option == "--exclude"]
+
+          # The same matching as "Build and test" below.
+          def excludes(spec, package):
+              # A Cargo package ID specification: [URL#]NAME[@|:VERSION], or URL#VERSION.
+              url, version = None, None
+              if "://" in spec:
+                  url, _, spec = spec.partition("#")
+                  if not spec or spec[0].isdigit():
+                      spec, version = url.rstrip("/").rsplit("/", 1)[-1], spec or None
+              if version is None and ("@" in spec or ":" in spec):
+                  spec, version = spec.replace(":", "@", 1).split("@", 1)
+              if not fnmatch.fnmatchcase(package["name"], spec):
+                  return False
+              if version and package["version"].split(".")[:len(version.split("."))] != version.split("."):
+                  return False
+              return url is None or source(url) == source(package["id"].partition("#")[0])
+
+          def source(url):
+              kind = url.split("+", 1)
+              return kind[1] if len(kind) == 2 and kind[0] in ("path", "git", "registry", "sparse") else url
+
           members = [p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]
-                     and not any(fnmatch.fnmatchcase(p["name"], pattern) for pattern in excluded)]
+                     and not any(excludes(spec, p) for spec in excluded)]
           # cargo test --doc ignores doctest = false, so libraries without doc tests are excluded by name.
           library = ("lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro")
           tested = [p["name"] for p in members if any(t.get("doctest") for t in p["targets"])]
@@ -280,6 +301,23 @@ jobs:
                     + (": " + ", ".join(found) if found else f"; listing them ended with status {listed.returncode}"))
               sys.exit(1)
           print(f"No doc tests in {len(tested)} libraries")
+          PY
+      # Cargo compiles the tests of procedural macros for Linux, so they run here and not in the guest.
+      - name: Run the tests of procedural macros
+        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        timeout-minutes: 60
+        shell: bash
+        env:
+          ARCHIVE_ARGS: ${{ steps.cross.outputs.archive-args }}
+          RUN_ARGS: ${{ steps.cross.outputs.run-args }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          os.execvp("cargo", ["cargo", "nextest", "run", "--workspace", "--locked",
+                              "--target", os.environ["CARGO_BUILD_TARGET"], "-E", "platform(host)", "--no-tests=pass",
+                              *json.loads(os.environ["ARCHIVE_ARGS"]), *json.loads(os.environ["RUN_ARGS"])])
           PY
       - name: Archive the tests
         id: archive
@@ -941,7 +979,7 @@ jobs:
           # Through cargo, which sets CARGO for the tests that start it.
           os.execvp("cargo", ["cargo", "nextest", "run", "--archive-file", f"{tests}/tests.tar.zst",
                               "--extract-to", tests, "--workspace-remap", os.getcwd(), "--no-tests=warn",
-                              *arguments])
+                              "-E", "platform(target)", *arguments])
           PY
           # Free the disk for the release build.
           rm -rf /var/tmp/craft-tests

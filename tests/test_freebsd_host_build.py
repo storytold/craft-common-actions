@@ -313,6 +313,10 @@ class WorkflowTests(unittest.TestCase):
                                 f"build --workspace --all-targets --locked --target x86_64-unknown-freebsd{arguments}\n")
                     self.assertEqual((result.returncode, result.stdout), (int(arguments is None), expected), result)
 
+    def test_each_system_runs_the_test_binaries_built_for_it(self):
+        self.assertIn('"-E", "platform(host)"', step(HOST, "Run the tests of procedural macros")["run"])
+        self.assertIn('"-E", "platform(target)"', step(GUEST, "Run the tests built on Linux")["run"])
+
     def test_the_guest_extracts_the_tests_to_the_folder_they_were_built_in(self):
         target = Path(HOST["env"]["CARGO_TARGET_DIR"])
         self.assertEqual(target.name, "target")
@@ -328,7 +332,7 @@ class WorkflowTests(unittest.TestCase):
     def check_doc_tests(self, members, listing="", status=0, doc_args="[]", version="1.100.0"):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
-            packages = [{"id": name, "name": name, "targets": [{"kind": [kind], "doctest": kind == "lib"}]}
+            packages = [{"id": name, "name": name, "version": "0.1.0", "targets": [{"kind": [kind], "doctest": kind == "lib"}]}
                         for name, kind in members.items()]
             (work / "metadata").write_text(json.dumps({"packages": packages, "workspace_members": list(members)}))
             (work / "listing").write_text(listing)
@@ -358,7 +362,7 @@ class WorkflowTests(unittest.TestCase):
         # A feature can enable doc tests, so the listing gets the caller's Cargo arguments.
         _, arguments = self.check_doc_tests({"core": "lib"}, doc_args='["--features", "core/extra"]')
         self.assertEqual(arguments, [*doc, "--features", "core/extra", "--", "--list"])
-        for doc_args in ("null", '["--exclude", "core"]', '["--exclude=c*"]'):
+        for doc_args in ("null", '["--exclude", "core"]', '["--exclude=c*"]', '["--exclude", "core@0.1"]'):
             result, arguments = self.check_doc_tests({"core": "lib"}, doc_args=doc_args)
             self.assertEqual((result.returncode, arguments), (0, None), result)
         result, arguments = self.check_doc_tests({"app": "bin"})
