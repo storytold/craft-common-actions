@@ -128,7 +128,7 @@ The version job runs `preflight-release` before building, including on scheduled
 
 Targets in `release-regression-manifests` download the staged packages to fresh GitHub-hosted test runners with read-only repository access and no release environment. Declare an AppImage that the adapter executes in the scenario's `executables` array to restore its execute bit after download. Flatpak and Arch can consume the regular Linux build artifacts independently of these checks. The regression job uploads evidence even when a check fails. The draft job requires all configured approvals and matches the approved package digests against its `SHA256SUMS.txt` before creating or updating the draft.
 
-Apps with an executable `packaging/linux/flatpak-oci.sh` set `stage-flatpak-oci: true` when opting into these catalogs. Their OCI assets then follow the app's publication workflow after the signed draft, so a failed test can't expose an unsigned registry update.
+Apps with an executable `packaging/linux/flatpak-oci.sh` set `stage-flatpak-oci: true` when opting into these catalogs. Their OCI assets then follow the app's publication workflow after the signed draft, so a failed test can't expose an unsigned registry update. An OCI publication retry uses the retained layouts from the successful release run. Once those artifacts expire, producing fresh layouts for a new release version may be necessary.
 
 Run the same preflight locally without a package.
 

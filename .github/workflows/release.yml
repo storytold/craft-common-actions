@@ -1220,6 +1220,7 @@ jobs:
           compression-level: 0
           path: dist/release/*.oci-layout.tar
           if-no-files-found: error
+          overwrite: ${{ github.run_attempt > 1 }}
       - name: Publish Flatpak OCI layout to GHCR and Docker Hub
         if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && !inputs.stage-flatpak-oci) }}
         env:
