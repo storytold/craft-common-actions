@@ -1,0 +1,51 @@
+name: wasm-bindgen memory measurement
+
+on:
+  push:
+    branches: [fix/web-release-wasm-bindgen-memory]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  HTTP_TIMEOUT: 60
+
+jobs:
+  bindgen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [released, built]
+        run: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: in-wasm
+          run-id: 50535628783
+          github-token: ${{ github.token }}
+      - name: Write the lockfile
+        run: printf '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.129"\n' > Cargo.lock
+      - if: matrix.tool == 'built'
+        uses: ./actions/install-wasm-bindgen
+      - uses: ./actions/add-swap
+      - name: Run wasm-bindgen as Trunk does
+        env:
+          TOOL: ${{ matrix.tool }}
+        run: |
+          zstd -d --rm in.wasm.zst
+          if [[ "$TOOL" == released ]]; then
+            v=0.2.129
+            n=wasm-bindgen-$v-x86_64-unknown-linux-musl
+            curl -fsSLO "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$v/$n.tar.gz"
+            tar xzf "$n.tar.gz"
+            export PATH="$PWD/$n:$PATH"
+          fi
+          /usr/bin/time -v wasm-bindgen --target=web --out-dir=out --out-name=vectorcraft-web in.wasm --weak-refs --no-typescript
+          ls -l out
+          sha256sum out/*.js out/*.wasm
