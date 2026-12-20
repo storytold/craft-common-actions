@@ -106,6 +106,11 @@ on:
         type: string
         required: false
         default: ""
+      add-swap:
+        description: "With archive-command: the Linux build job adds swap that stays compressed in RAM (actions/add-swap) before archive-command, for a build that needs more memory than the runner has. It leaves 20 GiB free on /. Leave it off on a runner that is kept after the job: the swap file and the zswap settings stay"
+        type: boolean
+        required: false
+        default: false
       windows-shard-command:
         description: "shard-command on Windows legs; empty runs `shard-command`"
         type: string
@@ -679,6 +684,11 @@ jobs:
           cache-key: ${{ inputs.cache-key }}
           cache-key-files: ${{ inputs.cache-key-files }}
           setup-command: ${{ inputs.setup-command }}
+
+      # After the setup, which restores the cache: the swap file takes part of the space that is left.
+      - name: Add swap
+        if: inputs.add-swap
+        uses: storytold/craft-common-actions/actions/add-swap@main
 
       - &test-selection
         name: Test selection
