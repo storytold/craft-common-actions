@@ -123,6 +123,8 @@ jobs:
       # A test binary holds the absolute paths of the programs it starts, so the guest extracts the
       # archive to this folder. nextest names the extracted folder `target`.
       CARGO_TARGET_DIR: /var/tmp/craft-tests/target
+      # Build script output stays there too when the caller configures a separate build directory.
+      CARGO_BUILD_BUILD_DIR: /var/tmp/craft-tests/target
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -335,11 +337,23 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import subprocess
 
-          os.execvp("cargo", ["cargo", "nextest", "archive", "--workspace", "--locked",
-                              "--target", os.environ["CARGO_BUILD_TARGET"], "--archive-file",
-                              os.path.expanduser("~/craft-freebsd-tests/tests.tar.zst"),
-                              *json.loads(os.environ["ARCHIVE_ARGS"])])
+          options = ["--workspace", "--locked", "--target", os.environ["CARGO_BUILD_TARGET"], *json.loads(os.environ["ARCHIVE_ARGS"])]
+          # nextest archives only the files directly in a build script's OUT_DIR. The OUT_DIR of each
+          # workspace package is an extra path, so tests also find the folders written there.
+          # A `profile.default.archive.include` in the caller's own nextest config replaces this list.
+          listed = json.loads(subprocess.run(["cargo", "nextest", "list", "--list-type", "binaries-only", "--message-format", "json",
+                                              *options], check=True, stdout=subprocess.PIPE, text=True).stdout)
+          folders = sorted(set((listed["rust-build-meta"].get("build-script-out-dirs") or {}).values()))
+          config = os.path.join(os.environ["RUNNER_TEMP"], "nextest-out-dirs.toml")
+          with open(config, "w", encoding="utf-8") as file:
+              file.write("[profile.default]\narchive.include = [\n")
+              for folder in folders:
+                  file.write(f'  {{ path = {json.dumps(folder)}, relative-to = "target", depth = "infinite", on-missing = "error" }},\n')
+              file.write("]\n")
+          os.execvp("cargo", ["cargo", "nextest", "archive", "--archive-file", os.path.expanduser("~/craft-freebsd-tests/tests.tar.zst"),
+                              "--tool-config-file", f"craft-freebsd:{config}", *options])
           PY
           ls -l ~/craft-freebsd-tests
       - name: Upload the tests

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -316,6 +317,29 @@ class WorkflowTests(unittest.TestCase):
     def test_each_system_runs_the_test_binaries_built_for_it(self):
         self.assertIn('"-E", "platform(host)"', step(HOST, "Run the tests of procedural macros")["run"])
         self.assertIn('"-E", "platform(target)"', step(GUEST, "Run the tests built on Linux")["run"])
+
+    def test_the_archive_holds_the_folders_build_scripts_wrote(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            out = "x86_64-unknown-freebsd/debug/build/app-1/out"
+            (work / "listed").write_text(json.dumps({"rust-build-meta": {"build-script-out-dirs": {"app": out}}}))
+            cargo = work / "cargo"
+            cargo.write_text('#!/bin/sh\necho "$*" >> "$RUNNER_TEMP/calls"\n[ "$2" = list ] && cat "$RUNNER_TEMP/listed"\nexit 0\n')
+            cargo.chmod(0o755)
+            result = subprocess.run(["bash", "-e", "-c", step(HOST, "Archive the tests")["run"]], text=True, capture_output=True,
+                                    env={**os.environ, "PATH": f"{work}:{os.environ['PATH']}", "RUNNER_TEMP": str(work), "HOME": str(work),
+                                         "GITHUB_OUTPUT": str(work / "output"), "CARGO_BUILD_TARGET": "x86_64-unknown-freebsd",
+                                         "ARCHIVE_ARGS": '["-p", "app"]', "RUN_ARGS": '["--no-fail-fast"]'}, check=False)
+            self.assertEqual(result.returncode, 0, result)
+            include = tomllib.loads((work / "nextest-out-dirs.toml").read_text())["profile"]["default"]["archive"]["include"]
+            self.assertEqual(include, [{"path": out, "relative-to": "target", "depth": "infinite", "on-missing": "error"}])
+            options = "--workspace --locked --target x86_64-unknown-freebsd -p app"
+            archive = f"{work}/craft-freebsd-tests/tests.tar.zst"
+            self.assertEqual((work / "calls").read_text().splitlines(), [
+                f"nextest list --list-type binaries-only --message-format json {options}",
+                f"nextest archive --archive-file {archive} --tool-config-file craft-freebsd:{work}/nextest-out-dirs.toml {options}"])
+            self.assertEqual(json.loads((work / "craft-freebsd-tests/run-args.json").read_text()), ["--no-fail-fast"])
+            self.assertRegex((work / "output").read_text(), r"\Aartifact=freebsd-tests-x86_64-[0-9a-f-]{36}\n\Z")
 
     def test_the_guest_extracts_the_tests_to_the_folder_they_were_built_in(self):
         target = Path(HOST["env"]["CARGO_TARGET_DIR"])
