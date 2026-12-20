@@ -1,0 +1,114 @@
+walrus 0.27.3 (MIT/Apache-2.0, https://github.com/wasm-bindgen/walrus), changed to take less memory
+for each instruction: 128-bit constants no longer align every instruction to 16 bytes, and the
+table of instruction offsets is kept only when DWARF is written.
+--- a/src/const_expr.rs
++++ b/src/const_expr.rs
+@@ -1,7 +1,7 @@
+ //! Handling wasm constant values
+
+ use crate::emit::EmitContext;
+-use crate::ir::Value;
++use crate::ir::{v128_halves, v128_join, Value};
+ use crate::parse::IndicesToIds;
+ use crate::ty::TypeId;
+ use crate::{FunctionId, GlobalId, Result};
+@@ -148,7 +148,9 @@ impl ConstExpr {
+                 ConstOp::I64Const(v) => return Ok(ConstExpr::Value(Value::I64(*v))),
+                 ConstOp::F32Const(v) => return Ok(ConstExpr::Value(Value::F32(*v))),
+                 ConstOp::F64Const(v) => return Ok(ConstExpr::Value(Value::F64(*v))),
+-                ConstOp::V128Const(v) => return Ok(ConstExpr::Value(Value::V128(*v))),
++                ConstOp::V128Const(v) => {
++                    return Ok(ConstExpr::Value(Value::V128(v128_halves(*v))))
++                }
+                 ConstOp::GlobalGet(g) => return Ok(ConstExpr::Global(*g)),
+                 ConstOp::RefNull(ty) => return Ok(ConstExpr::RefNull(*ty)),
+                 ConstOp::RefFunc(f) => return Ok(ConstExpr::RefFunc(*f)),
+@@ -167,7 +169,7 @@ impl ConstExpr {
+                 Value::I64(v) => wasm_encoder::ConstExpr::i64_const(*v),
+                 Value::F32(v) => wasm_encoder::ConstExpr::f32_const((*v).into()),
+                 Value::F64(v) => wasm_encoder::ConstExpr::f64_const((*v).into()),
+-                Value::V128(v) => wasm_encoder::ConstExpr::v128_const(*v as i128),
++                Value::V128(v) => wasm_encoder::ConstExpr::v128_const(v128_join(*v) as i128),
+             },
+             ConstExpr::Global(g) => {
+                 wasm_encoder::ConstExpr::global_get(cx.indices.get_global_index(*g))
+--- a/src/ir/mod.rs
++++ b/src/ir/mod.rs
+@@ -1070,8 +1070,19 @@ pub enum Value {
+     F32(f32),
+     /// A constant 64-bit float
+     F64(f64),
+-    /// A constant 128-bit vector register
+-    V128(u128),
++    /// A constant 128-bit vector register, as its low and high 64 bits. A
++    /// `u128` would align every instruction to 16 bytes.
++    V128([u64; 2]),
++}
++
++/// The low and high 64 bits of a 128-bit constant.
++pub(crate) fn v128_halves(v: u128) -> [u64; 2] {
++    [v as u64, (v >> 64) as u64]
++}
++
++/// The 128-bit constant of its low and high 64 bits.
++pub(crate) fn v128_join(v: [u64; 2]) -> u128 {
++    u128::from(v[0]) | (u128::from(v[1]) << 64)
+ }
+
+ impl fmt::Display for Value {
+@@ -1081,7 +1092,7 @@ impl fmt::Display for Value {
+             Value::I64(i) => i.fmt(f),
+             Value::F32(i) => i.fmt(f),
+             Value::F64(i) => i.fmt(f),
+-            Value::V128(i) => i.fmt(f),
++            Value::V128(i) => v128_join(*i).fmt(f),
+         }
+     }
+ }
+--- a/src/module/functions/local_function/emit.rs
++++ b/src/module/functions/local_function/emit.rs
+@@ -311,7 +311,7 @@ impl<'instr> Visitor<'instr> for Emit<'_, 'instr> {
+                 Value::I64(v) => Instruction::I64Const(*v),
+                 Value::F32(v) => Instruction::F32Const((*v).into()),
+                 Value::F64(v) => Instruction::F64Const((*v).into()),
+-                Value::V128(v) => Instruction::V128Const(*v as i128),
++                Value::V128(v) => Instruction::V128Const(v128_join(*v) as i128),
+             },
+
+             Drop(_) => Instruction::Drop,
+--- a/src/module/functions/local_function/mod.rs
++++ b/src/module/functions/local_function/mod.rs
+@@ -108,7 +108,12 @@ impl LocalFunction {
+         // onto a `Vec` therefore builds the same sorted, duplicate-free table
+         // that collecting a `BTreeMap` would, without a tree insert per
+         // operator. The body size bounds the operator count.
+-        let mut instruction_mapping = Vec::with_capacity(function_body_size);
++        //
++        // Only the DWARF conversion reads the table, and it takes 16 bytes per
++        // operator, so it stays empty without `generate_dwarf`.
++        let keep_mapping = module.config.generate_dwarf;
++        let mut instruction_mapping =
++            Vec::with_capacity(if keep_mapping { function_body_size } else { 0 });
+         ctx.func.builder.entry = Some(entry);
+         let mut ops_reader = body.get_operators_reader()?;
+         while !ops_reader.eof() {
+@@ -125,7 +130,9 @@ impl LocalFunction {
+             debug_assert!(instruction_mapping
+                 .last()
+                 .is_none_or(|&(prev, _)| prev < offset));
+-            instruction_mapping.push((offset, loc));
++            if keep_mapping {
++                instruction_mapping.push((offset, loc));
++            }
+         }
+         instruction_mapping.shrink_to_fit();
+         ctx.func.instruction_mapping = instruction_mapping;
+@@ -460,7 +467,7 @@ fn append_instruction(ctx: &mut ValidationContext, inst: Operator, loc: InstrLoc
+         Operator::F64Const { value } => const_(ctx, Value::F64(f64::from_bits(value.bits()))),
+         Operator::V128Const { value } => {
+             let val = crate::const_expr::v128_to_u128(&value);
+-            const_(ctx, Value::V128(val))
++            const_(ctx, Value::V128(v128_halves(val)))
+         }
+         Operator::I32Eqz => unop(ctx, UnaryOp::I32Eqz),
+         Operator::I32Eq => binop(ctx, BinaryOp::I32Eq),
