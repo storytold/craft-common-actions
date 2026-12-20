@@ -304,23 +304,6 @@ jobs:
               sys.exit(1)
           print(f"No doc tests in {len(tested)} libraries")
           PY
-      # Cargo compiles the tests of procedural macros for Linux, so they run here and not in the guest.
-      - name: Run the tests of procedural macros
-        if: matrix.arch == 'x86_64' && !inputs.skip-tests
-        timeout-minutes: 60
-        shell: bash
-        env:
-          ARCHIVE_ARGS: ${{ steps.cross.outputs.archive-args }}
-          RUN_ARGS: ${{ steps.cross.outputs.run-args }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-
-          os.execvp("cargo", ["cargo", "nextest", "run", "--workspace", "--locked",
-                              "--target", os.environ["CARGO_BUILD_TARGET"], "-E", "platform(host)", "--no-tests=pass",
-                              *json.loads(os.environ["ARCHIVE_ARGS"]), *json.loads(os.environ["RUN_ARGS"])])
-          PY
       - name: Archive the tests
         id: archive
         if: matrix.arch == 'x86_64' && !inputs.skip-tests
@@ -365,6 +348,24 @@ jobs:
           compression-level: 0
           retention-days: 3
           if-no-files-found: error
+      # Cargo compiles the tests of procedural macros for Linux, so they run here and not in the
+      # guest. They run after the upload, so the guest runs the other tests when one of them fails.
+      - name: Run the tests of procedural macros
+        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        timeout-minutes: 60
+        shell: bash
+        env:
+          ARCHIVE_ARGS: ${{ steps.cross.outputs.archive-args }}
+          RUN_ARGS: ${{ steps.cross.outputs.run-args }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          os.execvp("cargo", ["cargo", "nextest", "run", "--workspace", "--locked",
+                              "--target", os.environ["CARGO_BUILD_TARGET"], "-E", "platform(host)", "--no-tests=pass",
+                              *json.loads(os.environ["ARCHIVE_ARGS"]), *json.loads(os.environ["RUN_ARGS"])])
+          PY
       - name: Report final resources
         if: always() && !cancelled()
         continue-on-error: true
@@ -376,7 +377,7 @@ jobs:
 
   # With host-build, this job runs the tests that `host-build` compiled and checks the package, both
   # for x86_64 only. It starts when the aarch64 build failed too; without the x86_64 archive it
-  # stops at the download.
+  # stops before the download.
   freebsd:
     name: FreeBSD 15 ${{ matrix.arch }} (${{ inputs.host-build && 'test' || 'build + test' }})
     needs: host-build

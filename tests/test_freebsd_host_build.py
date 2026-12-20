@@ -318,6 +318,8 @@ class WorkflowTests(unittest.TestCase):
     def test_each_system_runs_the_test_binaries_built_for_it(self):
         self.assertIn('"-E", "platform(host)"', step(HOST, "Run the tests of procedural macros")["run"])
         self.assertIn('"-E", "platform(target)"', step(GUEST, "Run the tests built on Linux")["run"])
+        names = [s.get("name") for s in HOST["steps"]]
+        self.assertLess(names.index("Upload the tests"), names.index("Run the tests of procedural macros"))
 
     def test_the_archive_holds_the_folders_build_scripts_wrote(self):
         with tempfile.TemporaryDirectory() as directory:
