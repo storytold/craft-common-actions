@@ -186,6 +186,10 @@ jobs:
     if: needs.locate.outputs.skip == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    concurrency:
+      group: craft-flatpak-oci-${{ matrix.arch }}
+      queue: max
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -220,6 +224,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends skopeo
       - name: Push the layout the release signed
         env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
           RELEASE_VERSION: ${{ needs.locate.outputs.version }}
           STABLE: ${{ needs.locate.outputs.stable }}
           ARCH: ${{ matrix.arch }}
@@ -269,11 +275,19 @@ jobs:
             dest_registry="${entry%%|*}"
             creds="${entry#*|}"
             push "$dest_registry:$RELEASE_VERSION-$ARCH" "$creds"
-            # Only a published stable release moves the tag stable-<arch> clients install.
-            if [ "$STABLE" = true ]; then
-              push "$dest_registry:stable-$ARCH" "$creds"
-            else
-              echo "Leaving $dest_registry:stable-$ARCH unchanged: $RELEASE_VERSION is a prerelease"
-            fi
           done
+          if [ "$STABLE" = true ]; then
+            # Check under the architecture's publishing lock, after copying the versioned tags.
+            if ! latest="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"; then
+              echo "::error::could not verify the latest release before updating stable-$ARCH"
+              exit 1
+            fi
+            if [ "$latest" = "$TAG" ]; then
+              for entry in "${registries[@]}"; do
+                push "${entry%%|*}:stable-$ARCH" "${entry#*|}"
+              done
+            else
+              echo "Leaving stable-$ARCH unchanged: the latest release is '$latest', not $TAG"
+            fi
+          fi
           echo "Pushed $base ($digest)" >>"$GITHUB_STEP_SUMMARY"

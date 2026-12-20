@@ -200,7 +200,7 @@ class PublishFlatpakOciTests(unittest.TestCase):
         (self.work / "signed" / f"{base}.oci-manifest.json").write_text(signed)
 
     def push(self, version="1.2.0", stable="true", hub_user="", hub_token="", **env):
-        return self.run_step(PUSH, RELEASE_VERSION=version, STABLE=stable, ARCH="x86_64",
+        return self.run_step(PUSH, TAG="v" + version, RELEASE_VERSION=version, STABLE=stable, ARCH="x86_64",
                              REGISTRY="ghcr.io/storytold/DemoCraft", GITHUB_TOKEN="token", GITHUB_ACTOR="bot",
                              DOCKERHUB_USERNAME=hub_user, DOCKERHUB_TOKEN=hub_token,
                              FAKE_LAYOUT_MANIFEST=MANIFEST, **env)[0]
@@ -223,11 +223,20 @@ class PublishFlatpakOciTests(unittest.TestCase):
         self.assertEqual(self.pushed(), ["docker://ghcr.io/storytold/democraft:1.2.0-rc.1-x86_64"])
 
     def test_docker_hub_gets_the_same_tags_when_configured(self):
-        self.stage()
-        result = self.push(hub_user="user", hub_token="hub")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.pushed()[2:], ["docker://docker.io/storytold/democraft:1.2.0-x86_64",
-                                             "docker://docker.io/storytold/democraft:stable-x86_64"])
+        for latest in ("v1.2.0", "v1.3.0"):
+            with self.subTest(latest=latest):
+                self.stage()
+                result = self.push(hub_user="user", hub_token="hub", FAKE_LATEST=latest)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                expected = ["docker://ghcr.io/storytold/democraft:1.2.0-x86_64",
+                            "docker://docker.io/storytold/democraft:1.2.0-x86_64"]
+                if latest == "v1.2.0":
+                    expected.extend(["docker://ghcr.io/storytold/democraft:stable-x86_64",
+                                     "docker://docker.io/storytold/democraft:stable-x86_64"])
+                self.assertEqual(self.pushed(), expected)
+                for path in (self.work / "staged", self.work / "signed", self.dir / "layout"):
+                    shutil.rmtree(path)
+                self.log.write_text("")
 
     def test_a_layout_that_is_not_the_signed_image_is_never_pushed(self):
         self.stage(signed='{"schemaVersion":2,"config":{"other":1}}')
