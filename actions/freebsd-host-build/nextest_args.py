@@ -11,9 +11,9 @@ Writes `archive` and `run`, each a JSON array, to GITHUB_OUTPUT, and `doc`, the 
 """
 import json
 import os
-import re
 import shlex
 import sys
+import tomllib
 
 # cargo test options whose nextest spelling differs.
 RENAMED = {"-j": "--build-jobs", "--jobs": "--build-jobs", "--profile": "--cargo-profile",
@@ -54,8 +54,12 @@ def split(text):
         if name in REFUSED:
             raise ArgumentError(f"host-build does not take {name} in cargo-test-extra-args")
         if name == "--config":
-            key, setting, _ = (value if joined else following(cargo, index)).partition("=")
-            if not setting or re.match(r"""\s*["']?(env|build\s*\.\s*["']?(target|build)-dir)\b""", key):
+            try:
+                setting = tomllib.loads(value if joined else following(cargo, index))
+            except tomllib.TOMLDecodeError:
+                setting = {}
+            build = setting.get("build", {})
+            if not setting or "env" in setting or not isinstance(build, dict) or {"target-dir", "build-dir"} & set(build):
                 raise ArgumentError("host-build takes --config only as KEY=VALUE, and not for env or build.target-dir")
         if argument == "--no-fail-fast":
             run.append(argument)

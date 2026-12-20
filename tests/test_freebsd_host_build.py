@@ -72,7 +72,8 @@ class SplitTests(unittest.TestCase):
 
     def test_arguments_the_split_cannot_honor_are_errors(self):
         for text in ("--doc", "--no-run", "--target x", "--target=x", "--target-dir=/x", "--manifest-path x", "--config env.A=1", "--config=env.A=1",
-                     "--config 'env = {}'", "--config ci.toml", """--config 'build.target-dir="/x"'""", "one two", "-- --report-time",
+                     "--config 'env = {}'", "--config ci.toml", """--config 'build.target-dir="/x"'""",
+                     """--config '"build".target-dir="/x"'""", """--config 'build={target-dir="/x"}'""", "one two", "-- --report-time",
                      "-p", "-- --skip", "-- --test-threads"):
             with self.subTest(text=text), self.assertRaises(nextest_args.ArgumentError):
                 self.split(text)
