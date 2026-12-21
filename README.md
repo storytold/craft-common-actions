@@ -1639,6 +1639,25 @@ the policy are relative to the packaging directory (`packaging-directory`, defau
 `packaging/windows`), and the icon to the app root two levels above it. An app's
 `test-legacy-fixture.ps1` there runs first, if it has one.
 
+An app whose own script install-tests its MSI with stub binaries (install, upgrade, repair,
+uninstall) names it in `msi-install-test-script`, relative to the repository root:
+
+```yaml
+jobs:
+  windows-install-policy:
+    uses: storytold/craft-common-actions/.github/workflows/windows-install-policy.yml@main
+    with:
+      msi-install-test-script: packaging/windows/test-msi.ps1
+```
+
+A second job, `Windows MSI install test (stub binaries)`, then installs the same WiX 5.0.2 with the UI
+and Util extensions on a fresh `windows-latest` runner and runs the script with `pwsh` from the
+repository root. That shell is elevated and the runner is thrown away afterwards, so the script may
+install per-machine. Its temporary folder (`TEMP` and `TMP`) is `$RUNNER_TEMP/msi-install-test`, and
+when the job fails the `.log` files under it (the script's `msiexec /l*v` logs, if it writes them
+under the temporary folder) are uploaded as the `msi-install-test-logs-<attempt>` artifact. Without
+the input the job is skipped. The script builds its own MSI: nothing here builds the app.
+
 This checks an app's own installer against its own policy. It is for MSIs from the caller's own
 build, or for this repository's fixtures, and is not a general inspector for third-party MSI
 packages. To check the MSI an app's packaging job just built, that job uses the action with
@@ -1680,7 +1699,9 @@ When an app moves to the shared workflow it replaces only its `windows-install-p
 the pre-signing check in its `package.ps1` until its packaging calls the shared checker.
 
 The test workflow builds two made-up apps in `tests/fixtures/windows-install-policy` (one with its
-own wizard, one with the WiX UI wizard) and checks that mismatched or incomplete policies fail.
+own wizard, one with the WiX UI wizard) and checks that mismatched or incomplete policies fail. Its
+call of the reusable workflow also passes the WiX UI fixture's `test-msi.ps1`, which installs that
+app to a custom folder, upgrades it, checks the folder is kept, and uninstalls it.
 
 ## macOS code signing
 
@@ -1718,6 +1739,7 @@ using `uses` cannot set `timeout-minutes`.
 | --- | ---: |
 | Packaging lint | 15 |
 | Windows installation policy | 10 |
+| Windows MSI install test | 20 |
 | Release version / draft publication | 10 |
 | Release macOS, Windows, Linux, Flatpak, RISC-V and server builds | 90 |
 | Release web build (cargo and wasm-bindgen) | 120 |

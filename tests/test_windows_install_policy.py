@@ -1,5 +1,6 @@
 """The reusable windows-install-policy workflow calls its action with inputs the action has."""
 from pathlib import Path
+import re
 import unittest
 
 import yaml
@@ -35,6 +36,20 @@ class WindowsInstallPolicyWorkflowTests(unittest.TestCase):
     def test_the_packaging_directory_defaults_agree(self):
         self.assertEqual(WORKFLOW["on"]["workflow_call"]["inputs"]["packaging-directory"]["default"],
                          ACTION["inputs"]["packaging-directory"]["default"])
+
+    def test_the_install_test_runs_only_for_callers_that_name_a_script(self):
+        # Callers use @main: one that passes no script must not get a job that fails for want of one.
+        self.assertEqual(WORKFLOW["on"]["workflow_call"]["inputs"]["msi-install-test-script"]["default"], "")
+        self.assertEqual(WORKFLOW["jobs"]["msi-install-test"]["if"], "inputs.msi-install-test-script != ''")
+
+    def test_the_install_test_builds_with_the_wix_the_policy_job_uses(self):
+        # An app's MSI is checked by one job and installed by the other; both must build it with one WiX.
+        policy_wix = {m for step in ACTION["runs"]["steps"]
+                      for m in re.findall(r"dotnet tool install .*\bwix --version (\S+)", step.get("run", ""))}
+        install = next(step for step in WORKFLOW["jobs"]["msi-install-test"]["steps"]
+                       if step.get("uses") == "$/actions/install-wix")
+        self.assertEqual(len(policy_wix), 1)
+        self.assertEqual(policy_wix, {install["with"]["wix-version"]})
 
 
 if __name__ == "__main__":
