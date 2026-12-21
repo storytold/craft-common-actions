@@ -3912,6 +3912,7 @@ class AddSwapTests(unittest.TestCase):
         # The setup restores the cache, so the swap file is sized from the space that is left.
         steps = JOBS['build']['steps']
         uses = [s.get('uses') for s in steps]
+        self.assertEqual(uses.count(self.SWAP), 1)
         self.assertGreater(uses.index(self.SWAP), uses.index(SETUP_ACTION))
         for _, name, _, steps in legs:
             if not name.startswith('build '):
