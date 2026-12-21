@@ -254,7 +254,7 @@ jobs:
             pkg install -y bash git curl pkgconf cmake-core python3 libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib dejavu
             # Both legs compile on the x86_64 guest with a rustup toolchain: the Rust release that
             # the caller's rust-toolchain.toml names, or stable when it names none.
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
       - name: Set up the aarch64 cross toolchain
         if: matrix.arch == 'aarch64'
         shell: freebsd {0}
