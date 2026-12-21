@@ -541,11 +541,14 @@ class CallerEnvironmentTests(unittest.TestCase):
         self.assertFalse(any(line.startswith('CARGO_PROFILE_DEV_CODEGEN_UNITS=') for line in lines))
 
     def test_dev_cgu_rejects_non_integer_zero_and_negative(self):
-        for value in ('abc', '0', '-4', '32x'):
+        for value in ('abc', '0', '-4', '32x', '4294967296', '99999999999999999999'):
             with self.subTest(value=value):
                 rc, lines = self.run_step(DEV_CGU=value)
                 self.assertEqual(rc, 1)
                 self.assertFalse(any(line.startswith('CARGO_PROFILE_DEV_CODEGEN_UNITS=') for line in lines))
+
+    def test_dev_cgu_accepts_u32_max(self):
+        self.assertEqual(self.run_step(DEV_CGU='4294967295'), (0, ['CARGO_PROFILE_DEV_CODEGEN_UNITS=4294967295']))
 
     def test_writes_shared_and_per_os_lines(self):
         inputs = {'ALL': 'A=1\n\nB=two words', 'LINUX': 'ONLY_LINUX=1', 'WINDOWS': 'ONLY_WINDOWS=1',
