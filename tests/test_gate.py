@@ -590,6 +590,12 @@ class UseSccacheTests(unittest.TestCase):
         self.assertIn('SCCACHE_S3_RW_MODE=READ_ONLY', lines)
         self.assertNotIn('SCCACHE_S3_NO_CREDENTIALS=true', lines)
 
+    def test_s3_bucket_forces_readonly_over_preconfigured_write_mode(self):
+        rc, lines = self.run_step(
+            writes='false', SCCACHE_BUCKET='my-r2-bucket', SCCACHE_S3_RW_MODE='READ_WRITE')
+        self.assertEqual(rc, 0)
+        self.assertIn('SCCACHE_S3_RW_MODE=READ_ONLY', lines)
+
     def test_s3_bucket_allows_writes_when_enabled(self):
         rc, lines = self.run_step(writes='true', SCCACHE_BUCKET='my-r2-bucket')
         self.assertEqual(rc, 0)

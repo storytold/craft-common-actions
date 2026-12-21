@@ -268,7 +268,8 @@ runs:
           fi
           echo "SCCACHE_GHA_VERSION=" >> "$GITHUB_ENV"
           echo "SCCACHE_GHA_ENABLED=false" >> "$GITHUB_ENV"
-          if [ -z "${SCCACHE_S3_RW_MODE:-}" ] && [ "$WRITES" != true ]; then
+          # Enforce read-only when writes is not enabled, even if SCCACHE_S3_RW_MODE was preconfigured.
+          if [ "$WRITES" != true ]; then
             echo "SCCACHE_S3_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
           fi
         elif [ -n "${SCCACHE_WEBDAV_ENDPOINT:-}" ]; then
