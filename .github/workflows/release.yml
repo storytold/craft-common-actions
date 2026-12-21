@@ -1747,6 +1747,10 @@ jobs:
       - uses: $/actions/install-trunk
         with:
           trunk-version: ${{ inputs.trunk-version }}
+      # The released wasm-bindgen needs 21 GB for VectorCraft's 403 MB wasm and swaps for up to 80
+      # minutes; this build of the same release needs 8 GB.
+      - name: Install wasm-bindgen with lower memory use
+        uses: $/actions/install-wasm-bindgen
       - name: Check out craft-fonts
         if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
@@ -1768,8 +1772,8 @@ jobs:
           mode: prepare
           trunk-version: ${{ inputs.trunk-version }}
           enabled: ${{ inputs.web-defer-wasm-opt }}
-      # The runner has about 16 GB of memory. wasm-bindgen holds the whole module in memory (21 GB
-      # for VectorCraft's 402 MB wasm) and reads all of it in each pass.
+      # The runner has about 16 GB of memory. wasm-bindgen holds the whole module in memory and
+      # reads all of it in each pass.
       - name: Add swap for the wasm build
         uses: $/actions/add-swap
       - name: Build and zip

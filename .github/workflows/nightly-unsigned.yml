@@ -1364,6 +1364,7 @@ jobs:
       - uses: storytold/craft-common-actions/actions/install-trunk@main
         with:
           trunk-version: ${{ inputs.trunk-version }}
+      - uses: storytold/craft-common-actions/actions/install-wasm-bindgen@main
       - name: Package the browser app with the producer's nightly identity
         env:
           VERSION: ${{ needs.build-linux.outputs.version }}
