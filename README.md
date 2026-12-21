@@ -1352,8 +1352,11 @@ let the caller select those jobs).
    ```
 
    Separating the draft (`full-false`) and full (`full-true`) groups prevents a
-   delayed draft event from cancelling a `full-ci` or ready run. Non-PR events
-   continue to group by `github.ref` (scoped by `github.workflow`).
+   delayed draft event from cancelling a `full-ci` or ready run. Note that a
+   draft with `full-ci` and a ready run still share the `full-true` group, so
+   they compete in the same concurrency group unless split into separate `draft`,
+   `draft-full`, and `ready` keys. Non-PR events continue to group by
+   `github.ref` (scoped by `github.workflow`).
 
    Note that `cancel-in-progress: false` protects a **running** job, not a **pending** one: under [GitHub's default concurrency behavior](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency), a later `labeled` event in the same full tier can still replace a pending ready run, so keep the separate required check below to enforce completion.
 
@@ -1361,8 +1364,9 @@ Draft-skipped jobs are **skipped**, not absent; GitHub reports a skipped job
 as success, so it can satisfy a required check without running. A ready event
 starts a new run for the same head commit, but branch protection does not by
 itself require that run to finish. If it does not complete, the skipped draft
-checks still count as success. Repositories that require proof that heavy
-checks ran need a separate required check that verifies the ready-run results.
+checks still count as success. Repositories that require proof that heavy checks ran need a separate required
+check that verifies the ready-run results and **fails closed** when any heavy
+check on the candidate head is missing, skipped, stale, or cancelled.
 
 A test in the caller's lint suite can pin the wiring (heavy caller jobs carry
 the guard, light caller jobs do not, and `ready_for_review` is in the trigger
