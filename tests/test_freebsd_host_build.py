@@ -239,6 +239,44 @@ class SysrootTests(unittest.TestCase):
         with self.assertRaisesRegex(sysroot.SysrootError, "no FreeBSD 15.1-RELEASE"):
             self.make("second")
 
+    def test_a_retry_leaves_no_file_of_the_first_package_set(self):
+        self.publish()
+        second = dict(self.files)
+        repository = f"{sysroot.PACKAGES}/FreeBSD:15:amd64/quarterly"
+        old = self.zstd(self.archive({"+MANIFEST": b"{}", "/usr/local/lib/libOld.so": b"old"}))
+        broken = b"not an archive"
+        entries = []
+        for name, data in (("libOld", old), ("libX11", second[f"{repository}/All/libX11~2%24a.pkg"]), ("zbroken", broken)):
+            path = self.work / name
+            path.write_bytes(data)
+            deps = {"libOld": {"version": "1"}, "zbroken": {"version": "1"}} if name == "libX11" else {}
+            entries.append(json.dumps({"name": name, "version": "1", "deps": deps, "repopath": f"All/{name}.pkg",
+                                       "sum": sysroot.package_checksum(path)}))
+            self.files[f"{repository}/All/{name}.pkg"] = data
+        catalog = "\n".join(entries).encode()
+        signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.key],
+                                   input=hashlib.sha256(catalog).hexdigest().encode(), check=True, capture_output=True).stdout
+        self.files[f"{repository}/packagesite.pkg"] = self.zstd(self.archive({
+            "packagesite.yaml": catalog, "packagesite.yaml.pub": self.public, "packagesite.yaml.sig": signature}))
+        first = dict(self.files)
+        catalogs = [first, second]
+
+        def fetch(url, destination, missing_ok=False):
+            if url.endswith("/packagesite.pkg"):
+                self.files = catalogs.pop(0)
+            if url in self.files:
+                Path(destination).write_bytes(self.files[url])
+                return True
+            if missing_ok:
+                return False
+            raise sysroot.SysrootError(f"could not fetch {url}")
+
+        with mock.patch.object(sysroot, "fetch", fetch), mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stderr", io.StringIO()):
+            sysroot.make_sysroot("x86_64", "15.1", self.work / "retry", ["libX11"])
+        tree = self.work / "retry/sysroot/usr/local/lib"
+        self.assertEqual(sorted(p.name for p in tree.iterdir()), ["libX11.so"])
+
     def test_changed_downloads_are_refused(self):
         changes = {
             "base.txz does not match": lambda: self.change("base.txz", b"changed"),
@@ -343,6 +381,24 @@ class WorkflowTests(unittest.TestCase):
                 f"nextest archive --archive-file {archive} --tool-config-file craft-freebsd:{work}/nextest-out-dirs.toml {options}"])
             self.assertEqual(json.loads((work / "craft-freebsd-tests/run-args.json").read_text()), ["--no-fail-fast"])
             self.assertRegex((work / "output").read_text(), r"\Aartifact=freebsd-tests-x86_64-[0-9a-f-]{36}\n\Z")
+
+    def test_the_package_steps_need_a_successful_linux_job(self):
+        names = [s.get("name") for s in GUEST["steps"]]
+        check = step(GUEST, "Check the Linux build")
+        self.assertLess(names.index("Run the tests built on Linux"), names.index("Check the Linux build"))
+        self.assertLess(names.index("Check the Linux build"), names.index("Build and validate the FreeBSD package"))
+        self.assertTrue(self.evaluate(check["if"], **{"host-build": True}))
+        self.assertFalse(self.evaluate(check["if"]))
+        self.assertEqual(check["env"]["RESULT"], "${{ needs.host-build.result }}")
+        # The package steps after the check keep the default condition, so a failed check skips them.
+        for name in names[names.index("Check the Linux build") + 1:]:
+            if name and ("package" in name or "nightly" in name):
+                self.assertNotRegex(str(step(GUEST, name).get("if", "")), r"always\(\)|failure\(\)|cancelled\(\)", name)
+        for result, status in (("success", 0), ("failure", 1), ("skipped", 1), ("cancelled", 1)):
+            with self.subTest(result=result):
+                run = subprocess.run(["bash", "-e", "-c", check["run"]], env={**os.environ, "RESULT": result},
+                                     capture_output=True, text=True, check=False)
+                self.assertEqual(run.returncode, status, run)
 
     def test_the_guest_extracts_the_tests_to_the_folder_they_were_built_in(self):
         target = Path(HOST["env"]["CARGO_TARGET_DIR"])

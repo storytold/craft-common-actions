@@ -998,6 +998,18 @@ jobs:
           PY
           # Free the disk for the release build.
           rm -rf /var/tmp/craft-tests
+      # The guest runs its tests even when the Linux job failed after the upload, but builds no
+      # package: a failed procedural macro test or a refused input stops the package steps here.
+      - name: Check the Linux build
+        if: inputs.host-build
+        shell: bash
+        env:
+          RESULT: ${{ needs.host-build.result }}
+        run: |
+          if [ "$RESULT" != success ]; then
+            echo "::error title=FreeBSD host-build::the Linux job ended with '$RESULT', so the package steps do not run"
+            exit 1
+          fi
       # package.sh builds for the guest's own architecture, so the cross-compiled aarch64
       # leg stops after the build. The package step deletes the debug profile, so only this step
       # can copy it to the cache. The copy updates the restored host copy in place; without a

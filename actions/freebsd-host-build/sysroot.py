@@ -211,18 +211,24 @@ def write_wrappers(arch, version, root):
     }
 
 
-def make_sysroot(arch, release, root, names):
-    version, sysroot = release_version(release), root / "sysroot"
+def fill_sysroot(arch, version, names, root, sysroot):
     sysroot.mkdir(parents=True)
     with tempfile.TemporaryDirectory(dir=root) as directory:
         work = Path(directory)
         fetch_base(arch, version, work, sysroot)
-        try:
-            packages = fetch_packages(arch, version, names, work, sysroot)
-        except SysrootError as error:
-            # A repository update between the catalog and the packages removes the files it lists.
-            print(f"::warning::{error}; reading the package catalog again", file=sys.stderr)
-            packages = fetch_packages(arch, version, names, work, sysroot)
+        return fetch_packages(arch, version, names, work, sysroot)
+
+
+def make_sysroot(arch, release, root, names):
+    version, sysroot = release_version(release), root / "sysroot"
+    try:
+        packages = fill_sysroot(arch, version, names, root, sysroot)
+    except SysrootError as error:
+        # A repository update between the catalog and the packages removes the files it lists. The
+        # second attempt starts from an empty sysroot, so no file of the first package set is left.
+        print(f"::warning::{error}; reading the package catalog again", file=sys.stderr)
+        shutil.rmtree(sysroot)
+        packages = fill_sysroot(arch, version, names, root, sysroot)
     print(f"FreeBSD {version} {arch} sysroot with {len(packages)} packages: "
           + " ".join(f"{package['name']}-{package['version']}" for package in packages))
     return write_wrappers(arch, version, root)
