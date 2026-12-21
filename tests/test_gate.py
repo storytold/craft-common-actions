@@ -3904,6 +3904,12 @@ class AddSwapTests(unittest.TestCase):
         for _, name, _, steps in graph(**ARCHIVED):
             self.assertNotIn('Add swap', [n for n, _, _ in steps], name)
 
+    def test_only_build_references_the_add_swap_action(self):
+        for job_id, job in JOBS.items():
+            with self.subTest(job=job_id):
+                uses = [step.get('uses') for step in job.get('steps', [])]
+                self.assertEqual(uses.count(self.SWAP), 1 if job_id == 'build' else 0)
+
     def test_only_the_build_job_adds_swap_after_its_setup_and_before_the_archive(self):
         legs = graph(add_swap=True, **ARCHIVED)
         names = [n for n, _, _ in leg(legs, 'build (ubuntu-24.04)')]
@@ -3912,7 +3918,6 @@ class AddSwapTests(unittest.TestCase):
         # The setup restores the cache, so the swap file is sized from the space that is left.
         steps = JOBS['build']['steps']
         uses = [s.get('uses') for s in steps]
-        self.assertEqual(uses.count(self.SWAP), 1)
         self.assertGreater(uses.index(self.SWAP), uses.index(SETUP_ACTION))
         for _, name, _, steps in legs:
             if not name.startswith('build '):
