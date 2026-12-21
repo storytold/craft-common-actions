@@ -257,7 +257,7 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual(inputs["repository"]["default"], "${{ github.repository }}")
         self.assertEqual(inputs["prefixes"]["default"], "gate-archive-,gate-shard-,gate-build-")
         self.assertEqual(inputs["github-token"]["default"], "${{ github.token }}")
-        self.assertEqual(inputs["dry-run"]["default"], "false")
+        self.assertEqual(inputs["dry-run"]["default"], "true")
 
         outputs = action["outputs"]
         self.assertEqual(outputs["deleted-count"]["value"], "${{ steps.prune.outputs.deleted-count }}")
