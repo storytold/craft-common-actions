@@ -126,14 +126,25 @@ class RestoreMtimesTests(unittest.TestCase):
 
     def test_corrupt_ci_cache_meta_does_not_fail_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
-            git(tmp, 'init', '-q', tmp)
-            commit(tmp, 'kept.rs', 'a')
-            before = os.stat(Path(tmp, 'kept.rs')).st_mtime
-            meta = Path(tmp, '.ci-cache-meta')
-            meta.mkdir()
-            (meta / 'commit').write_text('not-a-valid-sha\ntruncated\n', encoding='utf-8')
-            out = self.run_step(tmp, 'restore')
-            self.assertEqual(os.stat(Path(tmp, 'kept.rs')).st_mtime, before)
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            commit(app, 'kept.rs', 'a')
+            Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n', encoding='utf-8')
+            self.run_step(app, 'record')
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+            # Control: a valid marker with the same local origin succeeds and rewinds kept.rs.
+            control_out = self.run_step(app, 'restore')
+            self.assertNotIn('cannot be fetched', control_out)
+            self.assertEqual(os.stat(app / 'kept.rs').st_mtime, OLD)
+            # Corrupt marker: leaves current mtime untouched and reports fetch failure.
+            fresh = Path(app, 'kept.rs').stat().st_mtime + 100
+            os.utime(app / 'kept.rs', (fresh, fresh))
+            before = os.stat(app / 'kept.rs').st_mtime
+            (app / '.ci-cache-meta' / 'commit').write_text('not-a-valid-sha\ntruncated\n', encoding='utf-8')
+            out = self.run_step(app, 'restore')
+            self.assertEqual(os.stat(app / 'kept.rs').st_mtime, before)
             self.assertNotIn('no cache marker', out)
             self.assertIn('cannot be fetched', out)
 
