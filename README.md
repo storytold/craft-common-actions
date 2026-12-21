@@ -898,9 +898,11 @@ With `archive-command` as well, each runner builds its tests once instead of onc
   directory, such as doctests. The shards wait for the whole build job, its cache save included,
   so this command's time adds to the gate's wall time. `gate (<os>)` passes only when the build
   job passed too.
-- `add-swap: true` gives the Linux build job a swap file, compressed in RAM (`actions/add-swap`),
-  for a build that needs more memory than the runner has. Without it, such a build can end with
-  "The hosted runner lost communication with the server" and no log.
+- `add-swap: true` requires `archive-command` and runs `actions/add-swap` before the Linux build
+  writes the archive. The action creates a swap file when `/` has at least 22 GiB free and leaves
+  20 GiB free. The file provides uncompressed disk swap when the action cannot enable zswap.
+  Use disposable runners because the swap file and zswap settings persist after the job.
+  A build that runs out of memory can end with "The hosted runner lost communication with the server" and no log.
 - `test-shards` must be set: the shards are what run the archive.
 - A failed build skips the shards of every runner in the call. Give each runner its own call to
   keep one runner's build failure from hiding another runner's test results.

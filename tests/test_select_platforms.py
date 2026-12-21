@@ -3280,12 +3280,8 @@ class GateSelectJobTests(unittest.TestCase):
                 start = starts.get(name, turn + "needs.select.result != 'failure'")
                 self.assertTrue(job['if'].startswith(start), job['if'])
 
-    def test_select_runs_only_with_select_os_select_tests_shards_an_archive_or_a_split_warm(self):
+    def test_select_preserves_checkout_inputs_and_outputs(self):
         select = GATE['jobs']['select']
-        self.assertEqual(select['if'], "${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && ("
-                                       "(inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests"
-                                       " || inputs.shard-members != '' || inputs.test-shards != 0"
-                                       " || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split) }}")
         inputs = GATE['on']['workflow_call']['inputs']
         self.assertEqual(inputs['select-os']['default'], '[]')
         self.assertEqual((inputs['select-tests']['type'], inputs['select-tests']['default']), ('boolean', 'false'))

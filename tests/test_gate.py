@@ -3354,6 +3354,24 @@ class TestSelectionTests(unittest.TestCase):
         return graph(selection=selection, event='pull_request', ref='x', select_tests=True, shard_members=self.MEMBERS,
                      **SHARDED, **call)
 
+    def test_select_runs_when_the_call_needs_selection_or_validation(self):
+        def selected(cancelled=False, turn_result='success', turn_run='true', **inputs):
+            context = caller(**inputs)
+            context['cancelled'] = cancelled
+            context['needs'] = {'main-ci-turn': {'result': turn_result, 'outputs': {'run': turn_run}}}
+            return Expression.truthy(Expression(context)(JOBS['select']['if']))
+
+        self.assertFalse(selected())
+        self.assertFalse(selected(select_os=''))
+        for inputs in (dict(select_os='["ubuntu-24.04"]'), dict(select_tests=True), dict(shard_members='app'),
+                       dict(test_shards=2), dict(archive_command='a'), dict(shard_archives=True),
+                       dict(add_swap=True), dict(warm_split=True)):
+            with self.subTest(inputs=inputs):
+                self.assertTrue(selected(**inputs))
+        self.assertFalse(selected(cancelled=True, add_swap=True))
+        self.assertFalse(selected(turn_result='cancelled', add_swap=True))
+        self.assertFalse(selected(turn_run='false', add_swap=True))
+
     def test_off_by_default_and_no_leg_gets_the_variables(self):
         legs = graph(**SHARDED)
         self.assertTrue(legs)
@@ -3909,6 +3927,10 @@ class AddSwapTests(unittest.TestCase):
             with self.subTest(job=job_id):
                 uses = [step.get('uses') for step in job.get('steps', [])]
                 self.assertEqual(uses.count(self.SWAP), 1 if job_id == 'build' else 0)
+
+    def test_add_swap_requires_the_archive_build(self):
+        with self.assertRaisesRegex(AssertionError, 'add-swap needs archive-command'):
+            graph(add_swap=True)
 
     def test_only_the_build_job_adds_swap_after_its_setup_and_before_the_archive(self):
         legs = graph(add_swap=True, **ARCHIVED)
