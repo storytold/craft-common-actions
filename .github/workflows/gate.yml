@@ -106,6 +106,11 @@ on:
         type: string
         required: false
         default: ""
+      add-swap:
+        description: "Requires archive-command. The Linux build job runs actions/add-swap before building the archive. The action creates a swap file only with at least 22 GiB free on / and leaves 20 GiB free. It uses uncompressed disk swap when it cannot enable zswap. Use on runners discarded after the job because the swap file and zswap settings persist"
+        type: boolean
+        required: false
+        default: false
       windows-shard-command:
         description: "shard-command on Windows legs; empty runs `shard-command`"
         type: string
@@ -358,7 +363,7 @@ jobs:
       contents: read
     name: select legs
     needs: main-ci-turn
-    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split) }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.add-swap || inputs.warm-split) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -416,13 +421,14 @@ jobs:
       # per runner, as shard 1. With shard-members, the shards the selection needs.
       - name: Shards
         id: shards
-        if: inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.shard-members != '' || inputs.warm-split
+        if: inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.shard-members != '' || inputs.add-swap || inputs.warm-split
         shell: bash
         env:
           SHARDS: ${{ inputs.test-shards }}
           SHARD: ${{ inputs.shard-command }}
           ARCHIVE: ${{ inputs.archive-command }}
           SHARD_ARCHIVES: ${{ inputs.shard-archives }}
+          ADD_SWAP: ${{ inputs.add-swap }}
           SHARD_MEMBERS: ${{ inputs.shard-members }}
           SELECT_TESTS: ${{ inputs.select-tests }}
           SELECTED: ${{ steps.select.outputs.shards }}
@@ -436,6 +442,10 @@ jobs:
           fi
           if [ "$SHARD_ARCHIVES" = true ] && [ -z "$ARCHIVE" ]; then
             echo "::error::shard-archives needs archive-command: it writes the archives"
+            exit 1
+          fi
+          if [ "${ADD_SWAP:-false}" = true ] && [ -z "$ARCHIVE" ]; then
+            echo "::error::add-swap needs archive-command"
             exit 1
           fi
           if [ -n "$SHARD_MEMBERS" ] && [ "$SELECT_TESTS" != true ]; then
@@ -679,6 +689,11 @@ jobs:
           cache-key: ${{ inputs.cache-key }}
           cache-key-files: ${{ inputs.cache-key-files }}
           setup-command: ${{ inputs.setup-command }}
+
+      # After the setup, which restores the cache: the swap file takes part of the space that is left.
+      - name: Add swap
+        if: inputs.add-swap
+        uses: storytold/craft-common-actions/actions/add-swap@main
 
       - &test-selection
         name: Test selection
