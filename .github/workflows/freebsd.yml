@@ -81,6 +81,11 @@ on:
         type: string
         required: false
         default: ""
+      host-build:
+        description: "Compile the workspace and its tests for FreeBSD on the Linux runner and only run the x86_64 tests in the VM, instead of compiling in the VM. Needs test-runner nextest; not available with custom-test-command, nightly-app or doc tests"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -95,8 +100,288 @@ env:
   HTTP_TIMEOUT: 60
 
 jobs:
+  # With host-build, the Linux runner compiles the workspace for both architectures, and the
+  # `freebsd` job runs the x86_64 tests from the archive this job uploads. The runner's compilers
+  # get all of its memory, which the 20 GB guest shares with the host's swap file.
+  host-build:
+    name: FreeBSD 15 ${{ matrix.arch }} (build on Linux)
+    if: inputs.host-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    outputs:
+      # Only the x86_64 leg sets it.
+      tests: ${{ steps.archive.outputs.artifact }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.architectures != '' && inputs.architectures || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["x86_64"]' || '["x86_64","aarch64"]')) }}
+    env:
+      CARGO_BUILD_EXTRA_ARGS: ${{ inputs.cargo-build-extra-args }}
+      CARGO_INCREMENTAL: 0
+      CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # A test binary holds the absolute paths of the programs it starts, so the guest extracts the
+      # archive to this folder. nextest names the extracted folder `target`.
+      CARGO_TARGET_DIR: /var/tmp/craft-tests/target
+      # Build script output stays there too when the caller configures a separate build directory.
+      CARGO_BUILD_BUILD_DIR: /var/tmp/craft-tests/target
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Validate the inputs
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          TEST_RUNNER: ${{ inputs.test-runner }}
+          CUSTOM_TESTS: ${{ inputs.custom-test-command != '' }}
+          NIGHTLY_APP: ${{ inputs.nightly-app }}
+        run: |
+          case "$ARCH" in
+            x86_64|aarch64) ;;
+            *) echo "::error::unsupported architecture '$ARCH' (use x86_64 or aarch64)"; exit 1 ;;
+          esac
+          case "$CARGO_BUILD_JOBS" in
+            1|2|3|4) ;;
+            *) echo "::error::build-jobs must be an integer from 1 to 4"; exit 1 ;;
+          esac
+          if [ "$TEST_RUNNER" != nextest ] || [ "$CUSTOM_TESTS" = true ] || [ -n "$NIGHTLY_APP" ]; then
+            echo "::error::host-build needs test-runner nextest, without custom-test-command or nightly-app"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out craft-fonts
+        if: inputs.craft-fonts-ref != ''
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ inputs.craft-fonts-ref }}
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - name: Configure apt mirrors
+        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
+      - name: Reclaim unused hosted toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / "$GITHUB_WORKSPACE"
+      - name: Add compressed swap
+        uses: $/actions/add-swap
+      - name: Set up the FreeBSD cross toolchain
+        id: cross
+        timeout-minutes: 30
+        uses: $/actions/freebsd-host-build
+        with:
+          arch: ${{ matrix.arch }}
+          release: ${{ inputs.freebsd-release }}
+          # The libraries the VM's prepare step installs, and xorgproto for GTK's .pc files.
+          packages: libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib xorgproto
+          test-args: ${{ inputs.cargo-test-extra-args }}
+      - name: Check the fonts and translations
+        shell: bash
+        env:
+          REQUIRE_FONTS: ${{ inputs.require-craft-fonts }}
+        run: |
+          if [ -d craft-fonts ]; then echo "CRAFT_FONTS_DIR=$PWD/craft-fonts" >> "$GITHUB_ENV"; fi
+          if [ "$REQUIRE_FONTS" = true ]; then
+            if [ ! -d craft-fonts ]; then
+              echo "::error::required craft-fonts checkout is missing"
+              exit 1
+            fi
+            echo "CRAFT_FONTS_REQUIRED=1" >> "$GITHUB_ENV"
+          fi
+          if [ -f craft-i18n.rev ]; then
+            echo "CRAFT_I18N_DIR=$PWD/craft-i18n" >> "$GITHUB_ENV"
+            echo "CRAFT_I18N_REQUIRED=1" >> "$GITHUB_ENV"
+          fi
+      - name: Build the workspace and its tests
+        timeout-minutes: 180
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import shlex
+          import sys
+
+          arguments = shlex.split(os.environ["CARGO_BUILD_EXTRA_ARGS"])
+          # These choose another workspace, target or output directory than the job sets up.
+          for argument in arguments:
+              if argument.split("=", 1)[0] in ("--manifest-path", "--target", "--target-dir", "--artifact-dir"):
+                  sys.exit(f"::error::host-build does not take {argument} in cargo-build-extra-args")
+          # --target also overrides a build.target that --config sets.
+          os.execvp("cargo", ["cargo", "build", "--workspace", "--all-targets", "--locked",
+                              "--target", os.environ["CARGO_BUILD_TARGET"], *arguments])
+          PY
+      - name: Report the aarch64 tests
+        if: matrix.arch == 'aarch64' && !inputs.skip-tests
+        shell: bash
+        run: |
+          echo "::notice title=FreeBSD aarch64::cross-compiled on x86_64: tests built, not run"
+      # The release's checksum is pinned, as in the guest.
+      - name: Install cargo-nextest
+        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=0.9.150
+          sha256=b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f
+          archive=$(mktemp -d)/cargo-nextest.tar.gz
+          curl -fLsS --proto =https --proto-redir =https --retry 3 --connect-timeout 20 --max-time 300 -o "$archive" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$sha256  $archive" | sha256sum --check
+          sudo tar -xzf "$archive" -C /usr/local/bin cargo-nextest
+      # rustdoc compiles and runs doc tests in one command, which a Linux runner cannot do for
+      # FreeBSD. The check lists them, so that a workspace that has some does not pass without them.
+      - name: Check for doc tests
+        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        timeout-minutes: 60
+        shell: bash
+        env:
+          DOC_ARGS: ${{ steps.cross.outputs.doc-args }}
+        run: |
+          python3 - <<'PY'
+          import fnmatch
+          import json
+          import os
+          import subprocess
+          import sys
+
+          arguments = json.loads(os.environ["DOC_ARGS"])
+          if arguments is None:
+              print("cargo-test-extra-args selects targets or a test: no doc tests")
+              sys.exit(0)
+          metadata = json.loads(subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+                                               check=True, capture_output=True, text=True).stdout)
+          excluded = [argument.split("=", 1)[1] for argument in arguments if argument.startswith("--exclude=")]
+          excluded += [value for option, value in zip(arguments, arguments[1:]) if option == "--exclude"]
+
+          # The same matching as "Build and test" below.
+          def excludes(spec, package):
+              # A Cargo package ID specification: [URL#]NAME[@|:VERSION], or URL#VERSION.
+              url, version = None, None
+              if "://" in spec:
+                  url, _, spec = spec.partition("#")
+                  if not spec or spec[0].isdigit():
+                      spec, version = url.rstrip("/").rsplit("/", 1)[-1], spec or None
+              if version is None and ("@" in spec or ":" in spec):
+                  spec, version = spec.replace(":", "@", 1).split("@", 1)
+              if not fnmatch.fnmatchcase(package["name"], spec):
+                  return False
+              if version and package["version"].split(".")[:len(version.split("."))] != version.split("."):
+                  return False
+              return url is None or source(url) == source(package["id"].partition("#")[0])
+
+          def source(url):
+              kind = url.split("+", 1)
+              return kind[1] if len(kind) == 2 and kind[0] in ("path", "git", "registry", "sparse") else url
+
+          members = [p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]
+                     and not any(excludes(spec, p) for spec in excluded)]
+          # cargo test --doc ignores doctest = false, so libraries without doc tests are excluded by name.
+          library = ("lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro")
+          tested = [p["name"] for p in members if any(t.get("doctest") for t in p["targets"])]
+          skip = [option for p in members if p["name"] not in tested
+                  and any(kind in library for t in p["targets"] for kind in t["kind"]) for option in ("--exclude", p["name"])]
+          if not tested:
+              print("No library targets with doc tests")
+              sys.exit(0)
+          # Cargo before 1.89 leaves out the doc tests of another target without an error.
+          version = subprocess.run(["cargo", "--version"], check=True, capture_output=True, text=True).stdout.split()[1]
+          if tuple(int(part) for part in version.split(".")[:2]) < (1, 89):
+              print(f"::error title=FreeBSD doc tests::host-build needs Rust 1.89 or later to find doc tests, not {version}")
+              sys.exit(1)
+          listed = subprocess.run(["cargo", "test", "--workspace", "--locked", "--doc",
+                                   "--target", os.environ["CARGO_BUILD_TARGET"], *arguments, *skip, "--", "--list"],
+                                  stdout=subprocess.PIPE, text=True, check=False)
+          found = [line.removesuffix(": test") for line in listed.stdout.splitlines() if line.endswith(": test")]
+          if found or listed.returncode:
+              print("::error title=FreeBSD doc tests::host-build cannot run doc tests"
+                    + (": " + ", ".join(found) if found else f"; listing them ended with status {listed.returncode}"))
+              sys.exit(1)
+          print(f"No doc tests in {len(tested)} libraries")
+          PY
+      - name: Archive the tests
+        id: archive
+        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        timeout-minutes: 60
+        shell: bash
+        env:
+          ARCHIVE_ARGS: ${{ steps.cross.outputs.archive-args }}
+          RUN_ARGS: ${{ steps.cross.outputs.run-args }}
+        run: |
+          # A caller can use this workflow more than once in a run, so each archive gets its own name.
+          echo "artifact=freebsd-tests-x86_64-$(uuidgen)" >> "$GITHUB_OUTPUT"
+          mkdir -p ~/craft-freebsd-tests
+          printf '%s\n' "$RUN_ARGS" > ~/craft-freebsd-tests/run-args.json
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          options = ["--workspace", "--locked", "--target", os.environ["CARGO_BUILD_TARGET"], *json.loads(os.environ["ARCHIVE_ARGS"])]
+          # nextest archives only the files directly in a build script's OUT_DIR. The OUT_DIR of each
+          # workspace package is an extra path, so tests also find the folders written there.
+          # A `profile.default.archive.include` in the caller's own nextest config replaces this list.
+          listed = json.loads(subprocess.run(["cargo", "nextest", "list", "--list-type", "binaries-only", "--message-format", "json",
+                                              *options], check=True, stdout=subprocess.PIPE, text=True).stdout)
+          folders = sorted(set((listed["rust-build-meta"].get("build-script-out-dirs") or {}).values()))
+          config = os.path.join(os.environ["RUNNER_TEMP"], "nextest-out-dirs.toml")
+          with open(config, "w", encoding="utf-8") as file:
+              file.write("[profile.default]\narchive.include = [\n")
+              for folder in folders:
+                  file.write(f'  {{ path = {json.dumps(folder)}, relative-to = "target", depth = "infinite", on-missing = "error" }},\n')
+              file.write("]\n")
+          os.execvp("cargo", ["cargo", "nextest", "archive", "--archive-file", os.path.expanduser("~/craft-freebsd-tests/tests.tar.zst"),
+                              "--tool-config-file", f"craft-freebsd:{config}", *options])
+          PY
+          ls -l ~/craft-freebsd-tests
+      - name: Upload the tests
+        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.archive.outputs.artifact }}
+          path: ~/craft-freebsd-tests/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+      # Cargo compiles the tests of procedural macros for Linux, so they run here and not in the
+      # guest. They run after the upload, so the guest runs the other tests when one of them fails.
+      - name: Run the tests of procedural macros
+        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        timeout-minutes: 60
+        shell: bash
+        env:
+          ARCHIVE_ARGS: ${{ steps.cross.outputs.archive-args }}
+          RUN_ARGS: ${{ steps.cross.outputs.run-args }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          os.execvp("cargo", ["cargo", "nextest", "run", "--workspace", "--locked",
+                              "--target", os.environ["CARGO_BUILD_TARGET"], "-E", "platform(host)", "--no-tests=pass",
+                              *json.loads(os.environ["ARCHIVE_ARGS"]), *json.loads(os.environ["RUN_ARGS"])])
+          PY
+      - name: Report final resources
+        if: always() && !cancelled()
+        continue-on-error: true
+        shell: bash
+        run: |
+          df -h /
+          free -h
+          sudo -n dmesg --color=never | grep -Ei 'out of memory|oom-kill|killed process' | tail -n 30 || true
+
+  # With host-build, this job runs the tests that `host-build` compiled and checks the package, both
+  # for x86_64 only. It starts when the aarch64 build failed too; without the x86_64 archive it
+  # stops before the download.
   freebsd:
-    name: FreeBSD 15 ${{ matrix.arch }} (build + test)
+    name: FreeBSD 15 ${{ matrix.arch }} (${{ inputs.host-build && 'test' || 'build + test' }})
+    needs: host-build
+    if: ${{ !cancelled() && (!inputs.host-build || ((!inputs.skip-tests || inputs.run-package-check) && (inputs.architectures == '' || contains(inputs.architectures, 'x86_64')))) }}
     runs-on: ubuntu-latest
     # With run-package-check, the x86_64 leg builds and tests in up to 260 minutes and then
     # builds the release package in 53 to 81 more. GitHub stops a hosted job at 360 minutes.
@@ -104,7 +389,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.architectures != '' && inputs.architectures || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["x86_64"]' || '["x86_64","aarch64"]')) }}
+        arch: ${{ fromJSON(inputs.host-build && '["x86_64"]' || inputs.architectures != '' && inputs.architectures || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["x86_64"]' || '["x86_64","aarch64"]')) }}
     env:
       CARGO_BUILD_EXTRA_ARGS: ${{ inputs.cargo-build-extra-args }}
       CARGO_TEST_EXTRA_ARGS: ${{ inputs.cargo-test-extra-args }}
@@ -140,6 +425,25 @@ jobs:
             x86_64|aarch64) ;;
             *) echo "::error::unsupported architecture '$ARCH' (use x86_64 or aarch64)"; exit 1 ;;
           esac
+      # download-artifact without a name would fetch every artifact of the run.
+      - name: Check that the Linux build has tests
+        if: inputs.host-build && !inputs.skip-tests
+        shell: bash
+        env:
+          TESTS: ${{ needs.host-build.outputs.tests }}
+        run: |
+          if [ -z "$TESTS" ]; then
+            echo "::error::the x86_64 build on Linux uploaded no tests; see its job"
+            exit 1
+          fi
+      # Downloaded before the VM starts, and outside ~/work, which every guest step copies to the VM.
+      - name: Download the tests built on Linux
+        if: inputs.host-build && !inputs.skip-tests
+        timeout-minutes: 15
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.host-build.outputs.tests }}
+          path: ~/craft-freebsd-tests
       # Validate environment data before starting the VM. Never interpolate it into shell source.
       - name: Validate build concurrency
         shell: bash
@@ -389,7 +693,8 @@ jobs:
       # restore the package and save steps copy only the profiles this job exports from the guest.
       - name: Restore FreeBSD Cargo cache
         id: cargo-cache
-        if: inputs.nightly-app == ''
+        # With host-build the guest builds only the release package.
+        if: inputs.nightly-app == '' && !inputs.host-build
         continue-on-error: true
         timeout-minutes: 20
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
@@ -433,7 +738,7 @@ jobs:
       # save the Cargo cache when the build runs out of time, or to build the package.
       - name: Build and test
         id: build
-        if: inputs.nightly-app == ''
+        if: inputs.nightly-app == '' && !inputs.host-build
         timeout-minutes: 260
         shell: freebsd {0}
         env:
@@ -647,6 +952,64 @@ jobs:
           CRAFT_TESTS
             fi
           fi
+      # The checkout has the same path in the guest as on the runner that built the tests, so the
+      # paths compiled into them hold. The tests run as an ordinary user, as in "Build and test",
+      # and find the same Rust toolchain: some tests start cargo or rustc.
+      - name: Copy the tests to the guest
+        if: inputs.host-build && !inputs.skip-tests
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -C ~/craft-freebsd-tests -cf - tests.tar.zst run-args.json |
+            ssh freebsd 'mkdir -p /var/tmp/craft-tests && tar -xf - -C /var/tmp/craft-tests'
+          rm -rf ~/craft-freebsd-tests
+      - name: Run the tests built on Linux
+        if: inputs.host-build && !inputs.skip-tests
+        timeout-minutes: 180
+        shell: freebsd {0}
+        run: |
+          set -eu
+          [ ! -f "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
+          git config --global --add safe.directory "*"
+          rustc --version
+          if [ -d craft-fonts ]; then export CRAFT_FONTS_DIR="$PWD/craft-fonts"; fi
+          if [ "${{ inputs.require-craft-fonts }}" = true ]; then export CRAFT_FONTS_REQUIRED=1; fi
+          if [ -f craft-i18n.rev ]; then export CRAFT_I18N_DIR="$PWD/craft-i18n" CRAFT_I18N_REQUIRED=1; fi
+          id craft-test >/dev/null 2>&1 || pw useradd craft-test -m -s /bin/sh
+          # The folder nextest extracts, for tests that read the variable.
+          export CARGO_TARGET_DIR=/var/tmp/craft-tests/target
+          mkdir -p "$CARGO_HOME"
+          # rustup's toolchains stay under /root; tests write the target, Cargo's cache and the checkout.
+          rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+          chmod 755 /root
+          chown -R craft-test /var/tmp/craft-tests "$CARGO_HOME" "$PWD"
+          HOME=/home/craft-test RUSTUP_HOME=$rustup_home su -m craft-test -c 'python3 -' <<'PY'
+          import json
+          import os
+
+          tests = "/var/tmp/craft-tests"
+          with open(f"{tests}/run-args.json", encoding="utf-8") as file:
+              arguments = json.load(file)
+          # Through cargo, which sets CARGO for the tests that start it.
+          os.execvp("cargo", ["cargo", "nextest", "run", "--archive-file", f"{tests}/tests.tar.zst",
+                              "--extract-to", tests, "--workspace-remap", os.getcwd(), "--no-tests=warn",
+                              "-E", "platform(target)", *arguments])
+          PY
+          # Free the disk for the release build.
+          rm -rf /var/tmp/craft-tests
+      # The guest runs its tests even when the Linux job failed after the upload, but builds no
+      # package: a failed procedural macro test or a refused input stops the package steps here.
+      - name: Check the Linux build
+        if: inputs.host-build
+        shell: bash
+        env:
+          RESULT: ${{ needs.host-build.result }}
+        run: |
+          if [ "$RESULT" != success ]; then
+            echo "::error title=FreeBSD host-build::the Linux job ended with '$RESULT', so the package steps do not run"
+            exit 1
+          fi
       # package.sh builds for the guest's own architecture, so the cross-compiled aarch64
       # leg stops after the build. The package step deletes the debug profile, so only this step
       # can copy it to the cache. The copy updates the restored host copy in place; without a
@@ -656,7 +1019,7 @@ jobs:
         id: package-cache
         continue-on-error: true
         timeout-minutes: 10
-        if: inputs.run-package-check && matrix.arch != 'aarch64'
+        if: inputs.run-package-check && matrix.arch != 'aarch64' && !inputs.host-build
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
         with:
           phase: package

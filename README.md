@@ -589,6 +589,26 @@ available to builds, default tests and custom tests through `CRAFT_FONTS_DIR`. S
 the checkout is missing.
 The application's build script validates its required font faces.
 
+`host-build: true` (default `false`) compiles the workspace on the Linux runner instead of in the
+VM, for workspaces whose build does not fit in the guest's memory and time. A `build on Linux` job for
+each architecture runs `cargo build --workspace --all-targets --locked` with clang and lld against a
+FreeBSD sysroot (`actions/freebsd-host-build`), with the runner's whole memory and compressed swap.
+It stops the build after 180 minutes. The `x86_64` job uploads the tests as a nextest archive, and the
+VM job only runs them, as `craft-test` and for at most 180 minutes. With `run-package-check` the VM job
+then builds and checks the package as before. The `aarch64` tests are built, not run, as in the VM.
+With `host-build`:
+
+- no Cargo cache is restored or saved;
+- `cargo-test-extra-args` is split: Cargo's options go to `cargo nextest archive`, and
+  `--no-fail-fast`, test names and the test harness options go to `cargo nextest run`. `--config`
+  applies to the build only, so a configuration file or an `env` setting in it fails the job.
+  `--doc`, `--no-run`, `--manifest-path`, `--target`, `--target-dir`, `--artifact-dir`, more than one
+  test name before `--` and harness options that nextest lacks fail the job. `--manifest-path`,
+  `--target`, `--target-dir` and `--artifact-dir` in `cargo-build-extra-args` fail it too;
+- `test-runner` must be `nextest`, and `custom-test-command` and `nightly-app` must be empty;
+- the job fails if a workspace library has doc tests, because a Linux runner cannot run them for
+  FreeBSD.
+
 Tests (default and custom) run as an ordinary user, `craft-test`, not root: root is never
 refused a file, so a test that expects "permission denied" would fail. The build and packaging
 stay root.
@@ -1497,6 +1517,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/checkout-craft-fonts`: Checks out `storytold/craft-fonts` at a designated ref.
 - `actions/checkout-craft-i18n`: Checks out `storytold/craft-i18n` at the caller's `craft-i18n.rev`, if any, and sets `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`.
 - `actions/resolve-version`: Slices version from `packaging/env.sh` and validates format.
+- `actions/freebsd-host-build`: Prepares an Ubuntu runner to build a Rust workspace for FreeBSD without a VM: installs clang and lld, makes a sysroot in `/var/tmp/craft-freebsd`, adds the target to the workspace's toolchain, and sets `CARGO_BUILD_TARGET` and the linker, C compiler and pkg-config variables for later steps. `base.txz` is checked against the release's `MANIFEST`, the package catalog against the signing key `base.txz` ships, and each package against the catalog. Inputs: `arch` (`x86_64` or `aarch64`), `release` (for example `15.1`) and `packages`, all required, and `test-args`, which the outputs `archive-args`, `run-args` and `doc-args` split between `cargo nextest archive`, `cargo nextest run` and `cargo test --doc` as JSON arrays (`doc-args` is `null` when the arguments select targets or a test).
 - `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`).
 - `actions/install-wix`: Installs WiX toolset and UI/Util extensions.
 - `actions/install-nfpm`: Installs `nfpm` with strict SHA256 checksum verification.
@@ -1729,6 +1750,7 @@ using `uses` cannot set `timeout-minutes`.
 | Release web-optimize (wasm-opt and packaging) | 45 |
 | Release FreeBSD | 300 |
 | Standalone FreeBSD build, test and optional package | 360 |
+| Standalone FreeBSD build on Linux (`host-build`), per architecture | 240 |
 | Windows ARM64 package / install | 180 / 30 |
 | CI gate, per leg (`timeout-minutes` input) | 60 |
 | Changed paths | 5 |

@@ -1,0 +1,73 @@
+name: Set up a FreeBSD build on a Linux runner
+description: >-
+  Prepares an Ubuntu runner to build a Rust workspace for FreeBSD without a FreeBSD guest. Installs
+  clang and lld, makes a sysroot from the release's base.txz and the named packages, adds the
+  target to the workspace's Rust toolchain, and sets the Cargo, cc and pkg-config variables for the
+  later steps. Run it in the checkout, so that rust-toolchain.toml selects the toolchain.
+
+inputs:
+  arch:
+    description: Target architecture (x86_64 or aarch64)
+    required: true
+  release:
+    description: FreeBSD release, for example 15.1
+    required: true
+  packages:
+    description: FreeBSD packages whose headers and libraries the build needs, separated by whitespace
+    required: true
+  test-args:
+    description: Extra cargo test arguments to split between cargo nextest archive and cargo nextest run
+    default: ""
+
+outputs:
+  archive-args:
+    description: The cargo nextest archive part of test-args, as a JSON array
+    value: ${{ steps.args.outputs.archive }}
+  run-args:
+    description: The cargo nextest run part of test-args, as a JSON array
+    value: ${{ steps.args.outputs.run }}
+  doc-args:
+    description: The cargo test --doc part of test-args, as a JSON array, or null when cargo test would run no doc tests
+    value: ${{ steps.args.outputs.doc }}
+
+runs:
+  using: composite
+  steps:
+    - name: Split the test arguments
+      id: args
+      shell: bash
+      env:
+        CARGO_TEST_EXTRA_ARGS: ${{ inputs.test-args }}
+      run: python3 -I "$GITHUB_ACTION_PATH/nextest_args.py"
+    - name: Install clang and lld
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends clang lld llvm pkg-config zstd
+        clang --version
+    - name: Make the FreeBSD sysroot
+      shell: bash
+      env:
+        ARCH: ${{ inputs.arch }}
+        RELEASE: ${{ inputs.release }}
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        read -r -d '' -a packages <<<"$PACKAGES" || true
+        root=/var/tmp/craft-freebsd
+        mkdir -p "$root"
+        python3 -I "$GITHUB_ACTION_PATH/sysroot.py" --arch "$ARCH" --release "$RELEASE" --root "$root" "${packages[@]}"
+    - name: Add the FreeBSD target to the Rust toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        # In the checkout, rustc resolves to the toolchain rust-toolchain.toml names, and rustup
+        # installs it on first use.
+        sysroot=$(rustc --print sysroot)
+        rustup target add --toolchain "${sysroot##*/}" "$CARGO_BUILD_TARGET"
+        # Compile and link a program before the long build starts.
+        check=$(mktemp -d)
+        printf 'fn main() {}\n' > "$check/check.rs"
+        rustc --edition 2021 --target "$CARGO_BUILD_TARGET" -C linker=/var/tmp/craft-freebsd/cc -o "$check/check" "$check/check.rs"
+        rustc --version
