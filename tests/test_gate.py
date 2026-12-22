@@ -7,15 +7,18 @@ from unittest import mock
 import ast
 import contextlib
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -404,7 +407,7 @@ class GateWorkflowTests(unittest.TestCase):
 
     def test_first_party_actions_share_reviewed_revision(self):
         expected = {'main-ci-turn', 'select-platforms', 'gate-setup', 'gate-run', 'restore-mtimes', 'cache-trim', 'unreached-rs', 'warm-merge',
-                    'cache-prune'}
+                    'cache-prune', 'add-swap'}
         actual = set()
         prefix = 'storytold/craft-common-actions/actions/'
         for _, job in JOBS.items():
@@ -497,7 +500,12 @@ class GateTimeoutTests(unittest.TestCase):
         for job_id, s in all_steps():
             if s.get('uses') == 'storytold/craft-common-actions/actions/gate-run@' + OWN_ACTION_REV:
                 with self.subTest(job=job_id, step=s['name']):
-                    self.assertEqual(s['with']['timeout-minutes'], '${{ inputs.gate-timeout-minutes }}')
+                    for part in ('test', 'warm', 'shard'):
+                        for shard_minutes, expected in ((0, '140'), (-1, '140'), (90, '90' if part == 'shard' else '140')):
+                            context = {'matrix': {'part': part}, 'inputs': {
+                                'gate-timeout-minutes': 140, 'shard-gate-timeout-minutes': shard_minutes}}
+                            self.assertEqual(str(Expression(context)(s['with']['timeout-minutes'])),
+                                             expected if JOBS[job_id]['steps'] == STEPS else '140')
 
     def test_no_limit_runs_the_command_as_before(self):
         self.assertEqual(self.run_gate('echo ran; exit 3', '0'), (3, 'ran\n'))
@@ -529,6 +537,112 @@ class GateTimeoutTests(unittest.TestCase):
         status, out = self.run_gate('echo ran', '1.5')
         self.assertEqual(status, 0)
         self.assertIn('Gate timeout not set', out)
+
+
+class CargoStallTests(unittest.TestCase):
+    """Cargo fetches git dependencies through curl, which ends a stalled transfer, only when its HTTP
+    settings are not the defaults. Every command that may run cargo needs such a setting."""
+
+    def seconds(self, run, **env):
+        """What the command sees in HTTP_TIMEOUT."""
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run],
+                cwd=directory, capture_output=True, text=True, timeout=60,
+                env={**{k: v for k, v in os.environ.items() if k != 'HTTP_TIMEOUT'}, 'RUNNER_TEMP': directory,
+                     'RUNNER_OS': 'Linux', **env})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+    def test_commands_run_with_a_cargo_network_timeout(self):
+        show = 'echo "${HTTP_TIMEOUT-unset}"'
+        git_sources = yaml.load((ROOT / 'actions/check-git-sources/action.yml').read_text(),
+                                Loader=yaml.BaseLoader)['runs']['steps'][0]
+        for name, run, env in [
+            ('gate', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '0'}),
+            ('gate with a limit', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '5'}),
+            ('caller setup', step('Caller setup')['run'], {'SETUP': show}),
+            # `python3 "$CHECK_PATH"` runs this in place of the check, whose `cargo metadata` fetches.
+            ('git sources', git_sources['run'], {
+                'CHECK_PATH': '-cimport os; print(os.environ.get("HTTP_TIMEOUT", "unset"))',
+                'WORKSPACE_DIR': '.', 'ALLOWED_PREFIX': ''}),
+        ]:
+            with self.subTest(name):
+                self.assertRegex(self.seconds(run, **env), r'^[1-9][0-9]*$')
+                self.assertEqual(self.seconds(run, HTTP_TIMEOUT='7', **env), '7')
+
+    def test_every_other_job_that_runs_cargo_has_a_network_timeout(self):
+        # cargo at the start of a command, so not under `timeout`, or an app's build script.
+        cargo = re.compile(r'''(?m)(?:^|[;|&({]|\b(?:if|then|do)\b)\s*(?:\w+=\S*\s+)*cargo(?:\s+\+\S+)?\s+[a-z]'''
+                           r'''|["']cargo["'],|packaging/\S*(?:package|nightly)\.(?:sh|ps1)''')
+        found = 0
+        for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
+            if path.name == 'gate.yml':  # Its commands go through gate-run and gate-setup.
+                continue
+            workflow = yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+            for job_id, job in workflow['jobs'].items():
+                env = {**workflow.get('env', {}), **job.get('env', {})}
+                runs = '\n'.join(re.sub(r'(?m)^\s*#.*$', '', s.get('run', '')) for s in job.get('steps', []))
+                if not cargo.search(runs) and not any(name.startswith('CARGO_') for name in env):
+                    continue
+                found += 1
+                with self.subTest(workflow=path.name, job=job_id):
+                    self.assertRegex(env.get('HTTP_TIMEOUT', ''), r'^[1-9][0-9]*$')
+                    # A virtual machine's guest sees only the variables its step forwards.
+                    for s in job.get('steps', []):
+                        if 'envs' in s.get('with', {}):
+                            self.assertIn('HTTP_TIMEOUT', s['with']['envs'].split())
+        self.assertGreater(found, 0)
+
+
+@unittest.skipUnless(os.environ.get('RUN_NATIVE_CARGO_FIXTURE') == '1', 'native Cargo fixture opt-in')
+class NativeCargoStallTests(unittest.TestCase):
+    def test_a_stalled_git_fetch_ends_and_is_retried(self):
+        requests = []
+        release = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                if len(requests) > 1:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/x-git-upload-pack-advertisement')
+                self.end_headers()
+                self.wfile.write(b'001e# service=git-upload-pack\n')
+                self.wfile.flush()
+                release.wait()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'src').mkdir()
+            Path(directory, 'src/lib.rs').write_text('')
+            Path(directory, 'Cargo.toml').write_text(
+                '[package]\nname = "stall"\nversion = "0.1.0"\nedition = "2021"\n'
+                f'[dependencies]\ndep = {{ git = "http://127.0.0.1:{server.server_port}/dep.git" }}\n')
+            env = {k: v for k, v in os.environ.items() if k not in ('CARGO_HTTP_TIMEOUT', 'HTTP_TIMEOUT')}
+            gate = subprocess.Popen(
+                ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', RUN_STEP['run']],
+                cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+                env={**env, 'GATE': 'cargo fetch', 'GATE_TIMEOUT': '0', 'CARGO_NET_RETRY': '1',
+                     'CARGO_HOME': f'{directory}/cargo-home', 'RUNNER_TEMP': directory, 'RUNNER_OS': 'Linux'})
+            try:
+                # The step's own limit on a stall is 60 s.
+                out, _ = gate.communicate(timeout=150)
+            except subprocess.TimeoutExpired:
+                os.killpg(gate.pid, signal.SIGKILL)
+                out, _ = gate.communicate()
+                self.fail(f'cargo still waits on the stalled connection:\n{out}')
+        self.assertNotEqual(gate.returncode, 0, out)
+        self.assertGreater(len(requests), 1, out)
 
 
 class CallerEnvironmentTests(unittest.TestCase):
@@ -3007,13 +3121,15 @@ class MarkdownOnlyTests(unittest.TestCase):
 
     def test_a_failed_matcher_does_not_skip_the_shards(self):
         script = "python3() { echo 'Matcher failed' >&2; return 1; }\n" + self.STEP['run']
-        status, out, outputs, _ = run_script(script, {'LABEL': '', 'LABELS': '[]', 'PATHS': 'docs/*'})
+        status, out, outputs, _ = run_script(script, {'LABEL': '', 'LABELS': '[]', 'PATHS': 'docs/*',
+                                                        'CHECKOUT_OUTCOME': 'success'})
         self.assertIn('Matcher failed', out)
         self.assertNotIn('markdown-only=true', outputs, out)
         self.assertEqual(status, 0, out)
         self.assertEqual(outputs, ['markdown-only=false'], out)
 
-    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False, base=None, messages=None):
+    def run_step(self, changes, labels='[]', label='full-ci', paths='', plant_modules=False, base=None, messages=None,
+                 checkout_outcome='success'):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
                 subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
@@ -3056,7 +3172,7 @@ class MarkdownOnlyTests(unittest.TestCase):
                 status, out, outputs, _ = run_script(
                     self.STEP['run'],
                     {'LABEL': label, 'LABELS': labels, 'PATHS': paths, 'GITHUB_WORKSPACE': directory,
-                     'RUNNER_TEMP': temp}, working_directory)
+                     'RUNNER_TEMP': temp, 'CHECKOUT_OUTCOME': checkout_outcome}, working_directory)
             self.assertEqual(status, 0, out)
             if messages is not None:
                 messages.append(out)
@@ -3090,6 +3206,20 @@ class MarkdownOnlyTests(unittest.TestCase):
             with self.subTest(path=path):
                 result, _ = self.run_decision(self.raw_entry('README.md') + self.raw_entry(path))
                 self.assertEqual(result, 'false')
+
+    def test_markdown_only_checkout_failure_keeps_the_full_gate(self):
+        checkout = next(s for s in JOBS['select']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        call = dict(event='pull_request', markdown_only_skips_tests=True, archive_command='cargo nextest archive', **SHARDED)
+        for extra, optional in (({}, True), ({'select_os': '["ubuntu-24.04"]'}, False),
+                                ({'select_tests': True}, False)):
+            with self.subTest(extra=extra):
+                expression = Expression(caller(**call, **extra))
+                self.assertEqual(expression(checkout.get('continue-on-error', '${{ false }}')), optional)
+        outputs = self.run_step({'README.md': '# changed\n'}, checkout_outcome='failure')
+        self.assertEqual(outputs, ['markdown-only=false'])
+        legs = graph(**call, select_outputs=dict(line.split('=', 1) for line in outputs))
+        self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in legs])
+        self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in legs])
 
     def test_the_step_runs_outside_the_checkout(self):
         self.assertEqual(self.STEP.get('working-directory', '').strip(), '${{ runner.temp }}')
@@ -3199,6 +3329,8 @@ class MarkdownOnlyTests(unittest.TestCase):
         archive = dict(archive_command='cargo nextest archive', **SHARDED)
         legs = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'true'}, **archive)
         self.assertEqual([(job, name) for job, name, _, _ in legs], [('result', 'gate (ubuntu-24.04)')])
+        marker_steps = {"Download the shards' results", "Download the build's result"}
+        self.assertTrue(marker_steps.isdisjoint(name for name, _, _ in legs[0][3]))
         result = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
         status, out, _, _ = run_script(result['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
                                                        'BUILD': 'true', 'MARKDOWN_ONLY': 'true',
@@ -3211,6 +3343,7 @@ class MarkdownOnlyTests(unittest.TestCase):
         unchanged = graph(event='pull_request', ref='x', select_outputs={'markdown-only': 'false'}, **archive)
         self.assertIn('build (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
         self.assertIn('test 3/3 (ubuntu-24.04)', [name for _, name, _, _ in unchanged])
+        self.assertTrue(marker_steps.issubset(name for name, _, _ in leg(unchanged, 'gate (ubuntu-24.04)')))
 
 
 class TestSelectionTests(unittest.TestCase):
@@ -3220,6 +3353,24 @@ class TestSelectionTests(unittest.TestCase):
     def call(self, selection, **call):
         return graph(selection=selection, event='pull_request', ref='x', select_tests=True, shard_members=self.MEMBERS,
                      **SHARDED, **call)
+
+    def test_select_runs_when_the_call_needs_selection_or_validation(self):
+        def selected(cancelled=False, turn_result='success', turn_run='true', **inputs):
+            context = caller(**inputs)
+            context['cancelled'] = cancelled
+            context['needs'] = {'main-ci-turn': {'result': turn_result, 'outputs': {'run': turn_run}}}
+            return Expression.truthy(Expression(context)(JOBS['select']['if']))
+
+        self.assertFalse(selected())
+        self.assertFalse(selected(select_os=''))
+        for inputs in (dict(select_os='["ubuntu-24.04"]'), dict(select_tests=True), dict(shard_members='app'),
+                       dict(test_shards=2), dict(archive_command='a'), dict(shard_archives=True),
+                       dict(add_swap=True), dict(warm_split=True)):
+            with self.subTest(inputs=inputs):
+                self.assertTrue(selected(**inputs))
+        self.assertFalse(selected(cancelled=True, add_swap=True))
+        self.assertFalse(selected(turn_result='cancelled', add_swap=True))
+        self.assertFalse(selected(turn_run='false', add_swap=True))
 
     def test_off_by_default_and_no_leg_gets_the_variables(self):
         legs = graph(**SHARDED)
@@ -3726,10 +3877,73 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(ran(steps, 'Archive path')[1], {'FILE': '/runner/temp/gate-archive/nextest-archive.tar.zst'})
         self.assertEqual(ran(steps, 'Gate')[0]['command'], SHARDED['shard_command'])
 
+    def test_archive_retry_is_bounded_and_only_the_first_failure_is_tolerated(self):
+        first = step('Download the test archive')
+        clear = step('Clear the failed download')
+        retry = step('Retry the test archive download')
+        self.assertEqual(first['id'], 'archive-download')
+        self.assertEqual(first['continue-on-error'], 'true')
+        self.assertNotIn('continue-on-error', retry)
+        self.assertEqual(first['timeout-minutes'], '15')
+        self.assertEqual(retry['timeout-minutes'], '15')
+        self.assertEqual(first['uses'], retry['uses'])
+        self.assertEqual(first['with'], retry['with'])
+        self.assertEqual(retry['if'], first['if'] + " && steps.archive-download.outcome == 'failure'")
+        self.assertEqual(clear['if'], retry['if'])
+        for outcome, part, archive, expected in (
+            ('success', 'shard', 'archive', False),
+            ('failure', 'shard', 'archive', True),
+            ('cancelled', 'shard', 'archive', False),
+            ('failure', 'full', 'archive', False),
+            ('failure', 'shard', '', False),
+        ):
+            expression = Expression({'steps': {'archive-download': {'outcome': outcome}},
+                                     'matrix': {'part': part}, 'inputs': {'archive-command': archive}})
+            self.assertEqual(Expression.truthy(expression.evaluate(retry['if'])), expected)
+        with tempfile.TemporaryDirectory() as temp:
+            partial = Path(temp, 'gate-archive')
+            partial.mkdir()
+            (partial / 'partial.tar.zst').write_bytes(b'partial')
+            status, out, _, _ = run_script(clear['run'], {'DIR': str(partial)})
+            self.assertEqual(status, 0, out)
+            self.assertFalse(partial.exists())
+
     def test_only_the_shards_wait_for_the_build(self):
         self.assertEqual(waits_for('lint'), ['select'])
         self.assertEqual(waits_for('gate'), ['select', 'build'])
         self.assertIn("needs.build.result != 'failure'", JOBS['gate']['if'])
+
+
+class AddSwapTests(unittest.TestCase):
+    SWAP = 'storytold/craft-common-actions/actions/add-swap@main'
+
+    def test_no_job_adds_swap_by_default(self):
+        self.assertEqual((INPUTS['add-swap']['type'], INPUTS['add-swap']['default']), ('boolean', 'false'))
+        for _, name, _, steps in graph(**ARCHIVED):
+            self.assertNotIn('Add swap', [n for n, _, _ in steps], name)
+
+    def test_only_build_references_the_add_swap_action(self):
+        for job_id, job in JOBS.items():
+            with self.subTest(job=job_id):
+                uses = [step.get('uses') for step in job.get('steps', [])]
+                self.assertEqual(uses.count(self.SWAP), 1 if job_id == 'build' else 0)
+
+    def test_add_swap_requires_the_archive_build(self):
+        with self.assertRaisesRegex(AssertionError, 'add-swap needs archive-command'):
+            graph(add_swap=True)
+
+    def test_only_the_build_job_adds_swap_after_its_setup_and_before_the_archive(self):
+        legs = graph(add_swap=True, **ARCHIVED)
+        names = [n for n, _, _ in leg(legs, 'build (ubuntu-24.04)')]
+        self.assertEqual(names.count('Add swap'), 1)
+        self.assertLess(names.index('Add swap'), names.index('Build the test archive'))
+        # The setup restores the cache, so the swap file is sized from the space that is left.
+        steps = JOBS['build']['steps']
+        uses = [s.get('uses') for s in steps]
+        self.assertGreater(uses.index(self.SWAP), uses.index(SETUP_ACTION))
+        for _, name, _, steps in legs:
+            if not name.startswith('build '):
+                self.assertNotIn('Add swap', [n for n, _, _ in steps], name)
 
 
 SHARD_ARCHIVES = dict(ARCHIVED, shard_archives=True)
@@ -3842,7 +4056,7 @@ class MainCiTurnTests(unittest.TestCase):
 
     def test_a_superseded_main_run_runs_no_leg(self):
         # Every job must wait for the turn, or a superseded push still starts it on its runner. A
-        # newer push cancels a waiting turn, which leaves no outputs.
+        # turn replaced while still queued concludes cancelled and leaves no outputs.
         for call in self.CALLS:
             with self.subTest(call=sorted(call)):
                 self.assertTrue(graph(turn={'run': 'true'}, **call))
@@ -3862,7 +4076,7 @@ class MainCiTurnTests(unittest.TestCase):
             context['github'].update(workflow='CI', ref=f'refs/heads/{ref}', run_id=run_id)
             return Expression(context)(concurrency['group'].strip())
 
-        # A newer push cancels the older run's waiting turn...
+        # A newer push queues behind the older run's turn (replacing only a queued one)...
         self.assertEqual(group(1), group(2))
         # ...but never the turn of another gate call in the same run,
         self.assertNotEqual(group(1), group(1, os='["windows-latest"]'))
@@ -3870,6 +4084,12 @@ class MainCiTurnTests(unittest.TestCase):
         # nor anything in runs the turn does not apply to.
         self.assertNotEqual(group(1, event='pull_request', ref='1/merge'), group(2, event='pull_request', ref='1/merge'))
         self.assertNotEqual(group(1, main_ci_interval_minutes=0), group(2, main_ci_interval_minutes=0))
+
+    def test_neither_turn_entry_point_cancels_a_started_turn(self):
+        # A newer push may only replace a queued turn; cancelling a started one left nightly commits without CI.
+        standalone = yaml.load((ROOT / '.github/workflows/main-ci-turn.yml').read_text(), Loader=yaml.BaseLoader)
+        for job in (JOBS['main-ci-turn'], standalone['jobs']['turn']):
+            self.assertEqual(job['concurrency']['cancel-in-progress'], 'false')
 
     def test_a_run_given_its_turn_runs_what_a_run_without_one_runs(self):
         for call in self.CALLS:

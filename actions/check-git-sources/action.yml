@@ -22,4 +22,7 @@ runs:
         CHECK_PATH: ${{ github.action_path }}/check_git_sources.py
         WORKSPACE_DIR: ${{ inputs.working-directory }}
         ALLOWED_PREFIX: ${{ inputs.allowed-prefix }}
-      run: python3 "$CHECK_PATH" --directory "$WORKSPACE_DIR" --allowed-prefix "$ALLOWED_PREFIX"
+      run: |
+        # Ends a stalled fetch of a git dependency, as actions/gate-run explains.
+        export HTTP_TIMEOUT="${HTTP_TIMEOUT:-60}"
+        python3 "$CHECK_PATH" --directory "$WORKSPACE_DIR" --allowed-prefix "$ALLOWED_PREFIX"

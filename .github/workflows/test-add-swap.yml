@@ -1,0 +1,74 @@
+name: add-swap test
+
+on:
+  pull_request:
+    paths:
+      - actions/add-swap/**
+      - .github/workflows/test-add-swap.yml
+  push:
+    branches: [main]
+    paths:
+      - actions/add-swap/**
+      - .github/workflows/test-add-swap.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
+jobs:
+  swap:
+    name: more memory than the runner has
+    # The image the release web jobs use.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./actions/add-swap
+      # Holds 1.3 times the runner's memory, which is what wasm-bindgen needs for VectorCraft's web
+      # build, in pages that compress about as well, and reads it back. Most reads take a minute, and
+      # some take seven. It also fails on a runner image without zswap: the release web job is then
+      # back to swapping to the disk. tests/test_add_swap.py covers the fallback.
+      - name: Read more memory than the runner has
+        shell: python3 -u {0}
+        run: |
+          import mmap, os, time
+          from pathlib import Path
+
+          def meminfo():
+              lines = Path('/proc/meminfo').read_text().splitlines()
+              return {k: int(v.split()[0]) * 1024 for k, v in (line.split(':') for line in lines)}
+
+          MIB = 1 << 20
+          block = b''.join(os.urandom(1024) + bytes(3072) for _ in range(MIB // 4096))
+          size = int(meminfo()['MemTotal'] * 1.3) // MIB
+          memory = mmap.mmap(-1, size * MIB, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+          started = time.monotonic()
+          for i in range(size):
+              memory[i * MIB:(i + 1) * MIB] = block
+          print(f'wrote {size} MiB in {time.monotonic() - started:.0f} s')
+          started = time.monotonic()
+          if any(memory[i * MIB:(i + 1) * MIB] != block for i in range(size)):
+              raise SystemExit('the memory read back differs')
+          print(f'read it in {time.monotonic() - started:.0f} s')
+          info = meminfo()
+          swapped = info['SwapTotal'] - info['SwapFree']
+          compressed, pool = info.get('Zswapped', 0), info.get('Zswap', 0)
+          print(f'swapped {swapped >> 20} MiB, of it in zswap {compressed >> 20} MiB, stored in {pool >> 20} MiB')
+          if compressed < swapped / 2:
+              raise SystemExit('::error::most of the swapped memory is on the disk, not in zswap')
+      - name: Swap counters
+        if: always()
+        run: grep -E 'pswp|zswp|allocstall' /proc/vmstat

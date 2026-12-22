@@ -1,0 +1,153 @@
+name: Craft regression
+
+on:
+  workflow_call:
+    inputs:
+      manifest: { type: string, required: true }
+      profile: { type: string, required: true }
+      target: { type: string, required: true }
+      runner: { type: string, required: true }
+      scenario: { type: string }
+      selected_scenarios:
+        description: JSON array of scenario IDs selected by the matrix planner
+        type: string
+      base: { type: string }
+      source_ref: { type: string }
+      candidate_artifact_id: { type: string }
+      candidate_run_id: { type: string }
+      runner_class: { type: string }
+      desktop_input: { type: boolean, default: false }
+      report_artifact_name: { type: string }
+      report_artifact_prefix:
+        description: Matrix prefix for publishing the latest release report for this target
+        type: string
+    outputs:
+      report_artifact_id:
+        description: Evidence artifact ID for release verification
+        value: ${{ jobs.regression.outputs.report_artifact_id }}
+  workflow_dispatch:
+    inputs:
+      manifest:
+        description: Catalog path in the calling repository
+        type: string
+        required: true
+      profile:
+        description: Test profile
+        type: choice
+        options: [quick, release]
+        default: quick
+      target:
+        description: Target ID from the catalog
+        type: string
+        required: true
+      runner:
+        description: Runner label
+        type: string
+        required: true
+        default: ubuntu-24.04
+      scenario:
+        description: Optional single scenario ID
+        type: string
+      base:
+        description: Optional Git base SHA for quick selection
+        type: string
+      source_ref:
+        description: Optional full source SHA for a staged candidate
+        type: string
+      candidate_artifact_id:
+        description: Artifact ID for candidate.json and staged packages or PR test binaries
+        type: string
+      candidate_run_id:
+        description: Workflow run ID that staged the artifact, defaults to this run
+        type: string
+      runner_class:
+        description: Configured machine class for paired performance checks
+        type: string
+      desktop_input:
+        description: Allow native input on a dedicated release worker with a disposable desktop session
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  regression:
+    name: ${{ inputs.profile }} regression (${{ inputs.target }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+    env:
+      CRAFT_MANIFEST: ${{ inputs.manifest }}
+      CRAFT_PROFILE: ${{ inputs.profile }}
+      CRAFT_TARGET: ${{ inputs.target }}
+      CRAFT_SCENARIO: ${{ inputs.scenario }}
+      CRAFT_SELECTED_SCENARIOS: ${{ inputs.selected_scenarios }}
+      CRAFT_BASE: ${{ inputs.base }}
+    outputs:
+      report_artifact_id: ${{ steps.evidence.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          ref: ${{ inputs.source_ref || github.sha }}
+          fetch-depth: ${{ inputs.base != '' && '0' || '1' }}
+          filter: ${{ inputs.base != '' && 'blob:none' || '' }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: regression-tooling
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Prepare regression workspace
+        id: prepare
+        run: python -B regression-tooling/scripts/craft-regression-workflow.py prepare
+      - name: Plan regression scenarios
+        id: plan
+        if: inputs.candidate_artifact_id != ''
+        run: python -B regression-tooling/scripts/craft-regression-workflow.py plan
+      - name: Download the staged candidate
+        id: candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.candidate_artifact_id != '' && steps.plan.outputs.has_scenarios == 'true'
+        with:
+          artifact-ids: ${{ inputs.candidate_artifact_id }}
+          run-id: ${{ inputs.candidate_run_id || github.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ steps.prepare.outputs.directory }}/staged-candidate
+          digest-mismatch: error
+      - name: Run regression profile
+        env:
+          CRAFT_RUN_DIR: ${{ steps.prepare.outputs.directory }}
+          CRAFT_CANDIDATE: ${{ steps.plan.outputs.has_scenarios == 'true' && inputs.candidate_artifact_id || '' }}
+          CRAFT_RUNNER_CLASS: ${{ inputs.runner_class }}
+          CRAFT_REGRESSION_INTERACTIVE: ${{ inputs.profile == 'release' && inputs.desktop_input && '1' || '0' }}
+        run: python -B regression-tooling/scripts/craft-regression-workflow.py run
+      - name: Report advisory and release results
+        if: always() && steps.prepare.outputs.directory != ''
+        env:
+          CRAFT_RUN_DIR: ${{ steps.prepare.outputs.directory }}
+          CRAFT_PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          CRAFT_DOWNLOAD_OUTCOME: ${{ steps.candidate.outcome }}
+        run: python -B regression-tooling/scripts/craft-regression-workflow.py summarize
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: evidence
+        if: always() && steps.prepare.outputs.directory != ''
+        with:
+          name: ${{ inputs.report_artifact_name || format('regression-{0}-{1}-{2}-{3}-{4}', inputs.profile, inputs.target, inputs.scenario || 'all', github.run_attempt, job.check_run_id) }}
+          path: ${{ steps.prepare.outputs.directory }}/regression-results/
+          if-no-files-found: warn
+      - name: Publish latest matrix report
+        if: always() && inputs.report_artifact_prefix != '' && steps.prepare.outputs.directory != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ format('{0}-{1}-latest', inputs.report_artifact_prefix, inputs.target) }}
+          path: |
+            ${{ steps.prepare.outputs.directory }}/regression-results/report.json
+            ${{ steps.prepare.outputs.directory }}/regression-results/preflight-error.json
+          overwrite: true
+          if-no-files-found: error

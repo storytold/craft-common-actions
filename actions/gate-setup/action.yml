@@ -320,6 +320,8 @@ runs:
         SETUP: ${{ inputs.setup-command }}
       run: |
         set -euo pipefail
+        # Ends a stalled fetch of a git dependency, as actions/gate-run explains.
+        export HTTP_TIMEOUT="${HTTP_TIMEOUT:-60}"
         printf '%s\n' "$SETUP" > "$RUNNER_TEMP/gate-setup.sh"
         bash -euo pipefail "$RUNNER_TEMP/gate-setup.sh"
 

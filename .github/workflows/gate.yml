@@ -106,6 +106,11 @@ on:
         type: string
         required: false
         default: ""
+      add-swap:
+        description: "Requires archive-command. The Linux build job runs actions/add-swap before building the archive. The action creates a swap file only with at least 22 GiB free on / and leaves 20 GiB free. It uses uncompressed disk swap when it cannot enable zswap. Use on runners discarded after the job because the swap file and zswap settings persist"
+        type: boolean
+        required: false
+        default: false
       windows-shard-command:
         description: "shard-command on Windows legs; empty runs `shard-command`"
         type: string
@@ -288,6 +293,11 @@ on:
         type: number
         required: false
         default: 0
+      shard-gate-timeout-minutes:
+        description: "gate-timeout-minutes for the test shards only, which finish long before a cold build needs the whole limit; 0 (default) uses gate-timeout-minutes"
+        type: number
+        required: false
+        default: 0
       main-ci-interval-minutes:
         description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits end cancelled. The wait happens on a GitHub-hosted runner. 0 runs every push at once, as before"
         type: number
@@ -315,17 +325,16 @@ jobs:
   main-ci-turn:
     name: main CI turn
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.main-ci-interval-minutes > 0
-    # A newer push's turn cancels an older run's turn while it still waits, so the older run
-    # concludes cancelled; a run whose turn has ended is not in the group. The group holds one gate
-    # call of the workflow: two calls in one workflow differ in `os` or `cache-name`. A re-run waits
-    # behind the waiting turn instead of cancelling it. Where the turn does not apply, the group is
-    # the run's own, so it cancels nothing.
+    # A turn that has started is never cancelled: a newer push's turn queues behind it and only
+    # replaces an older turn that is still queued. A run whose turn has ended is not in the group.
+    # The group holds one gate call of the workflow: two calls in one workflow differ in `os` or
+    # `cache-name`. Where the turn does not apply, the group is the run's own, so it cancels nothing.
     concurrency:
       group: >-
         ${{ format('main-ci-turn-{0}-{1}-{2}-{3}', github.workflow,
         (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.main-ci-interval-minutes > 0) && github.ref || github.run_id,
         inputs.os, inputs.cache-name) }}
-      cancel-in-progress: ${{ github.run_attempt == '1' }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     # Above the action's wait-minutes, so a long wait ends in a run rather than a timeout.
     timeout-minutes: 320
@@ -334,7 +343,7 @@ jobs:
       decision: ${{ steps.turn.outputs.decision }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Wait for the turn
@@ -353,7 +362,7 @@ jobs:
       contents: read
     name: select legs
     needs: main-ci-turn
-    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.warm-split) }}
+    if: ${{ !cancelled() && needs.main-ci-turn.result != 'cancelled' && needs.main-ci-turn.outputs.run != 'false' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || inputs.shard-members != '' || inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.add-swap || inputs.warm-split) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -366,7 +375,7 @@ jobs:
       warm-namespace: ${{ steps.warm-namespace.outputs.namespace }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Name this call's warm artifacts
@@ -381,8 +390,11 @@ jobs:
               out.write(f'namespace={uuid.uuid4().hex}\n')
           PY
       # The merge commit and its first parent. Other events run every leg without a checkout.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: selection-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request' && ((inputs.select-os != '' && inputs.select-os != '[]') || inputs.select-tests || (inputs.test-shards != 0 && inputs.markdown-only-skips-tests && github.event.action != 'closed'))
+        # Failed Markdown-only checkout falls back to the full gate. Select-platforms still needs a checkout.
+        continue-on-error: ${{ (inputs.select-os == '' || inputs.select-os == '[]') && !inputs.select-tests }}
         with:
           persist-credentials: false
           fetch-depth: 2
@@ -408,13 +420,14 @@ jobs:
       # per runner, as shard 1. With shard-members, the shards the selection needs.
       - name: Shards
         id: shards
-        if: inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.shard-members != '' || inputs.warm-split
+        if: inputs.test-shards != 0 || inputs.archive-command != '' || inputs.shard-archives || inputs.shard-members != '' || inputs.add-swap || inputs.warm-split
         shell: bash
         env:
           SHARDS: ${{ inputs.test-shards }}
           SHARD: ${{ inputs.shard-command }}
           ARCHIVE: ${{ inputs.archive-command }}
           SHARD_ARCHIVES: ${{ inputs.shard-archives }}
+          ADD_SWAP: ${{ inputs.add-swap }}
           SHARD_MEMBERS: ${{ inputs.shard-members }}
           SELECT_TESTS: ${{ inputs.select-tests }}
           SELECTED: ${{ steps.select.outputs.shards }}
@@ -428,6 +441,10 @@ jobs:
           fi
           if [ "$SHARD_ARCHIVES" = true ] && [ -z "$ARCHIVE" ]; then
             echo "::error::shard-archives needs archive-command: it writes the archives"
+            exit 1
+          fi
+          if [ "${ADD_SWAP:-false}" = true ] && [ -z "$ARCHIVE" ]; then
+            echo "::error::add-swap needs archive-command"
             exit 1
           fi
           if [ -n "$SHARD_MEMBERS" ] && [ "$SELECT_TESTS" != true ]; then
@@ -484,8 +501,14 @@ jobs:
           LABEL: ${{ inputs.select-label }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PATHS: ${{ inputs.select-paths }}
+          CHECKOUT_OUTCOME: ${{ steps.selection-checkout.outcome }}
         run: |
           set -euo pipefail
+          if [ "$CHECKOUT_OUTCOME" != success ]; then
+            echo "::warning::The Markdown-only checkout failed; the test shards run."
+            echo "markdown-only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # When the check itself fails, the step reports false and the test shards run.
           if ! result=$(python3 -I - <<'PY'
           import fnmatch
@@ -597,7 +620,7 @@ jobs:
     steps:
       - &harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
           allowed-endpoints: >
@@ -665,6 +688,11 @@ jobs:
           cache-key: ${{ inputs.cache-key }}
           cache-key-files: ${{ inputs.cache-key-files }}
           setup-command: ${{ inputs.setup-command }}
+
+      # After the setup, which restores the cache: the swap file takes part of the space that is left.
+      - name: Add swap
+        if: inputs.add-swap
+        uses: storytold/craft-common-actions/actions/add-swap@main
 
       - &test-selection
         name: Test selection
@@ -1016,11 +1044,27 @@ jobs:
           setup-command: ${{ inputs.setup-command }}
 
       - name: Download the test archive
+        id: archive-download
         if: matrix.part == 'shard' && inputs.archive-command != ''
+        timeout-minutes: 15
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
+        with: &gate-archive-download
           name: gate-archive-${{ matrix.os }}${{ inputs.shard-archives && format('-{0}', matrix.shard) || '' }}
           path: ${{ runner.temp }}/gate-archive
+
+      - name: Clear the failed download
+        if: matrix.part == 'shard' && inputs.archive-command != '' && steps.archive-download.outcome == 'failure'
+        shell: bash
+        env:
+          DIR: ${{ runner.temp }}/gate-archive
+        run: rm -rf -- "$DIR"
+
+      - name: Retry the test archive download
+        if: matrix.part == 'shard' && inputs.archive-command != '' && steps.archive-download.outcome == 'failure'
+        timeout-minutes: 15
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: *gate-archive-download
 
       - name: Archive path
         if: matrix.part == 'shard' && inputs.archive-command != ''
@@ -1056,7 +1100,7 @@ jobs:
             ${{ matrix.part == 'warm' && inputs.warm-command
             || matrix.part == 'shard' && (runner.os == 'Windows' && inputs.windows-shard-command != '' && inputs.windows-shard-command || inputs.shard-command)
             || runner.os == 'Windows' && inputs.windows-command != '' && inputs.windows-command || inputs.command }}
-          timeout-minutes: ${{ inputs.gate-timeout-minutes }}
+          timeout-minutes: ${{ matrix.part == 'shard' && inputs.shard-gate-timeout-minutes > 0 && inputs.shard-gate-timeout-minutes || inputs.gate-timeout-minutes }}
 
       # The marker is saved with the cache entry in rust-cache's post step, where the leg saves.
       - name: Record the cache commit
@@ -1611,19 +1655,20 @@ jobs:
         os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # Each marker is a file named after its leg, so the markers merge into one directory however
       # many there are; a runner with no recorded leg downloads none.
       - name: Download the shards' results
+        if: needs.select.outputs.markdown-only != 'true' || needs.select.result != 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: gate-shard-${{ matrix.os }}-*
           path: ${{ runner.temp }}/gate-result
           merge-multiple: true
       - name: Download the build's result
-        if: inputs.archive-command != ''
+        if: inputs.archive-command != '' && (needs.select.outputs.markdown-only != 'true' || needs.select.result != 'success')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: gate-build-${{ matrix.os }}
