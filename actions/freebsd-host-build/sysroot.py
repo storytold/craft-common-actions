@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Make a FreeBSD sysroot and compiler wrappers on a Linux host, without a FreeBSD guest.
 
-Usage: sysroot.py --arch x86_64|aarch64 --release 15.1 --root DIR [--env-file FILE] PACKAGE...
+Usage: sysroot.py --arch x86_64|aarch64 --release 15.1 --root DIR PACKAGE...
 
 DIR/sysroot gets the headers and libraries of the release's base.txz and of the named packages with
 the packages they depend on. DIR/cc and DIR/c++ run clang for the target with that sysroot, and the
-Cargo, cc and pkg-config settings go to the env file (GITHUB_ENV) as NAME=value lines.
+Cargo, cc and pkg-config settings go to GITHUB_ENV as NAME=value lines.
 
 Every download is checked before it is extracted. base.txz has to match the release's MANIFEST,
 fetched over HTTPS. The package catalog has to carry the signature of the key whose fingerprint
@@ -239,7 +239,6 @@ def main(arguments=None):
     parser.add_argument("--arch", required=True, choices=sorted(ARCHES))
     parser.add_argument("--release", required=True)
     parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("--env-file", type=Path, default=os.environ.get("GITHUB_ENV"))
     parser.add_argument("packages", nargs="+")
     options = parser.parse_args(arguments)
     try:
@@ -249,8 +248,9 @@ def main(arguments=None):
         return 1
     lines = "".join(f"{name}={value}\n" for name, value in environment.items())
     print(lines, end="")
-    if options.env_file:
-        with open(options.env_file, "a", encoding="utf-8") as file:
+    env_file = os.environ.get("GITHUB_ENV")
+    if env_file:
+        with open(env_file, "a", encoding="utf-8") as file:
             file.write(lines)
     return 0
 

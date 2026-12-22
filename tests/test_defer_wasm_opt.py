@@ -1,6 +1,7 @@
 """actions/defer-wasm-opt: the web job records Trunk's wasm-opt calls and web-optimize runs them."""
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -201,6 +202,22 @@ class DeferWasmOptTests(unittest.TestCase):
         self.assertEqual(self.run_script('check-names', '--root', str(self.root), '--out', str(self.out)).returncode, 0)
         (self.root / 'dist/release/app-web-1.0.zip').rename(self.root / 'dist/release/app-web-0.9.zip')
         self.assertNotEqual(self.run_script('check-names', '--root', str(self.root), '--out', str(self.out)).returncode, 0)
+
+    def test_web_optimize_refuses_a_call_the_stand_in_would_not_record(self):
+        self.trunk_toml()
+        self.prepare()
+        self.assertEqual(self.build()[0].returncode, 0)
+        self.assertEqual(self.finish()['deferred'], 'true')
+        calls = self.out / 'calls.jsonl'
+        record = json.loads(calls.read_text().splitlines()[0])
+        for change in ({'flags': ['--symbolmap=/etc/x']}, {'level': '--output=/tmp/x'}, {'version': 'version_1/../x'}):
+            with self.subTest(change=change):
+                calls.write_text(json.dumps(dict(record, **change)) + '\n')
+                result = self.run_script('replay', '--root', str(self.root), '--out', str(self.out), '--wasm-opt', str(self.tool_wrapper))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('would not record', result.stderr)
+                self.assertFalse((self.tool.parent / 'args.txt').exists())
+                shutil.move(self.root / 'dist', self.out / 'dist')
 
     def test_a_build_that_fails_with_the_stand_in_runs_again_with_wasm_opt_in_the_job(self):
         self.trunk_toml()

@@ -94,7 +94,7 @@ jobs:
           cd "$RUNNER_TEMP"
           n="wasm-bindgen-$VERSION-x86_64-unknown-linux-musl"
           url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$VERSION/$n.tar.gz"
-          curl -fsSL --retry 3 -O "$url" -O "$url.sha256sum"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -O "$url" -O "$url.sha256sum"
           # The checksum file names the archive by its path in the release build.
           echo "$(cut -d' ' -f1 "$n.tar.gz.sha256sum")  $n.tar.gz" | sha256sum -c -
           tar -xzf "$n.tar.gz"

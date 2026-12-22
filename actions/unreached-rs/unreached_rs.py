@@ -363,6 +363,9 @@ def main(argv=None):
     ap.add_argument("--base", default="")
     ap.add_argument("--allow", default="", help="newline-separated globs (the text itself, not a file name)")
     args = ap.parse_args(argv)
+    # The base goes to git as a revision, never as an option.
+    if args.base.startswith("-"):
+        ap.error(f"--base {args.base!r} is not a revision")
     if args.mode == "off":
         return 0
     root = Path(os.path.realpath(args.directory))

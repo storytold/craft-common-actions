@@ -26,7 +26,7 @@ rm -f "$pins"
 
 mapfile -t packages < <(dpkg-query -W -f='${Package} ${Architecture} ${Multi-Arch}\n' \
   | awk -v arch="$native" '$2 == arch && $3 == "same" { print $1 }' | sort -u)
-if [ "${#packages[@]}" = 0 ]; then
+if [[ "${#packages[@]}" = 0 ]]; then
   exit 0
 fi
 
@@ -46,7 +46,7 @@ versions=$({ apt-cache show "${args[@]}" 2> "$apt_stderr" || true; } \
          END{if (p != "" && a != "" && v != "") print p, a, v}' \
   | sort -u)
 
-if [ -z "$versions" ]; then
+if [[ -z "$versions" ]]; then
   apt_error=$(head -n 3 "$apt_stderr" | paste -sd ' ' -)
   printf '::warning::install-riscv64-cross: apt-cache show returned no versions%s\n' "${apt_error:+ ($apt_error)}"
   exit 0
@@ -56,7 +56,7 @@ fi
 newest() {
   local best=""
   for v in "$@"; do
-    if [ -z "$best" ] || dpkg --compare-versions "$v" gt "$best"; then
+    if [[ -z "$best" ]] || dpkg --compare-versions "$v" gt "$best"; then
       best=$v
     fi
   done
@@ -66,18 +66,18 @@ newest() {
 for p in "${packages[@]}"; do
   mapfile -t own < <(awk -v p="$p" -v a="$native" '$1 == p && $2 == a { print $3 }' <<< "$versions")
   mapfile -t other < <(awk -v p="$p" -v a="$foreign" '$1 == p && $2 == a { print $3 }' <<< "$versions")
-  if [ "${#own[@]}" = 0 ] || [ "${#other[@]}" = 0 ]; then
+  if [[ "${#own[@]}" = 0 ]] || [[ "${#other[@]}" = 0 ]]; then
     continue
   fi
   mapfile -t both < <(printf '%s\n' "${own[@]}" | grep -Fxf <(printf '%s\n' "${other[@]}") || true)
-  if [ "${#both[@]}" = 0 ]; then
+  if [[ "${#both[@]}" = 0 ]]; then
     echo "::warning::install-riscv64-cross: $p has no version that both $native and $foreign have"
     continue
   fi
   own_newest=$(newest "${own[@]}")
   other_newest=$(newest "${other[@]}")
   shared=$(newest "${both[@]}")
-  if [ "$own_newest" = "$shared" ] && [ "$other_newest" = "$shared" ]; then
+  if [[ "$own_newest" = "$shared" ]] && [[ "$other_newest" = "$shared" ]]; then
     continue
   fi
   # A name without an architecture pins only the native one, so each architecture gets its own.
