@@ -379,8 +379,9 @@ Lints all packaging configurations and metadata:
   (not Nightly) package is installed or upgraded, adds the ArtCraft apt, dnf or zypper repository
   with the signing key it embeds, unless a source or `.repo` already names it. On rpm that runs
   in a short background job once the rpm transaction has ended, because rpm can't import a key
-  inside its own transaction. It fetches nothing, never replaces a file and never fails the
-  install. To opt out, disable the source (`Enabled: no`, `enabled=0`) rather than delete it.
+  inside its own transaction. The key is embedded, so nothing is fetched while installing (on
+  dnf, the job's one metadata refresh contacts the repository); it never replaces a file and
+  never fails the install. To opt out, disable the source (`Enabled: no`, `enabled=0`) rather than delete it.
 
 #### Caller Example:
 ```yaml

@@ -187,6 +187,16 @@ class StandInRoot(unittest.TestCase):
         self.assertEqual(dnf_calls.read_text(), "-y -q makecache --repo artcraft\n")
         self.assertFalse((self.root / "run/artcraft-rpm-setup").exists())
 
+    def test_a_job_that_is_stopped_leaves_no_lock(self):
+        self.make("etc/yum.repos.d", "run")
+        self.installed.write_text("texturecraft " + self.SIGNED)
+        # The import's parent is timeout; its parent is the job's shell, which gets the TERM.
+        self.replace_tool("rpm", 'case "$1" in --import) read -r _ _ _ job _ </proc/$PPID/stat; '
+                                 'kill -TERM "$job"; sleep 1; exit 1;; *) real "$@";; esac')
+        self.run_script("1")
+        self.assertFalse((self.root / "run/artcraft-rpm-setup").exists())
+        self.assertNotIn("etc/yum.repos.d/artcraft.repo", self.tree())
+
     def test_a_nightly_deb_and_an_rpm_erase_add_no_repository(self):
         self.make("etc/apt/sources.list.d", "etc/yum.repos.d", "run")
         self.installed.write_text("texturecraft " + self.SIGNED)
@@ -205,8 +215,8 @@ class StandInRoot(unittest.TestCase):
 
     def replace_tool(self, name, script):
         """Put a shell script in place of NAME; `real` in it runs the real tool."""
-        real = shutil.which(name)
-        (self.bin / name).unlink()
+        real = self.tmp / f"real-{name}"
+        (self.bin / name).rename(real)
         (self.bin / name).write_text(f"#!/bin/sh\nreal() {{ {real} \"$@\"; }}\n{script}\n")
         (self.bin / name).chmod(0o755)
 
