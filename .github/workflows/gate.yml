@@ -325,17 +325,16 @@ jobs:
   main-ci-turn:
     name: main CI turn
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.main-ci-interval-minutes > 0
-    # A newer push's turn cancels an older run's turn while it still waits, so the older run
-    # concludes cancelled; a run whose turn has ended is not in the group. The group holds one gate
-    # call of the workflow: two calls in one workflow differ in `os` or `cache-name`. A re-run waits
-    # behind the waiting turn instead of cancelling it. Where the turn does not apply, the group is
-    # the run's own, so it cancels nothing.
+    # A turn that has started is never cancelled: a newer push's turn queues behind it and only
+    # replaces an older turn that is still queued. A run whose turn has ended is not in the group.
+    # The group holds one gate call of the workflow: two calls in one workflow differ in `os` or
+    # `cache-name`. Where the turn does not apply, the group is the run's own, so it cancels nothing.
     concurrency:
       group: >-
         ${{ format('main-ci-turn-{0}-{1}-{2}-{3}', github.workflow,
         (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.main-ci-interval-minutes > 0) && github.ref || github.run_id,
         inputs.os, inputs.cache-name) }}
-      cancel-in-progress: ${{ github.run_attempt == '1' }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     # Above the action's wait-minutes, so a long wait ends in a run rather than a timeout.
     timeout-minutes: 320

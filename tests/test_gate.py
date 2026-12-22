@@ -4056,7 +4056,7 @@ class MainCiTurnTests(unittest.TestCase):
 
     def test_a_superseded_main_run_runs_no_leg(self):
         # Every job must wait for the turn, or a superseded push still starts it on its runner. A
-        # newer push cancels a waiting turn, which leaves no outputs.
+        # turn replaced while still queued concludes cancelled and leaves no outputs.
         for call in self.CALLS:
             with self.subTest(call=sorted(call)):
                 self.assertTrue(graph(turn={'run': 'true'}, **call))
@@ -4076,7 +4076,7 @@ class MainCiTurnTests(unittest.TestCase):
             context['github'].update(workflow='CI', ref=f'refs/heads/{ref}', run_id=run_id)
             return Expression(context)(concurrency['group'].strip())
 
-        # A newer push cancels the older run's waiting turn...
+        # A newer push queues behind the older run's turn (replacing only a queued one)...
         self.assertEqual(group(1), group(2))
         # ...but never the turn of another gate call in the same run,
         self.assertNotEqual(group(1), group(1, os='["windows-latest"]'))
@@ -4084,6 +4084,12 @@ class MainCiTurnTests(unittest.TestCase):
         # nor anything in runs the turn does not apply to.
         self.assertNotEqual(group(1, event='pull_request', ref='1/merge'), group(2, event='pull_request', ref='1/merge'))
         self.assertNotEqual(group(1, main_ci_interval_minutes=0), group(2, main_ci_interval_minutes=0))
+
+    def test_neither_turn_entry_point_cancels_a_started_turn(self):
+        # A newer push may only replace a queued turn; cancelling a started one left nightly commits without CI.
+        standalone = yaml.load((ROOT / '.github/workflows/main-ci-turn.yml').read_text(), Loader=yaml.BaseLoader)
+        for job in (JOBS['main-ci-turn'], standalone['jobs']['turn']):
+            self.assertEqual(job['concurrency']['cancel-in-progress'], 'false')
 
     def test_a_run_given_its_turn_runs_what_a_run_without_one_runs(self):
         for call in self.CALLS:
