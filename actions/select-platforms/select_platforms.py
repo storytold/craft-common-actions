@@ -228,9 +228,10 @@ def source_includes(code):
             continue
         # A leading `::` after an identifier continues that identifier's path. A loop label such as
         # `'done` does not.
-        word = re.search(r'(?<!\w)\w+\Z', before)
-        label = word and before[word.start() - 1:word.start()] == "'"
-        if match[0].startswith('::') and word and not label and word[0] not in RUST_KEYWORDS:
+        start = _word_start(before)
+        word = before[start:]
+        label = word and before[start - 1:start] == "'"
+        if match[0].startswith('::') and word and not label and word not in RUST_KEYWORDS:
             continue
         yield match
 # A `#[path = ...]` attribute in source with comments and literal contents blanked.
@@ -558,10 +559,11 @@ def path_reader_names(code, position=None):
 def _use_bindings(imported):
     """The (path, name) pairs that the tree of one `use` declaration brings into scope."""
     imported = re.sub(r'\br#', '', imported.strip())
-    group = re.fullmatch(r'([^{]*)\{(.*)\}', imported, re.S)
-    if group:
-        prefix, items, depth, item = group[1], [], 0, ''
-        for character in group[2]:
+    brace = imported.find('{')
+    # `<prefix>{<items>}`: the first `{` and a `}` that ends the tree.
+    if 0 <= brace < len(imported) - 1 and imported.endswith('}'):
+        prefix, items, depth, item = imported[:brace], [], 0, ''
+        for character in imported[brace + 1:-1]:
             depth += {'{': 1, '}': -1}.get(character, 0)
             if character == ',' and not depth:
                 items.append(item)
@@ -1125,12 +1127,20 @@ def repeat_is_data(code, text, name, after):
     return True
 
 
+def _word_start(text):
+    """Where the word characters (as the regex `\\w` matches them) that end `text` start."""
+    start = len(text)
+    while start and (text[start - 1].isalnum() or text[start - 1] == '_'):
+        start -= 1
+    return start
+
+
 def _path_start(text, raw=False):
     """Where the path (`a::b`, its segments raw identifiers such as `r#type` when raw) that ends
     `text` starts, or None when `text` does not end in a name."""
     start = None
-    while (word := re.search(r'(?<!\w)\w+\Z', text)) is not None:
-        start = word.start() - 2 if raw and text[:word.start()].endswith('r#') else word.start()
+    while (word := _word_start(text)) < len(text):
+        start = word - 2 if raw and text[:word].endswith('r#') else word
         text = text[:start].rstrip()
         if not text.endswith('::'):
             break
@@ -1147,10 +1157,18 @@ def _call_start(text):
 def _for_patterns(code):
     """The pattern text of each `for <pattern> in` loop: from the spaces after `for` to the spaces
     before the first `in` word, on the same line."""
-    patterns, at = [], 0
+    patterns, at, failed = [], 0, -1
     while (loop := re.compile(r'\bfor\s+').search(code, at)) is not None:
         start = loop.end()
-        keyword = re.compile(r'\sin\b').search(code, start)
+        if start < failed:
+            # A `for` whose pattern starts on a line where an earlier one found no `in` finds none.
+            at = loop.start() + 1
+            continue
+        # The `in` may follow the spaces that end the line, but the pattern ends on it.
+        newline = code.find('\n', start)
+        newline = len(code) if newline < 0 else newline
+        spaces_end = re.compile(r'\s*').match(code, newline).end()
+        keyword = re.compile(r'\sin\b').search(code, start, min(len(code), spaces_end + 3))
         end = start + len(code[start:keyword.start()].rstrip()) if keyword else None
         if keyword is not None and '\n' not in code[start:end]:
             patterns.append(code[start:end])
@@ -1160,7 +1178,7 @@ def _for_patterns(code):
             patterns.append('')
             at = start + 2
         else:
-            at = loop.start() + 1
+            at, failed = loop.start() + 1, newline
     return patterns
 
 
@@ -1660,8 +1678,9 @@ def _strict_data_macro_in(code, call, extra, call_start, enclosing, child_module
             qualifier, before = path, before[:path.start()]
     # A keyword before `::` (`return ::std::assert!`) starts an absolute path, not a segment.
     tail = before.rstrip()
-    segment = re.search(r'(?<!\w)\w+\Z', tail[:-2].rstrip()) if tail.endswith('::') else None
-    if (before.rstrip().endswith('#') or (segment is not None and segment[0] not in RUST_KEYWORDS)
+    segment = tail[:-2].rstrip() if tail.endswith('::') else ''
+    segment = segment[_word_start(segment):]
+    if (before.rstrip().endswith('#') or (segment and segment not in RUST_KEYWORDS)
             or (enclosing and _inside_other_macro(code, call_start))):
         return False
     # In a module file the scope of the including or parent file, which the step does not read, may
