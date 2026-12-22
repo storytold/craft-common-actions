@@ -12,7 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/linux-postinst.sh"
 FINGERPRINT = "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"
-TOOLS = ("sh", "cat", "sed", "base64", "mktemp", "grep", "chmod", "mv", "rm", "install", "cmp", "sleep", "timeout", "ln")
+TOOLS = ("sh", "cat", "sed", "base64", "mktemp", "grep", "chmod", "mv", "rm", "install", "cmp", "sleep", "timeout", "ln", "date", "mkdir", "rmdir")
 
 
 def fingerprints(key):
@@ -129,7 +129,7 @@ class StandInRoot(unittest.TestCase):
                 (self.bin / "zypper").unlink(missing_ok=True)
                 if zypper:
                     self.fake("zypper")
-                self.make("etc/yum.repos.d", "etc/zypp/repos.d")
+                self.make("etc/yum.repos.d", "etc/zypp/repos.d", "run")
                 self.installed.write_text("texturecraft " + self.SIGNED)
                 self.run_script("1")
                 tree = self.tree()
@@ -151,7 +151,7 @@ class StandInRoot(unittest.TestCase):
             with self.subTest(installed=installed, existing=existing):
                 shutil.rmtree(self.root, ignore_errors=True)
                 self.rpm_calls.unlink(missing_ok=True)
-                self.make("etc/yum.repos.d")
+                self.make("etc/yum.repos.d", "run")
                 if existing:
                     (self.root / "etc/yum.repos.d/mine.repo").write_text(existing)
                 self.installed.write_text(installed)
@@ -160,8 +160,35 @@ class StandInRoot(unittest.TestCase):
                 self.assertEqual(self.tree(), before)
                 self.assertEqual(self.rpm_imports(), [])
 
+    def test_rpm_leaves_another_artcraft_repo_and_a_running_job_alone(self):
+        dnf_calls = self.tmp / "dnf-calls"
+        dnf = self.bin / "dnf"
+        dnf.write_text(f'#!/bin/sh\necho "$@" >>{dnf_calls}\n')
+        dnf.chmod(0o755)
+        self.installed.write_text("texturecraft " + self.SIGNED)
+        for case in ("another artcraft.repo", "a job already running"):
+            with self.subTest(case=case):
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.rpm_calls.unlink(missing_ok=True)
+                self.make("etc/yum.repos.d", "run")
+                if case == "another artcraft.repo":
+                    (self.root / "etc/yum.repos.d/artcraft.repo").write_text("[artcraft]\nbaseurl=https://mirror.example/\n")
+                else:
+                    self.make("run/artcraft-rpm-setup")
+                before = self.tree()
+                self.run_script("1")
+                self.assertEqual(self.tree(), before)
+                self.assertEqual(self.rpm_imports(), [])
+                self.assertFalse(dnf_calls.exists())
+        # And with neither, dnf is asked once to trust the key, and the lock is gone again.
+        shutil.rmtree(self.root, ignore_errors=True)
+        self.make("etc/yum.repos.d", "run")
+        self.run_script("1")
+        self.assertEqual(dnf_calls.read_text(), "-y -q makecache --repo artcraft\n")
+        self.assertFalse((self.root / "run/artcraft-rpm-setup").exists())
+
     def test_a_nightly_deb_and_an_rpm_erase_add_no_repository(self):
-        self.make("etc/apt/sources.list.d", "etc/yum.repos.d")
+        self.make("etc/apt/sources.list.d", "etc/yum.repos.d", "run")
         self.installed.write_text("texturecraft " + self.SIGNED)
         for args, package in ((("configure", ""), "texturecraft-nightly"), (("0",), "")):
             with self.subTest(args=args, package=package):

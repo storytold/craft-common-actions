@@ -15,10 +15,10 @@
 #
 # rpm: rpm holds its lock until the transaction that runs this script ends, so the key can't be
 # imported from here, and zypper refuses to refresh a repository whose key rpm doesn't know. The
-# rpm side therefore leaves a job behind that waits until a stable package signed by the ArtCraft
-# key is installed, imports the key once rpm's lock is free, and only then writes the .repo and
-# lets dnf trust the key for metadata. Should the job never get there (an image build that ends,
-# a reboot), it writes nothing, and ArtCraft Launcher still sets the repository up.
+# rpm side therefore, when a stable package signed by the ArtCraft key is installed, leaves a job
+# behind that imports the key once rpm's lock is free, and only then writes the .repo and lets
+# dnf trust the key for metadata. Should the job never get there (an image build that ends, a
+# reboot), it writes no .repo, and ArtCraft Launcher still sets the repository up.
 
 # Every cache tool is optional; missing ones are skipped.
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -144,22 +144,27 @@ EOF
 }
 
 # Whether a stable (not -nightly) package signed by the ArtCraft signing subkey is installed.
+# rpm adds a package to its database before it runs the package's %post, so this sees its own.
 artcraft_rpm_stable() {
   rpm -qa --qf '%{NAME} %{DSAHEADER:pgpsig} %{RSAHEADER:pgpsig}\n' 2>/dev/null \
     | grep -v -- '-nightly ' | grep -qi 'key id 006daf6bb0ef334e'
 }
 
-# The job: up to ten minutes in all for the package to show up (a Nightly alone never does) and
-# rpm's lock to be free, then the key, and only then the .repo, so the .repo never names a key rpm
-# doesn't know.
+# The job: the key, imported as soon as rpm's lock is free (within ten minutes), and only then the
+# .repo, so the .repo never names a key rpm doesn't know. One job at a time: an upgrade runs this
+# script as %post and as %postun.
 artcraft_rpm_later() {
-  tries=300
-  [ -n "$R" ] && tries=1
-  until artcraft_rpm_stable; do
-    tries=$((tries - 1))
-    [ "$tries" -gt 0 ] || return 0
-    sleep 2
-  done
+  lock="$R/run/artcraft-rpm-setup"
+  mkdir "$lock" 2>/dev/null || return 0
+  artcraft_rpm_setup
+  rc=$?
+  rmdir "$lock"
+  return "$rc"
+}
+
+artcraft_rpm_setup() {
+  deadline=$(($(date +%s) + 600))
+  [ -n "$R" ] && deadline=0
   [ -d "$R/etc/pki/rpm-gpg" ] || install -d -m 0755 "$R/etc/pki/rpm-gpg" || return 1
   key=$(mktemp) || return 1
   artcraft_key_asc >"$key" && [ -s "$key" ] && artcraft_put "$R/etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft" <"$key"
@@ -170,14 +175,18 @@ artcraft_rpm_later() {
   [ "$rc" -eq 0 ] || return 0
   # rpm refuses the import while a transaction holds its lock: again until it is free.
   until timeout 60 rpm --import "$R/etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft" 2>/dev/null; do
-    tries=$((tries - 1))
-    [ "$tries" -gt 0 ] || return 1
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
     sleep 2
   done
+  # Checked again: the package may have been erased, or a .repo added, during the wait.
+  artcraft_rpm_stable || return 0
   dir=$(artcraft_rpm_dir) || return 0
   artcraft_mentioned getartcraft.com/rpm "$dir"/*.repo && return 0
+  [ -e "$dir/artcraft.repo" ] || [ -L "$dir/artcraft.repo" ] && return 0
   artcraft_rpm_repo | artcraft_put "$dir/artcraft.repo" || return 1
   # dnf trusts metadata keys from a keyring of its own: one refresh with -y puts the key there.
+  # Should it fail, dnf asks about the key on its next interactive run, and ArtCraft Launcher
+  # retries it on each update.
   if [ "$dir" = "$R/etc/yum.repos.d" ] && command -v dnf >/dev/null 2>&1; then
     timeout 120 dnf -y -q makecache --repo artcraft || true
   fi
@@ -186,7 +195,11 @@ artcraft_rpm_later() {
 artcraft_rpm() {
   dir=$(artcraft_rpm_dir) || return 0
   artcraft_mentioned getartcraft.com/rpm "$dir"/*.repo && return 0
+  # Some other file by that name: leave it, and dnf, alone.
+  [ -e "$dir/artcraft.repo" ] || [ -L "$dir/artcraft.repo" ] && return 0
   command -v rpm >/dev/null 2>&1 || return 0
+  # A Nightly alone, or an unsigned local build: nothing to set up, and no job.
+  artcraft_rpm_stable || return 0
   if [ -n "$R" ]; then
     artcraft_rpm_later
   else
