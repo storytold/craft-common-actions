@@ -1157,7 +1157,7 @@ def _call_start(text):
 def _for_patterns(code):
     """The pattern text of each `for <pattern> in` loop: from the spaces after `for` to the spaces
     before the first `in` word, on the same line."""
-    patterns, at, failed = [], 0, -1
+    patterns, at, failed, newline = [], 0, -1, -1
     while (loop := re.compile(r'\bfor\s+').search(code, at)) is not None:
         start = loop.end()
         if start < failed:
@@ -1165,9 +1165,11 @@ def _for_patterns(code):
             at = loop.start() + 1
             continue
         # The `in` may follow the spaces that end the line, but the pattern ends on it.
-        newline = code.find('\n', start)
-        newline = len(code) if newline < 0 else newline
-        spaces_end = re.compile(r'\s*').match(code, newline).end()
+        if newline < start:
+            # The line's end is found once for all the headers on it.
+            newline = code.find('\n', start)
+            newline = len(code) if newline < 0 else newline
+            spaces_end = re.compile(r'\s*').match(code, newline).end()
         keyword = re.compile(r'\sin\b').search(code, start, min(len(code), spaces_end + 3))
         end = start + len(code[start:keyword.start()].rstrip()) if keyword else None
         if keyword is not None and '\n' not in code[start:end]:
