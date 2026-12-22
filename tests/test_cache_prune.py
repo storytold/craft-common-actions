@@ -720,6 +720,13 @@ class DefinitionTests(unittest.TestCase):
                 self.assertEqual([f"Post {s['name']}" for s in setup], [action['inputs']['save-step']['default']])
                 # The README's example lists these as the leg's tolerated-steps.
                 tolerated = {s['name'] for s in gate['jobs'][name]['steps'] if s.get('continue-on-error') == 'true'}
+                if name == 'gate':
+                    # Only archive-consuming shards tolerate the first download; those do not save the cache.
+                    download = next(s for s in gate['jobs'][name]['steps'] if s.get('id') == 'archive-download')
+                    archive_shard = "matrix.part == 'shard' && inputs.archive-command != ''"
+                    self.assertEqual(download['if'], archive_shard)
+                    self.assertEqual(setup[0]['with']['rust-cache'], f'${{{{ !({archive_shard}) }}}}')
+                    tolerated.remove(download['name'])
                 self.assertEqual(tolerated, {'Trim the cache entry to this build'})
 
 

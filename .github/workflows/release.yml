@@ -34,6 +34,18 @@ on:
         type: boolean
         required: false
         default: false
+      macos-regression-manifest:
+        description: "Optional app catalog for release checks on the staged universal DMG (macos-arm64 target, macos-universal-dmg artifact)."
+        type: string
+        default: ""
+      macos-regression-runner-class:
+        description: "Stable label for comparable macOS regression workers."
+        type: string
+        default: ""
+      macos-regression-baseline:
+        description: "Optional trusted report from a known-good release, relative to the app checkout."
+        type: string
+        default: ""
       macos-cargo-features:
         description: "Cargo features for the macos-split-build compile jobs, comma-separated (e.g. heif). Pass the features the app's package.sh builds with, or the split binaries lack them"
         type: string
@@ -50,6 +62,17 @@ on:
         type: boolean
         required: false
         default: false
+      web-defer-wasm-opt:
+        description: >-
+          Run the web build's wasm-opt in a separate web-optimize job: the web job compiles and
+          uploads dist/ with the unoptimized wasm, and web-optimize runs Trunk's recorded wasm-opt
+          calls with the same Binaryen release and packages the site. The web job keeps wasm-opt
+          when the app does not build with Trunk, when its wasm-opt version is not known, or when
+          a post_build hook renames or rewrites the wasm (see actions/defer-wasm-opt). false keeps
+          wasm-opt in the web job
+        type: boolean
+        required: false
+        default: true
       version:
         description: "Version override for a test run (empty: read from Cargo.toml)"
         type: string
@@ -225,6 +248,8 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
+  HTTP_TIMEOUT: 60
 
 jobs:
   # Fails fast before any build: git dependencies must come from github.com/storytold, and the
@@ -239,7 +264,7 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -288,7 +313,7 @@ jobs:
       prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # The `release` environment holds the signing keys and also trusts refs/heads/nightly-signer (the
@@ -333,6 +358,9 @@ jobs:
       - name: Validate macos-architectures
         env:
           MACOS_ARCHITECTURES: ${{ inputs.macos-architectures }}
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
         run: |
           python3 - <<'PY'
           import json, os, sys
@@ -353,7 +381,34 @@ jobs:
           if len(set(arches)) != len(arches):
               print(f"::error::duplicate entries in macos-architectures: {arches}")
               sys.exit(1)
+          if os.environ.get("REGRESSION_MANIFEST") and "universal" not in arches:
+              print("::error::macos-regression-manifest requires a universal macOS package")
+              sys.exit(1)
+          if (os.environ.get("REGRESSION_BASELINE") or os.environ.get("REGRESSION_RUNNER_CLASS")) and not os.environ.get("REGRESSION_MANIFEST"):
+              print("::error::macOS regression baseline and runner class inputs require a catalog")
+              sys.exit(1)
           PY
+      - name: Check out release regression preflight
+        if: inputs.macos-regression-manifest != '' && inputs.photocraft-024-draft-id == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-regression-tooling
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Validate macOS regression catalog
+        if: inputs.macos-regression-manifest != '' && inputs.photocraft-024-draft-id == ''
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
+        run: |
+          python3 -B release-regression-tooling/scripts/craft-regression.py preflight-release \
+            --manifest "$REGRESSION_MANIFEST" --app "$APP_NAME" \
+            --target macos-arm64 --host macos arm64 --artifact-id macos-universal-dmg \
+            --checkout-baseline="${REGRESSION_BASELINE:-}" --runner-class="${REGRESSION_RUNNER_CLASS:-}"
       - id: v
         name: Resolve version
         uses: storytold/craft-common-actions/actions/resolve-version@main
@@ -378,7 +433,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -447,6 +502,9 @@ jobs:
     needs: [version, macos-build]
     runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
+    outputs:
+      # Only the universal packaging leg can set an approved candidate.
+      approved-regression-candidate: ${{ steps.macos-regression.outputs.approved-candidate }}
     strategy:
       fail-fast: false
       matrix:
@@ -461,7 +519,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Check the macOS architecture
@@ -636,15 +694,51 @@ jobs:
                 ;;
             esac
           done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-macos-${{ matrix.arch }}
-          path: dist/release/*
-          if-no-files-found: error
       - name: Remove temporary keychain
         if: always()
         run: |
           if [ -n "${MACOS_KEYCHAIN:-}" ]; then security delete-keychain "$MACOS_KEYCHAIN" || true; fi
+      - name: Check out release regression tooling
+        if: matrix.arch == 'universal' && inputs.macos-regression-manifest != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-regression-tooling
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Check the staged macOS release
+        if: matrix.arch == 'universal' && inputs.macos-regression-manifest != ''
+        id: macos-regression
+        shell: bash
+        env:
+          REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
+          REGRESSION_BASELINE: ${{ inputs.macos-regression-baseline }}
+          REGRESSION_RUNNER_CLASS: ${{ inputs.macos-regression-runner-class }}
+        run: |
+          work="$(mktemp -d "$RUNNER_TEMP/macos-regression.XXXXXX")"
+          results="$work/results"
+          printf 'evidence-path=%s\n' "$results" >> "$GITHUB_OUTPUT"
+          exec python3 -B release-regression-tooling/scripts/craft-regression.py check-release \
+            --manifest "$REGRESSION_MANIFEST" --target macos-arm64 \
+            --artifacts-dir dist/release --artifact-glob macos-universal-dmg '*.dmg' \
+            --checkout-baseline="${REGRESSION_BASELINE:-}" --runner-class="${REGRESSION_RUNNER_CLASS:-}" \
+            --output "$results" --github-output
+      - name: Upload macOS regression evidence
+        if: always() && steps.macos-regression.outputs.evidence-path != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-regression-results-${{ github.run_attempt }}
+          path: ${{ steps.macos-regression.outputs.evidence-path }}
+          if-no-files-found: warn
+      - name: Upload macOS release package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/release/*
+          if-no-files-found: error
+          # Replace a prior upload only after a retry approves the new package.
+          overwrite: ${{ github.run_attempt > 1 && matrix.arch == 'universal' && steps.macos-regression.outputs.approved-candidate != '' }}
 
   windows:
     if: inputs.photocraft-024-draft-id == ''
@@ -672,7 +766,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # See the macOS job: unlisted secrets are empty, and the build would ship unsigned.
@@ -805,7 +899,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -913,7 +1007,7 @@ jobs:
       BUILD_SHA: ${{ github.sha }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1097,7 +1191,7 @@ jobs:
         arch: [x86_64, aarch64]
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1168,7 +1262,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Check the FreeBSD architecture
@@ -1264,7 +1358,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_PROFILE_RELEASE_CODEGEN_UNITS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION ARCH ${{ steps.app-env.outputs.names }}"
+          envs: "HTTP_TIMEOUT APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_PROFILE_RELEASE_CODEGEN_UNITS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION ARCH ${{ steps.app-env.outputs.names }}"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR
@@ -1591,11 +1685,16 @@ jobs:
           echo "::endgroup::"
 
   web:
-    timeout-minutes: 90
+    # VectorCraft: cargo has taken 24 to 37 minutes and wasm-bindgen over 50 when it swapped to the
+    # disk, which it still does where the runner's kernel has no zswap.
+    timeout-minutes: 120
     name: Web (wasm)
     if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-web) }}
     needs: [version]
     runs-on: ubuntu-latest
+    outputs:
+      deferred: ${{ steps.defer.outputs.deferred }}
+      craft-fonts-commit: ${{ steps.craft-fonts-commit.outputs.commit }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -1606,7 +1705,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1645,28 +1744,121 @@ jobs:
           # A dry run restores the entry and saves none: the nightly dry runs of every app would
           # otherwise fill the repository's 10 GB cache budget with release entries.
           save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
-      - uses: storytold/craft-common-actions/actions/install-trunk@main
+      - uses: $/actions/install-trunk
         with:
           trunk-version: ${{ inputs.trunk-version }}
+      # The released wasm-bindgen needs 21 GB for VectorCraft's 403 MB wasm and swaps for up to 80
+      # minutes; this build of the same release needs 8 GB.
+      - name: Install wasm-bindgen with lower memory use
+        uses: $/actions/install-wasm-bindgen
       - name: Check out craft-fonts
         if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
           ref: ${{ inputs.craft-fonts-ref }}
+      # web-optimize packages the font licences from the same craft-fonts commit.
+      - name: Record the craft-fonts commit
+        id: craft-fonts-commit
+        if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
+        run: echo "commit=$(git -C craft-fonts rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Check out craft-i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
       - name: Apply version override
         if: inputs.version != ''
         run: cargo xtask version set "$VERSION"
+      - name: Defer wasm-opt to the web-optimize job
+        uses: $/actions/defer-wasm-opt
+        with:
+          mode: prepare
+          trunk-version: ${{ inputs.trunk-version }}
+          enabled: ${{ inputs.web-defer-wasm-opt }}
+      # The runner has about 16 GB of memory. wasm-bindgen holds the whole module in memory and
+      # reads all of it in each pass.
+      - name: Add swap for the wasm build
+        uses: $/actions/add-swap
       - name: Build and zip
         if: ${{ !(inputs.web-craft-fonts && inputs.craft-fonts-ref != '') }}
-        run: packaging/web/package.sh
+        run: '"$DEFER_WASM_OPT_BUILD" packaging/web/package.sh'
       - name: Build and zip (with craft-fonts)
         if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
         env:
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: "1"
-        run: packaging/web/package.sh
+        run: '"$DEFER_WASM_OPT_BUILD" packaging/web/package.sh'
+      - name: Hand the site to the web-optimize job
+        id: defer
+        uses: $/actions/defer-wasm-opt
+        with:
+          mode: finish
+      - name: Upload the site with the unoptimized wasm
+        if: steps.defer.outputs.deferred == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-site-unoptimized
+          path: ${{ steps.defer.outputs.path }}
+          include-hidden-files: true
+          if-no-files-found: error
+      - if: steps.defer.outputs.deferred != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-web
+          path: dist/release/*
+          if-no-files-found: error
+
+  web-optimize:
+    # VectorCraft: 14 minutes, 13 of them wasm-opt.
+    timeout-minutes: 45
+    name: Web (wasm) optimize
+    if: ${{ inputs.photocraft-024-draft-id == '' && needs.web.outputs.deferred == 'true' }}
+    needs: [version, web]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_DATE: ${{ needs.version.outputs.date }}
+      BUILD_SHA: ${{ github.sha }}
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Export the app's build variables
+        id: app-env
+        uses: storytold/craft-common-actions/actions/export-app-build-env@main
+        with:
+          app-name: ${{ inputs.app-name }}
+          version: ${{ needs.version.outputs.version }}
+          date: ${{ needs.version.outputs.date }}
+      - name: Check out craft-fonts
+        if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ needs.web.outputs.craft-fonts-commit }}
+      # wasm-opt -Oz on a large app's wasm needs more than the runner's 16 GB of memory.
+      - name: Add swap for wasm-opt
+        uses: $/actions/add-swap
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-site-unoptimized
+          path: ${{ runner.temp }}/defer-wasm-opt-site
+      - uses: $/actions/defer-wasm-opt
+        with:
+          mode: replay
+      - name: Zip
+        if: ${{ !(inputs.web-craft-fonts && inputs.craft-fonts-ref != '') }}
+        run: packaging/web/package.sh --skip-build
+      - name: Zip (with craft-fonts)
+        if: inputs.web-craft-fonts && inputs.craft-fonts-ref != ''
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: packaging/web/package.sh --skip-build
+      - uses: $/actions/defer-wasm-opt
+        with:
+          mode: check-names
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-web
@@ -1695,7 +1887,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1806,7 +1998,7 @@ jobs:
       BUILD_SHA: ${{ github.sha }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1865,24 +2057,34 @@ jobs:
   release:
     timeout-minutes: 10
     name: Draft GitHub Release
-    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) }}
-    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, server]
+    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}
+    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, web-optimize, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     permissions:
       contents: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: storytold/craft-common-actions/actions/draft-release@main
+      - name: Require approved regression evidence
+        if: inputs.macos-regression-manifest != ''
+        env:
+          APPROVED_CANDIDATE: ${{ needs.macos.outputs.approved-regression-candidate }}
+        run: |
+          if [ -z "$APPROVED_CANDIDATE" ]; then
+            echo "::error::The macOS release check produced no approved candidate." >&2
+            exit 1
+          fi
+      - uses: $/actions/draft-release
         with:
           version: ${{ needs.version.outputs.version }}
           app-title: ${{ inputs.app-title }}
           prerelease: ${{ needs.version.outputs.prerelease }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           signing-key: ${{ github.ref == 'refs/heads/release' && secrets.LINUX_SIGNING_KEY || '' }}
+          tested-candidate: ${{ needs.macos.outputs.approved-regression-candidate }}
       - name: Publish the release
         if: inputs.publish && !inputs.dry-run && github.ref == 'refs/heads/release'
         env:

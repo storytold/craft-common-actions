@@ -1,0 +1,24 @@
+name: "Install wasm-bindgen with lower memory use"
+description: >-
+  Builds the wasm-bindgen release named in the app's Cargo.lock with two small changes to the
+  libraries that hold the module in memory, and puts it on PATH, where Trunk prefers it to the
+  released binary. Its output is the same as the released binary's, apart from the walrus version
+  in the producers section. When the app has no wasm-bindgen it does nothing. When the build fails,
+  or the release cannot use the changed walrus, it warns and Trunk downloads the released binary.
+  Run it on Linux after Rust is installed.
+
+inputs:
+  lockfile:
+    description: "The app's Cargo.lock"
+    required: false
+    default: "Cargo.lock"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Build wasm-bindgen
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/install.sh
+        LOCKFILE: ${{ inputs.lockfile }}
+      run: bash "$SCRIPT"

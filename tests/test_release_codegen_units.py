@@ -14,7 +14,8 @@ SCRIPT = ACTION['runs']['steps'][0]['run']
 RELEASE = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
 USES = 'storytold/craft-common-actions/actions/release-codegen-units@main'
 # A step that compiles the app: cargo itself, or the app's packaging script, which runs cargo.
-COMPILES = re.compile(r'\bcargo build\b|packaging/[a-z]+/package\.(?:sh|ps1)\b')
+# A packaging script run with --skip-build packages what another job compiled.
+COMPILES = re.compile(r'\bcargo build\b|packaging/[a-z]+/package\.(?:sh|ps1)\b(?! --skip-build)')
 
 
 def run_action(units):

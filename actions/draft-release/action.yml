@@ -30,6 +30,10 @@ inputs:
     description: "ASCII-armored OpenPGP secret key (LINUX_SIGNING_KEY) that signs the Linux packages and SHA256SUMS.txt; empty publishes them unsigned"
     required: false
     default: ""
+  tested-candidate:
+    description: "JSON inventory approved by the release regression check. Its assets must match the draft checksums."
+    required: false
+    default: ""
 
 runs:
   using: "composite"
@@ -72,8 +76,17 @@ runs:
       working-directory: artifacts
       env:
         SIGNING_ENABLED: ${{ steps.key.outputs.enabled }}
+        TESTED_CANDIDATE: ${{ inputs.tested-candidate }}
       run: |
+        if [ -n "$TESTED_CANDIDATE" ] && { [ -e SHA256SUMS.txt ] || [ -L SHA256SUMS.txt ]; }; then
+          echo '::error::Staged release artifacts already contain SHA256SUMS.txt.' >&2
+          exit 1
+        fi
         sha256sum -- * | tee SHA256SUMS.txt
+        if [ -n "$TESTED_CANDIDATE" ]; then
+          printf '%s\n' "$TESTED_CANDIDATE" | python3 -B "$GITHUB_ACTION_PATH/../../scripts/craft-regression.py" \
+            verify-release-assets --expected-revision "$GITHUB_SHA"
+        fi
         if [ "$SIGNING_ENABLED" = "true" ]; then
           gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o SHA256SUMS.txt.asc SHA256SUMS.txt
           gpgv --quiet --keyring "$SIGNING_PUBKEY" SHA256SUMS.txt.asc SHA256SUMS.txt
