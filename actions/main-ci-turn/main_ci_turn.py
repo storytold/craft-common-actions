@@ -28,6 +28,9 @@ TURN_JOB = 'main CI turn'
 START_STEP = 'Start main CI'
 GATE_JOB = 'gate'
 WARM_JOB = 'cache warm'
+# Jobs whose start or result shows a run's CI work began; preliminary jobs (cache clears, leg
+# selection, cache warm) do not.
+WORK_JOBS = ('build', 'lint', 'test', GATE_JOB)
 # GitHub can leave a run `in_progress` after its last job ended (one job that concluded `cancelled` is enough). Once
 # every listed job has been complete for this many minutes, the run no longer holds the turn.
 STALE_MINUTES = 15
@@ -75,6 +78,10 @@ def is_gate_job(name):
     return own_name(name).startswith(GATE_JOB + ' (')
 
 
+def is_work_job(name):
+    return own_name(name).split(' ', 1)[0] in WORK_JOBS
+
+
 def is_warm_job(name):
     return own_name(name).startswith(WARM_JOB + ' ')
 
@@ -97,11 +104,13 @@ def stale(jobs, now):
 
 
 def tested_without_turn(jobs):
-    """True when the run has no turn job and one of its jobs ended with a result other than
-    `cancelled` or `skipped`: the run tested its commit, although no turn job records when."""
+    """True when the run has no turn job and one of its build, lint, test or gate jobs ended with a
+    result other than `cancelled` or `skipped`: the run tested its commit, although no turn job
+    records when. A finished preliminary job is not evidence."""
     if any(is_turn_job(j.get('name', '')) and j.get('conclusion') != 'skipped' for j in jobs):
         return False
-    return any(j.get('status') == 'completed' and j.get('conclusion') not in (None, 'cancelled', 'skipped') for j in jobs)
+    return any(j.get('status') == 'completed' and j.get('conclusion') not in (None, 'cancelled', 'skipped')
+               and is_work_job(j.get('name', '')) for j in jobs)
 
 
 def classify(run, jobs, now=None):
@@ -134,9 +143,10 @@ def classify(run, jobs, now=None):
     if turns:
         return 'ended', None
     # No turn job: a run from before the turn existed, or with a turn of interval 0, is working once a
-    # job has started; a run with no jobs yet, or only queued ones, has not reached its turn (the jobs
-    # API can list queued jobs before the turn job).
-    return ('running' if any(j.get('status') not in ('queued', 'waiting', 'pending', 'requested') for j in jobs) else 'idle'), None
+    # build, lint, test or gate job has started. A run with no jobs yet, only queued ones, or only
+    # preliminary ones has not reached its turn (the jobs API can list those before the turn job).
+    return ('running' if any(is_work_job(j.get('name', '')) and j.get('status') not in ('queued', 'waiting', 'pending', 'requested')
+                             for j in jobs) else 'idle'), None
 
 
 def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):

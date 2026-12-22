@@ -58,9 +58,11 @@ class DecideTests(unittest.TestCase):
     def test_a_newer_run_whose_turn_job_is_not_listed_yet_never_ends_a_started_turn(self):
         # The jobs API can list a run's other jobs before its turn job; queued or preliminary work is not a start.
         self.assertEqual(Decide(tip='d')((run(101, 'd'), [leg('build', status='queued', prefix='')])), 'run')
-        # A preliminary job in progress may hold the older run back briefly, but never ends it.
-        preliminary = [leg('cold cache clear', prefix=''), leg('build', status='queued', prefix='')]
-        self.assertNotEqual(Decide(tip='d')((run(101, 'd'), preliminary)), 'superseded')
+        # A preliminary job, running or finished, is not the start of the newer run's work.
+        for status in ('in_progress', 'completed'):
+            with self.subTest(preliminary=status):
+                preliminary = [leg('cold cache clear', status=status, prefix=''), leg('build', status='queued', prefix='')]
+                self.assertEqual(Decide(tip='d')((run(101, 'd'), preliminary)), 'run')
         # Work with a result in a newer run without a turn job did start: the older run yields.
         started = [leg('build', status='completed', prefix=''), leg('test', prefix='')]
         self.assertEqual(Decide(tip='d')((run(101, 'd'), started)), 'superseded')
