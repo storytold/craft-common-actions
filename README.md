@@ -373,6 +373,11 @@ Lints all packaging configurations and metadata:
 - AppImage desktop integration and bundled CLI/MCP tests, when the caller provides
   `packaging/linux/apprun-test.sh` or `packaging/linux/apprun-cli-test.sh`. No app-local
   workflow job is needed; a failing script fails the shared lint job.
+- `packaging/linux/postinst.sh` matches [`scripts/linux-postinst.sh`](scripts/linux-postinst.sh)
+  byte for byte, once the app has adopted it (its copy carries the `Source:` line). That script is
+  every app's deb/rpm postinst and postrm: it refreshes the desktop caches and, on install or
+  upgrade, adds the ArtCraft apt, dnf or zypper repository with the signing key it embeds, unless
+  any repository file already names it. It fetches nothing and never fails the install.
 
 #### Caller Example:
 ```yaml

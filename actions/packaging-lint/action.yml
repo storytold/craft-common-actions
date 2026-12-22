@@ -75,6 +75,16 @@ runs:
           shellcheck $sh_files
         fi
 
+    - name: Shared deb/rpm postinst
+      shell: bash
+      run: |
+        shared="$GITHUB_ACTION_PATH/../../scripts/linux-postinst.sh"
+        if grep -qsF 'Source: storytold/craft-common-actions scripts/linux-postinst.sh' packaging/linux/postinst.sh \
+          && ! cmp -s "$shared" packaging/linux/postinst.sh; then
+          echo "::error file=packaging/linux/postinst.sh::differs from scripts/linux-postinst.sh in storytold/craft-common-actions; copy that file unchanged"
+          exit 1
+        fi
+
     - name: AppImage AppRun desktop integration
       shell: bash
       run: |
