@@ -4056,7 +4056,7 @@ class MainCiTurnTests(unittest.TestCase):
 
     def test_a_superseded_main_run_runs_no_leg(self):
         # Every job must wait for the turn, or a superseded push still starts it on its runner. A
-        # newer push cancels a waiting turn, which leaves no outputs.
+        # turn replaced while still queued concludes cancelled and leaves no outputs.
         for call in self.CALLS:
             with self.subTest(call=sorted(call)):
                 self.assertTrue(graph(turn={'run': 'true'}, **call))
@@ -4076,7 +4076,7 @@ class MainCiTurnTests(unittest.TestCase):
             context['github'].update(workflow='CI', ref=f'refs/heads/{ref}', run_id=run_id)
             return Expression(context)(concurrency['group'].strip())
 
-        # A newer push cancels the older run's waiting turn...
+        # A newer push queues behind the older run's turn (replacing only a queued one)...
         self.assertEqual(group(1), group(2))
         # ...but never the turn of another gate call in the same run,
         self.assertNotEqual(group(1), group(1, os='["windows-latest"]'))

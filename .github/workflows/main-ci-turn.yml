@@ -37,14 +37,14 @@ jobs:
     # Other runs find this job and its `Start main CI` step by name (actions/main-ci-turn).
     name: main CI turn
     if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.interval-minutes > 0
-    # As gate.yml's turn: a newer push cancels a waiting turn, a re-run waits behind it, and where
-    # the turn does not apply the group is the run's own.
+    # As gate.yml's turn: a started turn is never cancelled, a newer push replaces only a queued
+    # turn, and where the turn does not apply the group is the run's own.
     concurrency:
       group: >-
         ${{ format('main-ci-jobs-turn-{0}-{1}-{2}', github.workflow,
         (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && inputs.interval-minutes > 0) && github.ref || github.run_id,
         inputs.key) }}
-      cancel-in-progress: ${{ github.run_attempt == '1' }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     # Above the action's wait-minutes, so a long wait ends in a run rather than a timeout.
     timeout-minutes: 320

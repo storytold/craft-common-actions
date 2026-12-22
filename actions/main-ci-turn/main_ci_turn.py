@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Decides when a push's main CI run does its work: now, after waiting, or not at all (superseded).
 
-One run per workflow does real work at a time. When it ends, the run for the newest tip of the default
-branch starts, at least INTERVAL_MINUTES after the previous start. A newer push's turn job cancels an
-older waiting one through the job's concurrency group; this script ends, as superseded, the older runs
-that group does not reach (a turn job that starts after the newer run's turn has ended).
+One run per workflow does real work at a time. When it ends, the run whose turn job holds the
+concurrency group starts, at least INTERVAL_MINUTES after the previous start. A turn job that has
+started is never cancelled; a newer push only replaces an older turn job that is still queued. This
+script ends, as superseded, only an older run whose turn job starts after a newer run's work started.
 
 A run's state is read from its jobs: a `main CI turn` job still running means the run is waiting
 (so waiting runs never block each other), and one whose `Start main CI` step ran means the run's
@@ -142,15 +142,16 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
     """('run' | 'wait' | 'superseded', reason). `own` is this run (id, head_sha), `runs` the
     workflow's push runs on the default branch, newest first, `jobs_of(run)` a run's latest jobs.
     A re-run (`rerun`) tests its commit even if it is no longer the tip, and keeps no interval. A run
-    whose commit is no longer the tip still tests it when no newer run will test anything: the tip
-    did not start this workflow (a paths filter), or its turn was cancelled."""
+    whose commit is no longer the tip is superseded only by a newer run whose work has started; a
+    newer run that is still queued or waiting for its turn never ends it."""
     others = [r for r in runs if r['id'] != own['id']]
     behind = ''
     if not rerun and tip != own['head_sha']:
         for run in sorted((r for r in others if r['id'] > own['id']), key=lambda r: -r['id']):
             jobs = jobs_of(run)
             state, start = classify(run, jobs, now)
-            if state in ('running', 'waiting', 'idle') or start or tested_without_turn(jobs):
+            # A newer run that is only queued or waiting never ends this one: a started turn runs to the end.
+            if state == 'running' or start or tested_without_turn(jobs):
                 return 'superseded', (f'{short(own["head_sha"])} is no longer the tip of {branch} (the tip is '
                                       f'{short(tip)}), and run {run["id"]} tests a newer commit')
         behind = f'; the tip {short(tip)} has no run of this workflow that will test it, so this run tests {short(own["head_sha"])}'
