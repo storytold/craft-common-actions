@@ -172,6 +172,41 @@ INFO cargo::core::compiler::fingerprint:     dirty: unit dependency `app-render`
         self.assertEqual(summary["cascaded_dep_rebuilds"], 1)
         self.assertEqual(summary["by_category"], {"dep_changed": 1})
 
+    def test_real_cargo_1_99_1_log_ignores_interleaved_build_output(self):
+        # Sanitized output from real `cargo 1.99.1 (5f94df478 2026-08-27)` with
+        # `CARGO_LOG=cargo::compiler::fingerprint=info` and an intentional unused-variable warning.
+        real_log = """\
+   0.026164900s  INFO prepare_target{force=false package_id=fp-probe v0.1.0 (/workspace/probe) target="fp_probe"}: cargo::compiler::fingerprint: fingerprint dirty for fp-probe v0.1.0 (/workspace/probe)/Check { test: false }/TargetInner { name_inferred: true, ..: lib_target("fp_probe", ["lib"], "/workspace/probe/src/lib.rs", Edition2021) }
+   0.028659700s  INFO prepare_target{force=false package_id=fp-probe v0.1.0 (/workspace/probe) target="fp_probe"}: cargo::compiler::fingerprint:     dirty: UnitDependencyInfoChanged { unit: UnitIndex(2) }
+   0.032107200s  INFO prepare_target{force=false package_id=fp-probe v0.1.0 (/workspace/probe) target="build-script-build"}: cargo::compiler::fingerprint: fingerprint dirty for fp-probe v0.1.0 (/workspace/probe)/RunCustomBuild/TargetInner { ..: custom_build_target("build-script-build", "/workspace/probe/build.rs", Edition2021) }
+   0.032142800s  INFO prepare_target{force=false package_id=fp-probe v0.1.0 (/workspace/probe) target="build-script-build"}: cargo::compiler::fingerprint:     dirty: EnvVarChanged { name: "PROBE_ENV", old_value: Some("changed3"), new_value: Some("changed4") }
+   Compiling fp-probe v0.1.0 (/workspace/probe)
+warning: unused variable: `unused_val`
+ --> src/lib.rs:2:9
+  |
+2 |     let unused_val = 42;
+  |         ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_unused_val`
+  |
+  = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `fp-probe` (lib) generated 1 warning (run `cargo fix --lib -p fp-probe` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.22s
+"""
+        summary = audit.parse_fingerprint_log(real_log)
+        self.assertEqual(summary["total_dirty_units"], 2)
+        self.assertEqual(summary["root_cause_count"], 1)
+        self.assertEqual(summary["cascaded_dep_rebuilds"], 1)
+        self.assertEqual(summary["by_category"], {"dep_changed": 1, "env_changed": 1})
+        root = summary["root_causes"][0]
+        self.assertEqual(root["category"], "env_changed")
+        self.assertEqual(
+            root["reason"],
+            'EnvVarChanged { name: "PROBE_ENV", old_value: Some("changed3"), new_value: Some("changed4") }',
+        )
+        self.assertNotIn("Compiling", root["reason"])
+        self.assertNotIn("src/lib.rs", root["reason"])
+        self.assertNotIn("note:", root["reason"])
+
 
 class CliTests(unittest.TestCase):
     def test_json_output_and_fail_on_root_causes(self):

@@ -1,4 +1,4 @@
-"""Summarize Cargo fingerprint invalidations from CARGO_LOG=cargo::core::compiler::fingerprint=info.
+"""Summarize Cargo fingerprint invalidations from CARGO_LOG=cargo::compiler::fingerprint=info (or legacy cargo::core::compiler::fingerprint=info).
 
 Separates direct root-cause invalidations (env vars, mtime/filesystem drift, build-script
 triggers, config/rustflags diffs, missing fingerprints) from cascaded dependency rebuilds.
@@ -135,9 +135,6 @@ def parse_fingerprint_log(text):
             if cont:
                 detail = cont.group("detail").strip()
                 current["reason"] = f"{current['reason']}; {detail}".strip("; ")
-                continue
-            if "cargo::" not in raw_line and raw_line.startswith((" ", "\t")):
-                current["reason"] = f"{current['reason']}; {line}".strip("; ")
                 continue
         standalone = _STANDALONE_DIRTY_RE.search(raw_line)
         if standalone:
