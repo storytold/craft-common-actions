@@ -375,9 +375,11 @@ Lints all packaging configurations and metadata:
   workflow job is needed; a failing script fails the shared lint job.
 - `packaging/linux/postinst.sh` matches [`scripts/linux-postinst.sh`](scripts/linux-postinst.sh)
   byte for byte, once the app has adopted it (its copy carries the `Source:` line). That script is
-  every app's deb/rpm postinst and postrm: it refreshes the desktop caches and, on install or
-  upgrade, adds the ArtCraft apt, dnf or zypper repository with the signing key it embeds, unless
-  any repository file already names it. It fetches nothing and never fails the install.
+  every app's deb/rpm postinst and postrm: it refreshes the desktop caches and, when a .deb other
+  than a Nightly one is installed or upgraded, adds the ArtCraft apt repository with the signing
+  key it embeds, unless an apt source already names it. It fetches nothing and never fails the
+  install. rpm packages add no repository: rpm can't trust a key inside its own transaction, so
+  ArtCraft Launcher sets up dnf and zypper.
 
 #### Caller Example:
 ```yaml

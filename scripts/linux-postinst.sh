@@ -1,15 +1,20 @@
 #!/bin/sh
 # deb/rpm post-install and post-remove of every Craft app: refresh the desktop, MIME and icon
-# caches, and on install or upgrade add the ArtCraft package repository, so a package installed
-# from a release file then gets its updates from apt, dnf or zypper.
+# caches, and on a .deb install or upgrade add the ArtCraft apt repository, so a package
+# installed from a release file then gets its updates from apt.
 #
 # Source: storytold/craft-common-actions scripts/linux-postinst.sh. Apps copy it unchanged to
 # packaging/linux/postinst.sh; the packaging-lint action fails when a copy differs.
 #
-# The repository files are byte for byte those at https://getartcraft.com/apt/artcraft.sources,
-# /rpm/artcraft.repo and /keys/artcraft.asc (and .gpg), the same files ArtCraft Launcher writes.
-# A repository file that names the URL under any name, enabled or not, means it is already set
-# up, and nothing changes. Nothing is fetched while installing.
+# The files are byte for byte those at https://getartcraft.com/apt/artcraft.sources and
+# /keys/artcraft.gpg, the same files ArtCraft Launcher writes. A source that names the URL under
+# any name, enabled or not, means it is already set up, and nothing changes. Nothing is fetched
+# while installing.
+#
+# rpm gets no repository from here: rpm refuses a key import while it runs the transaction that
+# runs this script, dnf5 checks repository metadata against a keyring of its own, and zypper
+# fails to refresh a repository whose key it doesn't trust. ArtCraft Launcher sets up dnf and
+# zypper outside any transaction.
 
 # Every cache tool is optional; missing ones are skipped.
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -20,6 +25,8 @@ if command -v update-mime-database >/dev/null 2>&1; then
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+elif command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+  gtk4-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
 fi
 
 # Only for tests: a directory standing in for /.
@@ -63,20 +70,6 @@ Signed-By: /etc/apt/keyrings/artcraft.gpg
 EOF
 }
 
-artcraft_rpm_repo() {
-  cat <<'EOF'
-[artcraft]
-# Signed metadata and signed packages: dnf verifies repomd.xml against its signature, imports the
-# key below, and verifies the OpenPGP header signature inside every package it downloads.
-name=ArtCraft Linux Packages
-baseurl=https://getartcraft.com/rpm
-enabled=1
-gpgcheck=1
-repo_gpgcheck=1
-gpgkey=https://getartcraft.com/keys/artcraft.asc
-EOF
-}
-
 # artcraft_put FILE: write standard input to FILE, mode 0644, through a temporary file in the
 # same directory, so FILE is either absent or complete. Never replaces an existing FILE.
 artcraft_put() {
@@ -106,34 +99,15 @@ artcraft_apt() {
   artcraft_apt_sources | artcraft_put "$R/etc/apt/sources.list.d/artcraft.sources"
 }
 
-# zypper's directory where zypper is installed, else dnf's, as ArtCraft Launcher chooses.
-artcraft_rpm() {
-  if [ -d "$R/etc/zypp/repos.d" ] && command -v zypper >/dev/null 2>&1; then
-    dir="$R/etc/zypp/repos.d"
-  elif [ -d "$R/etc/yum.repos.d" ]; then
-    dir="$R/etc/yum.repos.d"
-  else
-    return 0
-  fi
-  artcraft_mentioned getartcraft.com/rpm "$dir"/*.repo && return 0
-  install -d -m 0755 "$R/etc/pki/rpm-gpg" || return 1
-  artcraft_key_asc | artcraft_put "$R/etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft" || return 1
-  # rpm refuses this while it runs the transaction that runs this script (its lock is held), as
-  # every install by dnf, zypper or rpm does; it takes only when nothing holds the lock.
-  rpm --import "$R/etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft" 2>/dev/null
-  artcraft_rpm_repo | artcraft_put "$dir/artcraft.repo"
-}
-
 # deb runs this as postinst ("configure") and postrm ("remove", "purge", ...); rpm as %post and
-# %postun with the number of installed copies after the step (0 when erased). Remove and purge
-# leave the repository alone: other Craft apps and the launcher share it, and apt or dnf may be
-# using it in the same transaction.
-case "${1:-}" in
-  configure)
+# %postun with a count, which does nothing here. Remove and purge leave the repository alone:
+# other Craft apps and the launcher share it, and apt may be using it in the same transaction.
+# A Nightly package (texturecraft-nightly, ...) adds no source: nightly installs keep to the
+# Nightly channel.
+case "${1:-}:${DPKG_MAINTSCRIPT_PACKAGE:-}" in
+  *-nightly) ;;
+  configure:*)
     (umask 022 && artcraft_apt) >/dev/null || true
-    ;;
-  [1-9]*)
-    (umask 022 && artcraft_rpm) >/dev/null || true
     ;;
 esac
 exit 0

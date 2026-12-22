@@ -34,7 +34,7 @@ class EmbeddedKey(unittest.TestCase):
 
 class StandInRoot(unittest.TestCase):
     """The script with a temporary directory for /, a PATH of only the tools it needs and an
-    rpm that records what it is asked to import."""
+    rpm that records any call."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -44,13 +44,15 @@ class StandInRoot(unittest.TestCase):
         self.bin.mkdir()
         for tool in TOOLS:
             (self.bin / tool).symlink_to(shutil.which(tool))
-        self.imports = self.tmp / "imports"
+        self.rpm_calls = self.tmp / "rpm-calls"
         rpm = self.bin / "rpm"
-        rpm.write_text(f'#!/bin/sh\n[ "$1" = --import ] && cat "$2" >>{self.imports}\n')
+        rpm.write_text(f'#!/bin/sh\necho "$@" >>{self.rpm_calls}\n')
         rpm.chmod(0o755)
 
-    def run_script(self, *args):
+    def run_script(self, *args, package="texturecraft"):
         env = {"PATH": str(self.bin), "ARTCRAFT_POSTINST_TEST_ROOT": str(self.root)}
+        if args[0] == "configure" or not args[0].isdigit():
+            env["DPKG_MAINTSCRIPT_PACKAGE"] = package
         result = subprocess.run(["sh", str(SCRIPT), *args], env=env, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
@@ -93,35 +95,15 @@ class StandInRoot(unittest.TestCase):
                 self.assertEqual(self.tree(), before)
                 self.assertFalse((self.root / "etc/apt/keyrings").exists())
 
-    def test_rpm_install_adds_the_repository_and_its_key_once(self):
-        for zypper, repos in ((False, "etc/yum.repos.d"), (True, "etc/zypp/repos.d")):
-            with self.subTest(repos=repos):
-                shutil.rmtree(self.root, ignore_errors=True)
-                self.imports.unlink(missing_ok=True)
-                (self.bin / "zypper").unlink(missing_ok=True)
-                if zypper:
-                    (self.bin / "zypper").symlink_to(shutil.which("true"))
-                # Both directories exist where dnf is installed on openSUSE: zypper's wins.
-                self.make("etc/yum.repos.d", "etc/zypp/repos.d")
-                self.run_script("1")
-                first = self.tree()
-                self.assertEqual(set(first), {f"{repos}/artcraft.repo", "etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft"})
-                self.assertIn(b"baseurl=https://getartcraft.com/rpm", first[f"{repos}/artcraft.repo"][1])
-                key = first["etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft"][1]
-                self.assertEqual(self.imports.read_bytes(), key)
-                if shutil.which("gpg"):
-                    self.assertEqual(fingerprints(key), [FINGERPRINT])
-                self.run_script("2")
-                self.assertEqual(self.tree(), first)
-
-    def test_a_repository_the_user_already_has_is_kept_and_its_key_left_alone(self):
-        self.make("etc/yum.repos.d")
-        (self.root / "etc/yum.repos.d/mine.repo").write_text(
-            "[mine]\nenabled=0\nbaseurl=https://getartcraft.com/rpm\n")
-        before = self.tree()
-        self.run_script("1")
-        self.assertEqual(self.tree(), before)
-        self.assertFalse(self.imports.exists())
+    def test_rpm_installs_and_nightly_packages_add_no_repository(self):
+        # rpm runs the script as %post and %postun with a count; dnf and zypper are set up by
+        # ArtCraft Launcher outside the rpm transaction.
+        self.make("etc/apt/sources.list.d", "etc/yum.repos.d", "etc/zypp/repos.d")
+        for args, package in ((("1",), ""), (("2",), ""), (("configure", ""), "texturecraft-nightly")):
+            with self.subTest(args=args, package=package):
+                self.run_script(*args, package=package)
+                self.assertEqual(self.tree(), {})
+        self.assertFalse(self.rpm_calls.exists())
 
     def test_removing_the_package_changes_no_repository(self):
         self.make("etc/apt/sources.list.d", "etc/yum.repos.d", "etc/zypp/repos.d")
@@ -129,7 +111,6 @@ class StandInRoot(unittest.TestCase):
             with self.subTest(args=args):
                 self.run_script(*args)
                 self.assertEqual(self.tree(), {})
-        self.assertFalse(self.imports.exists())
 
     def test_a_failure_leaves_no_partial_file_and_still_succeeds(self):
         self.make("etc/apt/sources.list.d")
