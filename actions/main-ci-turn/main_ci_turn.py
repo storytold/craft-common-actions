@@ -133,9 +133,10 @@ def classify(run, jobs, now=None):
         return 'waiting', None
     if turns:
         return 'ended', None
-    # No turn job: a run from before the turn existed, or with a turn of interval 0, is working; a
-    # run with no jobs yet has not reached its turn.
-    return ('running' if jobs else 'idle'), None
+    # No turn job: a run from before the turn existed, or with a turn of interval 0, is working once a
+    # job has started; a run with no jobs yet, or only queued ones, has not reached its turn (the jobs
+    # API can list queued jobs before the turn job).
+    return ('running' if any(j.get('status') not in ('queued', 'waiting', 'pending', 'requested') for j in jobs) else 'idle'), None
 
 
 def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
@@ -149,9 +150,10 @@ def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
     if not rerun and tip != own['head_sha']:
         for run in sorted((r for r in others if r['id'] > own['id']), key=lambda r: -r['id']):
             jobs = jobs_of(run)
-            state, start = classify(run, jobs, now)
-            # A newer run that is only queued or waiting never ends this one: a started turn runs to the end.
-            if state == 'running' or start or tested_without_turn(jobs):
+            _, start = classify(run, jobs, now)
+            # Only evidence that the newer run's work started ends this one: its turn ran `Start main CI`,
+            # or (no turn job) one of its jobs has a result. Queued or preliminary jobs never do.
+            if start or tested_without_turn(jobs):
                 return 'superseded', (f'{short(own["head_sha"])} is no longer the tip of {branch} (the tip is '
                                       f'{short(tip)}), and run {run["id"]} tests a newer commit')
         behind = f'; the tip {short(tip)} has no run of this workflow that will test it, so this run tests {short(own["head_sha"])}'

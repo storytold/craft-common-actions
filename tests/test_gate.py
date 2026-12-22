@@ -4085,6 +4085,12 @@ class MainCiTurnTests(unittest.TestCase):
         self.assertNotEqual(group(1, event='pull_request', ref='1/merge'), group(2, event='pull_request', ref='1/merge'))
         self.assertNotEqual(group(1, main_ci_interval_minutes=0), group(2, main_ci_interval_minutes=0))
 
+    def test_neither_turn_entry_point_cancels_a_started_turn(self):
+        # A newer push may only replace a queued turn; cancelling a started one left nightly commits without CI.
+        standalone = yaml.load((ROOT / '.github/workflows/main-ci-turn.yml').read_text(), Loader=yaml.BaseLoader)
+        for job in (JOBS['main-ci-turn'], standalone['jobs']['turn']):
+            self.assertEqual(job['concurrency']['cancel-in-progress'], 'false')
+
     def test_a_run_given_its_turn_runs_what_a_run_without_one_runs(self):
         for call in self.CALLS:
             with self.subTest(call=sorted(call)):
