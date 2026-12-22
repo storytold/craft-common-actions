@@ -226,7 +226,7 @@ def main(argv):
     # The report is the workspace's own: a path that leads out of the working directory is refused.
     base = os.path.realpath(os.getcwd())
     real = os.path.realpath(path)
-    if os.path.commonpath([base, real]) != base:
+    if not real.startswith(os.path.join(base, '')):
         print(f'::error::{path}: not in the working directory {base}', file=sys.stderr)
         return 1
     try:

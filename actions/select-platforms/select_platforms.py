@@ -1125,6 +1125,45 @@ def repeat_is_data(code, text, name, after):
     return True
 
 
+def _path_start(text, raw=False):
+    """Where the path (`a::b`, its segments raw identifiers such as `r#type` when raw) that ends
+    `text` starts, or None when `text` does not end in a name."""
+    start = None
+    while (word := re.search(r'(?<!\w)\w+\Z', text)) is not None:
+        start = word.start() - 2 if raw and text[:word.start()].endswith('r#') else word.start()
+        text = text[:start].rstrip()
+        if not text.endswith('::'):
+            break
+        text = text[:-2].rstrip()
+    return start
+
+
+def _call_start(text):
+    """Where the call whose `(` (and spaces) ends `text` starts at its name or path, or None."""
+    text = text.rstrip()
+    return _path_start(text[:-1].rstrip()) if text.endswith('(') else None
+
+
+def _for_patterns(code):
+    """The pattern text of each `for <pattern> in` loop: from the spaces after `for` to the spaces
+    before the first `in` word, on the same line."""
+    patterns, at = [], 0
+    while (loop := re.compile(r'\bfor\s+').search(code, at)) is not None:
+        start = loop.end()
+        keyword = re.compile(r'\sin\b').search(code, start)
+        end = start + len(code[start:keyword.start()].rstrip()) if keyword else None
+        if keyword is not None and '\n' not in code[start:end]:
+            patterns.append(code[start:end])
+            at = keyword.end()
+        elif loop.end() - loop.start() > 4 and re.compile(r'in\b').match(code, start):
+            # Only spaces before `in`: the last of them separates it, and the pattern is empty.
+            patterns.append('')
+            at = start + 2
+        else:
+            at = loop.start() + 1
+    return patterns
+
+
 def _declared_type(binding):
     """The text between the first `:` and the last `=` of a binding whose `=` is followed only by
     spaces and at most one `&`, or None."""
@@ -1620,8 +1659,9 @@ def _strict_data_macro_in(code, call, extra, call_start, enclosing, child_module
         if path is not None and '::' not in call:
             qualifier, before = path, before[:path.start()]
     # A keyword before `::` (`return ::std::assert!`) starts an absolute path, not a segment.
-    segment = re.search(r'(?<!\w)(?:(?<![\w#])r#)?(\w+)\s*::\s*\Z', before)
-    if (before.rstrip().endswith('#') or (segment is not None and segment[1] not in RUST_KEYWORDS)
+    tail = before.rstrip()
+    segment = re.search(r'(?<!\w)\w+\Z', tail[:-2].rstrip()) if tail.endswith('::') else None
+    if (before.rstrip().endswith('#') or (segment is not None and segment[0] not in RUST_KEYWORDS)
             or (enclosing and _inside_other_macro(code, call_start))):
         return False
     # In a module file the scope of the including or parent file, which the step does not read, may
@@ -1954,7 +1994,7 @@ def _body_proven_non_reading(code, function, visited):
     # Every name the body uses as a value is a parameter or a local binding: an item of the file or
     # of another (a function passed as a value, a lowercase `static`) may have any type.
     lets, parameters = _binding_names(signature + ';' + inner)
-    local = set(lets) | parameters | {name for pattern in re.findall(r'\bfor\s+(.*?)(?<!\s)\s+in\b', inner)
+    local = set(lets) | parameters | {name for pattern in _for_patterns(inner)
                                       for name in re.findall(r'(?<![\w#])(?:r#)?([^\W\d]\w*)', pattern)}
     # A pattern name that a `const` or `static` of the file, or an import, also binds names that
     # item (`if let policy = policy` with a constant `policy`), not a new local.
@@ -2105,8 +2145,9 @@ def _chained_path_call(code, first):
     end = _closing(code, first, '(', ')')
     # The receiver starts at the call's name; grouping parentheses around it (`(make(p)).run()`)
     # do not end the chain, and the parentheses of an enclosing call or macro do.
-    name = re.search(r'(?:(?<!\w)|(?=r#))(?:r#)?\w+(?:\s*::\s*(?:r#)?\w+)*\s*\Z', code[max(0, first - 201):first - 1])
-    begin = first - 1 - (len(name[0]) if name else 0)
+    before = code[max(0, first - 201):first - 1]
+    name = _path_start(before.rstrip(), raw=True)
+    begin = first - 1 - (len(before) - name if name is not None else 0)
     while end is not None:
         while (closing := re.compile(r'\s*\)').match(code, end)) is not None:
             opening = len(code[:begin].rstrip()) - 1
@@ -2922,9 +2963,9 @@ def let_join_segments(code, text, start, end):
                                 continue
                             bound = 'fs' if '::' in qualified_reader else reader_name
                             standard = 'std::fs' if bound == 'fs' else 'std::fs::' + reader_name
-                            opening = re.search(r'(?<!\w)(?:\w+\s*::\s*)*\w+\s*\(\s*\Z', value[:low])
+                            opening = _call_start(value[:low])
                             if (reader_name in local_functions or opening is None
-                                    or value[:opening.start()].rstrip().endswith('.')
+                                    or value[:opening].rstrip().endswith('.')
                                     or _shadowed(code, bound, standard, first + offset + low)):
                                 continue
                         reads.append((low, high))
@@ -3026,8 +3067,7 @@ def let_join_segments(code, text, start, end):
                             or not re.match(r'\s*(?:,\s*)?\)', code[item.end():])):
                         return None
         elif helper in read_dir_names:
-            opening = re.search(r'(?<!\w)(?:\w+\s*::\s*)*\w+\s*\(\s*\Z', code[:receiver_start])
-            call_start = opening.start() if opening else None
+            call_start = _call_start(code[:receiver_start])
             directory_end = _closing(code, receiver_start, '(', ')')
             if (directory_end is None or call_start is None
                     or not re.search(r'(?:\A|[;{}])\s*\Z', code[:call_start])

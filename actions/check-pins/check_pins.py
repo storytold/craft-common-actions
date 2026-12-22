@@ -866,7 +866,7 @@ SIMPLE_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t', '\\': '\\', '0': '\0', "'": "
 def unescape(body):
     """The value of a Rust string literal's body with its escapes decoded, a backslash before a line
     end removing the line end and the whitespace after it; None when an escape is not valid Rust."""
-    invalid = []
+    invalid = [False]
 
     def decode(match):
         simple, byte, code, line_end, other = match.groups()
@@ -881,11 +881,11 @@ def unescape(body):
                 return chr(value)
         elif line_end:
             return ''
-        invalid.append(match)
+        invalid[0] = True
         return other or ''
 
     value = RUST_ESCAPE.sub(decode, body)
-    return None if invalid else value
+    return None if invalid[0] else value
 
 
 def valid_repo(name):
