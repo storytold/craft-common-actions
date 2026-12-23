@@ -22,9 +22,9 @@ start=$SECONDS
 timeout "$limit" "$cloud_init" status --wait > /dev/null 2>&1
 status=$?
 waited=$((SECONDS - start))
-if [ "$status" -eq 124 ]; then
+if [[ "$status" -eq 124 ]]; then
   echo "::warning::cloud-init was still running after ${limit}s; it may rewrite the apt sources"
-elif [ "$waited" -gt 0 ]; then
+elif [[ "$waited" -gt 0 ]]; then
   echo "Waited ${waited}s for cloud-init to finish before changing the apt sources."
 fi
 exit 0

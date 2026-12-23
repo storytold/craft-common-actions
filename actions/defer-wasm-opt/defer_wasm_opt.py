@@ -36,6 +36,9 @@ SRI_ALGORITHMS = ('sha256', 'sha384', 'sha512')
 MAX_DIGEST_PASSES = 8
 # Trunk's `-O<level>` argument: plain `-O` for a release build with no data-wasm-opt.
 LEVELS = {'-O', '-O0', '-O1', '-O2', '-O3', '-O4', '-Os', '-Oz'}
+# A flag without a value (`--enable-simd`, `-g`): a flag with one may name a file the web-optimize
+# job does not have, and `replay` passes on no other argument.
+PLAIN_FLAG = re.compile(r'--?[A-Za-z0-9][A-Za-z0-9_-]*')
 # The test every Craft app's packaging/web/package.sh makes before its build:
 # `if [[ "${1:-}" != "--skip-build" ]]; then ... trunk build ...`, with [[ ]] or [ ].
 SKIP_BUILD = re.compile(r'\[\[?\s*"\$\{1:-\}"\s*!=\s*"--skip-build"\s*\]\]?')
@@ -65,10 +68,8 @@ def file_sha256(path):
 
 def version_number(version):
     """`version_133` -> `133`; None for any other text."""
-    if not isinstance(version, str) or not version.startswith('version_'):
-        return None
-    number = version.removeprefix('version_')
-    return number if number.isascii() and number.isdigit() else None
+    match = re.fullmatch(r'version_([0-9]+)', version) if isinstance(version, str) else None
+    return match[1] if match else None
 
 
 def trunk_configs(root):
@@ -169,9 +170,7 @@ def shim(argv):
     # the packaging command again with the real wasm-opt.
     source = Path(argv[2]).absolute() if len(argv) >= 3 else None
     parts = source.parts if source else ()
-    # A flag with a value (`--input-source-map app.wasm.map`, `--symbolmap=x`) may name a file
-    # that the web-optimize job does not have, so only plain flags are recorded.
-    plain = all(arg.startswith('-') and '=' not in arg for arg in argv[3:])
+    plain = all(PLAIN_FLAG.fullmatch(arg) for arg in argv[3:])
     if (source is None or not argv[0].startswith('--output=') or argv[1] not in LEVELS
             or not source.is_file() or parts.count('.stage') != 1 or not plain):
         print(f'defer-wasm-opt: unexpected wasm-opt arguments: {shlex.join(argv)}', file=sys.stderr)
@@ -210,11 +209,15 @@ def site_path(root, record):
     """The recorded call's file in dist/, relative to `root`, or None when it is not in the site."""
     path = Path(record['site_path'])
     dist = (Path(root) / 'dist').absolute()
-    if not path.is_relative_to(dist) or path.is_relative_to(dist / 'release') or not unchanged(path, record):
+    if not path.is_relative_to(dist) or path.is_relative_to(dist / 'release'):
         return None
     # A `..` or a link (dist/ itself, or one in it) can lead to a file that the upload does not place
     # at this path.
-    if path.resolve() != Path(root).resolve() / 'dist' / path.relative_to(dist):
+    real_dist = str(Path(root).resolve() / 'dist')
+    real = os.path.realpath(path)
+    if os.path.commonpath([real_dist, real]) != real_dist or real != os.path.join(real_dist, path.relative_to(dist)):
+        return None
+    if not unchanged(Path(real), record):
         return None
     return path.relative_to(Path(root).absolute()).as_posix()
 
@@ -303,6 +306,7 @@ def binaryen(version, cache):
     number = version_number(version)
     if number is None:
         raise SystemExit(f'defer-wasm-opt: {version!r} is not a Binaryen version')
+    version = f'version_{number}'
     tool = cache / f'binaryen-{version}' / 'bin' / 'wasm-opt'
     if not tool.exists():
         arch = {'x86_64': 'x86_64', 'amd64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}[platform.machine().lower()]
@@ -355,10 +359,18 @@ def replay(args):
     replacements = {}
     with tempfile.TemporaryDirectory() as scratch:
         scratch = Path(scratch)
+        real_dist = os.path.realpath(dist)
         for record in calls:
-            path = (root / record['site_path']).resolve()
-            if not path.is_relative_to(dist.resolve()) or not unchanged(path, record):
+            # calls.jsonl comes from the web job's artifact: each call is checked as the stand-in
+            # checked it before anything is read or run.
+            path = Path(os.path.realpath(root / record['site_path']))
+            if os.path.commonpath([real_dist, path]) != real_dist or not unchanged(path, record):
                 print(f'defer-wasm-opt replay: {record["site_path"]} is not the file the web job recorded', file=sys.stderr)
+                return 1
+            if (version_number(record['version']) is None or record['level'] not in LEVELS
+                    or not all(isinstance(f, str) and PLAIN_FLAG.fullmatch(f) for f in record['flags'])):
+                print(f'defer-wasm-opt replay: {record["site_path"]} has a wasm-opt call the stand-in would not record',
+                      file=sys.stderr)
                 return 1
             tool = Path(args.wasm_opt) if args.wasm_opt else binaryen(record['version'], scratch)
             optimized = scratch / 'optimized.wasm'

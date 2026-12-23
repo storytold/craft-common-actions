@@ -2,6 +2,7 @@
 from pathlib import Path
 import contextlib
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -173,9 +174,10 @@ class MainTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_main(self):
-        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            status = sonar_lcov.main(['sonar_lcov.py', str(self.path)])
+    def run_main(self, path='lcov.info'):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err, \
+                contextlib.chdir(self.tmp.name):
+            status = sonar_lcov.main(['sonar_lcov.py', path])
         return status, out.getvalue(), err.getvalue()
 
     def test_rewrites_the_file_in_place(self):
@@ -197,6 +199,18 @@ class MainTests(unittest.TestCase):
         self.assertIn("count 'x' is not a whole number", err)
         self.assertEqual(self.path.read_text(), broken)
         self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), ['lcov.info'])
+
+    def test_a_path_outside_the_working_directory_is_refused(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        report = Path(outside.name) / 'lcov.info'
+        report.write_text(single(U64_MAX))
+        for path in (str(report), os.path.relpath(report, self.tmp.name)):
+            with self.subTest(path=path):
+                status, _, err = self.run_main(path)
+                self.assertEqual(status, 1)
+                self.assertIn('not in the working directory', err)
+        self.assertEqual(report.read_text(), single(U64_MAX))
 
     def test_missing_file_is_an_error(self):
         status, _, err = self.run_main()
