@@ -272,12 +272,13 @@ import nightly_release_platforms as _plat
 
 VERSION = '1.2.3-nightly.20261122.100.1.gaaaaaaaaaaaa'
 # Apps admitted beside PhotoCraft: a Linux nightly tar row (canonical launcher) plus Windows and macOS rows.
-LINUX_ROWS = ('anicraft', 'cadcraft', 'craft-anything', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'loopcraft', 'materialcraft', 'pdfcraft', 'soundcraft', 'stencilcraft', 'texturecraft', 'vectorcraft', 'wordcraft')
+LINUX_ROWS = ('anicraft', 'boxcraft', 'cadcraft', 'craft-anything', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'loopcraft', 'materialcraft', 'pdfcraft', 'soundcraft', 'stencilcraft', 'texturecraft', 'vectorcraft', 'wordcraft')
 # Each app's merged nightly packaging on its default branch (paths in that app's repository):
 # display name, the flat Windows GUI exe at the ZIP root (packaging/windows/nightly.ps1 Executables), and
 # the macOS GUI inside its bundle (packaging/macos/nightly-lib.sh MAC_NIGHTLY_APP, nightly_plist.py CFBundleExecutable).
 APP_TABLE = {
     'anicraft': ('AniCraft', 'anicraft.exe', 'AniCraft Nightly.app/Contents/MacOS/AniCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
+    'boxcraft': ('BoxCraft', 'boxcraft.exe', 'BoxCraft Nightly.app/Contents/MacOS/BoxCraft'),  # packaging/windows/nightly.ps1, packaging/macos/nightly-lib.sh, packaging/macos/nightly_plist.py
     'cadcraft': ('CADCraft', 'cadcraft.exe', 'CADCraft Nightly.app/Contents/MacOS/CADCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
     'craft-anything': ('CraftAnything', 'craft-anything.exe', 'CraftAnything Nightly.app/Contents/MacOS/CraftAnything'),  # packaging/windows/nightly.ps1, packaging/macos/nightly-lib.sh, packaging/macos/nightly_plist.py
     'deckcraft': ('DeckCraft', 'deckcraft.exe', 'DeckCraft Nightly.app/Contents/MacOS/DeckCraft'),  # packaging/windows/nightly.ps1:20, packaging/macos/nightly-lib.sh:6, packaging/macos/nightly_plist.py:39
@@ -738,7 +739,7 @@ class RegistryRowsTests(unittest.TestCase):
                                   f'{app}-{{version}}-macos-aarch64-nightly.zip'])
                 self.assertEqual(sorted(row['entrypoints']), sorted(REGISTRY['apps']['photocraft']['entrypoints']))
                 expected_keys = set(REGISTRY['apps']['photocraft'])
-                if app == 'stencilcraft':
+                if app in ('boxcraft', 'stencilcraft'):
                     expected_keys.add('initial_nightly_version')
                     self.assertEqual(row['initial_nightly_version'], '0.1.0')
                 elif app == 'loopcraft':
