@@ -293,6 +293,18 @@ class UnixProducerTests(unittest.TestCase):
                           ('CFBundleExecutable','photocraft'),('CFBundleURLTypes',[{'CFBundleURLSchemes':['photocraft']}])]:
             with self.subTest(key=key),self.assertRaises(n.InvalidNightly): u.verify_archive(self.pending,'macos-aarch64',self.mac({key:value}),self.version)
 
+    def test_ordinary_unix_archive_extracts_the_matching_executable_cli(self):
+        linux_cli = 'photocraft-cli'
+        mac_cli = 'PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli'
+        for platform, archive, cli, data in (
+            ('linux-x86_64', self.tar(extra=[(linux_cli, self.elf, 'file')]), linux_cli, self.elf),
+            ('macos-aarch64', self.mac(extra=[(mac_cli, self.macho, 0o100755)]), mac_cli, self.macho),
+        ):
+            output = self.root / platform
+            u.verify_archive(self.pending, platform, archive, self.version, output)
+            self.assertEqual((output / cli).read_bytes(), data)
+            self.assertTrue(os.access(output / cli, os.X_OK))
+
     def test_mac_other_bundle_cli_link_or_arch_is_refused(self):
         for name,data,mode in [('Other.app/Contents/Info.plist',b'x',0o100644),('PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli',b'x',0o100755),
                                ('PhotoCraft Nightly.app/link',b'/tmp',0o120777)]:

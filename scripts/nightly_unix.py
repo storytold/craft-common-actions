@@ -126,7 +126,7 @@ def verify_version_output(text,version,app=None):
     canonical_version(version)
     n.require(isinstance(text,str) and text.replace("\r\n","\n").replace("\r","\n") == apps.App(app).version_line(version), "built flavor or exact version output mismatch")
 
-def member_name(value, app=None):
+def member_name(value, app=None, cli_path=None):
     names = app if isinstance(app, apps.App) else apps.App(app or apps.current_name())
     n.require(isinstance(value,str) and 0 < len(value.encode('utf-8')) <= 1024 and '\x00' not in value and '\\' not in value, "unsafe archive name")
     while value.startswith('./'): value=value[2:]
@@ -134,6 +134,8 @@ def member_name(value, app=None):
     path = PurePosixPath(value)
     n.require(len(path.parts)<=32, 'archive path depth exceeds bound')
     n.require(not path.is_absolute() and all(part not in ('','.','..') for part in value.rstrip('/').split('/')), "archive path escapes root")
+    if path.as_posix() == cli_path:
+        return cli_path
     banned = {"portable.txt","apprun","install","uninstall"} | names.banned
     n.require(not any(part.casefold() in banned or part.casefold().endswith(('.desktop','.sh','.bat','.cmd','.ps1','.dmg','.appimage')) for part in path.parts), "CLI, portable marker, handler or install hook is forbidden")
     return path.as_posix().rstrip('/')
@@ -174,12 +176,27 @@ def verify_launcher(text, app):
     return True
 
 
+def verify_native_binary(header, platform):
+    if platform == 'linux-x86_64':
+        valid = (len(header) >= 64 and header[:7] == b'\x7fELF\x02\x01\x01'
+                 and int.from_bytes(header[16:18], 'little') in (2, 3)
+                 and int.from_bytes(header[18:20], 'little') == 62)
+        n.require(valid, "not an x86_64 ELF payload")
+    else:
+        cpu_type = 0x01000007 if platform == "macos-x86_64" else 0x0100000c
+        valid = (len(header) >= 32 and header[:4] == b'\xcf\xfa\xed\xfe'
+                 and int.from_bytes(header[4:8], 'little') == cpu_type
+                 and int.from_bytes(header[12:16], 'little') == 2)
+        n.require(valid, f"not a thin {platform} Mach-O payload")
+
+
 def verify_archive(pending,platform,archive,version,output=None,app=None):
     app = app or apps.current_name()
     row = pending_contract(pending,platform,app)
     names_ = apps.App(app, apps.macos_registry(apps.load_registry(), app, [platform]))
     bundle = names_.bundle; plist_name = bundle+'/Contents/Info.plist'
     gui = names_.binary(platform)
+    cli_path = str(PurePosixPath(gui).with_name(app + '-cli'))
     canonical_version(version)
     archive = n.owned_path(archive)
     n.require(archive.name == row['asset_pattern'].replace('{version}',version),"archive name differs from exact identity")
@@ -201,7 +218,9 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
         def consume(name,size,is_dir,mode,read):
             nonlocal total,entry_header,plist,executable,binary_header,binary_executable,launcher
             n.require(not name.endswith('/') or is_dir,"regular file has directory spelling")
-            name=member_name(name,names_)
+            name=member_name(name,names_,cli_path)
+            if name == cli_path:
+                n.require(not is_dir and mode & 0o111, "CLI must be an executable file")
             n.require(name!='.' or (is_dir and size==0 and platform=='linux-x86_64'),"invalid root directory entry")
             n.require(name.casefold() not in names and len(names)<MAX_MEMBERS,"duplicate/oversized archive inventory")
             key=name.casefold()
@@ -212,6 +231,9 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
             if not is_dir: files.add(key)
             names.add(key)
             if platform in ('macos-aarch64', 'macos-x86_64'):
+                macos_dir = bundle + '/Contents/MacOS/'
+                if name.startswith(macos_dir):
+                    n.require(name in (gui, cli_path) and not is_dir, "unexpected Mac bundle executable")
                 n.require(name==bundle or name.startswith(bundle+'/'),"Mac ZIP must contain exactly one nightly app bundle")
             n.require(type(size) is int and 0<=size<=n.MAX_ASSET_BYTES,"member exceeds size bound")
             total+=size
@@ -238,11 +260,14 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
                 if target is not None: target.close()
             if name==row['entrypoint']:
                 entry_header=bytes(captured); executable=bool(mode & 0o111)
-                if destination is not None: destination.chmod(0o700)
                 if name!=gui: launcher=(bytes(captured),size)
             if name==gui:
                 binary_header=bytes(captured[:64]); binary_executable=bool(mode & 0o111)
-                if destination is not None: destination.chmod(0o700)
+            if name == cli_path:
+                verify_native_binary(captured, platform)
+            if destination is not None and mode & 0o111:
+                if platform == 'linux-x86_64' or name in (gui, cli_path, row['entrypoint']):
+                    destination.chmod(0o700)
             if name==plist_name:
                 n.require(size<=MAX_METADATA,"plist exceeds metadata bound")
                 plist=plistlib.loads(captured)
@@ -278,21 +303,20 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
         if platform=='linux-x86_64':
             # The GUI binary named in the registry row is always an x86_64 ELF; the entrypoint is that
             # binary or the canonical launcher rendered for this app (byte for byte).
-            n.require(len(binary_header)>=64 and binary_header[:7]==b'\x7fELF\x02\x01\x01' and int.from_bytes(binary_header[16:18],'little') in (2,3) and int.from_bytes(binary_header[18:20],'little')==62,"not an x86_64 ELF payload")
+            verify_native_binary(binary_header, platform)
             if launcher is not None:
                 n.require(launcher[1]<=MAX_LAUNCHER,"nightly launcher differs from the canonical template")
                 verify_launcher(launcher[0],app)
         else:
             n.require(launcher is None,"the Mac entrypoint must be the bundle executable")
-            cpu_type = 0x01000007 if platform == "macos-x86_64" else 0x0100000c
-            n.require(len(entry_header)>=32 and entry_header[:4]==b'\xcf\xfa\xed\xfe' and int.from_bytes(entry_header[4:8],'little')==cpu_type and int.from_bytes(entry_header[12:16],'little')==2,f"not a thin {platform} Mach-O payload")
+            verify_native_binary(entry_header, platform)
             n.require(isinstance(plist,dict) and plist.get('CFBundleExecutable')==PurePosixPath(gui).name and gui==bundle+'/Contents/MacOS/'+PurePosixPath(gui).name and plist.get('CFBundleIdentifier')==names_.identity,"nightly Mac bundle identity mismatch")
             n.require(plist.get(names_.plist_version_key)==version,f"missing/mismatched full {names_.plist_version_key}; numeric fallback forbidden")
             n.require(isinstance(plist.get('CFBundleVersion'),str) and re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,2}){0,2}',plist['CFBundleVersion']),"invalid Apple numeric bundle version")
             n.require(isinstance(plist.get('CFBundleShortVersionString'),str) and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',plist['CFBundleShortVersionString']),"invalid numeric short version")
             n.require(plist['CFBundleVersion']==version.split('-nightly.',1)[0] and plist['CFBundleShortVersionString']==version.split('-nightly.',1)[0],
                       'Apple numeric versions must use the prepared stable base, not Cargo/fallback')
-            n.require(not any(plist.get(key) for key in ('CFBundleDocumentTypes','CFBundleURLTypes','UTExportedTypeDeclarations','UTImportedTypeDeclarations')),"Mac document/URL associations forbidden")
+            n.require(not any(key in plist for key in ('CFBundleDocumentTypes','CFBundleURLTypes','UTExportedTypeDeclarations','UTImportedTypeDeclarations')),"Mac document/URL associations forbidden")
         after=archive.stat(follow_symlinks=False)
         n.require((info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)==(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns),"archive changed during inspection")
         if staging is not None:

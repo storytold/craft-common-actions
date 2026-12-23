@@ -875,8 +875,8 @@ class BridgeTests(unittest.TestCase):
         state = b.verify_bundle(directory, digest, b.validated_names(self.plan, policy=self.policy))
         calls = {}
         source = self.root/"release-source"
-        for name in ("nightly.sh", "nightly-sign.sh", "import-cert.sh"):
-            (source/"packaging/macos").mkdir(parents=True, exist_ok=True); (source/"packaging/macos"/name).write_text("# synthetic")
+        (source/"packaging/macos").mkdir(parents=True, exist_ok=True)
+        (source/"packaging/macos/entitlements.plist").write_text("# synthetic")
         def command(argv, *, env=None, timeout=3900, stdin=None):
             calls.update(argv=[str(value) for value in argv], env=dict(env), timeout=timeout)
             output = Path(argv[argv.index("--output")+1]); source_zip = Path(argv[argv.index("--input")+1])
@@ -897,7 +897,7 @@ class BridgeTests(unittest.TestCase):
              patch("nightly_unix.verify_archive", return_value={}) as inventory:
             digest = b.native_sign(self.policy, state, MAC, directory, source, self.root/"signed-mac", env)
         names = self.plan["platforms"][MAC]
-        self.assertEqual(calls["argv"][:2], ["/bin/bash", str(source.resolve()/"packaging/macos/nightly-sign.sh")])
+        self.assertEqual(calls["argv"][:2], ["/bin/bash", str(ROOT/"scripts/nightly_signing_macos.sh")])
         self.assertEqual(Path(calls["argv"][calls["argv"].index("--input")+1]).name, names["asset"])
         self.assertEqual(calls["timeout"], b.plat.MAC_SIGN_TIMEOUT); self.assertGreaterEqual(b.plat.MAC_SIGN_TIMEOUT, 5400)
         for name in b.plat.signing.APPLE_SECRETS: self.assertIn(name, calls["env"])

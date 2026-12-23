@@ -533,6 +533,13 @@ jobs:
           set -euo pipefail
           test "$(git -C .release-source rev-parse HEAD)" = "$GITHUB_SHA" || { echo 'release source differs from real execution SHA'; exit 1; }
           python3 -I -B -c "import os,json,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-release.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p); config=json.load(open('.release-source/.github/nightly-signing-policy.json')); assert config['schema']=='craft-nightly-release-policy/v3'; assert config['signer_tooling_revision']==p"
+      - name: Check out shared smoke verifier at the defining workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .nightly-tools
+          persist-credentials: false
       - name: Download only exact signer-produced macOS artifact ID
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -540,7 +547,7 @@ jobs:
           path: .signed/macos-aarch64
           merge-multiple: true
           digest-mismatch: error
-      - name: Launch the exact verified signed app once, secret-free, through the app verifier
+      - name: Smoke the signed GUI and matching CLI without credentials
         shell: bash
         env:
           ASSET: ${{ needs.verify-macos.outputs.asset }}
@@ -552,7 +559,7 @@ jobs:
           test -f "$final" && test ! -L "$final"
           test "$(shasum -a 256 "$final" | cut -d' ' -f1)" = "$FINAL_SHA256"
           team="$(git -C .release-source show HEAD:.github/nightly-signing-policy.json | python3 -I -c "import json,re,sys; t=json.load(sys.stdin)['platforms']['macos-aarch64']['trust']['apple_team_id']; assert re.fullmatch('[A-Z0-9]{10}',t); print(t)")"
-          bash .release-source/packaging/macos/nightly-verify.sh --input "$final" --expect signed --team "$team"
+          python3 -I -B .nightly-tools/scripts/nightly_macos_smoke.py --platform macos-aarch64 --input "$final" --team "$team"
   sign-macos-intel:
     needs: validate
     if: needs.validate.outputs.admitted == 'true' && contains(fromJSON(needs.validate.outputs.platforms), 'macos-x86_64') && github.repository == format('storytold/{0}', inputs.app-name) && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/release' || github.ref == 'refs/heads/nightly-signer') && github.ref_type == 'branch'
@@ -651,6 +658,13 @@ jobs:
       - *smoke-macos-harden-runner
       - *smoke-macos-check-out-only-the-actual-release-execution-source
       - *smoke-macos-bind-protected-policy-and-actual-immutable-defining-workflow
+      - name: Check out shared smoke verifier at the defining workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .nightly-tools
+          persist-credentials: false
       - name: Download only exact signer-produced macOS artifact ID
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -658,7 +672,7 @@ jobs:
           path: .signed/macos-x86_64
           merge-multiple: true
           digest-mismatch: error
-      - name: Launch the exact verified signed app once, secret-free, through the app verifier
+      - name: Smoke the signed GUI and matching CLI without credentials
         shell: bash
         env:
           ASSET: ${{ needs.verify-macos-intel.outputs.asset }}
@@ -672,7 +686,7 @@ jobs:
           test -f "$final" && test ! -L "$final"
           test "$(shasum -a 256 "$final" | cut -d' ' -f1)" = "$FINAL_SHA256"
           team="$(git -C .release-source show HEAD:.github/nightly-signing-policy.json | python3 -I -c "import json,re,sys; t=json.load(sys.stdin)['platforms']['macos-x86_64']['trust']['apple_team_id']; assert re.fullmatch('[A-Z0-9]{10}',t); print(t)")"
-          bash .release-source/packaging/macos/nightly-verify.sh --input "$final" --expect signed --team "$team"
+          python3 -I -B .nightly-tools/scripts/nightly_macos_smoke.py --platform macos-x86_64 --input "$final" --team "$team"
   sign-linux:
     # Linux signs on Ubuntu with the existing stable LINUX_SIGNING_KEY in the release environment,
     # exposed only to the single sign step. Never builds, extracts or runs the payload.

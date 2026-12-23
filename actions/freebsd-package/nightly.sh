@@ -22,6 +22,7 @@ binary="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/$AP
 prefix=".craft-nightly/stage"
 mkdir -p "$prefix/bin" "$prefix/libexec/$APP-nightly" "$prefix/share/doc/$APP-nightly" dist/release
 install -m 755 "$binary" "$prefix/libexec/$APP-nightly/gui"
+python3 .craft-nightly/nightly_cli.py freebsd
 install -m 755 .craft-nightly/launcher "$prefix/bin/$APP-nightly"
 if [ "$ARCH" = x86_64 ]; then
   test "$("$prefix/bin/$APP-nightly" --version)" = "$APP_DISPLAY $VERSION (nightly-v1)"

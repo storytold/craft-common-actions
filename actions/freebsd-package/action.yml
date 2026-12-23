@@ -16,6 +16,9 @@ inputs:
   nightly-date:
     description: Prepared build date
     default: ""
+  nightly-cli:
+    description: Add the app's <app>-cli as <app>-nightly-cli (true or false)
+    default: "false"
 runs:
   using: composite
   steps:
@@ -25,6 +28,7 @@ runs:
         APP: ${{ inputs.nightly-app }}
         VERSION: ${{ inputs.nightly-version }}
         BUILD_DATE: ${{ inputs.nightly-date }}
+        NIGHTLY_CLI: ${{ inputs.nightly-cli }}
         ARCH: ${{ inputs.arch }}
       run: |
         set -euo pipefail
@@ -34,6 +38,7 @@ runs:
         if [[ -n "$APP" ]]; then
           [[ "$GITHUB_REPOSITORY" == "storytold/$APP" && "$APP" =~ ^[a-z0-9-]+$ ]]
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+\.[0-9]+\.g[0-9a-f]{12}$ ]]
+          [[ "$NIGHTLY_CLI" == true || "$NIGHTLY_CLI" == false ]]
           tools="$GITHUB_ACTION_PATH/../../scripts"
           mkdir .craft-nightly
           python3 -I -B "$tools/nightly_app.py" env --app-name "$APP" --version "$VERSION" \
@@ -43,10 +48,11 @@ runs:
           identity=$(sed -n 's/^identity=//p' .craft-nightly/admission)
           [[ "$identity" =~ ^[a-zA-Z0-9.-]+\.nightly$ ]]
           [[ "$display" =~ ^[a-zA-Z0-9\ -]+$ ]]
-          printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' SOURCE_COMMIT='%s'\n" \
-            "$APP" "$ARCH" "$VERSION" "$display" "$GITHUB_SHA" >> .craft-nightly/env
+          printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' SOURCE_COMMIT='%s' NIGHTLY_CLI='%s'\n" \
+            "$APP" "$ARCH" "$VERSION" "$display" "$GITHUB_SHA" "$NIGHTLY_CLI" >> .craft-nightly/env
           sed -e "s|@BINARY@|../libexec/$APP-nightly/gui|" -e "s|@APP_ID@|$identity|" \
             "$tools/nightly-launcher.sh.in" > .craft-nightly/launcher
+          cp "$tools/nightly_cli.py" .craft-nightly/
           scp -rq .craft-nightly "freebsd:$GITHUB_WORKSPACE/"
           ssh freebsd "cd '$GITHUB_WORKSPACE' && sh -s" < "$GITHUB_ACTION_PATH/nightly.sh"
         fi
