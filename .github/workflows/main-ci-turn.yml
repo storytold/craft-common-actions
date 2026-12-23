@@ -19,7 +19,7 @@ on:
         description: "Least time between the starts of two main CI runs of the calling workflow; 0 skips the turn, so every push runs at once. Use the value the workflow's gate.yml call has"
         type: number
         required: false
-        default: 30
+        default: 0
       key:
         description: "Tells two calls of this workflow in one calling workflow apart, so their turns do not cancel each other; one call needs none"
         type: string

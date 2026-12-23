@@ -299,10 +299,10 @@ on:
         required: false
         default: 0
       main-ci-interval-minutes:
-        description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits end cancelled. The wait happens on a GitHub-hosted runner. 0 runs every push at once, as before"
+        description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits end cancelled. The wait happens on a GitHub-hosted runner. 0 (default) runs every push at once, so no main commit is superseded and each has a CI result (the nightly signer needs one for its exact commit)"
         type: number
         required: false
-        default: 30
+        default: 0
     outputs:
       main-ci-turn:
         description: "On pushes to the default branch with main-ci-interval-minutes above 0: `run`, or `superseded` when a newer commit took the turn and every leg was skipped; empty otherwise, and when a newer push cancelled the turn"
