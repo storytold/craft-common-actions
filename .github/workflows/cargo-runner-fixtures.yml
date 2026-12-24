@@ -27,12 +27,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Exercise Cargo runtime contract and synthetic failures
+        # Updates the image's preinstalled stable. The expected release comes from the channel
+        # manifest, so an outdated toolchain fails the fixture.
         run: |
-          timeout 180s rustup toolchain install 1.100.0 --profile minimal
-          export RUSTUP_TOOLCHAIN=1.100.0
-          RUN_NATIVE_CARGO_FIXTURE=1 FIXTURE_EXPECTED_RUST_VERSION=1.100.0 python3 -m unittest discover -s tests -p test_cargo_runner_fixture.py -v
+          timeout 180s rustup toolchain install stable --profile minimal
+          curl --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 15 --max-time 60 -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml -o "$RUNNER_TEMP/channel-rust-stable.toml"
+          expected=$(sed -n '/^\[pkg\.rustc\]$/,/^version = /s/^version = "\([0-9.]*\) .*/\1/p' "$RUNNER_TEMP/channel-rust-stable.toml")
+          test -n "$expected"
+          export RUSTUP_TOOLCHAIN=stable
+          RUN_NATIVE_CARGO_FIXTURE=1 FIXTURE_EXPECTED_RUST_VERSION="$expected" python3 -m unittest discover -s tests -p test_cargo_runner_fixture.py -v
       - name: End a stalled git fetch
-        run: RUSTUP_TOOLCHAIN=1.100.0 RUN_NATIVE_CARGO_FIXTURE=1 /usr/bin/python3 -m unittest discover -s tests -p test_gate.py -k NativeCargoStall -v
+        run: RUSTUP_TOOLCHAIN=stable RUN_NATIVE_CARGO_FIXTURE=1 /usr/bin/python3 -m unittest discover -s tests -p test_gate.py -k NativeCargoStall -v
   freebsd:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -57,6 +62,9 @@ jobs:
         run: |
           set -eu
           curl --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 15 --max-time 60 -fsS https://sh.rustup.rs -o /tmp/fixture-install-rustup.sh
-          timeout 180s sh /tmp/fixture-install-rustup.sh -y --profile minimal --default-toolchain 1.100.0 --no-modify-path
-          export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=1.100.0
-          RUN_NATIVE_CARGO_FIXTURE=1 FIXTURE_EXPECTED_RUST_VERSION=1.100.0 python3 -m unittest discover -s tests -p test_cargo_runner_fixture.py -v
+          timeout 180s sh /tmp/fixture-install-rustup.sh -y --profile minimal --default-toolchain stable --no-modify-path
+          curl --proto '=https' --tlsv1.2 --retry 2 --connect-timeout 15 --max-time 60 -fsS https://static.rust-lang.org/dist/channel-rust-stable.toml -o /tmp/channel-rust-stable.toml
+          expected=$(sed -n '/^\[pkg\.rustc\]$/,/^version = /s/^version = "\([0-9.]*\) .*/\1/p' /tmp/channel-rust-stable.toml)
+          test -n "$expected"
+          export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=stable
+          RUN_NATIVE_CARGO_FIXTURE=1 FIXTURE_EXPECTED_RUST_VERSION="$expected" python3 -m unittest discover -s tests -p test_cargo_runner_fixture.py -v

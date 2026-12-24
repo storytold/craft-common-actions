@@ -1777,6 +1777,12 @@ times. `CARGO_HTTP_TIMEOUT` and `http.timeout` in a Cargo config file take prece
 SonarCloud, release, nightly, FreeBSD and Windows workflows set `HTTP_TIMEOUT: 60` for all their
 jobs and keep cargo's default number of retries.
 
+From Rust 1.101 cargo fetches git dependencies with the `git` command by default and passes it no
+timeout. The gate commands set `CARGO_NET_GIT_FETCH_WITH_CLI=false`, which keeps cargo's own
+transport, unless the caller's `env` sets another value. The variable takes precedence over
+`net.git-fetch-with-cli` in a Cargo config file, so a repository that needs the `git` command sets
+`CARGO_NET_GIT_FETCH_WITH_CLI=true` in `env`.
+
 SonarCloud callers whose instrumented workspace tests exceed the 90-minute
 default can pass `timeout-minutes: 120` under the calling job's `with`. This
 changes the job's time budget without dropping tests or coverage. Pass
