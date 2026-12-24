@@ -130,6 +130,16 @@ Targets in `release-regression-manifests` download the staged packages to fresh 
 
 Apps with an executable `packaging/linux/flatpak-oci.sh` set `stage-flatpak-oci: true` when opting into these catalogs. Their OCI assets then follow the app's publication workflow after the signed draft, so a failed test can't expose an unsigned registry update. An OCI publication retry uses the retained layouts from the successful release run. Once those artifacts expire, producing fresh layouts for a new release version may be necessary.
 
+### Pilot the packaged release gate
+
+Pilot the shared workflow in one desktop app before enabling catalogs across the app fleet. The shared workflow owns package staging and approval evidence. Each app owns its offline fixtures and assertions. A starter suite can check the packaged version on launch, reopen a document after saving an edit, and assert a property of the resulting export.
+
+1. Run an unpublished release candidate with two configured targets in the same workflow run. Confirm that both approve the exact packages added to the draft.
+2. Run a candidate with one deliberately failing assertion. Confirm that the draft stays untouched and the other target still uploads evidence.
+3. Run with both catalog inputs omitted. Confirm that the normal draft path still works. For a pilot app that previously pushed OCI directly, confirm that `stage-flatpak-oci` retains the layouts for later publication.
+
+Record the source commit, Actions run, and candidate checksums for each run. Keep the pilot drafts unpublished.
+
 Run the same preflight locally without a package.
 
 ```sh
