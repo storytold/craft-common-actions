@@ -750,6 +750,18 @@ class CandidateTests(unittest.TestCase):
             with patch.object(self.f.github, 'request', return_value=reply), self.assertRaises(ValueError):
                 c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
 
+    def test_a_list_that_grows_while_read_is_read_again_and_one_that_keeps_moving_refuses(self):
+        page = lambda total, first: {'total_count': total, 'jobs': [{'id': i} for i in range(first, first + 100)]}
+        # First read: page 1 says 150, page 2 says 151 (a check run landed). Second read is stable.
+        replies = [page(150, 0), page(151, 100), page(151, 0), {'total_count': 151, 'jobs': [{'id': i} for i in range(100, 151)]}]
+        with patch.object(self.f.github, 'request', side_effect=replies), patch.object(c.time, 'sleep') as sleep:
+            rows = c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
+        self.assertEqual([r['id'] for r in rows], list(range(151))); sleep.assert_called_once_with(c.LIST_WAIT)
+        moving = [page(150 + i, 0) if i % 2 == 0 else page(150 + i, 100) for i in range(2 * c.LIST_ATTEMPTS)]
+        with patch.object(self.f.github, 'request', side_effect=moving), patch.object(c.time, 'sleep'), \
+             self.assertRaisesRegex(ValueError, 'pagination total'):
+            c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
+
     def test_actual_security_rating_is_supported_not_replaced_with_count_metric(self):
         self.assertEqual(self.f.policy['sonar']['accepted_conditions'][0]['metric'], 'new_security_rating')
         c.contract(self.f.policy, self.f.producer)
