@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import zipfile
 import nightly_app as apps
 import nightly_artifacts as a
@@ -54,6 +55,26 @@ def command(argv, *, stdin=None, env=None, timeout=3900):
     n.require(len(result.stdout) <= n.MAX_JSON_BYTES and len(result.stderr) <= n.MAX_JSON_BYTES,
               'signing tool output exceeds bound')
     return result.stdout.decode('utf-8-sig').strip()
+
+
+# Stapler and Gatekeeper look the notarization ticket up in Apple's CloudKit service, which can lag or
+# drop the connection for minutes right after notarization. A failed lookup is retried; a verdict
+# that is read is never retried, so every content check below stays strict.
+LOOKUP_ATTEMPTS = 6
+LOOKUP_WAIT = 30  # seconds before the 2nd attempt; each later wait is one step longer (30+60+...+150 s)
+
+
+def apple_lookup(run):
+    """run() with retries on a failed or timed-out process, for checks that ask Apple's servers."""
+    for attempt in range(1, LOOKUP_ATTEMPTS + 1):
+        try:
+            return run()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if attempt == LOOKUP_ATTEMPTS:
+                raise
+            print(f'Apple ticket lookup failed (attempt {attempt}/{LOOKUP_ATTEMPTS}: {type(error).__name__}); '
+                  f'retrying in {LOOKUP_WAIT * attempt} s', flush=True)
+            time.sleep(LOOKUP_WAIT * attempt)
 
 
 def verification_env(environment=None):
@@ -239,10 +260,10 @@ def mac_verify(archive, version, pending, environment, output, platform='macos-a
               re.search(r'^Timestamp=.+$', details, re.M) and
               hardened_runtime(details),
               'Mac requires nightly identifier, Developer ID, exact team, secure timestamp and hardened runtime')
-    command(['/usr/bin/xcrun', 'stapler', 'validate', app], env=clean)
+    apple_lookup(lambda: command(['/usr/bin/xcrun', 'stapler', 'validate', app], env=clean))
     # spctl reports its verdict on stderr; require Gatekeeper's notarized source, not just exit 0.
-    assessment = subprocess.run(['/usr/sbin/spctl', '--assess', '--type', 'execute', '-vv', str(app)],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=120, env=clean).stdout.decode()
+    assessment = apple_lookup(lambda: subprocess.run(['/usr/sbin/spctl', '--assess', '--type', 'execute', '-vv', str(app)],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=120, env=clean)).stdout.decode()
     lines = assessment.splitlines()
     n.require(len(assessment) <= n.MAX_JSON_BYTES and lines and lines[0].endswith(': accepted') and
               'source=Notarized Developer ID' in lines and

@@ -276,6 +276,25 @@ class SigningTests(unittest.TestCase):
                 self.assertEqual(error.exception.code,1); self.assertFalse(final.parent.exists())
             self.assertEqual(list(Path(outside).iterdir()),[]); self.assertEqual(list(self.receipt_dir.iterdir()),[])
 
+    def test_apple_lookup_retries_failed_lookups_and_gives_up_after_the_limit(self):
+        failures=[s.subprocess.CalledProcessError(68,['stapler']),s.subprocess.TimeoutExpired(['spctl'],120)]
+        def flaky():
+            if failures: raise failures.pop(0)
+            return 'ok'
+        with patch.object(s.time,'sleep') as sleep:
+            self.assertEqual(s.apple_lookup(flaky),'ok')
+        self.assertEqual([c.args[0] for c in sleep.call_args_list],[s.LOOKUP_WAIT,2*s.LOOKUP_WAIT])
+        calls=[]
+        def down():
+            calls.append(1); raise s.subprocess.CalledProcessError(68,['stapler'])
+        with patch.object(s.time,'sleep'),self.assertRaises(s.subprocess.CalledProcessError):
+            s.apple_lookup(down)
+        self.assertEqual(len(calls),s.LOOKUP_ATTEMPTS)
+        # A verdict that was read (no process error) is returned at once, never retried.
+        with patch.object(s.time,'sleep') as sleep:
+            self.assertEqual(s.apple_lookup(lambda:'rejected'),'rejected')
+        sleep.assert_not_called()
+
     def test_mac_verify_accepts_owned_output_with_links_inside_the_extracted_bundle(self):
         # The boundary confines the verification directory, not bundle contents: framework
         # links are produced by ditto and judged only by codesign/stapler/spctl (mocked here).
