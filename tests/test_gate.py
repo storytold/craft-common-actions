@@ -628,7 +628,8 @@ class NativeCargoStallTests(unittest.TestCase):
             Path(directory, 'Cargo.toml').write_text(
                 '[package]\nname = "stall"\nversion = "0.1.0"\nedition = "2021"\n'
                 f'[dependencies]\ndep = {{ git = "http://127.0.0.1:{server.server_port}/dep.git" }}\n')
-            env = {k: v for k, v in os.environ.items() if k not in ('CARGO_HTTP_TIMEOUT', 'HTTP_TIMEOUT')}
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ('CARGO_HTTP_TIMEOUT', 'HTTP_TIMEOUT', 'CARGO_NET_GIT_FETCH_WITH_CLI')}
             gate = subprocess.Popen(
                 ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', RUN_STEP['run']],
                 cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
