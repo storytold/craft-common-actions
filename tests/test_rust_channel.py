@@ -1,9 +1,15 @@
 """actions/rust-channel: a checkout's rust-toolchain.toml decides what a job installs."""
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'actions/rust-channel'))
@@ -135,6 +141,80 @@ class RustChannelTests(unittest.TestCase):
     def test_an_unterminated_array_is_reported(self):
         with self.assertRaises(SystemExit):
             channel.parse_minimal('[toolchain]\ntargets = ["wasm32-unknown-unknown"\n')
+
+
+@unittest.skipUnless(shutil.which('bash') and shutil.which('python3'), 'requires bash and python3')
+class InstallTests(unittest.TestCase):
+    """install.sh, with a stand-in rustup that records its arguments."""
+
+    def install(self, folder, files):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            tools = root / 'tools'
+            tools.mkdir()
+            (tools / 'rustup').write_text('#!/bin/sh\necho "$*" >> "$CALLS"\n')
+            (tools / 'rustup').chmod(0o755)
+            (root / folder).mkdir(parents=True, exist_ok=True)
+            calls, output = root / 'calls', root / 'output'
+            result = subprocess.run(
+                ['bash', str(ROOT / 'actions/rust-channel/install.sh')], cwd=root / folder, capture_output=True, text=True,
+                env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}', 'CALLS': str(calls),
+                     'GITHUB_OUTPUT': str(output)})
+            # The calling step's outputs are its own.
+            self.assertFalse(output.exists())
+            return result, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_installs_the_channel_of_the_nearest_file(self):
+        nested = {'rust-toolchain.toml': '[toolchain]\nchannel = "1.99.1"\n',
+                  'app/rust-toolchain.toml': '[toolchain]\nchannel = "beta"\n'}
+        for folder, files, expected in (('app', {}, 'stable'), ('app/crates/core', nested, 'beta'), ('other', nested, '1.99.1')):
+            with self.subTest(folder=folder, files=list(files)):
+                result, calls = self.install(folder, files)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, [f'toolchain install {expected} --profile minimal --no-self-update'])
+
+    def test_a_file_that_cannot_be_read_installs_nothing(self):
+        result, calls = self.install('app', {'rust-toolchain.toml': '[toolchain]\nchannel = "stable\n'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
+
+
+class InstallOrderTests(unittest.TestCase):
+    """rustup does not update the stable release of a runner image, so a job that runs cargo without
+    installing the channel compiles with an older release than one that installs it."""
+
+    INSTALL = re.compile(r'rustup toolchain install|rust-channel/install\.sh')
+    INSTALL_ACTIONS = ('dtolnay-rust-toolchain@', '/actions/gate-setup', '/actions/freebsd-host-build')
+    # cargo or rustc at the start of a command, under `timeout` too, or in a Python argument list.
+    COMMAND = re.compile(r'''(?m)(?:^|[;|&({]|\b(?:if|then|do)\b|\btimeout \S+)\s*(?:\w+=\S*\s+)*(?:cargo|rustc)\s+[-+a-z]'''
+                         r'''|["'](?:cargo|rustc)["'],''')
+
+    def test_every_job_that_runs_cargo_on_the_runner_installs_the_channel_first(self):
+        jobs = {}
+        for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
+            workflow = yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+            jobs.update({f'{path.name} {name}': job.get('steps', []) for name, job in workflow['jobs'].items()})
+        action = yaml.load((ROOT / 'actions/freebsd-host-build/action.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+        jobs['freebsd-host-build'] = action['runs']['steps']
+        found = 0
+        for name, steps in jobs.items():
+            # The FreeBSD guests install Rust when they are made.
+            script = '\n'.join(
+                'rustup toolchain install' if any(action in step.get('uses', '') for action in self.INSTALL_ACTIONS)
+                else re.sub(r'(?m)^\s*#.*$', '', step.get('run', ''))
+                for step in steps if not step.get('shell', '').startswith('freebsd'))
+            command = self.COMMAND.search(script)
+            if command is None:
+                continue
+            found += 1
+            with self.subTest(job=name, command=script[command.start():].strip().splitlines()[0]):
+                install = self.INSTALL.search(script)
+                self.assertIsNotNone(install, 'installs no toolchain')
+                self.assertLess(install.start(), command.start())
+        self.assertGreater(found, 0)
 
 
 if __name__ == '__main__':

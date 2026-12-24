@@ -128,6 +128,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    env:
+      # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -137,6 +140,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - name: Install Rust
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
       - name: Git dependencies come from storytold
         run: |
           set -euo pipefail

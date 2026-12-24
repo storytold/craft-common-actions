@@ -16,6 +16,22 @@ inputs:
 runs:
   using: composite
   steps:
+    # An older cargo than the app builds with can fail to read a newer manifest or lock file.
+    - name: Install Rust
+      shell: bash
+      env:
+        INSTALL: ${{ github.action_path }}/../rust-channel/install.sh
+        WORKSPACE_DIR: ${{ inputs.working-directory }}
+      run: |
+        # A missing workspace is the check's error, and cargo can come without rustup.
+        if [ -d "$WORKSPACE_DIR" ] && command -v rustup > /dev/null; then
+          cd "$WORKSPACE_DIR"
+          # A job still gets the check when static.rust-lang.org is slow or its network access leaves
+          # it out. macOS has no timeout command.
+          limit=()
+          if command -v timeout > /dev/null; then limit=(timeout 120); fi
+          "${limit[@]}" bash "$INSTALL" || echo "::warning::rustup could not install the app's Rust channel, so the check uses the runner's cargo"
+        fi
     - name: Git dependencies come from storytold
       shell: bash
       env:
@@ -25,4 +41,5 @@ runs:
       run: |
         # Ends a stalled fetch of a git dependency, as actions/gate-run explains.
         export HTTP_TIMEOUT="${HTTP_TIMEOUT:-60}"
+        export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-false}"
         python3 "$CHECK_PATH" --directory "$WORKSPACE_DIR" --allowed-prefix "$ALLOWED_PREFIX"

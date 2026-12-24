@@ -292,6 +292,33 @@ class SysrootTests(unittest.TestCase):
                     self.make(f"changed-{index}")
 
 
+class ToolchainTests(unittest.TestCase):
+    STEP = next(s for s in yaml.load((ACTION / "action.yml").read_text(), Loader=yaml.BaseLoader)["runs"]["steps"]
+                if s["name"] == "Add the FreeBSD target to the Rust toolchain")
+
+    def test_an_older_stable_on_the_image_is_updated_before_it_is_used(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "release").write_text("1.100.0\n")
+            (work / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "stable"\n')
+            tools = work / "tools"
+            tools.mkdir()
+            # Installing the channel updates it, as rustup does. The later commands record the release they use.
+            (tools / "rustup").write_text('#!/bin/sh\nif [ "$1 $2 $3" = "toolchain install stable" ]; then echo 1.101.0 > "$WORK/release"; '
+                                          'else echo "$1 $(cat "$WORK/release")" >> "$WORK/calls"; fi\n')
+            (tools / "rustc").write_text('#!/bin/sh\necho "rustc $(cat "$WORK/release")" >> "$WORK/calls"\n'
+                                         'if [ "$1" = --print ]; then echo /rustup/toolchains/stable; fi\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o755)
+            result = subprocess.run(["bash", "-e", "-c", self.STEP["run"]], cwd=work, text=True, capture_output=True, check=False,
+                                    env={**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "WORK": str(work),
+                                         "GITHUB_ACTION_PATH": str(ACTION), "CARGO_BUILD_TARGET": "x86_64-unknown-freebsd"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [line.split() for line in (work / "calls").read_text().splitlines()]
+            self.assertIn("target", [command for command, _ in calls])
+            self.assertEqual({release for _, release in calls}, {"1.101.0"})
+
+
 class WorkflowTests(unittest.TestCase):
     def evaluate(self, expression, **inputs):
         defaults = {"host-build": False, "skip-tests": False, "run-package-check": False, "architectures": ""}

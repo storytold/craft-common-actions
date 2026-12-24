@@ -1,6 +1,7 @@
 """The git-sources check, run on small Cargo workspaces with a stand-in cargo."""
 from pathlib import Path
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -154,9 +155,45 @@ class CheckGitSourcesTests(unittest.TestCase):
         self.assertEqual(len(errors), 2, result.stdout)
 
 
+@unittest.skipUnless(shutil.which("bash"), "requires bash")
+class InstallRustTests(unittest.TestCase):
+    STEP = next(s for s in ACTION["runs"]["steps"] if s["name"] == "Install Rust")
+
+    def install(self, workspace, rustup=True, status=0):
+        """Where the step runs the installer, or None when it does not, and what the step prints."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "app").mkdir()
+            tools = root / "tools"
+            tools.mkdir()
+            (root / "install.sh").write_text(f'basename "$PWD" > "$RAN"\nexit {status}\n')
+            if rustup:
+                (tools / "rustup").write_text("#!/bin/sh\n")
+                (tools / "rustup").chmod(0o755)
+            for tool in ("bash", "basename"):
+                (tools / tool).symlink_to(shutil.which(tool))
+            result = subprocess.run([str(tools / "bash"), "-e", "-c", self.STEP["run"]], cwd=root, capture_output=True, text=True,
+                                    env={"PATH": str(tools), "INSTALL": str(root / "install.sh"),
+                                         "WORKSPACE_DIR": workspace, "RAN": str(root / "ran")})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return (root / "ran").read_text().strip() if (root / "ran").exists() else None, result.stdout
+
+    @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    def test_the_workspaces_channel_is_installed_when_there_is_one_to_install(self):
+        self.assertEqual(self.install("app"), ("app", ""))
+        self.assertEqual(self.install("missing"), (None, ""))
+        self.assertEqual(self.install("app", rustup=False), (None, ""))
+
+    @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    def test_a_failed_install_warns_and_leaves_the_check_to_run(self):
+        ran, output = self.install("app", status=1)
+        self.assertEqual(ran, "app")
+        self.assertIn("::warning::", output)
+
+
 class CheckGitSourcesWiringTests(unittest.TestCase):
     def test_the_action_passes_its_inputs_through_the_environment(self):
-        step = ACTION["runs"]["steps"][0]
+        step = next(s for s in ACTION["runs"]["steps"] if s["name"] == "Git dependencies come from storytold")
         # Inputs reach the shell as variables, never pasted into the script.
         self.assertNotIn("${{", step["run"])
         self.assertEqual(step["env"]["WORKSPACE_DIR"], "${{ inputs.working-directory }}")

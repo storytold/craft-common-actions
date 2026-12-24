@@ -544,7 +544,7 @@ class CargoStallTests(unittest.TestCase):
     settings are not the defaults. Every command that may run cargo needs such a setting."""
 
     def seconds(self, run, **env):
-        """What the command sees in HTTP_TIMEOUT."""
+        """What the command prints, normally the HTTP_TIMEOUT it sees."""
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run],
@@ -557,7 +557,7 @@ class CargoStallTests(unittest.TestCase):
     def test_commands_run_with_a_cargo_network_timeout(self):
         show = 'echo "${HTTP_TIMEOUT-unset}"'
         git_sources = yaml.load((ROOT / 'actions/check-git-sources/action.yml').read_text(),
-                                Loader=yaml.BaseLoader)['runs']['steps'][0]
+                                Loader=yaml.BaseLoader)['runs']['steps'][-1]
         for name, run, env in [
             ('gate', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '0'}),
             ('gate with a limit', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '5'}),
@@ -570,6 +570,19 @@ class CargoStallTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertRegex(self.seconds(run, **env), r'^[1-9][0-9]*$')
                 self.assertEqual(self.seconds(run, HTTP_TIMEOUT='7', **env), '7')
+
+    def test_the_git_dependency_checks_and_the_freebsd_host_build_keep_cargos_transport(self):
+        # From Rust 1.101 cargo fetches with the `git` command, which HTTP_TIMEOUT does not end.
+        name = 'CARGO_NET_GIT_FETCH_WITH_CLI'
+        action = yaml.load((ROOT / 'actions/check-git-sources/action.yml').read_text(), Loader=yaml.BaseLoader)
+        env = {'CHECK_PATH': f'-cimport os; print(os.environ.get("{name}", "unset"))', 'WORKSPACE_DIR': '.', 'ALLOWED_PREFIX': ''}
+        for value, expected in (('', 'false'), ('true', 'true')):
+            self.assertEqual(self.seconds(action['runs']['steps'][-1]['run'], **env, **{name: value}), expected)
+        for workflow, job in (('release', 'git-sources'), ('nightly-unix', 'git-sources'), ('nightly-unsigned', 'git-sources'),
+                              ('nightly-windows', 'git-sources'), ('freebsd', 'host-build')):
+            with self.subTest(workflow=workflow):
+                jobs = yaml.load((ROOT / f'.github/workflows/{workflow}.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)['jobs']
+                self.assertEqual(jobs[job].get('env', {}).get(name), 'false')
 
     def test_every_other_job_that_runs_cargo_has_a_network_timeout(self):
         # cargo at the start of a command, so not under `timeout`, or an app's build script.
