@@ -1,0 +1,131 @@
+name: install-wasm-bindgen test
+
+on:
+  pull_request:
+    paths:
+      - actions/install-wasm-bindgen/**
+      - actions/install-trunk/**
+      - actions/verified-tool-download/**
+      - tests/fixtures/wasm_bindgen_module.py
+      - tests/test_install_wasm_bindgen.py
+      - .github/workflows/test-install-wasm-bindgen.yml
+  push:
+    branches: [main]
+    paths:
+      - actions/install-wasm-bindgen/**
+      - actions/install-trunk/**
+      - actions/verified-tool-download/**
+      - tests/fixtures/wasm_bindgen_module.py
+      - tests/test_install_wasm_bindgen.py
+      - .github/workflows/test-install-wasm-bindgen.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Cargo ends a download that receives under 10 bytes a second for this long, and retries it.
+  HTTP_TIMEOUT: 60
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
+jobs:
+  compare:
+    name: same output as the released ${{ matrix.version }}, with less memory
+    # The image the release web jobs use.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The releases in the Craft apps' Cargo.lock files.
+        version: ['0.2.129', '0.2.130']
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the script
+        run: python3 -m unittest tests/test_install_wasm_bindgen.py
+      - name: Write a small web app
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo new --lib "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP/app"
+          cargo add "wasm-bindgen@=$VERSION"
+          cargo generate-lockfile
+          python3 - <<'EOF'
+          from pathlib import Path
+          manifest = Path('Cargo.toml')
+          manifest.write_text(manifest.read_text() + '\n[lib]\ncrate-type = ["cdylib"]\n')
+          Path('index.html').write_text('<!DOCTYPE html><link data-trunk rel="rust">\n')
+          Path('src/lib.rs').write_text('''use wasm_bindgen::prelude::*;
+
+          #[wasm_bindgen]
+          extern "C" {
+              fn alert(text: &str);
+          }
+
+          #[wasm_bindgen(start)]
+          pub fn start() {
+              alert(&format!("{:?}", total(vec![1.5, 2.5])));
+          }
+
+          #[wasm_bindgen]
+          pub fn total(values: Vec<f64>) -> Result<f64, JsValue> {
+              values.into_iter().reduce(|a, b| a + b).ok_or_else(|| "no values".into())
+          }
+          ''')
+          EOF
+      - uses: ./actions/install-trunk
+      - uses: ./actions/install-wasm-bindgen
+        with:
+          lockfile: ${{ runner.temp }}/app/Cargo.lock
+      - name: Download the released wasm-bindgen
+        run: |
+          cd "$RUNNER_TEMP"
+          n="wasm-bindgen-$VERSION-x86_64-unknown-linux-musl"
+          url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$VERSION/$n.tar.gz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -O "$url" -O "$url.sha256sum"
+          # The checksum file names the archive by its path in the release build.
+          echo "$(cut -d' ' -f1 "$n.tar.gz.sha256sum")  $n.tar.gz" | sha256sum -c -
+          tar -xzf "$n.tar.gz"
+          echo "RELEASED=$PWD/$n/wasm-bindgen" >> "$GITHUB_ENV"
+      - name: Trunk uses the one on PATH
+        run: |
+          [[ "$(command -v wasm-bindgen)" == "$RUNNER_TEMP"/* ]]
+          cd "$RUNNER_TEMP/app"
+          trunk build --release
+          if compgen -G "$HOME/.cache/trunk/wasm-bindgen-*"; then
+            echo "::error::Trunk downloaded wasm-bindgen"
+            exit 1
+          fi
+      - name: Compare the output and the memory
+        run: |
+          fixture="$PWD/tests/fixtures/wasm_bindgen_module.py"
+          cd "$RUNNER_TEMP"
+          cp app/target/wasm32-unknown-unknown/release/app.wasm app.wasm
+          python3 "$fixture" write large.wasm
+          run() {
+            /usr/bin/time -f '%M' -o "$1.kb" "$2" --target=web --weak-refs --no-typescript \
+              --out-dir="$1" --out-name=app "$name.wasm"
+            echo "$1: $(cat "$1.kb") KB"
+          }
+          for name in app large; do
+            run "$name-released" "$RELEASED"
+            run "$name-built" wasm-bindgen
+            cmp "$name-released/app.js" "$name-built/app.js"
+            python3 "$fixture" compare "$name-released/app_bg.wasm" "$name-built/app_bg.wasm"
+          done
+          if (( $(cat large-built.kb) * 4 > $(cat large-released.kb) * 3 )); then
+            echo "::error::less than a quarter of the memory was saved"
+            exit 1
+          fi

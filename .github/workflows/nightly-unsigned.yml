@@ -53,6 +53,8 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
+  HTTP_TIMEOUT: 60
 jobs:
   admit-app:
     # The allowlist: only a reviewed nightly-apps.json row with targets, for its own repository,
@@ -1362,6 +1364,7 @@ jobs:
       - uses: storytold/craft-common-actions/actions/install-trunk@main
         with:
           trunk-version: ${{ inputs.trunk-version }}
+      - uses: storytold/craft-common-actions/actions/install-wasm-bindgen@main
       - name: Package the browser app with the producer's nightly identity
         env:
           VERSION: ${{ needs.build-linux.outputs.version }}

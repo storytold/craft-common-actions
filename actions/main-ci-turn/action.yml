@@ -5,11 +5,11 @@ description: >-
   starts, at least interval-minutes after the previous start. A run whose `gate (<os>)` jobs have
   their result, with only `cache warm` legs left, counts as ended, and so does a run whose jobs all
   ended more than 15 minutes ago. A run for a commit that is no longer
-  the tip ends with run 'false' (superseded) when a newer run will test the tip. A re-run waits only
+  the tip ends with run 'false' (superseded) only when a newer run's work has already started. A re-run waits only
   for the running run. Run it in a job named `main CI turn` on a GitHub-hosted runner, followed by a
   step named `Start main CI` with `if: steps.<id>.outputs.run == 'true'`: other runs read both names
   to tell a waiting run from a running one. Give the job the concurrency group gate.yml's turn has,
-  so a newer push cancels a waiting turn and the older run concludes cancelled. Any failure to read GitHub returns run 'true'. Every other event returns run 'true'
+  without cancel-in-progress, so a newer push replaces only a queued turn and never a started one. Any failure to read GitHub returns run 'true'. Every other event returns run 'true'
   at once.
 
 inputs:
