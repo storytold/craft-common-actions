@@ -211,7 +211,7 @@ def load(text):
 def resolve(file, toolchain, targets, components):
     table = {}
     if file.is_file():
-        table = load(file.read_text())
+        table = load(file.read_text(encoding='utf-8'))
     return (
         table.get('channel') or toolchain,
         ','.join(merged(_items(table.get('targets')), split(targets))),

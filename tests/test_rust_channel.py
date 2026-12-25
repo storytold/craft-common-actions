@@ -49,6 +49,14 @@ class RustChannelTests(unittest.TestCase):
             ('1.100.0', 'wasm32-unknown-unknown,aarch64-apple-darwin', 'clippy,rustfmt'),
         )
 
+    def test_the_file_is_read_as_utf_8_in_every_locale(self):
+        path = self.file(None)
+        path.write_text('# \u00c1\n[toolchain]\nchannel = "1.100.0"\n', encoding='utf-8')
+        # Windows runners read text as cp1252, which has no character for the comment's second byte.
+        with mock.patch.object(Path, 'read_text', autospec=True,
+                               side_effect=lambda self, encoding='cp1252': self.read_bytes().decode(encoding)):
+            self.assertEqual(channel.resolve(path, 'stable', '', '')[0], '1.100.0')
+
     def test_a_file_without_a_channel_keeps_the_callers_toolchain(self):
         self.assertEqual(channel.resolve(self.file('[toolchain]\nprofile = "minimal"\n'), 'stable', '', '')[0], 'stable')
 

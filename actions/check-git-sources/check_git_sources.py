@@ -94,18 +94,27 @@ def rustup_output(rustup, *args):
     return result.stdout if result.returncode == 0 else None
 
 
+def candidate_toolchains(root, rustup):
+    # As in rustup, a job that sets the variable does not have rust-toolchain.toml read.
+    yield os.environ.get("RUSTUP_TOOLCHAIN")
+    yield workspace_channel(root)
+    yield from (rustup_output(rustup, "default") or "").split()[:1]
+    yield "stable"
+
+
 def installed_toolchain(root, rustup):
-    """The toolchain cargo runs with: $RUSTUP_TOOLCHAIN, the workspace's channel, rustup's default or
-    stable, whichever is the first that is installed and whose cargo and rustc start."""
-    default = (rustup_output(rustup, "default") or "").split()
-    candidates = list(dict.fromkeys(
-        name for name in (os.environ.get("RUSTUP_TOOLCHAIN"), workspace_channel(root), *default[:1], "stable") if name))
-    for name in candidates:
+    """The toolchain cargo runs with, the first candidate that is installed and whose cargo and rustc
+    start, and the candidates before it."""
+    tried = []
+    for name in candidate_toolchains(root, rustup):
+        if not name or name in tried:
+            continue
         # `rustup run` fails for a toolchain that is not installed. The cargo and rustc on PATH are
         # rustup's proxies, and they install it.
         if all(rustup_output(rustup, "run", name, tool, "--version") is not None for tool in ("cargo", "rustc")):
-            return name, candidates[0]
-    raise ToolchainError(f"No installed Rust toolchain can check Cargo.lock (tried {', '.join(candidates)})")
+            return name, tried
+        tried.append(name)
+    raise ToolchainError(f"No installed Rust toolchain can check Cargo.lock (tried {', '.join(tried)})")
 
 
 def is_proxy(cargo, rustup):
@@ -123,7 +132,7 @@ def metadata_problem(root, seconds):
         # Only newer releases of rustup read this one.
         environment["RUSTUP_AUTO_INSTALL"] = "0"
         try:
-            toolchain, wanted = installed_toolchain(root, rustup)
+            toolchain, unusable = installed_toolchain(root, rustup)
         except ToolchainError as error:
             # A cargo that did not come from rustup works without a toolchain of rustup's.
             if is_proxy(cargo, rustup):
@@ -134,7 +143,7 @@ def metadata_problem(root, seconds):
             environment["RUSTUP_TOOLCHAIN"] = toolchain
             if is_proxy(cargo, rustup):
                 using = f" with the {toolchain} toolchain"
-                print(f"Checking Cargo.lock{using}" + (f", since {wanted} is not usable" if toolchain != wanted else ""), flush=True)
+                print(f"Checking Cargo.lock{using}" + (f" (not usable: {', '.join(unusable)})" if unusable else ""), flush=True)
     try:
         result = deadline.run([cargo, "metadata", "--locked", "--format-version", "1"], seconds, cwd=root, env=environment,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)

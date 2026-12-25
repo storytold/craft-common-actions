@@ -292,7 +292,8 @@ class MissingToolchainTests(unittest.TestCase):
                                         env={"PATH": path, "FAKE_RUSTUP": str(root), "WORKSPACE_DIR": "app",
                                              "DEADLINE": str(ACTION_DIR / "deadline.py"), "CHECK_PATH": str(SCRIPT),
                                              "INSTALL": str(ROOT / "actions/rust-channel/install.sh"),
-                                             "ALLOWED_PREFIX": "git+https://github.com/storytold/", **env})
+                                             "ALLOWED_PREFIX": "git+https://github.com/storytold/",
+                                             "METADATA_SECONDS": ACTION["inputs"]["metadata-seconds"]["default"], **env})
                 output += result.stdout
             return result.returncode, output, (root / "calls").read_text().splitlines()
 
@@ -344,17 +345,20 @@ class MissingToolchainTests(unittest.TestCase):
         self.assertEqual(calls, ["install 1.99.1", "system cargo metadata"])
 
     def test_a_stalled_fetch_ends_with_an_error(self):
-        status, output, calls = self.action(["1.99.1"], {'python3 "$CHECK_PATH"': 'python3 "$CHECK_PATH" --metadata-seconds 1'},
-                                            FETCH="stalled")
+        status, output, calls = self.action(["1.99.1"], FETCH="stalled", METADATA_SECONDS="1")
         self.assertEqual(status, 1, output)
         self.assertIn("cargo metadata --locked did not finish within 1 seconds with the 1.99.1 toolchain", output)
         self.assertEqual(calls, ["install 1.99.1", "metadata 1.99.1"])
 
     def test_an_unreadable_toolchain_file_is_the_checks_error(self):
-        status, output, calls = self.action([self.IMAGE], {'cd "$WORKSPACE_DIR"': 'cd "$WORKSPACE_DIR"; echo "[toolchain" > rust-toolchain.toml'})
+        status, output, calls = self.action([self.IMAGE], pin="[toolchain\n")
         self.assertEqual(status, 1, output)
         self.assertIn("rust-toolchain.toml is not valid TOML", output)
         self.assertEqual(calls, [])
+        # rustup does not read the file when the job names the toolchain.
+        status, output, calls = self.action([], pin="[toolchain\n", RUSTUP_TOOLCHAIN="beta")
+        self.assertEqual(status, 0, output)
+        self.assertEqual(calls, ["install beta", "metadata beta"])
 
 
 class CheckGitSourcesWiringTests(unittest.TestCase):
