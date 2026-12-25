@@ -6,7 +6,7 @@ Fails when:
   - Cargo.lock is missing;
   - .cargo/config.toml or the legacy .cargo/config replaces, patches or overrides a source
     (none of that shows up in Cargo.lock, so the lock file alone would not tell), names a credential
-    provider or includes another file;
+    provider, includes another file, or sets PATH or a dynamic loader's variable;
   - Cargo.lock names a git source outside the allowed prefix;
   - Cargo.lock is out of date with the manifests (`cargo metadata --locked`), or that cannot be
     checked: rustup has no usable toolchain installed, or cargo does not finish in time;
@@ -73,6 +73,11 @@ def config_problems(root):
             problems.append(f"{name} names a credential provider")
         if "include" in config:
             problems.append(f"{name} includes other config files (include = ...)")
+        # cargo sets these for the rustc it starts, which would find its libraries and programs there.
+        searched = sorted(variable for variable in config.get("env", {})
+                          if variable.upper() == "PATH" or variable.upper().startswith(("LD_", "DYLD_")))
+        if searched:
+            problems.append(f"{name} sets {', '.join(searched)} ([env])")
     return problems
 
 
@@ -96,25 +101,34 @@ def workspace_channel(root):
         raise RefusedError(str(error)) from error
 
 
+def located(name, root):
+    """The path of the first program PATH finds, or None, and whether an absolute folder provides it."""
+    folder, base = os.path.split(name)
+    for entry in [folder] if folder else os.environ.get("PATH", "").split(os.pathsep):
+        absolute = os.path.isabs(entry)
+        # cargo and rustup run in `root`, so a relative folder is looked up there as well as here.
+        for place in [entry] if absolute else [str(root.absolute() / entry), entry or os.curdir]:
+            for suffix in ("", ".exe") if os.name == "nt" else ("",):
+                file = f"{base}{suffix}"
+                # On Windows a name without a folder is found in the current directory first.
+                path = shutil.which(os.path.join(place, file)) if folder else shutil.which(file, path=place)
+                if path:
+                    return path, absolute and os.path.isabs(path)
+    return None, False
+
+
 def program(name, root):
     """The full path of a program, or None. One that a relative PATH entry, the current directory
     (which Windows searches first) or the checkout provides is refused."""
-    # cargo and rustup run in `root`, so a relative path is looked up there as well.
-    if os.path.dirname(name):
-        lookups = [(root.absolute() / name, None), (name, None)]
-    else:
-        relative = [folder for folder in os.environ.get("PATH", "").split(os.pathsep) if not os.path.isabs(folder)]
-        lookups = [(name, root.absolute() / folder) for folder in relative] + [(name, None)]
-    path = next(filter(None, (shutil.which(f"{each}{suffix}", path=folder and str(folder)) for each, folder in lookups
-                              for suffix in (("", ".exe") if os.name == "nt" else ("",)))), None)
+    path, absolute = located(name, root)
     if path is None:
         return None
     found = Path(path)
     checkouts = {base for folder in (root, os.environ.get("GITHUB_WORKSPACE")) if folder
                  for base in (Path(folder).absolute(), Path(folder).resolve())}
     # The path as written, its folder without links and its file without links.
-    places = (found, found.parent.resolve() / found.name, found.resolve())
-    if not found.is_absolute() or any(place.is_relative_to(base) for place in places for base in checkouts):
+    places = (Path(os.path.normpath(found)), found.parent.resolve() / found.name, found.resolve())
+    if not absolute or any(place.is_relative_to(base) for place in places for base in checkouts):
         raise RefusedError(f"{name} is not run from {path}: it must be on an absolute PATH entry outside the checkout")
     return path
 
@@ -164,7 +178,8 @@ def metadata_problem(root, seconds):
     # These variables come before the config, and an empty one means none. The job's own values stay.
     # https://doc.rust-lang.org/cargo/reference/environment-variables.html
     for variable, value in (("RUSTC", "rustc"), ("RUSTC_WRAPPER", ""), ("RUSTC_WORKSPACE_WRAPPER", ""), ("RUSTFLAGS", "")):
-        environment[variable] = environment.get(variable) or value
+        # Cargo's own name for the setting (CARGO_BUILD_RUSTC) counts as the job's value too.
+        environment[variable] = environment.get(variable) or environment.get(f"CARGO_BUILD_{variable}") or value
     using = ""
     try:
         cargo, rustup = program(name, root), program("rustup", root)

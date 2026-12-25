@@ -126,6 +126,8 @@ class CheckGitSourcesTests(unittest.TestCase):
             '[registries.team]\ncredential-provider = "cargo:token"\n': "names a credential provider",
             '[credential-alias]\nteam = ["provider"]\n': "names a credential provider",
             'include = ["other.toml"]\n': "includes other config files",
+            '[env]\nLD_LIBRARY_PATH = "lib"\nCRAFT_FONTS_DIR = "fonts"\n': "sets LD_LIBRARY_PATH ([env])",
+            '[env]\nPath = { value = "bin", force = true }\n': "sets Path ([env])",
         }
         self.write("Cargo.lock", lock(REGISTRY))
         for name in (".cargo/config.toml", ".cargo/config"):
@@ -214,6 +216,15 @@ class CheckGitSourcesTests(unittest.TestCase):
         self.assertRefused(self.check(cwd=self.root, PATH=os.pathsep.join(("bin", str(self.root)))), "rustc")
         self.assertRefused(self.check(cwd=self.root, RUSTC=f"bin/rustc{self.cargo.suffix}"), "bin/rustc")
 
+    def test_a_program_that_would_not_run_is_not_refused(self):
+        # The first PATH entry provides the program, or a path through the checkout leaves it again.
+        self.write("Cargo.lock", lock(REGISTRY))
+        self.planted("cargo")
+        for path in (os.pathsep.join((str(self.root), "bin")), str(self.workspace / "..")):
+            with self.subTest(path=path):
+                result = self.check(CARGO="", PATH=path)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     @unittest.skipIf(os.name == "nt", "needs symbolic links")
     def test_a_link_into_or_out_of_the_checkout_is_refused(self):
         self.write("Cargo.lock", lock(REGISTRY))
@@ -234,7 +245,9 @@ class CheckGitSourcesTests(unittest.TestCase):
         self.write("Cargo.lock", lock(REGISTRY))
         unset = dict.fromkeys(("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS"))
         job = {**unset, "RUSTC": "/opt/rustc", "RUSTC_WRAPPER": "sccache", "RUSTFLAGS": "-Dwarnings"}
-        for env, expected in ((unset, ["rustc", "", "", ""]), (job, ["/opt/rustc", "sccache", "", "-Dwarnings"])):
+        config_names = {**unset, **{f"CARGO_BUILD_{name}": value for name, value in job.items()}}
+        for env, expected in ((unset, ["rustc", "", "", ""]), (job, ["/opt/rustc", "sccache", "", "-Dwarnings"]),
+                              (config_names, ["/opt/rustc", "sccache", "", "-Dwarnings"])):
             with self.subTest(**env):
                 self.assertEqual(self.check(**env).returncode, 0)
                 self.assertEqual(ast.literal_eval((self.root / "rustc.log").read_text()), expected)
