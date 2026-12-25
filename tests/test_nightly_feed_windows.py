@@ -6,6 +6,7 @@ extracted by actions/download-artifact. These tests read exactly those shapes. I
 a directory inside the checkout (NIGHTLY_FEED_TEST_ROOT), so files sit on the workspace volume.
 NIGHTLY_FEED_MODULE can point at another copy of nightly_feed.py.
 """
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -60,6 +61,42 @@ class RealFileReadTests(unittest.TestCase):
         path = self.root / "admission.json"
         subprocess.run([sys.executable, "-I", "-c", "import sys; open(sys.argv[1], 'w', encoding='utf-8').write('{\"admitted\": true}')", str(path)], check=True)
         self.assertEqual(n.bounded_json(path), {"admitted": True})
+
+    def test_staged_checksums_have_canonical_lf_bytes(self):
+        # The publication contract compares the raw manifest to LF-terminated records.
+        # Exercise both staging writers with Windows' default text newline translation,
+        # even when this fixture runs on a POSIX host.
+        registry = {"schema": "craft-nightly-registry/v1", "apps": {"photocraft": {
+            "repository": "storytold/photocraft", "default_branch": "main", "note": "synthetic test fixture only",
+            "targets": [{"target": {"os": "windows", "arch": "x86_64", "format": "portable_zip"},
+                         "asset_pattern": "photocraft-{version}-windows-x86_64-nightly.zip",
+                         "isolation": {"package_identity": "photocraft.nightly", "profile_contract": "fixture",
+                                       "profile_version": 1, "associations": "none"}}]}}}
+        ident, version = n.identity(registry, "photocraft", "storytold/photocraft", "a" * 40, "1.2.3", 123, 1, 1795190400)
+        assets = self.root / "assets"
+        assets.mkdir()
+        name = registry["apps"]["photocraft"]["targets"][0]["asset_pattern"].replace("{version}", version)
+        with zipfile.ZipFile(assets / name, "w") as archive:
+            archive.writestr("NOTICE", "synthetic fixture only")
+        real_open = open
+
+        def windows_open(file, mode="r", **kwargs):
+            if Path(file).name == "SHA256SUMS.txt" and "b" not in mode and kwargs.get("newline") is None:
+                kwargs["newline"] = "\r\n"
+            return real_open(file, mode, **kwargs)
+
+        for versioned in ("v1", "v2"):
+            with self.subTest(staging=versioned), patch.object(n, "open", side_effect=windows_open, create=True):
+                output = self.root / versioned
+                if versioned == "v1":
+                    feed = n.build_feed(registry, ident, version, assets)
+                    n.stage_feed(feed, assets, output)
+                else:
+                    feed = n.build_feed_v2(registry, ident, version, assets)
+                    n.stage_feed_v2(registry, ident, version, feed, assets, output)
+                expected = "".join(f"{hashlib.sha256((output / asset).read_bytes()).hexdigest()}  {asset}\n"
+                                   for asset in sorted((name, "NIGHTLY.json"))).encode("utf-8")
+                self.assertEqual((output / "SHA256SUMS.txt").read_bytes(), expected)
 
     def test_growth_during_read_refuses(self):
         path = self.root / "state.json"
