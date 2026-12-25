@@ -750,6 +750,26 @@ class CandidateTests(unittest.TestCase):
             with patch.object(self.f.github, 'request', return_value=reply), self.assertRaises(ValueError):
                 c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
 
+    def test_admission_waits_for_a_late_sonar_analysis_then_refuses_after_the_bound(self):
+        calls = []
+        def late(*a, **k):
+            calls.append(1)
+            if len(calls) < 3: raise c.NotAnalysed('no Sonar main analysis of exact candidate C')
+            return 'admitted'
+        with patch.object(c, '_admit_once', side_effect=late), patch.object(c.time, 'sleep') as sleep:
+            self.assertEqual(c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0), 'admitted')
+        self.assertEqual(len(calls), 3); self.assertEqual(sleep.call_count, 2)
+        clock = iter(range(0, 10 ** 6, c.ANALYSIS_POLL))
+        with patch.object(c, '_admit_once', side_effect=c.NotAnalysed('no Sonar main analysis of exact candidate C')), \
+             patch.object(c.time, 'sleep'), patch.object(c.time, 'monotonic', side_effect=lambda: next(clock)), \
+             self.assertRaisesRegex(ValueError, 'no Sonar main analysis'):
+            c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0)
+        # Any other refusal is not waited on.
+        with patch.object(c, '_admit_once', side_effect=c.n.InvalidNightly('gate failed')), patch.object(c.time, 'sleep') as sleep, \
+             self.assertRaisesRegex(ValueError, 'gate failed'):
+            c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0)
+        sleep.assert_not_called()
+
     def test_actual_security_rating_is_supported_not_replaced_with_count_metric(self):
         self.assertEqual(self.f.policy['sonar']['accepted_conditions'][0]['metric'], 'new_security_rating')
         c.contract(self.f.policy, self.f.producer)
