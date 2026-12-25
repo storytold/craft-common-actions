@@ -29,4 +29,6 @@ fi
 for notice in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   if [ -f "$notice" ]; then install -m 644 "$notice" "$prefix/share/doc/$APP-nightly/"; fi
 done
+# The launcher entry, metainfo and icon, as the Linux nightly packages have them.
+sh .craft-nightly/desktop.sh "$binary" "$prefix"
 tar -C "$prefix" -czf "dist/release/$APP-$VERSION-freebsd-$ARCH.tar.gz" bin libexec share
