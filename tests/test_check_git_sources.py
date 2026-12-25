@@ -53,7 +53,7 @@ class CheckGitSourcesTests(unittest.TestCase):
             with open({str(self.calls)!r}, "a") as log:
                 log.write(" ".join(sys.argv[1:]) + "\\n")
             with open({str(self.root / "rustc.log")!r}, "w") as log:
-                log.write(repr([os.environ.get(name) for name in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")]))
+                log.write(repr([os.environ.get(name) for name in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS")]))
             code = int(os.environ.get("FAKE_CARGO_EXIT", "0"))
             if code:
                 print("error: the lock file needs to be updated but --locked was passed", file=sys.stderr)
@@ -79,6 +79,7 @@ class CheckGitSourcesTests(unittest.TestCase):
         environment = {key: value for key, value in os.environ.items() if key not in ("GITHUB_ACTIONS", "GITHUB_WORKSPACE")}
         # On this PATH there is no rustup, so the check runs the stand-in as it is.
         environment.update({"CARGO": str(self.cargo), "PATH": str(self.root), **env})
+        environment = {key: value for key, value in environment.items() if value is not None}
         return subprocess.run([sys.executable, str(SCRIPT), "--directory", str(self.workspace), *args], cwd=cwd,
                               env=environment, capture_output=True, text=True, timeout=60)
 
@@ -121,6 +122,10 @@ class CheckGitSourcesTests(unittest.TestCase):
                 "replaces the source crates-io",
             '[patch.crates-io]\nserde = { git = "https://github.com/someone/serde" }\n': "patches dependencies",
             'paths = ["../local-serde"]\n': "overrides dependencies with local paths",
+            '[registry]\nglobal-credential-providers = ["cargo:token"]\n': "names a credential provider",
+            '[registries.team]\ncredential-provider = "cargo:token"\n': "names a credential provider",
+            '[credential-alias]\nteam = ["provider"]\n': "names a credential provider",
+            'include = ["other.toml"]\n': "includes other config files",
         }
         self.write("Cargo.lock", lock(REGISTRY))
         for name in (".cargo/config.toml", ".cargo/config"):
@@ -183,7 +188,7 @@ class CheckGitSourcesTests(unittest.TestCase):
         return folder
 
     def assertRefused(self, result, name):
-        self.assertFails(result, f"{name} is not run from ")
+        self.assertFails(result, f"{name}{self.cargo.suffix if '/' in name else ''} is not run from ")
         self.assertEqual(self.calls.read_text(), "")
 
     def test_a_program_in_the_checkout_is_refused(self):
@@ -203,6 +208,12 @@ class CheckGitSourcesTests(unittest.TestCase):
             shutil.copy(self.cargo, directory)
             self.assertRefused(self.check(cwd=directory, CARGO="", PATH=os.pathsep.join((".", str(self.root)))), "cargo")
 
+    def test_a_relative_path_is_also_looked_up_in_the_workspace_cargo_runs_in(self):
+        self.write("Cargo.lock", lock(REGISTRY))
+        self.planted("rustc")
+        self.assertRefused(self.check(cwd=self.root, PATH=os.pathsep.join(("bin", str(self.root)))), "rustc")
+        self.assertRefused(self.check(cwd=self.root, RUSTC=f"bin/rustc{self.cargo.suffix}"), "bin/rustc")
+
     @unittest.skipIf(os.name == "nt", "needs symbolic links")
     def test_a_link_into_or_out_of_the_checkout_is_refused(self):
         self.write("Cargo.lock", lock(REGISTRY))
@@ -221,8 +232,9 @@ class CheckGitSourcesTests(unittest.TestCase):
     def test_the_checkouts_config_does_not_choose_the_rustc_cargo_starts(self):
         # cargo reads these variables before build.rustc and the wrappers of .cargo/config.toml.
         self.write("Cargo.lock", lock(REGISTRY))
-        for env, expected in (({"RUSTC": "", "RUSTC_WRAPPER": "", "RUSTC_WORKSPACE_WRAPPER": ""}, ["rustc", "", ""]),
-                              ({"RUSTC": "/opt/rustc", "RUSTC_WRAPPER": "sccache"}, ["/opt/rustc", "sccache", ""])):
+        unset = dict.fromkeys(("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS"))
+        job = {**unset, "RUSTC": "/opt/rustc", "RUSTC_WRAPPER": "sccache", "RUSTFLAGS": "-Dwarnings"}
+        for env, expected in ((unset, ["rustc", "", "", ""]), (job, ["/opt/rustc", "sccache", "", "-Dwarnings"])):
             with self.subTest(**env):
                 self.assertEqual(self.check(**env).returncode, 0)
                 self.assertEqual(ast.literal_eval((self.root / "rustc.log").read_text()), expected)

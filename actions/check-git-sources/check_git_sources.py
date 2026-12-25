@@ -5,7 +5,8 @@ git dependency in it comes from an allowed place (by default github.com/storytol
 Fails when:
   - Cargo.lock is missing;
   - .cargo/config.toml or the legacy .cargo/config replaces, patches or overrides a source
-    (none of that shows up in Cargo.lock, so the lock file alone would not tell);
+    (none of that shows up in Cargo.lock, so the lock file alone would not tell), names a credential
+    provider or includes another file;
   - Cargo.lock names a git source outside the allowed prefix;
   - Cargo.lock is out of date with the manifests (`cargo metadata --locked`), or that cannot be
     checked: rustup has no usable toolchain installed, or cargo does not finish in time;
@@ -63,6 +64,15 @@ def config_problems(root):
             problems.append(f"{name} patches dependencies ([patch])")
         if "paths" in config:
             problems.append(f"{name} overrides dependencies with local paths (paths = ...)")
+        # A credential provider is a program that cargo runs, and an included file is not read here.
+        registries = config.get("registries", {})
+        tables = [config.get("registry"), *(registries.values() if isinstance(registries, dict) else ())]
+        if "credential-alias" in config or any(
+                key in table for table in tables if isinstance(table, dict)
+                for key in ("credential-provider", "global-credential-providers")):
+            problems.append(f"{name} names a credential provider")
+        if "include" in config:
+            problems.append(f"{name} includes other config files (include = ...)")
     return problems
 
 
@@ -89,7 +99,14 @@ def workspace_channel(root):
 def program(name, root):
     """The full path of a program, or None. One that a relative PATH entry, the current directory
     (which Windows searches first) or the checkout provides is refused."""
-    path = shutil.which(name) or (shutil.which(f"{name}.exe") if os.name == "nt" else None)
+    # cargo and rustup run in `root`, so a relative path is looked up there as well.
+    if os.path.dirname(name):
+        lookups = [(root.absolute() / name, None), (name, None)]
+    else:
+        relative = [folder for folder in os.environ.get("PATH", "").split(os.pathsep) if not os.path.isabs(folder)]
+        lookups = [(name, root.absolute() / folder) for folder in relative] + [(name, None)]
+    path = next(filter(None, (shutil.which(f"{each}{suffix}", path=folder and str(folder)) for each, folder in lookups
+                              for suffix in (("", ".exe") if os.name == "nt" else ("",)))), None)
     if path is None:
         return None
     found = Path(path)
@@ -143,10 +160,10 @@ def is_proxy(cargo, rustup):
 def metadata_problem(root, seconds):
     name = os.environ.get("CARGO") or "cargo"
     environment = dict(os.environ)
-    # cargo starts rustc, and a Cargo config of the checkout can name another one or a wrapper. These
-    # variables come before the config, and an empty wrapper is no wrapper. The job's own values stay.
+    # cargo starts rustc, and a Cargo config of the checkout can name another one, a wrapper or flags.
+    # These variables come before the config, and an empty one means none. The job's own values stay.
     # https://doc.rust-lang.org/cargo/reference/environment-variables.html
-    for variable, value in (("RUSTC", "rustc"), ("RUSTC_WRAPPER", ""), ("RUSTC_WORKSPACE_WRAPPER", "")):
+    for variable, value in (("RUSTC", "rustc"), ("RUSTC_WRAPPER", ""), ("RUSTC_WORKSPACE_WRAPPER", ""), ("RUSTFLAGS", "")):
         environment[variable] = environment.get(variable) or value
     using = ""
     try:
