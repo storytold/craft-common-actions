@@ -69,9 +69,10 @@ class CheckGitSourcesTests(unittest.TestCase):
 
     def check(self, *args, **env):
         environment = {key: value for key, value in os.environ.items() if key != "GITHUB_ACTIONS"}
-        environment.update(CARGO=str(self.cargo), **env)
+        # On this PATH there is no rustup, so the check runs the stand-in as it is.
+        environment.update(CARGO=str(self.cargo), PATH=str(self.root), **env)
         return subprocess.run([sys.executable, str(SCRIPT), "--directory", str(self.workspace), *args],
-                              env=environment, capture_output=True, text=True)
+                              env=environment, capture_output=True, text=True, timeout=60)
 
     def assertFails(self, result, message):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -170,10 +171,11 @@ class InstallRustTests(unittest.TestCase):
             if rustup:
                 (tools / "rustup").write_text("#!/bin/sh\n")
                 (tools / "rustup").chmod(0o755)
-            for tool in ("bash", "basename"):
+            for tool in ("bash", "basename", "python3"):
                 (tools / tool).symlink_to(shutil.which(tool))
             result = subprocess.run([str(tools / "bash"), "-e", "-c", self.STEP["run"]], cwd=root, capture_output=True, text=True,
                                     env={"PATH": str(tools), "INSTALL": str(root / "install.sh"),
+                                         "DEADLINE": str(ACTION_DIR / "deadline.py"),
                                          "WORKSPACE_DIR": workspace, "RAN": str(root / "ran")})
             self.assertEqual(result.returncode, 0, result.stderr)
             return (root / "ran").read_text().strip() if (root / "ran").exists() else None, result.stdout
@@ -189,6 +191,146 @@ class InstallRustTests(unittest.TestCase):
         ran, output = self.install("app", status=1)
         self.assertEqual(ran, "app")
         self.assertIn("::warning::", output)
+
+
+# rustup and its cargo and rustc proxies. A proxy runs $RUSTUP_TOOLCHAIN, else the channel of
+# rust-toolchain.toml, else the default, and installs that toolchain when it is missing.
+RUSTUP = """\
+import os, pathlib, subprocess, sys, time, tomllib
+tool, *args = sys.argv[1:]
+home = pathlib.Path(os.environ["FAKE_RUSTUP"])
+installed = (home / "installed").read_text().split()
+broken = os.environ.get("BROKEN", "").split()
+
+def log(line):
+    with open(home / "calls", "a") as calls:
+        calls.write(line + "\\n")
+
+def hang():
+    # In a child that keeps this process's output open, like the git command of a fetch.
+    subprocess.run([sys.executable, "-c", "import time; time.sleep(600)"])
+
+def install(name):
+    log(f"install {name}")
+    if os.environ.get("NETWORK") == "stalled":
+        hang()
+    if os.environ.get("NETWORK") == "blocked":
+        sys.exit("error: could not download")
+    with open(home / "installed", "a") as names:
+        names.write(name + "\\n")
+
+def start(name, tool, args):
+    if name in broken and tool == "rustc":
+        sys.exit("error: rustc is not in the toolchain")
+    if args[:1] == ["metadata"]:
+        log(f"metadata {name}")
+        if os.environ.get("FETCH") == "stalled":
+            hang()
+        sys.exit(int(os.environ.get("LOCK_STATUS", "0")))
+
+if tool == "rustup" and args[:2] == ["toolchain", "install"]:
+    install(args[2])
+elif tool == "rustup" and args == ["default"]:
+    print("stable-x86_64-unknown-linux-gnu (default)")
+elif tool == "rustup" and args[0] == "run":
+    if args[1] not in installed:
+        sys.exit(f"error: toolchain '{args[1]}' is not installed")
+    start(args[1], args[2], args[3:])
+elif tool != "rustup":
+    file = pathlib.Path("rust-toolchain.toml")
+    name = os.environ.get("RUSTUP_TOOLCHAIN") or (
+        tomllib.loads(file.read_text())["toolchain"]["channel"] if file.exists() else "stable-x86_64-unknown-linux-gnu")
+    if name not in installed:
+        install(name)
+    start(name, tool, args)
+else:
+    sys.exit(f"unexpected rustup arguments: {args}")
+"""
+
+
+@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "needs bash and symbolic links")
+class MissingToolchainTests(unittest.TestCase):
+    """Both steps of the action, in a workspace that pins 1.99.1, on a PATH without `timeout`."""
+
+    IMAGE = "stable-x86_64-unknown-linux-gnu"
+
+    def action(self, installed, limits=None, **env):
+        """The check's result, its output with the install step's, and what the stand-ins did."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace, tools = root / "app", root / "tools"
+            workspace.mkdir()
+            tools.mkdir()
+            (workspace / "Cargo.lock").write_text(lock(REGISTRY, STORYTOLD))
+            (workspace / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n')
+            (root / "installed").write_text("".join(f"{name}\n" for name in installed))
+            (root / "calls").touch()
+            (root / "rustup.py").write_text(RUSTUP)
+            for tool in ("rustup", "cargo", "rustc"):
+                (tools / tool).write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root / "rustup.py"}" {tool} "$@"\n')
+                (tools / tool).chmod(0o755)
+            for tool in ("bash", "dirname", "sed"):
+                (tools / tool).symlink_to(shutil.which(tool))
+            (tools / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+            (tools / "python3").chmod(0o755)
+            output = ""
+            for step in ACTION["runs"]["steps"]:
+                script = step["run"]
+                for old, new in (limits or {}).items():
+                    script = script.replace(old, new)
+                # A process the deadline leaves behind keeps the output open and runs into this timeout.
+                result = subprocess.run([str(tools / "bash"), "-e", "-c", script], cwd=root, text=True, timeout=60,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        env={"PATH": str(tools), "FAKE_RUSTUP": str(root), "WORKSPACE_DIR": "app",
+                                             "DEADLINE": str(ACTION_DIR / "deadline.py"), "CHECK_PATH": str(SCRIPT),
+                                             "INSTALL": str(ROOT / "actions/rust-channel/install.sh"),
+                                             "ALLOWED_PREFIX": "git+https://github.com/storytold/", **env})
+                output += result.stdout
+            return result.returncode, output, (root / "calls").read_text().splitlines()
+
+    def test_after_a_failed_install_the_lock_is_checked_with_an_installed_toolchain(self):
+        for network, limits in (("blocked", None), ("stalled", {" 120 ": " 1 "})):
+            with self.subTest(network=network):
+                status, output, calls = self.action([self.IMAGE], limits, NETWORK=network)
+                self.assertEqual(status, 0, output)
+                self.assertIn("::warning::", output)
+                self.assertEqual(calls, ["install 1.99.1", f"metadata {self.IMAGE}"])
+
+    def test_the_installed_toolchains_verdict_on_the_lock_is_the_checks(self):
+        status, output, calls = self.action([self.IMAGE], NETWORK="blocked", LOCK_STATUS="101")
+        self.assertEqual(status, 1, output)
+        self.assertIn(f"Cargo.lock is out of date with the manifests (cargo metadata --locked failed with the {self.IMAGE}", output)
+        self.assertEqual(calls, ["install 1.99.1", f"metadata {self.IMAGE}"])
+
+    def test_without_an_installed_toolchain_the_check_fails_and_installs_nothing(self):
+        for network, limits in (("blocked", None), ("stalled", {" 120 ": " 1 "})):
+            with self.subTest(network=network):
+                status, output, calls = self.action([], limits, NETWORK=network)
+                self.assertEqual(status, 1, output)
+                self.assertIn(f"No installed Rust toolchain can check Cargo.lock (tried 1.99.1, {self.IMAGE})", output)
+                self.assertEqual(calls, ["install 1.99.1"])
+
+    def test_the_workspaces_channel_is_used_when_it_is_installed(self):
+        # Also when its update fails, and never when the update left it without a rustc that starts.
+        for env, expected in (({}, "1.99.1"), ({"NETWORK": "blocked"}, "1.99.1"),
+                              ({"NETWORK": "blocked", "BROKEN": "1.99.1"}, self.IMAGE)):
+            with self.subTest(**env):
+                status, output, calls = self.action(["1.99.1", self.IMAGE], **env)
+                self.assertEqual(status, 0, output)
+                self.assertEqual(calls, ["install 1.99.1", f"metadata {expected}"])
+
+    def test_a_stalled_fetch_ends_with_an_error(self):
+        status, output, calls = self.action(["1.99.1"], {'python3 "$CHECK_PATH"': 'python3 "$CHECK_PATH" --metadata-seconds 1'},
+                                            FETCH="stalled")
+        self.assertEqual(status, 1, output)
+        self.assertIn("cargo metadata --locked did not finish within 1 seconds with the 1.99.1 toolchain", output)
+        self.assertEqual(calls, ["install 1.99.1", "metadata 1.99.1"])
+
+    def test_an_unreadable_toolchain_file_is_the_checks_error(self):
+        status, output, calls = self.action([self.IMAGE], {'cd "$WORKSPACE_DIR"': 'cd "$WORKSPACE_DIR"; echo "[toolchain" > rust-toolchain.toml'})
+        self.assertEqual(status, 1, output)
+        self.assertIn("rust-toolchain.toml is not valid TOML", output)
+        self.assertEqual(calls, [])
 
 
 class CheckGitSourcesWiringTests(unittest.TestCase):

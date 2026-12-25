@@ -20,6 +20,7 @@ runs:
     - name: Install Rust
       shell: bash
       env:
+        DEADLINE: ${{ github.action_path }}/deadline.py
         INSTALL: ${{ github.action_path }}/../rust-channel/install.sh
         WORKSPACE_DIR: ${{ inputs.working-directory }}
       run: |
@@ -27,10 +28,9 @@ runs:
         if [ -d "$WORKSPACE_DIR" ] && command -v rustup > /dev/null; then
           cd "$WORKSPACE_DIR"
           # A job still gets the check when static.rust-lang.org is slow or its network access leaves
-          # it out. macOS has no timeout command.
-          limit=()
-          if command -v timeout > /dev/null; then limit=(timeout 120); fi
-          "${limit[@]}" bash "$INSTALL" || echo "::warning::rustup could not install the app's Rust channel, so the check uses the runner's cargo"
+          # it out: the next step uses a toolchain that is already installed, or fails without one.
+          python3 "$DEADLINE" 120 "$BASH" "$INSTALL" \
+            || echo "::warning::rustup could not install or update the app's Rust channel, so the check needs a toolchain that is already installed"
         fi
     - name: Git dependencies come from storytold
       shell: bash

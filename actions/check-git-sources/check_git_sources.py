@@ -7,20 +7,33 @@ Fails when:
   - .cargo/config.toml or the legacy .cargo/config replaces, patches or overrides a source
     (none of that shows up in Cargo.lock, so the lock file alone would not tell);
   - Cargo.lock names a git source outside the allowed prefix;
-  - Cargo.lock is out of date with the manifests (`cargo metadata --locked`).
+  - Cargo.lock is out of date with the manifests (`cargo metadata --locked`), or that cannot be
+    checked: rustup has no usable toolchain installed, or cargo does not finish in time.
 
-Usage: check_git_sources.py [--directory DIR] [--allowed-prefix PREFIX]
-The cargo binary is $CARGO, or `cargo` on PATH.
+Usage: check_git_sources.py [--directory DIR] [--allowed-prefix PREFIX] [--metadata-seconds SECONDS]
+The cargo binary is $CARGO, or `cargo` on PATH. With rustup on PATH, cargo runs with a toolchain that
+is already installed; this script installs none.
 """
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tomllib
 
+import deadline
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rust-channel"))
+import channel  # noqa: E402
+
 DEFAULT_PREFIX = "git+https://github.com/storytold/"
 CONFIGS = (".cargo/config", ".cargo/config.toml")
+RUSTUP_SECONDS = 30
+
+
+class ToolchainError(Exception):
+    """No toolchain to run cargo with; the message is the check's problem."""
 
 
 def config_problems(root):
@@ -58,16 +71,68 @@ def lock_problems(root, prefix):
     return [f"git dependency outside {prefix.removeprefix('git+')}: {source}" for source in outside]
 
 
-def metadata_problem(root):
-    cargo = os.environ.get("CARGO") or "cargo"
+def workspace_channel(root):
+    """The channel of the nearest rust-toolchain.toml, else stable, as rust-channel/install.sh reads it."""
+    directory = root.resolve()
+    file = next((folder / "rust-toolchain.toml" for folder in (directory, *directory.parents)
+                 if (folder / "rust-toolchain.toml").is_file()), directory / "rust-toolchain.toml")
     try:
-        result = subprocess.run([cargo, "metadata", "--locked", "--format-version", "1"], cwd=root,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        name = channel.resolve(file, "stable", "", "")[0]
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        raise ToolchainError(f"rust-toolchain.toml is not valid TOML: {error}") from error
+    if not isinstance(name, str) or name.startswith("-"):
+        raise ToolchainError(f"rust-toolchain.toml names no usable channel: {name!r}")
+    return name
+
+
+def rustup_output(rustup, *args):
+    """What rustup prints, or None when it fails or takes longer than RUSTUP_SECONDS."""
+    try:
+        result = deadline.run([rustup, *args], RUSTUP_SECONDS, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def installed_toolchain(root, rustup):
+    """The toolchain cargo runs with: $RUSTUP_TOOLCHAIN, the workspace's channel or rustup's default,
+    whichever is the first that is installed and whose cargo and rustc start."""
+    wanted = workspace_channel(root)
+    default = (rustup_output(rustup, "default") or "").split()
+    candidates = dict.fromkeys(name for name in (os.environ.get("RUSTUP_TOOLCHAIN"), wanted, *default[:1]) if name)
+    for name in candidates:
+        # `rustup run` fails for a toolchain that is not installed. The cargo and rustc on PATH are
+        # rustup's proxies, and they install it.
+        if all(rustup_output(rustup, "run", name, tool, "--version") is not None for tool in ("cargo", "rustc")):
+            return name, wanted
+    raise ToolchainError(f"No installed Rust toolchain can check Cargo.lock (tried {', '.join(candidates)})")
+
+
+def metadata_problem(root, seconds):
+    cargo = os.environ.get("CARGO") or "cargo"
+    environment = dict(os.environ)
+    using = ""
+    rustup = shutil.which("rustup")
+    if rustup:
+        try:
+            toolchain, wanted = installed_toolchain(root, rustup)
+        except ToolchainError as error:
+            return str(error)
+        # Naming the toolchain keeps rustup from reading rust-toolchain.toml, so cargo and the rustc it
+        # starts install neither the file's channel nor its components.
+        environment.update(RUSTUP_TOOLCHAIN=toolchain, RUSTUP_AUTO_INSTALL="0")
+        using = f" with the {toolchain} toolchain"
+        print(f"Checking Cargo.lock{using} (the workspace's channel is {wanted})", flush=True)
+    try:
+        result = deadline.run([cargo, "metadata", "--locked", "--format-version", "1"], seconds, cwd=root, env=environment,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     except FileNotFoundError:
         return f"cargo not found ({cargo})"
+    except subprocess.TimeoutExpired:
+        return f"cargo metadata --locked did not finish within {seconds:g} seconds{using}, so Cargo.lock was not checked"
     if result.returncode != 0:
         detail = result.stderr.strip().splitlines()
-        return "Cargo.lock is out of date with the manifests (cargo metadata --locked failed)" + (
+        return f"Cargo.lock is out of date with the manifests (cargo metadata --locked failed{using})" + (
             f": {detail[-1]}" if detail else "")
     return None
 
@@ -77,6 +142,8 @@ def main(argv=None):
     parser.add_argument("--directory", default=".", help="the workspace root (default: .)")
     parser.add_argument("--allowed-prefix", default=DEFAULT_PREFIX,
                         help=f"the Cargo.lock source prefix git dependencies must have (default: {DEFAULT_PREFIX})")
+    parser.add_argument("--metadata-seconds", type=float, default=300,
+                        help="how long cargo metadata may take, its git fetches included (default: 300)")
     args = parser.parse_args(argv)
     root = Path(args.directory)
     if not args.allowed_prefix.startswith("git+") or "\n" in args.allowed_prefix or "\r" in args.allowed_prefix:
@@ -87,7 +154,7 @@ def main(argv=None):
     else:
         problems = config_problems(root) + lock_problems(root, args.allowed_prefix)
         if not problems:
-            problem = metadata_problem(root)
+            problem = metadata_problem(root, args.metadata_seconds)
             problems = [problem] if problem else []
 
     annotate = os.environ.get("GITHUB_ACTIONS") == "true"
