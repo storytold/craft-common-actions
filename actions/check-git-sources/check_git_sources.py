@@ -11,8 +11,8 @@ Fails when:
     checked: rustup has no usable toolchain installed, or cargo does not finish in time.
 
 Usage: check_git_sources.py [--directory DIR] [--allowed-prefix PREFIX] [--metadata-seconds SECONDS]
-The cargo binary is $CARGO, or `cargo` on PATH. With rustup on PATH, cargo runs with a toolchain that
-is already installed; this script installs none.
+The cargo binary is $CARGO, or `cargo` on PATH. rustup's cargo runs with a toolchain that is
+already installed; this script installs none.
 """
 import argparse
 import os
@@ -72,12 +72,12 @@ def lock_problems(root, prefix):
 
 
 def workspace_channel(root):
-    """The channel of the nearest rust-toolchain.toml, else stable, as rust-channel/install.sh reads it."""
+    """The channel of the nearest rust-toolchain.toml, as rust-channel/install.sh finds it, or ""."""
     directory = root.resolve()
     file = next((folder / "rust-toolchain.toml" for folder in (directory, *directory.parents)
                  if (folder / "rust-toolchain.toml").is_file()), directory / "rust-toolchain.toml")
     try:
-        name = channel.resolve(file, "stable", "", "")[0]
+        name = channel.resolve(file, "", "", "")[0]
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
         raise ToolchainError(f"rust-toolchain.toml is not valid TOML: {error}") from error
     if not isinstance(name, str) or name.startswith("-"):
@@ -95,17 +95,23 @@ def rustup_output(rustup, *args):
 
 
 def installed_toolchain(root, rustup):
-    """The toolchain cargo runs with: $RUSTUP_TOOLCHAIN, the workspace's channel or rustup's default,
-    whichever is the first that is installed and whose cargo and rustc start."""
-    wanted = workspace_channel(root)
+    """The toolchain cargo runs with: $RUSTUP_TOOLCHAIN, the workspace's channel, rustup's default or
+    stable, whichever is the first that is installed and whose cargo and rustc start."""
     default = (rustup_output(rustup, "default") or "").split()
-    candidates = dict.fromkeys(name for name in (os.environ.get("RUSTUP_TOOLCHAIN"), wanted, *default[:1]) if name)
+    candidates = list(dict.fromkeys(
+        name for name in (os.environ.get("RUSTUP_TOOLCHAIN"), workspace_channel(root), *default[:1], "stable") if name))
     for name in candidates:
         # `rustup run` fails for a toolchain that is not installed. The cargo and rustc on PATH are
         # rustup's proxies, and they install it.
         if all(rustup_output(rustup, "run", name, tool, "--version") is not None for tool in ("cargo", "rustc")):
-            return name, wanted
+            return name, candidates[0]
     raise ToolchainError(f"No installed Rust toolchain can check Cargo.lock (tried {', '.join(candidates)})")
+
+
+def is_proxy(cargo, rustup):
+    """Whether this cargo is rustup's: a link to rustup, or a copy that rustup keeps beside itself."""
+    path = shutil.which(cargo)
+    return path is not None and (os.path.samefile(path, rustup) or os.path.samefile(Path(path).parent, Path(rustup).parent))
 
 
 def metadata_problem(root, seconds):
@@ -113,16 +119,22 @@ def metadata_problem(root, seconds):
     environment = dict(os.environ)
     using = ""
     rustup = shutil.which("rustup")
-    if rustup:
+    if rustup and shutil.which(cargo):
+        # Only newer releases of rustup read this one.
+        environment["RUSTUP_AUTO_INSTALL"] = "0"
         try:
             toolchain, wanted = installed_toolchain(root, rustup)
         except ToolchainError as error:
-            return str(error)
-        # Naming the toolchain keeps rustup from reading rust-toolchain.toml, so cargo and the rustc it
-        # starts install neither the file's channel nor its components.
-        environment.update(RUSTUP_TOOLCHAIN=toolchain, RUSTUP_AUTO_INSTALL="0")
-        using = f" with the {toolchain} toolchain"
-        print(f"Checking Cargo.lock{using} (the workspace's channel is {wanted})", flush=True)
+            # A cargo that did not come from rustup works without a toolchain of rustup's.
+            if is_proxy(cargo, rustup):
+                return str(error)
+        else:
+            # Naming the toolchain keeps rustup from reading rust-toolchain.toml, so cargo and the
+            # rustc it starts install neither the file's channel nor its components.
+            environment["RUSTUP_TOOLCHAIN"] = toolchain
+            if is_proxy(cargo, rustup):
+                using = f" with the {toolchain} toolchain"
+                print(f"Checking Cargo.lock{using}" + (f", since {wanted} is not usable" if toolchain != wanted else ""), flush=True)
     try:
         result = deadline.run([cargo, "metadata", "--locked", "--format-version", "1"], seconds, cwd=root, env=environment,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)

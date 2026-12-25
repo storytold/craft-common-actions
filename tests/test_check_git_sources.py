@@ -254,7 +254,7 @@ class MissingToolchainTests(unittest.TestCase):
 
     IMAGE = "stable-x86_64-unknown-linux-gnu"
 
-    def action(self, installed, limits=None, **env):
+    def action(self, installed, limits=None, pin='[toolchain]\nchannel = "1.99.1"\n', other_cargo=False, **env):
         """The check's result, its output with the install step's, and what the stand-ins did."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -262,7 +262,8 @@ class MissingToolchainTests(unittest.TestCase):
             workspace.mkdir()
             tools.mkdir()
             (workspace / "Cargo.lock").write_text(lock(REGISTRY, STORYTOLD))
-            (workspace / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n')
+            if pin:
+                (workspace / "rust-toolchain.toml").write_text(pin)
             (root / "installed").write_text("".join(f"{name}\n" for name in installed))
             (root / "calls").touch()
             (root / "rustup.py").write_text(RUSTUP)
@@ -273,6 +274,13 @@ class MissingToolchainTests(unittest.TestCase):
                 (tools / tool).symlink_to(shutil.which(tool))
             (tools / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
             (tools / "python3").chmod(0o755)
+            path = str(tools)
+            if other_cargo:
+                system = root / "system"
+                system.mkdir()
+                (system / "cargo").write_text('#!/bin/sh\necho "system cargo $1" >> "$FAKE_RUSTUP/calls"\n')
+                (system / "cargo").chmod(0o755)
+                path = f"{system}{os.pathsep}{tools}"
             output = ""
             for step in ACTION["runs"]["steps"]:
                 script = step["run"]
@@ -281,7 +289,7 @@ class MissingToolchainTests(unittest.TestCase):
                 # A process the deadline leaves behind keeps the output open and runs into this timeout.
                 result = subprocess.run([str(tools / "bash"), "-e", "-c", script], cwd=root, text=True, timeout=60,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        env={"PATH": str(tools), "FAKE_RUSTUP": str(root), "WORKSPACE_DIR": "app",
+                                        env={"PATH": path, "FAKE_RUSTUP": str(root), "WORKSPACE_DIR": "app",
                                              "DEADLINE": str(ACTION_DIR / "deadline.py"), "CHECK_PATH": str(SCRIPT),
                                              "INSTALL": str(ROOT / "actions/rust-channel/install.sh"),
                                              "ALLOWED_PREFIX": "git+https://github.com/storytold/", **env})
@@ -307,7 +315,7 @@ class MissingToolchainTests(unittest.TestCase):
             with self.subTest(network=network):
                 status, output, calls = self.action([], limits, NETWORK=network)
                 self.assertEqual(status, 1, output)
-                self.assertIn(f"No installed Rust toolchain can check Cargo.lock (tried 1.99.1, {self.IMAGE})", output)
+                self.assertIn(f"No installed Rust toolchain can check Cargo.lock (tried 1.99.1, {self.IMAGE}, stable)", output)
                 self.assertEqual(calls, ["install 1.99.1"])
 
     def test_the_workspaces_channel_is_used_when_it_is_installed(self):
@@ -318,6 +326,22 @@ class MissingToolchainTests(unittest.TestCase):
                 status, output, calls = self.action(["1.99.1", self.IMAGE], **env)
                 self.assertEqual(status, 0, output)
                 self.assertEqual(calls, ["install 1.99.1", f"metadata {expected}"])
+
+    def test_without_a_toolchain_file_rustups_default_is_used(self):
+        # The stand-in keeps the updated stable beside the default, which a job can set to another one.
+        status, output, calls = self.action([self.IMAGE], pin=None)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(calls, ["install stable", f"metadata {self.IMAGE}"])
+
+    def test_a_toolchain_the_job_names_is_installed_and_used(self):
+        status, output, calls = self.action([self.IMAGE], RUSTUP_TOOLCHAIN="nightly-2026-12-01")
+        self.assertEqual(status, 0, output)
+        self.assertEqual(calls, ["install nightly-2026-12-01", "metadata nightly-2026-12-01"])
+
+    def test_a_cargo_that_is_not_rustups_needs_no_toolchain(self):
+        status, output, calls = self.action([], other_cargo=True, NETWORK="blocked")
+        self.assertEqual(status, 0, output)
+        self.assertEqual(calls, ["install 1.99.1", "system cargo metadata"])
 
     def test_a_stalled_fetch_ends_with_an_error(self):
         status, output, calls = self.action(["1.99.1"], {'python3 "$CHECK_PATH"': 'python3 "$CHECK_PATH" --metadata-seconds 1'},

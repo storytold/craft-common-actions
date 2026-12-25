@@ -27,9 +27,14 @@ runs:
         # A missing workspace is the check's error, and cargo can come without rustup.
         if [ -d "$WORKSPACE_DIR" ] && command -v rustup > /dev/null; then
           cd "$WORKSPACE_DIR"
+          # rustup reads RUSTUP_TOOLCHAIN before rust-toolchain.toml.
+          install=("$BASH" "$INSTALL")
+          if [ -n "${RUSTUP_TOOLCHAIN:-}" ]; then
+            install=(rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update)
+          fi
           # A job still gets the check when static.rust-lang.org is slow or its network access leaves
           # it out: the next step uses a toolchain that is already installed, or fails without one.
-          python3 "$DEADLINE" 120 "$BASH" "$INSTALL" \
+          python3 "$DEADLINE" 120 "${install[@]}" \
             || echo "::warning::rustup could not install or update the app's Rust channel, so the check needs a toolchain that is already installed"
         fi
     - name: Git dependencies come from storytold
