@@ -150,6 +150,97 @@ class RustChannelTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             channel.parse_minimal('[toolchain]\ntargets = ["wasm32-unknown-unknown"\n')
 
+    def test_the_fallback_reader_reports_a_toolchain_it_cannot_read(self):
+        for text in ('toolchain = { path = "/x" }\n', 'toolchain.path = "/x"\n', '"toolchain" . channel = "beta"\n',
+                     '"toolch\\u0061in".path = "/x"\n', '["toolch\\u0061in"]\npath = "/x"\n',
+                     '[toolchain]\n"p\\u0061th" = "/x"\n', '1.98.0\n\n', '[toolchain]\nstable\n'):
+            with self.subTest(text=text), self.assertRaises(SystemExit):
+                channel.parse_minimal(text)
+        # Other tables and keys are not the toolchain's.
+        text = 'toolchain-notes = "x"\n[other]\ntoolchain = { path = "/x" }\nlist = [\n  "a",\n]\n[toolchain]\nchannel = "beta"\n'
+        self.assertEqual(channel.parse_minimal(text), {'channel': 'beta'})
+
+    def test_a_release_channel_may_carry_a_date_and_a_host(self):
+        for name in ('stable', 'beta', 'nightly', '1.99', '1.100.0', '1.100.0-beta.2', 'nightly-2026-12-01',
+                     'stable-x86_64-pc-windows-msvc', 'nightly-2026-12-01-aarch64-apple-darwin'):
+            with self.subTest(channel=name):
+                self.assertEqual(channel.resolve(self.file(f'[toolchain]\nchannel = "{name}"\n'), 'other', '', '')[0], name)
+
+    def test_a_channel_that_is_not_a_release_channel_is_refused(self):
+        for value in ("''", "'/work/app/toolchain'", "'./toolchain'", "'..'", "'C:\\toolchain'", "'stable/../../app'",
+                      "'stable/'", "'-stable'", "'+stable'", "'my-toolchain'", "'stable beta'", "' stable'",
+                      '"stable\\n"', '"stable\\ntargets=x"', '"stable\\r"', '"stable\\u0000"', '"stable\\u2028x"', '1.99', '["stable"]'):
+            for reader in {channel.tomllib, None}:
+                with self.subTest(value=value, reader=reader), mock.patch.object(channel, 'tomllib', reader):
+                    if value == '1.99' and reader is None:
+                        continue  # The fallback reader does not tell a number from a string.
+                    with self.assertRaises(SystemExit):
+                        channel.resolve(self.file(f'[toolchain]\nchannel = {value}\n'), 'stable', '', '')
+
+    def test_a_toolchain_named_by_its_path_is_refused(self):
+        with self.assertRaises(SystemExit):
+            channel.resolve(self.file("[toolchain]\npath = '/work/app/toolchain'\n"), 'stable', '', '')
+
+    def test_a_target_or_component_that_is_not_a_plain_name_is_refused(self):
+        for key in ('targets', 'components'):
+            for value in ('["a", "b\\nc=d"]', '["a b"]', '["../a"]', '["-a"]', '"a,b"', '{ a = "b" }', '[1]'):
+                with self.subTest(key=key, value=value), self.assertRaises(SystemExit):
+                    channel.resolve(self.file(f'[toolchain]\n{key} = {value}\n'), 'stable', '', '')
+        path = self.file('[toolchain]\ntargets = ["thumbv8m.main-none-eabi"]\ncomponents = ["rust-src"]\n')
+        self.assertEqual(channel.resolve(path, 'stable', '', '')[1:], ('thumbv8m.main-none-eabi', 'rust-src'))
+
+
+class StepTests(unittest.TestCase):
+    """The action's script, as its step runs it."""
+
+    def run_step(self, files, folder='.'):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            output = root / 'output'
+            result = subprocess.run([sys.executable, str(ROOT / 'actions/rust-channel/channel.py')], cwd=root / folder,
+                                    capture_output=True, text=True,
+                                    env={**os.environ, 'GITHUB_OUTPUT': str(output), 'GITHUB_ACTIONS': 'true',
+                                         'INPUT_TOOLCHAIN': 'beta', 'INPUT_TARGETS': '', 'INPUT_COMPONENTS': ''})
+            return result, output.read_text().splitlines() if output.exists() else []
+
+    def test_the_file_is_chosen_and_read_as_rustup_does(self):
+        toml = '[toolchain]\nchannel = "1.99.1"\n'
+        cases = (
+            ({'app/rust-toolchain': '1.98.0\n'}, '1.98.0'),
+            ({'app/rust-toolchain': toml}, '1.99.1'),
+            # The older name comes first in one folder, and a nearer folder before a farther one.
+            ({'app/rust-toolchain': '1.98.0', 'app/rust-toolchain.toml': toml}, '1.98.0'),
+            ({'rust-toolchain': '1.98.0\n', 'app/rust-toolchain.toml': toml}, '1.99.1'),
+            ({'rust-toolchain': '1.98.0\n', 'app/main.rs': ''}, '1.98.0'),
+            ({'app/main.rs': ''}, 'beta'),
+        )
+        for files, expected in cases:
+            with self.subTest(files=files):
+                result, output = self.run_step(files, 'app')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, [f'toolchain={expected}', 'targets=', 'components='])
+
+    def test_a_refused_file_writes_no_output_and_one_line_of_log(self):
+        for files in ({'rust-toolchain': '/work/app/toolchain\n'}, {'rust-toolchain': ''},
+                      {'rust-toolchain.toml': 'stable\n'},
+                      {'rust-toolchain.toml': 'toolchain = "stable"\n'},
+                      {'rust-toolchain.toml': '[toolchain]\nchannel = "stable\\n::warning::x"\n'},
+                      {'rust-toolchain.toml': '[toolchain]\ntargets = ["a\\n::warning::x"]\n'}):
+            with self.subTest(files=files):
+                result, output = self.run_step(files)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(output, [])
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                self.assertTrue(result.stderr.startswith('::error::rust-toolchain'), result.stderr)
+
+    def test_an_error_line_keeps_what_it_quotes_on_one_line(self):
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'):
+            self.assertEqual(channel.error_line('50%\r\n::warning::x'), '::error::50%25%0D%0A::warning::x')
+
 
 @unittest.skipUnless(shutil.which('bash') and shutil.which('python3'), 'requires bash and python3')
 class InstallTests(unittest.TestCase):
@@ -178,16 +269,19 @@ class InstallTests(unittest.TestCase):
     def test_installs_the_channel_of_the_nearest_file(self):
         nested = {'rust-toolchain.toml': '[toolchain]\nchannel = "1.99.1"\n',
                   'app/rust-toolchain.toml': '[toolchain]\nchannel = "beta"\n'}
-        for folder, files, expected in (('app', {}, 'stable'), ('app/crates/core', nested, 'beta'), ('other', nested, '1.99.1')):
+        for folder, files, expected in (('app', {}, 'stable'), ('app/crates/core', nested, 'beta'), ('other', nested, '1.99.1'),
+                                        ('app', {'app/rust-toolchain': '1.98.0\n'}, '1.98.0')):
             with self.subTest(folder=folder, files=list(files)):
                 result, calls = self.install(folder, files)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(calls, [f'toolchain install {expected} --profile minimal --no-self-update'])
 
     def test_a_file_that_cannot_be_read_installs_nothing(self):
-        result, calls = self.install('app', {'rust-toolchain.toml': '[toolchain]\nchannel = "stable\n'})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls, [])
+        for channel_line in ('channel = "stable', 'channel = "/work/app/toolchain"', 'path = "/work/app/toolchain"'):
+            with self.subTest(channel_line):
+                result, calls = self.install('app', {'rust-toolchain.toml': f'[toolchain]\n{channel_line}\n'})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
 
 
 class InstallOrderTests(unittest.TestCase):

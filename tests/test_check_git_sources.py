@@ -1,5 +1,7 @@
 """The git-sources check, run on small Cargo workspaces with a stand-in cargo."""
 from pathlib import Path
+import ast
+import ntpath
 import os
 import shutil
 import stat
@@ -8,11 +10,15 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION_DIR = ROOT / "actions/check-git-sources"
+sys.path.insert(0, str(ACTION_DIR))
+import deadline  # noqa: E402
+
 SCRIPT = ACTION_DIR / "check_git_sources.py"
 ACTION = yaml.load((ACTION_DIR / "action.yml").read_text(), Loader=yaml.BaseLoader)
 WORKFLOW = yaml.load((ROOT / ".github/workflows/git-sources.yml").read_text(), Loader=yaml.BaseLoader)
@@ -46,6 +52,8 @@ class CheckGitSourcesTests(unittest.TestCase):
             import os, sys
             with open({str(self.calls)!r}, "a") as log:
                 log.write(" ".join(sys.argv[1:]) + "\\n")
+            with open({str(self.root / "rustc.log")!r}, "w") as log:
+                log.write(repr([os.environ.get(name) for name in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")]))
             code = int(os.environ.get("FAKE_CARGO_EXIT", "0"))
             if code:
                 print("error: the lock file needs to be updated but --locked was passed", file=sys.stderr)
@@ -67,11 +75,11 @@ class CheckGitSourcesTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def check(self, *args, **env):
-        environment = {key: value for key, value in os.environ.items() if key != "GITHUB_ACTIONS"}
+    def check(self, *args, cwd=None, **env):
+        environment = {key: value for key, value in os.environ.items() if key not in ("GITHUB_ACTIONS", "GITHUB_WORKSPACE")}
         # On this PATH there is no rustup, so the check runs the stand-in as it is.
-        environment.update(CARGO=str(self.cargo), PATH=str(self.root), **env)
-        return subprocess.run([sys.executable, str(SCRIPT), "--directory", str(self.workspace), *args],
+        environment.update({"CARGO": str(self.cargo), "PATH": str(self.root), **env})
+        return subprocess.run([sys.executable, str(SCRIPT), "--directory", str(self.workspace), *args], cwd=cwd,
                               env=environment, capture_output=True, text=True, timeout=60)
 
     def assertFails(self, result, message):
@@ -155,12 +163,94 @@ class CheckGitSourcesTests(unittest.TestCase):
         errors = [line for line in result.stdout.splitlines() if line.startswith("::error::")]
         self.assertEqual(len(errors), 2, result.stdout)
 
+    def test_a_problem_that_quotes_a_line_break_stays_on_one_line(self):
+        elsewhere = "git+https://example.com/100%25"
+        for name, text in (("Cargo.lock", lock(f"{elsewhere}\\r\\n::warning::x")),
+                           (".cargo/config.toml", '[source."100%25\\r\\n::warning::x"]\nreplace-with = "b"\n')):
+            with self.subTest(name=name):
+                self.write("Cargo.lock", lock(REGISTRY))
+                self.write(name, text)
+                lines = self.check(GITHUB_ACTIONS="true").stdout.splitlines()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith("::error::"), lines)
+                self.assertTrue(lines[0].endswith("100%2525%0D%0A::warning::x"), lines)
+
+    def planted(self, name):
+        """A copy of the stand-in in the workspace's bin folder, under another program's name."""
+        folder = self.workspace / "bin"
+        folder.mkdir(exist_ok=True)
+        shutil.copy(self.cargo, folder / f"{name}{self.cargo.suffix}")
+        return folder
+
+    def assertRefused(self, result, name):
+        self.assertFails(result, f"{name} is not run from ")
+        self.assertEqual(self.calls.read_text(), "")
+
+    def test_a_program_in_the_checkout_is_refused(self):
+        self.write("Cargo.lock", lock(REGISTRY))
+        for name in ("cargo", "rustup", "rustc"):
+            with self.subTest(name=name):
+                folder = self.planted(name)
+                self.assertRefused(self.check(CARGO="", PATH=os.pathsep.join((str(folder), str(self.root)))), name)
+                shutil.rmtree(folder)
+        self.assertRefused(self.check(CARGO=str(self.planted("cargo") / self.cargo.name)), "")
+        # The workspace can be a folder of the checkout.
+        self.assertRefused(self.check(CARGO="", GITHUB_WORKSPACE=str(self.root)), "cargo")
+
+    def test_a_cargo_on_a_relative_path_entry_is_refused(self):
+        self.write("Cargo.lock", lock(REGISTRY))
+        with tempfile.TemporaryDirectory() as directory:
+            shutil.copy(self.cargo, directory)
+            self.assertRefused(self.check(cwd=directory, CARGO="", PATH=os.pathsep.join((".", str(self.root)))), "cargo")
+
+    @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    def test_a_link_into_or_out_of_the_checkout_is_refused(self):
+        self.write("Cargo.lock", lock(REGISTRY))
+        self.planted("cargo")
+        links = self.root / "links"
+        links.symlink_to(self.workspace / "bin")
+        self.assertRefused(self.check(CARGO="", PATH=str(links)), "cargo")
+        (self.workspace / "out").symlink_to(self.root)
+        self.assertRefused(self.check(CARGO="", PATH=str(self.workspace / "out")), "cargo")
+
+    @unittest.skipUnless(os.name == "nt", "Windows searches the current directory before PATH")
+    def test_a_cargo_in_the_current_directory_is_refused_on_windows(self):
+        self.write("Cargo.lock", lock(REGISTRY))
+        self.assertRefused(self.check(cwd=self.planted("cargo"), CARGO=""), "cargo")
+
+    def test_the_checkouts_config_does_not_choose_the_rustc_cargo_starts(self):
+        # cargo reads these variables before build.rustc and the wrappers of .cargo/config.toml.
+        self.write("Cargo.lock", lock(REGISTRY))
+        for env, expected in (({"RUSTC": "", "RUSTC_WRAPPER": "", "RUSTC_WORKSPACE_WRAPPER": ""}, ["rustc", "", ""]),
+                              ({"RUSTC": "/opt/rustc", "RUSTC_WRAPPER": "sccache"}, ["/opt/rustc", "sccache", ""])):
+            with self.subTest(**env):
+                self.assertEqual(self.check(**env).returncode, 0)
+                self.assertEqual(ast.literal_eval((self.root / "rustc.log").read_text()), expected)
+
+    def test_a_cargo_outside_the_checkout_runs(self):
+        self.write("Cargo.lock", lock(REGISTRY))
+        result = self.check(CARGO="", GITHUB_WORKSPACE=str(self.workspace))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ["metadata --locked --format-version 1"])
+        self.assertFails(self.check(CARGO="", PATH=str(self.workspace)), "cargo not found (cargo)")
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_on_windows_the_command_is_ended_by_the_systems_taskkill(self):
+        process = mock.Mock(pid=4321)
+        with mock.patch.object(deadline.os, "name", "nt"), mock.patch.object(deadline.subprocess, "run") as run:
+            deadline.stop(process)
+        program, *arguments = run.call_args.args[0]
+        self.assertTrue(ntpath.isabs(program), program)
+        self.assertEqual(ntpath.basename(program), "taskkill.exe")
+        self.assertEqual(arguments, ["/T", "/F", "/PID", "4321"])
+
 
 @unittest.skipUnless(shutil.which("bash"), "requires bash")
 class InstallRustTests(unittest.TestCase):
     STEP = next(s for s in ACTION["runs"]["steps"] if s["name"] == "Install Rust")
 
-    def install(self, workspace, rustup=True, status=0):
+    def install(self, workspace, rustup=True, status=0, deadline=ACTION_DIR / "deadline.py", **env):
         """Where the step runs the installer, or None when it does not, and what the step prints."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -175,8 +265,8 @@ class InstallRustTests(unittest.TestCase):
                 (tools / tool).symlink_to(shutil.which(tool))
             result = subprocess.run([str(tools / "bash"), "-e", "-c", self.STEP["run"]], cwd=root, capture_output=True, text=True,
                                     env={"PATH": str(tools), "INSTALL": str(root / "install.sh"),
-                                         "DEADLINE": str(ACTION_DIR / "deadline.py"),
-                                         "WORKSPACE_DIR": workspace, "RAN": str(root / "ran")})
+                                         "DEADLINE": str(deadline), "CHECK_PATH": str(SCRIPT),
+                                         "WORKSPACE_DIR": workspace, "RAN": str(root / "ran"), **env})
             self.assertEqual(result.returncode, 0, result.stderr)
             return (root / "ran").read_text().strip() if (root / "ran").exists() else None, result.stdout
 
@@ -191,6 +281,16 @@ class InstallRustTests(unittest.TestCase):
         ran, output = self.install("app", status=1)
         self.assertEqual(ran, "app")
         self.assertIn("::warning::", output)
+
+    @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    def test_the_program_with_a_deadline_is_named_by_its_full_path(self):
+        # The step is in the workspace, where Python on Windows would look for a bare name first.
+        with tempfile.TemporaryDirectory() as directory:
+            show = Path(directory) / "show.py"
+            show.write_text("import sys\nprint(sys.argv[2])\n")
+            for env in ({}, {"RUSTUP_TOOLCHAIN": "beta"}):
+                with self.subTest(**env):
+                    self.assertTrue(os.path.isabs(self.install("app", deadline=show, **env)[1].strip()))
 
 
 # rustup and its cargo and rustc proxies. A proxy runs $RUSTUP_TOOLCHAIN, else the channel of
@@ -254,7 +354,8 @@ class MissingToolchainTests(unittest.TestCase):
 
     IMAGE = "stable-x86_64-unknown-linux-gnu"
 
-    def action(self, installed, limits=None, pin='[toolchain]\nchannel = "1.99.1"\n', other_cargo=False, **env):
+    def action(self, installed, limits=None, pin='[toolchain]\nchannel = "1.99.1"\n', pin_file="rust-toolchain.toml",
+               other_cargo=False, in_checkout=False, **env):
         """The check's result, its output with the install step's, and what the stand-ins did."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -263,7 +364,7 @@ class MissingToolchainTests(unittest.TestCase):
             tools.mkdir()
             (workspace / "Cargo.lock").write_text(lock(REGISTRY, STORYTOLD))
             if pin:
-                (workspace / "rust-toolchain.toml").write_text(pin)
+                (workspace / pin_file).write_text(pin)
             (root / "installed").write_text("".join(f"{name}\n" for name in installed))
             (root / "calls").touch()
             (root / "rustup.py").write_text(RUSTUP)
@@ -281,6 +382,8 @@ class MissingToolchainTests(unittest.TestCase):
                 (system / "cargo").write_text('#!/bin/sh\necho "system cargo $1" >> "$FAKE_RUSTUP/calls"\n')
                 (system / "cargo").chmod(0o755)
                 path = f"{system}{os.pathsep}{tools}"
+            if in_checkout:
+                env["GITHUB_WORKSPACE"] = str(root)
             output = ""
             for step in ACTION["runs"]["steps"]:
                 script = step["run"]
@@ -359,6 +462,35 @@ class MissingToolchainTests(unittest.TestCase):
         status, output, calls = self.action([], pin="[toolchain\n", RUSTUP_TOOLCHAIN="beta")
         self.assertEqual(status, 0, output)
         self.assertEqual(calls, ["install beta", "metadata beta"])
+
+    def test_a_toolchain_file_that_names_a_path_is_refused(self):
+        # `rustup run` takes a path, and the stand-in would run this one.
+        for pin in ("[toolchain]\nchannel = '/work/app/toolchain'\n", "[toolchain]\npath = '/work/app/toolchain'\n"):
+            for other_cargo in (False, True):
+                with self.subTest(pin=pin, other_cargo=other_cargo):
+                    status, output, calls = self.action(["/work/app/toolchain", self.IMAGE], pin=pin, other_cargo=other_cargo)
+                    self.assertEqual(status, 1, output)
+                    self.assertIn("error: rust-toolchain.toml", output)
+                    self.assertEqual(calls, [])
+
+    def test_a_rustup_in_the_checkout_is_not_run_by_either_step(self):
+        # The tools folder, which PATH names, is part of this checkout.
+        status, output, calls = self.action([self.IMAGE], in_checkout=True)
+        self.assertEqual(status, 1, output)
+        self.assertIn("is not run from ", output)
+        self.assertEqual(calls, [])
+
+    def test_a_job_can_name_a_toolchain_by_its_path(self):
+        # The variable is the job's, and rustup accepts a path there.
+        path = "/opt/rust/toolchain"
+        status, output, calls = self.action([path], RUSTUP_TOOLCHAIN=path, NETWORK="blocked")
+        self.assertEqual(status, 0, output)
+        self.assertEqual(calls, [f"install {path}", f"metadata {path}"])
+
+    def test_the_older_toolchain_file_is_used(self):
+        status, output, calls = self.action([self.IMAGE], pin="1.98.0\n", pin_file="rust-toolchain")
+        self.assertEqual(status, 0, output)
+        self.assertEqual(calls, ["install 1.98.0", "metadata 1.98.0"])
 
 
 class CheckGitSourcesWiringTests(unittest.TestCase):

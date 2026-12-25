@@ -8,9 +8,12 @@ Fails when:
     (none of that shows up in Cargo.lock, so the lock file alone would not tell);
   - Cargo.lock names a git source outside the allowed prefix;
   - Cargo.lock is out of date with the manifests (`cargo metadata --locked`), or that cannot be
-    checked: rustup has no usable toolchain installed, or cargo does not finish in time.
+    checked: rustup has no usable toolchain installed, or cargo does not finish in time;
+  - rust-toolchain.toml names something other than a release channel, or the cargo, rustup or rustc
+    that would run is inside the checkout.
 
 Usage: check_git_sources.py [--directory DIR] [--allowed-prefix PREFIX] [--metadata-seconds SECONDS]
+       check_git_sources.py --programs-only [--directory DIR]
 The cargo binary is $CARGO, or `cargo` on PATH. rustup's cargo runs with a toolchain that is
 already installed; this script installs none.
 """
@@ -34,6 +37,10 @@ RUSTUP_SECONDS = 30
 
 class ToolchainError(Exception):
     """No toolchain to run cargo with; the message is the check's problem."""
+
+
+class RefusedError(ToolchainError):
+    """The checkout names a toolchain or holds a program that must not be used."""
 
 
 def config_problems(root):
@@ -72,17 +79,27 @@ def lock_problems(root, prefix):
 
 
 def workspace_channel(root):
-    """The channel of the nearest rust-toolchain.toml, as rust-channel/install.sh finds it, or ""."""
-    directory = root.resolve()
-    file = next((folder / "rust-toolchain.toml" for folder in (directory, *directory.parents)
-                 if (folder / "rust-toolchain.toml").is_file()), directory / "rust-toolchain.toml")
+    """The channel of the toolchain file, as rust-channel/install.sh reads it, or ""."""
     try:
-        name = channel.resolve(file, "", "", "")[0]
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
-        raise ToolchainError(f"rust-toolchain.toml is not valid TOML: {error}") from error
-    if not isinstance(name, str) or name.startswith("-"):
-        raise ToolchainError(f"rust-toolchain.toml names no usable channel: {name!r}")
-    return name
+        return channel.resolve(channel.find(root), "", "", "")[0]
+    except SystemExit as error:
+        raise RefusedError(str(error)) from error
+
+
+def program(name, root):
+    """The full path of a program, or None. One that a relative PATH entry, the current directory
+    (which Windows searches first) or the checkout provides is refused."""
+    path = shutil.which(name) or (shutil.which(f"{name}.exe") if os.name == "nt" else None)
+    if path is None:
+        return None
+    found = Path(path)
+    checkouts = {base for folder in (root, os.environ.get("GITHUB_WORKSPACE")) if folder
+                 for base in (Path(folder).absolute(), Path(folder).resolve())}
+    # The path as written, its folder without links and its file without links.
+    places = (found, found.parent.resolve() / found.name, found.resolve())
+    if not found.is_absolute() or any(place.is_relative_to(base) for place in places for base in checkouts):
+        raise RefusedError(f"{name} is not run from {path}: it must be on an absolute PATH entry outside the checkout")
+    return path
 
 
 def rustup_output(rustup, *args):
@@ -95,7 +112,8 @@ def rustup_output(rustup, *args):
 
 
 def candidate_toolchains(root, rustup):
-    # As in rustup, a job that sets the variable does not have rust-toolchain.toml read.
+    # As in rustup, a job that sets the variable does not have rust-toolchain.toml read. The job sets
+    # it, not the checkout, so it can name a custom toolchain or an absolute path, as rustup allows.
     yield os.environ.get("RUSTUP_TOOLCHAIN")
     yield workspace_channel(root)
     yield from (rustup_output(rustup, "default") or "").split()[:1]
@@ -119,23 +137,36 @@ def installed_toolchain(root, rustup):
 
 def is_proxy(cargo, rustup):
     """Whether this cargo is rustup's: a link to rustup, or a copy that rustup keeps beside itself."""
-    path = shutil.which(cargo)
-    return path is not None and (os.path.samefile(path, rustup) or os.path.samefile(Path(path).parent, Path(rustup).parent))
+    return os.path.samefile(cargo, rustup) or os.path.samefile(Path(cargo).parent, Path(rustup).parent)
 
 
 def metadata_problem(root, seconds):
-    cargo = os.environ.get("CARGO") or "cargo"
+    name = os.environ.get("CARGO") or "cargo"
     environment = dict(os.environ)
+    # cargo starts rustc, and a Cargo config of the checkout can name another one or a wrapper. These
+    # variables come before the config, and an empty wrapper is no wrapper. The job's own values stay.
+    # https://doc.rust-lang.org/cargo/reference/environment-variables.html
+    for variable, value in (("RUSTC", "rustc"), ("RUSTC_WRAPPER", ""), ("RUSTC_WORKSPACE_WRAPPER", "")):
+        environment[variable] = environment.get(variable) or value
     using = ""
-    rustup = shutil.which("rustup")
-    if rustup and shutil.which(cargo):
+    try:
+        cargo, rustup = program(name, root), program("rustup", root)
+        for variable in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+            if environment[variable]:
+                program(environment[variable], root)
+    except RefusedError as error:
+        return str(error)
+    if cargo is None:
+        return f"cargo not found ({name})"
+    if rustup:
         # Only newer releases of rustup read this one.
         environment["RUSTUP_AUTO_INSTALL"] = "0"
         try:
             toolchain, unusable = installed_toolchain(root, rustup)
         except ToolchainError as error:
-            # A cargo that did not come from rustup works without a toolchain of rustup's.
-            if is_proxy(cargo, rustup):
+            # A cargo that did not come from rustup works without a toolchain of rustup's, but the
+            # rustc it starts can be rustup's, which reads the toolchain file itself.
+            if isinstance(error, RefusedError) or is_proxy(cargo, rustup):
                 return str(error)
         else:
             # Naming the toolchain keeps rustup from reading rust-toolchain.toml, so cargo and the
@@ -143,12 +174,13 @@ def metadata_problem(root, seconds):
             environment["RUSTUP_TOOLCHAIN"] = toolchain
             if is_proxy(cargo, rustup):
                 using = f" with the {toolchain} toolchain"
-                print(f"Checking Cargo.lock{using}" + (f" (not usable: {', '.join(unusable)})" if unusable else ""), flush=True)
+                skipped = f" (not usable: {', '.join(unusable)})" if unusable else ""
+                print(channel.escaped(f"Checking Cargo.lock{using}{skipped}"), flush=True)
     try:
         result = deadline.run([cargo, "metadata", "--locked", "--format-version", "1"], seconds, cwd=root, env=environment,
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     except FileNotFoundError:
-        return f"cargo not found ({cargo})"
+        return f"cargo did not start ({cargo})"
     except subprocess.TimeoutExpired:
         return f"cargo metadata --locked did not finish within {seconds:g} seconds{using}, so Cargo.lock was not checked"
     if result.returncode != 0:
@@ -165,8 +197,17 @@ def main(argv=None):
                         help=f"the Cargo.lock source prefix git dependencies must have (default: {DEFAULT_PREFIX})")
     parser.add_argument("--metadata-seconds", type=float, default=300,
                         help="how long cargo metadata may take, its git fetches included (default: 300)")
+    parser.add_argument("--programs-only", action="store_true",
+                        help="only exit with 1 when cargo or rustup would run from the checkout")
     args = parser.parse_args(argv)
     root = Path(args.directory)
+    if args.programs_only:
+        try:
+            for name in (os.environ.get("CARGO") or "cargo", "rustup"):
+                program(name, root)
+        except RefusedError:
+            return 1
+        return 0
     if not args.allowed_prefix.startswith("git+") or "\n" in args.allowed_prefix or "\r" in args.allowed_prefix:
         parser.error("--allowed-prefix must be one line starting with git+")
 
@@ -178,12 +219,11 @@ def main(argv=None):
             problem = metadata_problem(root, args.metadata_seconds)
             problems = [problem] if problem else []
 
-    annotate = os.environ.get("GITHUB_ACTIONS") == "true"
     for problem in problems:
-        print(f"::error::{problem}" if annotate else f"error: {problem}")
+        print(channel.error_line(problem))
     if problems:
         return 1
-    print(f"Git dependencies all come from {args.allowed_prefix.removeprefix('git+')}, and Cargo.lock is up to date")
+    print(channel.escaped(f"Git dependencies all come from {args.allowed_prefix.removeprefix('git+')}, and Cargo.lock is up to date"))
     return 0
 
 

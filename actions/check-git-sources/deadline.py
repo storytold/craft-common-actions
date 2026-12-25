@@ -13,7 +13,10 @@ import sys
 def stop(process):
     """Ends the command and the processes it started: a child left behind could keep downloading."""
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
+        # By its full path: Windows looks for a bare name in the current directory, which can be the
+        # checkout, before its system folder.
+        taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+        subprocess.run([taskkill, "/T", "/F", "/PID", str(process.pid)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         process.kill()
         return

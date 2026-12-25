@@ -1,10 +1,11 @@
 name: "Rust channel"
 description: >-
   Names the toolchain, targets and components a job installs: those of the checkout's
-  rust-toolchain.toml when it has one, plus the caller's extra targets and components, else the
-  caller's `toolchain`. Feed the outputs to the toolchain action, so that cargo, which rustup points
-  at the file's channel, finds what the job installed (a job that installs `stable` next to a file
-  that names another release makes rustup install the file's release without the job's targets).
+  rust-toolchain.toml (or rust-toolchain) when it has one, plus the caller's extra targets and
+  components, else the caller's `toolchain`. Fails when the file names a path or a custom toolchain
+  instead of a release channel. Feed the outputs to the toolchain action, so that cargo, which rustup
+  points at the file's channel, finds what the job installed (a job that installs `stable` next to a
+  file that names another release makes rustup install the file's release without the job's targets).
   Needs the checkout first.
 
 inputs:

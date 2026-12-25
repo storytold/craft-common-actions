@@ -24,17 +24,21 @@ runs:
     - name: Install Rust
       shell: bash
       env:
+        CHECK_PATH: ${{ github.action_path }}/check_git_sources.py
         DEADLINE: ${{ github.action_path }}/deadline.py
         INSTALL: ${{ github.action_path }}/../rust-channel/install.sh
         WORKSPACE_DIR: ${{ inputs.working-directory }}
       run: |
-        # A missing workspace is the check's error, and cargo can come without rustup.
-        if [ -d "$WORKSPACE_DIR" ] && command -v rustup > /dev/null; then
+        # A missing workspace, and a rustup that the checkout provides, are the check's errors. cargo
+        # can come without rustup.
+        if [ -d "$WORKSPACE_DIR" ] && command -v rustup > /dev/null \
+          && python3 "$CHECK_PATH" --programs-only --directory "$WORKSPACE_DIR"; then
           cd "$WORKSPACE_DIR"
-          # rustup reads RUSTUP_TOOLCHAIN before rust-toolchain.toml.
+          # rustup reads RUSTUP_TOOLCHAIN before rust-toolchain.toml. bash finds rustup on PATH, while
+          # Python on Windows would look in the current directory before it.
           install=("$BASH" "$INSTALL")
           if [ -n "${RUSTUP_TOOLCHAIN:-}" ]; then
-            install=(rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update)
+            install=("$BASH" -c 'rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update')
           fi
           # A job still gets the check when static.rust-lang.org is slow or its network access leaves
           # it out: the next step uses a toolchain that is already installed, or fails without one.

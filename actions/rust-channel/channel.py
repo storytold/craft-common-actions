@@ -1,8 +1,10 @@
 """The toolchain a job installs: the checkout's rust-toolchain.toml when it has one, else the caller's.
 
-Reads `channel`, `components` and `targets` from `[toolchain]` in rust-toolchain.toml (the file
-rustup itself reads, so the job installs what cargo will use) and merges the caller's extra targets
-and components. Writes `toolchain`, `targets` and `components` (comma-separated) to GITHUB_OUTPUT.
+Reads `channel`, `components` and `targets` from `[toolchain]` in rust-toolchain.toml or the older
+rust-toolchain (the file rustup itself reads, so the job installs what cargo will use) and merges the
+caller's extra targets and components. Writes `toolchain`, `targets` and `components`
+(comma-separated) to GITHUB_OUTPUT. Fails when the file names something other than a release channel,
+such as a path or a custom toolchain, or a target or component that is not a plain name.
 """
 import os
 import re
@@ -21,6 +23,25 @@ except ModuleNotFoundError:
 HEADER = re.compile(r'\[\s*(?:toolchain|"toolchain"|\'toolchain\')\s*\]')
 # The quotes a string can open with, longest first: a multi-line string runs past its line.
 QUOTES = ('"""', "'''", '"', "'")
+# rustup looks for both names in each folder, and the older one wins where a folder has both.
+FILES = ('rust-toolchain', 'rust-toolchain.toml')
+# A target or component, which has no separator, whitespace or leading dash.
+NAME = re.compile(r'[0-9A-Za-z_]+(?:[.-][0-9A-Za-z_]+)*')
+# rustup's <channel>[-<date>][-<host>], with the version numbers its own parser accepts:
+# https://rust-lang.github.io/rustup/concepts/toolchains.html#toolchain-specification
+CHANNEL = re.compile(
+    r'(?:stable|beta|nightly|[0-9]\.[0-9]{1,3}(?:\.[0-9]{1,2})?(?:-beta(?:\.[0-9]{1,2})?)?)'
+    r'(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?(?:-' + NAME.pattern + ')?')
+
+
+def escaped(text):
+    """`text` as the data of a workflow command, on one line, as the Actions toolkit writes it."""
+    return text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+
+
+def error_line(message):
+    """The log line for an error, whose message can quote the checkout."""
+    return ('::error::' if os.environ.get('GITHUB_ACTIONS') == 'true' else 'error: ') + escaped(message)
 
 
 def merged(*lists):
@@ -36,11 +57,13 @@ def split(text):
     return [part.strip() for part in text.replace('\n', ',').split(',') if part.strip()]
 
 
-def _items(value):
-    """A key that may be written as one string or as an array, as a list of strings."""
-    if isinstance(value, str):
-        return [value]
-    return value or []
+def _names(file, table, key):
+    """The targets or components of the file, whose key may be written as one string or as an array."""
+    value = table.get(key) or []
+    names = [value] if isinstance(value, str) else value
+    if not isinstance(names, list) or not all(isinstance(name, str) and NAME.fullmatch(name) for name in names):
+        raise SystemExit(f'{file.name}: {key} must be plain names, without spaces, slashes or a leading dash')
+    return names
 
 
 def _without_comment(line):
@@ -159,11 +182,14 @@ def parse_minimal(text):
     Enough for the file rustup writes and people edit by hand: `channel` as a string, `components`
     and `targets` as arrays of strings on one line or several, the table's name in any spelling,
     keys quoted or bare, and values in single, double or multi-line strings. Anything else it
-    cannot read is reported, never guessed at.
+    cannot read is reported, never guessed at: an inline or dotted `toolchain`, a key with an escape,
+    and a line that is not TOML would otherwise read as a file that names no channel.
     """
     table = {}
     lines = text.splitlines()
     inside = False
+    # Before the first table's header.
+    top = True
     i = 0
     while i < len(lines):
         raw = lines[i]
@@ -172,12 +198,21 @@ def parse_minimal(text):
         if not line:
             continue
         if line.startswith('['):
+            if '\\' in line:
+                raise SystemExit(f'rust-toolchain.toml: line {i} has a table name with an escape')
             inside = bool(HEADER.fullmatch(line))
+            top = False
             continue
         assignment = _assignment(line)
         if assignment is None:
+            if inside or top:
+                raise SystemExit(f'rust-toolchain.toml: line {i} is not a key and its value')
             continue
         key, value = assignment
+        if (inside or top) and '\\' in key:
+            raise SystemExit(f'rust-toolchain.toml: line {i} has a key with an escape')
+        if top and re.match(r'toolchain(?![\w-])', key):
+            raise SystemExit(f'rust-toolchain.toml: line {i} must be written as a [toolchain] table')
         if value.startswith(QUOTES[:2]):
             body, i = _multiline(value, lines, i, key)
             if inside:
@@ -208,24 +243,55 @@ def load(text):
     return parse_minimal(text)
 
 
+def find(directory):
+    """The toolchain file rustup reads in `directory`, from there or its nearest parent that has one,
+    or None."""
+    directory = directory.resolve()
+    return next((folder / name for folder in (directory, *directory.parents) for name in FILES
+                 if (folder / name).is_file()), None)
+
+
+def read(file):
+    """The `[toolchain]` table of a toolchain file."""
+    try:
+        text = file.read_text(encoding='utf-8')
+        # rustup takes a rust-toolchain file of one line as a bare channel name.
+        if file.name == FILES[0] and '\n' not in text.removesuffix('\n'):
+            return {'channel': text.strip()}
+        table = load(text)
+    # TOMLDecodeError and UnicodeDecodeError.
+    except ValueError as error:
+        raise SystemExit(f'{file.name} is not valid TOML: {error}') from error
+    if not isinstance(table, dict):
+        raise SystemExit(f'{file.name}: toolchain is not a table')
+    return table
+
+
 def resolve(file, toolchain, targets, components):
-    table = {}
-    if file.is_file():
-        table = load(file.read_text(encoding='utf-8'))
+    table = read(file) if file and file.is_file() else {}
+    if 'path' in table:
+        raise SystemExit(f'{file.name} names a toolchain by its path, and only a release channel can be installed')
+    name = table.get('channel', toolchain)
+    if 'channel' in table and not (isinstance(name, str) and CHANNEL.fullmatch(name)):
+        raise SystemExit(f'{file.name}: the channel must be stable, beta, nightly or a version number, '
+                         'with an optional date and host')
     return (
-        table.get('channel') or toolchain,
-        ','.join(merged(_items(table.get('targets')), split(targets))),
-        ','.join(merged(_items(table.get('components')), split(components))),
+        name,
+        ','.join(merged(_names(file, table, 'targets'), split(targets))),
+        ','.join(merged(_names(file, table, 'components'), split(components))),
     )
 
 
 def main():
-    toolchain, targets, components = resolve(
-        Path(os.environ.get('RUST_TOOLCHAIN_FILE', 'rust-toolchain.toml')),
-        os.environ.get('INPUT_TOOLCHAIN') or 'stable',
-        os.environ.get('INPUT_TARGETS', ''),
-        os.environ.get('INPUT_COMPONENTS', ''),
-    )
+    try:
+        toolchain, targets, components = resolve(
+            find(Path()),
+            os.environ.get('INPUT_TOOLCHAIN') or 'stable',
+            os.environ.get('INPUT_TARGETS', ''),
+            os.environ.get('INPUT_COMPONENTS', ''),
+        )
+    except SystemExit as error:
+        sys.exit(error_line(str(error)))
     lines = f'toolchain={toolchain}\ntargets={targets}\ncomponents={components}\n'
     out = os.environ.get('GITHUB_OUTPUT')
     if out:
