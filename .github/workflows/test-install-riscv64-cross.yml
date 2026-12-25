@@ -49,11 +49,16 @@ jobs:
             echo "192.0.2.1 $host"
             echo "100::1 $host"
           done | sudo tee -a /etc/hosts
+      - name: Add an unrelated feed with no Release file
+        # Reading this feed would fail apt-get update even with healthy Ubuntu mirrors.
+        run: |
+          echo 'deb [arch=amd64] file:/unavailable-feed noble main' | sudo tee /etc/apt/sources.list.d/unrelated.list
       - name: Install the riscv64 cross toolchain
         uses: ./actions/install-riscv64-cross
       - name: Check the cross toolchain and the sources it used
         run: |
           set -euo pipefail
+          grep -Fx 'deb [arch=amd64] file:/unavailable-feed noble main' /etc/apt/sources.list.d/unrelated.list
           dpkg -s gcc-riscv64-linux-gnu libc6-dev:riscv64 libxkbcommon-dev:riscv64 libasound2-dev:riscv64 > /dev/null
           printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/t.c"
           riscv64-linux-gnu-gcc -o "$RUNNER_TEMP/t" "$RUNNER_TEMP/t.c"
