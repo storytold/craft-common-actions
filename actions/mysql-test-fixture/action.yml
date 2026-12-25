@@ -1,0 +1,7 @@
+name: Start socket-only test MySQL
+description: Use the hosted Ubuntu runner MySQL binary with fresh test data and no TCP listeners
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/start.sh"
