@@ -172,8 +172,6 @@ class RustChannelTests(unittest.TestCase):
                       '"stable\\n"', '"stable\\ntargets=x"', '"stable\\r"', '"stable\\u0000"', '"stable\\u2028x"', '1.99', '["stable"]'):
             for reader in {channel.tomllib, None}:
                 with self.subTest(value=value, reader=reader), mock.patch.object(channel, 'tomllib', reader):
-                    if value == '1.99' and reader is None:
-                        continue  # The fallback reader does not tell a number from a string.
                     with self.assertRaises(SystemExit):
                         channel.resolve(self.file(f'[toolchain]\nchannel = {value}\n'), 'stable', '', '')
 
@@ -183,9 +181,11 @@ class RustChannelTests(unittest.TestCase):
 
     def test_a_target_or_component_that_is_not_a_plain_name_is_refused(self):
         for key in ('targets', 'components'):
-            for value in ('["a", "b\\nc=d"]', '["a b"]', '["../a"]', '["-a"]', '"a,b"', '{ a = "b" }', '[1]'):
-                with self.subTest(key=key, value=value), self.assertRaises(SystemExit):
-                    channel.resolve(self.file(f'[toolchain]\n{key} = {value}\n'), 'stable', '', '')
+            for value in ('["a", "b\\nc=d"]', '["a b"]', '["../a"]', '["-a"]', '"a,b"', '{ a = "b" }', '[1]', '1', 'false', '0'):
+                for reader in {channel.tomllib, None}:
+                    with self.subTest(key=key, value=value, reader=reader), mock.patch.object(channel, 'tomllib', reader), \
+                            self.assertRaises(SystemExit):
+                        channel.resolve(self.file(f'[toolchain]\n{key} = {value}\n'), 'stable', '', '')
         path = self.file('[toolchain]\ntargets = ["thumbv8m.main-none-eabi"]\ncomponents = ["rust-src"]\n')
         self.assertEqual(channel.resolve(path, 'stable', '', '')[1:], ('thumbv8m.main-none-eabi', 'rust-src'))
 

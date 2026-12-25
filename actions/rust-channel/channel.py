@@ -59,7 +59,7 @@ def split(text):
 
 def _names(file, table, key):
     """The targets or components of the file, whose key may be written as one string or as an array."""
-    value = table.get(key) or []
+    value = table.get(key, [])
     names = [value] if isinstance(value, str) else value
     if not isinstance(names, list) or not all(isinstance(name, str) and NAME.fullmatch(name) for name in names):
         raise SystemExit(f'{file.name}: {key} must be plain names, without spaces, slashes or a leading dash')
@@ -138,12 +138,11 @@ def _strings(value, key):
         item = part.strip()
         if not item:
             continue
-        if item[0] in '"\'':
-            if not _closes(item, item[0]):
-                raise SystemExit(f'rust-toolchain.toml: unterminated string in {key!r}')
-            out.append(item[1:-1])
-        else:
-            out.append(item)
+        if item[0] not in '"\'':
+            raise SystemExit(f'rust-toolchain.toml: {key!r} holds something other than strings')
+        if not _closes(item, item[0]):
+            raise SystemExit(f'rust-toolchain.toml: unterminated string in {key!r}')
+        out.append(item[1:-1])
     return out
 
 
@@ -232,7 +231,7 @@ def parse_minimal(text):
                 raise SystemExit(f'rust-toolchain.toml: unterminated string for {key!r}')
             table[key] = value[1:-1]
         else:
-            table[key] = value
+            raise SystemExit(f'rust-toolchain.toml: {key!r} is not a string or an array')
     return table
 
 
