@@ -298,7 +298,11 @@ class CheckGitSourcesTests(unittest.TestCase):
 
 class TimeLimitTests(unittest.TestCase):
     def test_the_workflows_job_outlasts_the_actions_limits(self):
-        for each in (1, 20, 30, 60):
+        # The seconds rustup needs for each answer, those the action takes, and the limit it ends at.
+        for each, expected, error in ((10, 470, "cargo metadata --locked did not finish within 300 seconds with the stable toolchain"),
+                                      (20, 180, "No installed Rust toolchain can check Cargo.lock"),
+                                      (30, 180, "No installed Rust toolchain can check Cargo.lock"),
+                                      (60, 180, "No installed Rust toolchain can check Cargo.lock")):
             with self.subTest(seconds_per_query=each):
                 now = [0]
 
@@ -323,10 +327,11 @@ class TimeLimitTests(unittest.TestCase):
                     status = check_git_sources.main(["--directory", directory, "--metadata-seconds",
                                                      ACTION["inputs"]["metadata-seconds"]["default"]])
                 self.assertEqual(status, 1)
-                # A minute is left for the checkout.
-                self.assertLessEqual(now[0] + 60, int(WORKFLOW["jobs"]["git-sources"]["timeout-minutes"]) * 60)
-                if each == 1:
-                    self.assertIn("cargo metadata --locked did not finish", output.getvalue())
+                self.assertIn(error, output.getvalue())
+                self.assertEqual(now[0], expected)
+        # The most it can take: both limits run out. A minute is left for the checkout.
+        longest = check_git_sources.TOOLCHAIN_SECONDS + int(ACTION["inputs"]["metadata-seconds"]["default"])
+        self.assertLessEqual(longest + 60, int(WORKFLOW["jobs"]["git-sources"]["timeout-minutes"]) * 60)
 
 
 # rustup and its cargo and rustc proxies. A proxy runs $RUSTUP_TOOLCHAIN, else the channel of
