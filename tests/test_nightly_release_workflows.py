@@ -173,13 +173,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("if ($LASTEXITCODE -ne 0) { throw", block)
         self.assertNotRegex(self.release, r"(?m)^    continue-on-error:")
 
-    def test_no_key_ci_can_only_check_out_source_and_run_unit_tests(self):
+    def test_no_key_ci_only_audits_runner_checks_out_source_and_runs_unit_tests(self):
         self.assertEqual(set(jobs(self.safe)), {"offline"})
         for forbidden in ("environment:", "secrets.", "secrets: inherit", "id-token:", "contents: write", "attestations:", "GH_TOKEN", "release.yml@", "nightly-release.yml@", "nightly-unsigned.yml@", "nightly_release_entry.py", "gh workflow"):
             self.assertNotIn(forbidden, self.safe)
         uses = re.findall(r"uses:\s*(\S+)", self.safe)
-        self.assertEqual(len(uses), 1)
-        self.assertTrue(uses[0].startswith("actions/checkout@"))
+        self.assertEqual(len(uses), 2)
+        self.assertRegex(uses[0], r"^step-security/harden-runner@[0-9a-f]{40}$")
+        self.assertIn("egress-policy: audit", self.safe)
+        self.assertTrue(uses[1].startswith("actions/checkout@"))
         # The release-ref branch is merged; pull requests and manual dispatch remain.
         self.assertNotRegex(self.safe, r"(?m)^  push:")
         self.assertIn("python3 -m unittest discover", self.safe)

@@ -165,6 +165,10 @@ jobs:
       platforms: ${{ steps.select.outputs.platforms }}
       linux-package-formats: ${{ steps.select-packages.outputs.formats }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Require a JSON array of distinct supported platform IDs
         id: select
         env:
@@ -218,6 +222,10 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       unsigned-sha256: ${{ steps.seal.outputs.unsigned-sha256 }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -328,6 +336,10 @@ jobs:
     outputs:
       unsigned-sha256: ${{ steps.subject.outputs.unsigned-sha256 }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - name: Bind defining workflow without loading application code
         env:
@@ -514,6 +526,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - &attest-macos-bind-defining-workflow-without-loading-application-code
         name: Bind defining workflow without loading application code
@@ -657,6 +673,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - *attest-macos-bind-defining-workflow-without-loading-application-code
       - *attest-macos-checkout
@@ -821,6 +841,10 @@ jobs:
     outputs:
       unsigned-sha256: ${{ steps.subject.outputs.unsigned-sha256 }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - name: Bind defining workflow without loading application code
         env:
@@ -1429,6 +1453,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - name: Bind defining workflow without loading application code
         env:
