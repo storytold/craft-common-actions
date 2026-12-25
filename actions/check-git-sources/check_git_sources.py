@@ -3,6 +3,7 @@
 git dependency in it comes from an allowed place (by default github.com/storytold).
 
 Fails when:
+  - the workspace is outside the job's checkout, also through a link;
   - Cargo.lock is missing;
   - .cargo/config.toml or the legacy .cargo/config, in the workspace or a folder above it up to the
     top of the checkout, replaces, patches or overrides a source (none of that shows up in
@@ -49,11 +50,14 @@ class CheckError(Exception):
 
 
 def checkout_of(root):
-    """The top folder of the checkout: GITHUB_WORKSPACE, else the one with .git, else the workspace."""
+    """The top folder of the checkout: GITHUB_WORKSPACE, or outside a job the folder with .git, else
+    the workspace. A workspace outside GITHUB_WORKSPACE is refused."""
     folders = (root, *root.parents)
-    workspace = os.environ.get("GITHUB_WORKSPACE")
-    if workspace and Path(workspace).resolve() in folders:
-        return Path(workspace).resolve()
+    if os.environ.get("GITHUB_WORKSPACE"):
+        checkout = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        if checkout not in folders:
+            raise CheckError(f"the working directory {root} is outside the checkout {checkout}")
+        return checkout
     return next((folder for folder in folders if (folder / ".git").exists()), root)
 
 
@@ -98,7 +102,9 @@ def lock_problems(root, prefix):
 
 def run(command, seconds, **options):
     """`subprocess.run`, whose limit also ends the processes the command started: one left behind
-    could keep downloading. macOS has no `timeout` command."""
+    could keep downloading. On Linux and macOS that is the command's process group. On Windows it is
+    the processes taskkill still finds below the command, which leaves out the children of one that
+    has already exited."""
     with subprocess.Popen(command, start_new_session=os.name != "nt", **options) as process:
         try:
             stdout, stderr = process.communicate(timeout=seconds)
@@ -185,9 +191,10 @@ def check_lock(root, checkout, seconds):
     cargo, rustup = program(name, checkout), program("rustup", checkout)
     if cargo is None:
         raise CheckError(f"cargo not found ({name})")
-    # cargo starts these, and reads each variable under both names.
+    # cargo starts these, and reads each variable under both names. An empty first one still counts:
+    # it turns the wrapper off.
     for variable in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
-        program(os.environ.get(variable) or os.environ.get(f"CARGO_BUILD_{variable}") or "rustc", checkout)
+        program(os.environ.get(variable, os.environ.get(f"CARGO_BUILD_{variable}")) or "rustc", checkout)
     environment, using = dict(os.environ), ""
     if rustup and is_proxy(cargo, rustup):
         environment["RUSTUP_TOOLCHAIN"], unusable = usable_toolchain(root, rustup)
@@ -218,17 +225,16 @@ def main(argv=None):
     if not args.allowed_prefix.startswith("git+") or "\n" in args.allowed_prefix or "\r" in args.allowed_prefix:
         parser.error("--allowed-prefix must be one line starting with git+")
 
-    if not (root / "Cargo.lock").is_file():
-        problems = ["Cargo.lock is missing"]
-    else:
+    try:
         checkout = checkout_of(root)
+        if not (root / "Cargo.lock").is_file():
+            raise CheckError("Cargo.lock is missing")
         problems = config_problems(root, checkout) + lock_problems(root, args.allowed_prefix)
         if not problems:
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, contextlib.chdir(folder):
-                try:
-                    check_lock(root, checkout, args.metadata_seconds)
-                except CheckError as error:
-                    problems = [str(error)]
+                check_lock(root, checkout, args.metadata_seconds)
+    except CheckError as error:
+        problems = [str(error)]
 
     for problem in problems:
         print(channel.error_line(problem))

@@ -5,7 +5,7 @@ description: >-
 
 inputs:
   working-directory:
-    description: "The Cargo workspace root, relative to the checkout"
+    description: "The Cargo workspace root, relative to the checkout; one outside it fails"
     required: false
     default: "."
   allowed-prefix:

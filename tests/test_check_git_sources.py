@@ -179,6 +179,26 @@ class CheckGitSourcesTests(unittest.TestCase):
                     self.assertFails(self.check(*arguments, **top), f"{name} overrides dependencies")
                     shutil.rmtree(folder / ".cargo")
 
+    def test_a_workspace_outside_the_checkout_is_refused(self):
+        # Each of these would pass the check if it were in the checkout.
+        self.write("Cargo.lock", lock(REGISTRY))
+        checkout = self.root / "work/repo"
+        (checkout / "app").mkdir(parents=True)
+        (checkout / "app/Cargo.lock").write_text(lock(REGISTRY))
+        (self.root / "work/repo-2").mkdir()
+        (self.root / "work/repo-2/Cargo.lock").write_text(lock(REGISTRY))
+        top = {"cwd": checkout, "GITHUB_WORKSPACE": str(checkout)}
+        self.assertPasses(self.check("--directory", "app", **top))
+        self.calls.write_text("")
+        outside = [str(self.workspace), "../../app", "../repo-2", "app/../../repo-2"]
+        if os.name != "nt":
+            (checkout / "link").symlink_to(self.workspace)
+            outside.append("link")
+        for directory in outside:
+            with self.subTest(directory=directory):
+                self.assertFails(self.check("--directory", directory, **top), "is outside the checkout")
+        self.assertEqual(self.calls.read_text(), "")
+
     def test_harmless_cargo_config_passes(self):
         self.write("Cargo.lock", lock(REGISTRY))
         self.write(".cargo/config.toml", '[alias]\nxtask = "run --package xtask --"\n\n[source.crates-io]\nprotocol = "sparse"\n')
@@ -247,6 +267,8 @@ class CheckGitSourcesTests(unittest.TestCase):
                 self.assertRefused(self.check(**{variable: planted}), planted)
         # The workspace can be a folder of the checkout.
         self.assertRefused(self.check(CARGO="", GITHUB_WORKSPACE=str(self.root)), "cargo")
+        # An empty wrapper turns off the one under the other name, so cargo does not start it.
+        self.assertPasses(self.check(RUSTC_WRAPPER="", CARGO_BUILD_RUSTC_WRAPPER=planted))
 
     def test_a_program_that_would_not_run_is_not_refused(self):
         # The first PATH entry provides the program, or a path through the checkout leaves it again. A
@@ -323,7 +345,8 @@ def log(line):
 def hang():
     # In a child, like the git command of a fetch. It holds this end of the pipe until it is ended.
     subprocess.run([sys.executable, "-c", "import os, sys, time; end = open(sys.argv[1], 'w'); "
-                    "end.write(str(os.getpid())); end.flush(); time.sleep(600)", str(home / "alive")])
+                    "end.write(str(os.getpid())); end.flush(); open(sys.argv[2], 'w').close(); time.sleep(600)",
+                    str(home / "alive"), str(home / "started")])
 
 def install(name):
     log(f"install {name}")
@@ -365,6 +388,20 @@ else:
     sys.exit(f"unexpected rustup arguments: {args}")
 """.replace("*METADATA", ", ".join(map(repr, METADATA)))
 
+# A slow machine can need longer than a test's limit to start hang()'s child, so a limit begins once
+# that child runs or the command has ended.
+LIMIT_AFTER_START = """\
+import os, subprocess, time
+
+class Popen(subprocess.Popen):
+    def communicate(self, input=None, timeout=None):
+        while timeout and self.poll() is None and not os.path.exists(os.environ["FAKE_RUSTUP"] + "/started"):
+            time.sleep(0.01)
+        return super().communicate(input, timeout)
+
+subprocess.Popen = Popen
+"""
+
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "needs bash and named pipes")
 class MissingToolchainTests(unittest.TestCase):
@@ -398,6 +435,7 @@ class MissingToolchainTests(unittest.TestCase):
             script = root / "check.py"
             script.write_text(f"import sys\nsys.path.insert(0, {str(ACTION_DIR)!r})\nimport check_git_sources\n"
                               + ("check_git_sources.INSTALL_SECONDS = 1\n" if env.get("NETWORK") == "stalled" else "")
+                              + (LIMIT_AFTER_START if "stalled" in env.values() else "")
                               + "sys.exit(check_git_sources.main())\n")
             if in_checkout:
                 env["GITHUB_WORKSPACE"] = str(root)
@@ -405,7 +443,7 @@ class MissingToolchainTests(unittest.TestCase):
             alive = os.open(root / "alive", os.O_RDONLY | os.O_NONBLOCK)
             self.addCleanup(os.close, alive)
             step, = ACTION["runs"]["steps"]
-            result = subprocess.run([str(tools / "bash"), "-e", "-c", step["run"]], cwd=root, text=True, timeout=60,
+            result = subprocess.run([str(tools / "bash"), "-e", "-c", step["run"]], cwd=root, text=True, timeout=120,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     env={"PATH": str(tools), "FAKE_RUSTUP": str(root), "WORKSPACE_DIR": "app",
                                          "CHECK_PATH": str(script), "ALLOWED_PREFIX": "git+https://github.com/storytold/",
