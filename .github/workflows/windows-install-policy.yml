@@ -8,6 +8,15 @@ on:
         type: string
         required: false
         default: packaging/windows
+      msi-install-test-script:
+        description: >-
+          The app's own script that builds its MSI around stub binaries and installs, upgrades, repairs
+          and uninstalls it, relative to the repository root (for example
+          packaging/windows/test-msi.ps1). It runs with pwsh, elevated, on a fresh Windows runner with
+          WiX on PATH, from the repository root. Empty skips the install test
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -33,3 +42,48 @@ jobs:
       - uses: $/actions/windows-install-policy
         with:
           packaging-directory: ${{ inputs.packaging-directory }}
+
+  msi-install-test:
+    # Unlike the policy job, this installs: the hosted runner is a throwaway VM with an elevated
+    # shell, which is what an install test of a per-machine MSI needs.
+    name: Windows MSI install test (stub binaries)
+    if: inputs.msi-install-test-script != ''
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same WiX the policy job's action installs (test_windows_install_policy.py keeps them equal).
+      - name: Install WiX
+        uses: $/actions/install-wix
+        with:
+          wix-version: 5.0.2
+      - name: Install, upgrade, repair and uninstall with stub binaries
+        shell: pwsh
+        env:
+          MSI_TEST_SCRIPT: ${{ inputs.msi-install-test-script }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath $env:MSI_TEST_SCRIPT -PathType Leaf)) {
+            throw "msi-install-test-script: $env:MSI_TEST_SCRIPT is not a file in this repository."
+          }
+          # The script's scratch folder, and so its msiexec logs, goes under the runner's temporary
+          # folder through TEMP and TMP, where the upload step below collects the logs.
+          $scratch = Join-Path $env:RUNNER_TEMP 'msi-install-test'
+          [void](New-Item -ItemType Directory -Force -Path $scratch)
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          & pwsh -NoProfile -File $env:MSI_TEST_SCRIPT
+          if ($LASTEXITCODE -ne 0) { throw "$env:MSI_TEST_SCRIPT failed (exit $LASTEXITCODE)." }
+      - name: Upload the msiexec logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msi-install-test-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/msi-install-test/**/*.log
+          if-no-files-found: warn

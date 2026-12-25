@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - actions/windows-install-policy/**
+      - actions/install-wix/**
       - tests/fixtures/windows-install-policy/**
       - .github/workflows/windows-install-policy.yml
       - .github/workflows/test-windows-install-policy.yml
@@ -11,6 +12,7 @@ on:
     branches: [main]
     paths:
       - actions/windows-install-policy/**
+      - actions/install-wix/**
       - tests/fixtures/windows-install-policy/**
       - .github/workflows/windows-install-policy.yml
       - .github/workflows/test-windows-install-policy.yml
@@ -111,16 +113,18 @@ jobs:
           $global:LASTEXITCODE = 0
 
   reusable-workflow:
-    # The workflow itself, called the way an app calls it, on a fixture from this checkout.
+    # The workflow itself, called the way an app calls it, on a fixture from this checkout, with the
+    # fixture's own MSI install test.
     name: Reusable workflow
     uses: ./.github/workflows/windows-install-policy.yml
     with:
       packaging-directory: tests/fixtures/windows-install-policy/wixui/packaging/windows
+      msi-install-test-script: tests/fixtures/windows-install-policy/wixui/packaging/windows/test-msi.ps1
 
   reusable-workflow-log:
-    # Reads that job's log: the action has to be the copy GitHub downloaded at the workflow's own
+    # Reads those jobs' logs: the action has to be the copy GitHub downloaded at the workflow's own
     # commit, not ./actions from the checkout, and the installer has to come from the caller's
-    # checkout of the caller's commit.
+    # checkout of the caller's commit. The install test has to have run the caller's script to the end.
     name: Reusable workflow resolves its action
     needs: reusable-workflow
     runs-on: ubuntu-24.04
@@ -138,18 +142,25 @@ jobs:
           PACKAGING: tests/fixtures/windows-install-policy/wixui/packaging/windows
         run: |
           set -euo pipefail
-          job=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate \
-            --jq '.jobs[] | select(.name | startswith("Reusable workflow / ")) | .id')
-          test "$(printf '%s\n' "$job" | grep -c .)" -eq 1 || { echo "Expected one reusable workflow job, got: $job"; exit 1; }
-          # curl, not gh api: gh refuses to print a response with the log's colour codes in it.
-          # A finished job's log can take a few seconds to appear.
-          for attempt in 1 2 3 4 5 6; do
-            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
-              "$GITHUB_API_URL/repos/$REPO/actions/jobs/$job/logs" -o raw.log && break
-            sleep 10
-          done
-          test -s raw.log || { echo "No log for job $job"; exit 1; }
-          tr -d '\r' < raw.log > job.log
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate \
+            --jq '.jobs[] | select(.name | startswith("Reusable workflow / ")) | [.id, .name] | @tsv')
+          # fetch NAME FILE: the log of the one reusable workflow job called NAME.
+          fetch() {
+            local job
+            job=$(printf '%s\n' "$jobs" | awk -F '\t' -v name="Reusable workflow / $1" '$2 == name { print $1 }')
+            test "$(printf '%s\n' "$job" | grep -c .)" -eq 1 || { echo "Expected one job called '$1', got: $jobs"; exit 1; }
+            # curl, not gh api: gh refuses to print a response with the log's colour codes in it.
+            # A finished job's log can take a few seconds to appear.
+            for _ in 1 2 3 4 5 6; do
+              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+                "$GITHUB_API_URL/repos/$REPO/actions/jobs/$job/logs" -o raw.log && break
+              sleep 10
+            done
+            test -s raw.log || { echo "No log for job $job"; exit 1; }
+            tr -d '\r' < raw.log > "$2"
+          }
+          fetch 'Windows installation policy (no app build)' job.log
+          fetch 'Windows MSI install test (stub binaries)' install.log
           expect() { grep -qF -- "$1" job.log || { echo "Not in the reusable workflow's log: $1"; exit 1; }; }
           expect "Download action repository '$REPO@$SHA'"
           expect "Run $REPO/actions/windows-install-policy@$SHA"
@@ -160,4 +171,6 @@ jobs:
           grep -qE "Z $SHA\$" job.log || { echo "The checkout is not $SHA"; exit 1; }
           expect "PACKAGING_DIRECTORY: $PACKAGING"
           for arch in x86 x64 arm64; do expect "PASS $arch metadata-only package"; done
+          grep -qF 'PASS fixture MSI install, upgrade and uninstall' install.log \
+            || { echo "The install test did not run the fixture's test-msi.ps1 to the end"; exit 1; }
           echo "The action ran from $REPO@$SHA, the workflow's commit; the installer came from the caller's checkout of $SHA."
