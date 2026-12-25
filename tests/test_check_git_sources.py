@@ -317,7 +317,7 @@ class TimeLimitTests(unittest.TestCase):
                         mock.patch.object(check_git_sources, "is_proxy", return_value=True), \
                         mock.patch.object(check_git_sources, "program", side_effect=lambda name, _: name), \
                         mock.patch.object(check_git_sources.time, "monotonic", lambda: now[0]), \
-                        mock.patch.dict(os.environ, RUSTUP_TOOLCHAIN="nightly"), \
+                        mock.patch.dict(os.environ, RUSTUP_TOOLCHAIN="nightly", GITHUB_WORKSPACE=directory), \
                         contextlib.redirect_stdout(io.StringIO()) as output:
                     (Path(directory) / "Cargo.lock").write_text(lock(REGISTRY))
                     status = check_git_sources.main(["--directory", directory, "--metadata-seconds",
