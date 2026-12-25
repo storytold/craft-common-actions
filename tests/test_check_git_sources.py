@@ -1,9 +1,11 @@
-"""The git-sources check, run on small Cargo workspaces with a stand-in cargo."""
+"""The git-sources check, run on small Cargo workspaces with a stand-in cargo and with the real one."""
 from pathlib import Path
-import ast
-import ntpath
+import contextlib
+import io
 import os
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -17,7 +19,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 ACTION_DIR = ROOT / "actions/check-git-sources"
 sys.path.insert(0, str(ACTION_DIR))
-import deadline  # noqa: E402
+import check_git_sources  # noqa: E402
 
 SCRIPT = ACTION_DIR / "check_git_sources.py"
 ACTION = yaml.load((ACTION_DIR / "action.yml").read_text(), Loader=yaml.BaseLoader)
@@ -25,6 +27,8 @@ WORKFLOW = yaml.load((ROOT / ".github/workflows/git-sources.yml").read_text(), L
 
 STORYTOLD = "git+https://github.com/storytold/craft-libs?branch=main#0123456789abcdef0123456789abcdef01234567"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+# What cargo must be started with to check the lock file.
+METADATA = ["metadata", "--locked", "--format-version", "1", "--manifest-path"]
 
 
 def lock(*sources):
@@ -36,7 +40,7 @@ def lock(*sources):
 class CheckGitSourcesTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.workspace = self.root / "app"
         self.workspace.mkdir()
         self.calls = self.root / "cargo-calls.log"
@@ -47,13 +51,13 @@ class CheckGitSourcesTests(unittest.TestCase):
         self.temp.cleanup()
 
     def stand_in_cargo(self):
-        # Records its arguments; exits with $FAKE_CARGO_EXIT, printing an error the way cargo does.
+        # Records its arguments and its folder; exits with $FAKE_CARGO_EXIT, printing an error the way cargo does.
         body = textwrap.dedent(f"""\
             import os, sys
             with open({str(self.calls)!r}, "a") as log:
                 log.write(" ".join(sys.argv[1:]) + "\\n")
-            with open({str(self.root / "rustc.log")!r}, "w") as log:
-                log.write(repr([os.environ.get(name) for name in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS")]))
+            with open({str(self.root / "folder.log")!r}, "w") as log:
+                log.write("\\n".join([os.getcwd(), *os.listdir()]))
             code = int(os.environ.get("FAKE_CARGO_EXIT", "0"))
             if code:
                 print("error: the lock file needs to be updated but --locked was passed", file=sys.stderr)
@@ -79,9 +83,11 @@ class CheckGitSourcesTests(unittest.TestCase):
         environment = {key: value for key, value in os.environ.items() if key not in ("GITHUB_ACTIONS", "GITHUB_WORKSPACE")}
         # On this PATH there is no rustup, so the check runs the stand-in as it is.
         environment.update({"CARGO": str(self.cargo), "PATH": str(self.root), **env})
-        environment = {key: value for key, value in environment.items() if value is not None}
         return subprocess.run([sys.executable, str(SCRIPT), "--directory", str(self.workspace), *args], cwd=cwd,
                               env=environment, capture_output=True, text=True, timeout=60)
+
+    def assertPasses(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def assertFails(self, result, message):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -90,9 +96,26 @@ class CheckGitSourcesTests(unittest.TestCase):
     def test_registry_and_storytold_git_dependencies_pass_and_the_lock_is_checked(self):
         self.write("Cargo.lock", lock(REGISTRY, STORYTOLD))
         result = self.check()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertPasses(result)
         self.assertIn("Git dependencies all come from https://github.com/storytold/", result.stdout)
-        self.assertEqual(self.calls.read_text().splitlines(), ["metadata --locked --format-version 1"])
+        self.assertEqual(self.calls.read_text().splitlines(), [" ".join([*METADATA, str(self.workspace / "Cargo.toml")])])
+
+    def test_cargo_runs_in_an_empty_folder_outside_the_checkout(self):
+        # cargo reads the config of its folder and of the folders above it.
+        self.write("Cargo.lock", lock(REGISTRY))
+        self.assertPasses(self.check(cwd=self.workspace))
+        folder, *files = (self.root / "folder.log").read_text().splitlines()
+        self.assertFalse(Path(folder).is_relative_to(self.workspace), folder)
+        self.assertEqual(files, [])
+        # The temporary folder can be put in the checkout, and so can cargo's home, which may hold a config.
+        inside = str(self.workspace)
+        self.assertPasses(self.check(CARGO_HOME=inside))
+        self.write("config.toml", "")
+        self.calls.write_text("")
+        for env in ({"TMPDIR": inside, "TEMP": inside, "TMP": inside}, {"CARGO_HOME": inside}):
+            with self.subTest(**env):
+                self.assertFails(self.check(**env), "cargo would read a config of the checkout")
+                self.assertEqual(self.calls.read_text(), "")
 
     def test_a_missing_lock_file_fails(self):
         self.assertFails(self.check(), "Cargo.lock is missing")
@@ -122,12 +145,7 @@ class CheckGitSourcesTests(unittest.TestCase):
                 "replaces the source crates-io",
             '[patch.crates-io]\nserde = { git = "https://github.com/someone/serde" }\n': "patches dependencies",
             'paths = ["../local-serde"]\n': "overrides dependencies with local paths",
-            '[registry]\nglobal-credential-providers = ["cargo:token"]\n': "names a credential provider",
-            '[registries.team]\ncredential-provider = "cargo:token"\n': "names a credential provider",
-            '[credential-alias]\nteam = ["provider"]\n': "names a credential provider",
             'include = ["other.toml"]\n': "includes other config files",
-            '[env]\nLD_LIBRARY_PATH = "lib"\nCRAFT_FONTS_DIR = "fonts"\n': "sets LD_LIBRARY_PATH ([env])",
-            '[env]\nPath = { value = "bin", force = true }\n': "sets Path ([env])",
         }
         self.write("Cargo.lock", lock(REGISTRY))
         for name in (".cargo/config.toml", ".cargo/config"):
@@ -137,11 +155,34 @@ class CheckGitSourcesTests(unittest.TestCase):
                     self.assertFails(self.check(), f"{name} {message}")
                     (self.workspace / name).unlink()
 
+    def test_the_config_of_every_folder_up_to_the_top_of_the_checkout_is_read(self):
+        # cargo reads them when the app is built in its workspace.
+        checkout = self.root / "work/repo"
+        workspace = checkout / "apps/app"
+        workspace.mkdir(parents=True)
+        (workspace / "Cargo.lock").write_text(lock(REGISTRY))
+        arguments = ("--directory", str(workspace))
+
+        def configure(folder, text='paths = ["elsewhere"]\n'):
+            (folder / ".cargo").mkdir()
+            (folder / ".cargo/config.toml").write_text(text)
+
+        configure(self.root / "work")
+        for top in ({"GITHUB_WORKSPACE": str(checkout)}, {}):
+            with self.subTest(**top):
+                if not top:
+                    (checkout / ".git").mkdir()
+                # The folder above the checkout is the job's.
+                self.assertPasses(self.check(*arguments, **top))
+                for folder, name in ((checkout, "../../.cargo/config.toml"), (checkout / "apps", "../.cargo/config.toml")):
+                    configure(folder)
+                    self.assertFails(self.check(*arguments, **top), f"{name} overrides dependencies")
+                    shutil.rmtree(folder / ".cargo")
+
     def test_harmless_cargo_config_passes(self):
         self.write("Cargo.lock", lock(REGISTRY))
         self.write(".cargo/config.toml", '[alias]\nxtask = "run --package xtask --"\n\n[source.crates-io]\nprotocol = "sparse"\n')
-        result = self.check()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertPasses(self.check())
 
     def test_an_out_of_date_lock_file_fails(self):
         self.write("Cargo.lock", lock(REGISTRY))
@@ -190,7 +231,7 @@ class CheckGitSourcesTests(unittest.TestCase):
         return folder
 
     def assertRefused(self, result, name):
-        self.assertFails(result, f"{name}{self.cargo.suffix if '/' in name else ''} is not run from ")
+        self.assertFails(result, f"{name} is not run from ")
         self.assertEqual(self.calls.read_text(), "")
 
     def test_a_program_in_the_checkout_is_refused(self):
@@ -200,128 +241,76 @@ class CheckGitSourcesTests(unittest.TestCase):
                 folder = self.planted(name)
                 self.assertRefused(self.check(CARGO="", PATH=os.pathsep.join((str(folder), str(self.root)))), name)
                 shutil.rmtree(folder)
-        self.assertRefused(self.check(CARGO=str(self.planted("cargo") / self.cargo.name)), "")
+        planted = str(self.planted("cargo") / self.cargo.name)
+        for variable in ("CARGO", "RUSTC", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"):
+            with self.subTest(variable=variable):
+                self.assertRefused(self.check(**{variable: planted}), planted)
         # The workspace can be a folder of the checkout.
         self.assertRefused(self.check(CARGO="", GITHUB_WORKSPACE=str(self.root)), "cargo")
 
-    def test_a_cargo_on_a_relative_path_entry_is_refused(self):
-        self.write("Cargo.lock", lock(REGISTRY))
-        with tempfile.TemporaryDirectory() as directory:
-            shutil.copy(self.cargo, directory)
-            self.assertRefused(self.check(cwd=directory, CARGO="", PATH=os.pathsep.join((".", str(self.root)))), "cargo")
-
-    def test_a_relative_path_is_also_looked_up_in_the_workspace_cargo_runs_in(self):
-        self.write("Cargo.lock", lock(REGISTRY))
-        self.planted("rustc")
-        self.assertRefused(self.check(cwd=self.root, PATH=os.pathsep.join(("bin", str(self.root)))), "rustc")
-        self.assertRefused(self.check(cwd=self.root, RUSTC=f"bin/rustc{self.cargo.suffix}"), "bin/rustc")
-
     def test_a_program_that_would_not_run_is_not_refused(self):
-        # The first PATH entry provides the program, or a path through the checkout leaves it again.
+        # The first PATH entry provides the program, or a path through the checkout leaves it again. A
+        # relative entry and Windows' search of the current directory find nothing in the empty folder.
         self.write("Cargo.lock", lock(REGISTRY))
         self.planted("cargo")
-        for path in (os.pathsep.join((str(self.root), "bin")), str(self.workspace / "..")):
+        self.write(f"cargo{self.cargo.suffix}", "not a program")
+        for path in (os.pathsep.join((str(self.root), str(self.workspace / "bin"))), str(self.workspace / ".."),
+                     os.pathsep.join(("bin", ".", str(self.root)))):
             with self.subTest(path=path):
-                result = self.check(CARGO="", PATH=path)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertPasses(self.check(cwd=self.workspace, CARGO="", PATH=path))
+        self.assertFails(self.check(cwd=self.workspace, CARGO="", PATH="bin"), "cargo not found (cargo)")
 
     @unittest.skipIf(os.name == "nt", "needs symbolic links")
     def test_a_link_into_or_out_of_the_checkout_is_refused(self):
         self.write("Cargo.lock", lock(REGISTRY))
         self.planted("cargo")
-        links = self.root / "links"
-        links.symlink_to(self.workspace / "bin")
-        self.assertRefused(self.check(CARGO="", PATH=str(links)), "cargo")
+        folder, file = self.root / "folder-link", self.root / "file-link"
+        folder.symlink_to(self.workspace / "bin")
+        file.mkdir()
+        (file / "cargo").symlink_to(self.workspace / "bin/cargo")
         (self.workspace / "out").symlink_to(self.root)
-        self.assertRefused(self.check(CARGO="", PATH=str(self.workspace / "out")), "cargo")
-
-    @unittest.skipUnless(os.name == "nt", "Windows searches the current directory before PATH")
-    def test_a_cargo_in_the_current_directory_is_refused_on_windows(self):
-        self.write("Cargo.lock", lock(REGISTRY))
-        self.assertRefused(self.check(cwd=self.planted("cargo"), CARGO=""), "cargo")
-
-    def test_the_checkouts_config_does_not_choose_the_rustc_cargo_starts(self):
-        # cargo reads these variables before build.rustc and the wrappers of .cargo/config.toml.
-        self.write("Cargo.lock", lock(REGISTRY))
-        unset = dict.fromkeys(("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS"))
-        job = {**unset, "RUSTC": "/opt/rustc", "RUSTC_WRAPPER": "sccache", "RUSTFLAGS": "-Dwarnings"}
-        config_names = {**unset, **{f"CARGO_BUILD_{name}": value for name, value in job.items()}}
-        for env, expected in ((unset, ["rustc", "", "", ""]), (job, ["/opt/rustc", "sccache", "", "-Dwarnings"]),
-                              (config_names, ["/opt/rustc", "sccache", "", "-Dwarnings"])):
-            with self.subTest(**env):
-                self.assertEqual(self.check(**env).returncode, 0)
-                self.assertEqual(ast.literal_eval((self.root / "rustc.log").read_text()), expected)
-
-    def test_a_cargo_outside_the_checkout_runs(self):
-        self.write("Cargo.lock", lock(REGISTRY))
-        result = self.check(CARGO="", GITHUB_WORKSPACE=str(self.workspace))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.calls.read_text().splitlines(), ["metadata --locked --format-version 1"])
-        self.assertFails(self.check(CARGO="", PATH=str(self.workspace)), "cargo not found (cargo)")
+        for path in (folder, file, self.workspace / "out"):
+            with self.subTest(path=path.name):
+                self.assertRefused(self.check(CARGO="", PATH=str(path)), "cargo")
 
 
-class DeadlineTests(unittest.TestCase):
-    def test_on_windows_the_command_is_ended_by_the_systems_taskkill(self):
-        process = mock.Mock(pid=4321)
-        with mock.patch.object(deadline.os, "name", "nt"), mock.patch.object(deadline.subprocess, "run") as run:
-            deadline.stop(process)
-        program, *arguments = run.call_args.args[0]
-        self.assertTrue(ntpath.isabs(program), program)
-        self.assertEqual(ntpath.basename(program), "taskkill.exe")
-        self.assertEqual(arguments, ["/T", "/F", "/PID", "4321"])
+class TimeLimitTests(unittest.TestCase):
+    def test_the_workflows_job_outlasts_the_actions_limits(self):
+        for each in (1, 20, 30, 60):
+            with self.subTest(seconds_per_query=each):
+                now = [0]
 
+                def run(command, seconds, **_):
+                    """The installation and cargo stall, and so does rustup when its answer takes longer than its limit."""
+                    query = "metadata" not in command and "install" not in command
+                    now[0] += min(each, seconds) if query else seconds
+                    if not query or each > seconds:
+                        raise subprocess.TimeoutExpired(command, seconds)
+                    # Only the last toolchain it tries is installed.
+                    installed = "run" not in command or "stable" in command
+                    return subprocess.CompletedProcess(command, 0 if installed else 1, "image (default)\n", "")
 
-@unittest.skipUnless(shutil.which("bash"), "requires bash")
-class InstallRustTests(unittest.TestCase):
-    STEP = next(s for s in ACTION["runs"]["steps"] if s["name"] == "Install Rust")
-
-    def install(self, workspace, rustup=True, status=0, deadline=ACTION_DIR / "deadline.py", **env):
-        """Where the step runs the installer, or None when it does not, and what the step prints."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "app").mkdir()
-            tools = root / "tools"
-            tools.mkdir()
-            (root / "install.sh").write_text(f'basename "$PWD" > "$RAN"\nexit {status}\n')
-            if rustup:
-                (tools / "rustup").write_text("#!/bin/sh\n")
-                (tools / "rustup").chmod(0o755)
-            for tool in ("bash", "basename", "python3"):
-                (tools / tool).symlink_to(shutil.which(tool))
-            result = subprocess.run([str(tools / "bash"), "-e", "-c", self.STEP["run"]], cwd=root, capture_output=True, text=True,
-                                    env={"PATH": str(tools), "INSTALL": str(root / "install.sh"),
-                                         "DEADLINE": str(deadline), "CHECK_PATH": str(SCRIPT),
-                                         "WORKSPACE_DIR": workspace, "RAN": str(root / "ran"), **env})
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return (root / "ran").read_text().strip() if (root / "ran").exists() else None, result.stdout
-
-    @unittest.skipIf(os.name == "nt", "needs symbolic links")
-    def test_the_workspaces_channel_is_installed_when_there_is_one_to_install(self):
-        self.assertEqual(self.install("app"), ("app", ""))
-        self.assertEqual(self.install("missing"), (None, ""))
-        self.assertEqual(self.install("app", rustup=False), (None, ""))
-
-    @unittest.skipIf(os.name == "nt", "needs symbolic links")
-    def test_a_failed_install_warns_and_leaves_the_check_to_run(self):
-        ran, output = self.install("app", status=1)
-        self.assertEqual(ran, "app")
-        self.assertIn("::warning::", output)
-
-    @unittest.skipIf(os.name == "nt", "needs symbolic links")
-    def test_the_program_with_a_deadline_is_named_by_its_full_path(self):
-        # The step is in the workspace, where Python on Windows would look for a bare name first.
-        with tempfile.TemporaryDirectory() as directory:
-            show = Path(directory) / "show.py"
-            show.write_text("import sys\nprint(sys.argv[2])\n")
-            for env in ({}, {"RUSTUP_TOOLCHAIN": "beta"}):
-                with self.subTest(**env):
-                    self.assertTrue(os.path.isabs(self.install("app", deadline=show, **env)[1].strip()))
+                with tempfile.TemporaryDirectory() as directory, \
+                        mock.patch.object(check_git_sources, "run", run), \
+                        mock.patch.object(check_git_sources, "is_proxy", return_value=True), \
+                        mock.patch.object(check_git_sources, "program", side_effect=lambda name, _: name), \
+                        mock.patch.object(check_git_sources.time, "monotonic", lambda: now[0]), \
+                        mock.patch.dict(os.environ, RUSTUP_TOOLCHAIN="nightly"), \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
+                    (Path(directory) / "Cargo.lock").write_text(lock(REGISTRY))
+                    status = check_git_sources.main(["--directory", directory, "--metadata-seconds",
+                                                     ACTION["inputs"]["metadata-seconds"]["default"]])
+                self.assertEqual(status, 1)
+                # A minute is left for the checkout.
+                self.assertLessEqual(now[0] + 60, int(WORKFLOW["jobs"]["git-sources"]["timeout-minutes"]) * 60)
+                if each == 1:
+                    self.assertIn("cargo metadata --locked did not finish", output.getvalue())
 
 
 # rustup and its cargo and rustc proxies. A proxy runs $RUSTUP_TOOLCHAIN, else the channel of
 # rust-toolchain.toml, else the default, and installs that toolchain when it is missing.
 RUSTUP = """\
-import os, pathlib, subprocess, sys, time, tomllib
+import os, pathlib, subprocess, sys, tomllib
 tool, *args = sys.argv[1:]
 home = pathlib.Path(os.environ["FAKE_RUSTUP"])
 installed = (home / "installed").read_text().split()
@@ -332,8 +321,9 @@ def log(line):
         calls.write(line + "\\n")
 
 def hang():
-    # In a child that keeps this process's output open, like the git command of a fetch.
-    subprocess.run([sys.executable, "-c", "import time; time.sleep(600)"])
+    # In a child, like the git command of a fetch. It holds this end of the pipe until it is ended.
+    subprocess.run([sys.executable, "-c", "import os, sys, time; end = open(sys.argv[1], 'w'); "
+                    "end.write(str(os.getpid())); end.flush(); time.sleep(600)", str(home / "alive")])
 
 def install(name):
     log(f"install {name}")
@@ -347,11 +337,14 @@ def install(name):
 def start(name, tool, args):
     if name in broken and tool == "rustc":
         sys.exit("error: rustc is not in the toolchain")
-    if args[:1] == ["metadata"]:
-        log(f"metadata {name}")
-        if os.environ.get("FETCH") == "stalled":
-            hang()
-        sys.exit(int(os.environ.get("LOCK_STATUS", "0")))
+    if args == ["--version"]:
+        return
+    if tool != "cargo" or args != [*METADATA, str(home / "app/Cargo.toml")]:
+        sys.exit(f"unexpected {tool} arguments: {args}")
+    log(f"metadata {name}")
+    if os.environ.get("FETCH") == "stalled":
+        hang()
+    sys.exit(int(os.environ.get("LOCK_STATUS", "0")))
 
 if tool == "rustup" and args[:2] == ["toolchain", "install"]:
     install(args[2])
@@ -370,20 +363,20 @@ elif tool != "rustup":
     start(name, tool, args)
 else:
     sys.exit(f"unexpected rustup arguments: {args}")
-"""
+""".replace("*METADATA", ", ".join(map(repr, METADATA)))
 
 
-@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "needs bash and symbolic links")
+@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "needs bash and named pipes")
 class MissingToolchainTests(unittest.TestCase):
-    """Both steps of the action, in a workspace that pins 1.99.1, on a PATH without `timeout`."""
+    """The action's step, in a workspace that pins 1.99.1, on a PATH without `timeout`."""
 
     IMAGE = "stable-x86_64-unknown-linux-gnu"
 
-    def action(self, installed, limits=None, pin='[toolchain]\nchannel = "1.99.1"\n', pin_file="rust-toolchain.toml",
+    def action(self, installed, pin='[toolchain]\nchannel = "1.99.1"\n', pin_file="rust-toolchain.toml",
                other_cargo=False, in_checkout=False, **env):
-        """The check's result, its output with the install step's, and what the stand-ins did."""
+        """The step's result, its output, and what the stand-ins did."""
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             workspace, tools = root / "app", root / "tools"
             workspace.mkdir()
             tools.mkdir()
@@ -393,42 +386,51 @@ class MissingToolchainTests(unittest.TestCase):
             (root / "installed").write_text("".join(f"{name}\n" for name in installed))
             (root / "calls").touch()
             (root / "rustup.py").write_text(RUSTUP)
+            # Copies of one program that go by their name, as rustup's are where it cannot make links.
             for tool in ("rustup", "cargo", "rustc"):
-                (tools / tool).write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root / "rustup.py"}" {tool} "$@"\n')
+                (tools / tool).write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root / "rustup.py"}" "${{0##*/}}" "$@"\n')
                 (tools / tool).chmod(0o755)
-            for tool in ("bash", "dirname", "sed"):
-                (tools / tool).symlink_to(shutil.which(tool))
+            if other_cargo:
+                (tools / "cargo").write_text('#!/bin/sh\necho "system cargo $1 with ${RUSTUP_TOOLCHAIN-its own rustc}" >> "$FAKE_RUSTUP/calls"\n')
+            (tools / "bash").symlink_to(shutil.which("bash"))
             (tools / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
             (tools / "python3").chmod(0o755)
-            path = str(tools)
-            if other_cargo:
-                system = root / "system"
-                system.mkdir()
-                (system / "cargo").write_text('#!/bin/sh\necho "system cargo $1" >> "$FAKE_RUSTUP/calls"\n')
-                (system / "cargo").chmod(0o755)
-                path = f"{system}{os.pathsep}{tools}"
+            script = root / "check.py"
+            script.write_text(f"import sys\nsys.path.insert(0, {str(ACTION_DIR)!r})\nimport check_git_sources\n"
+                              + ("check_git_sources.INSTALL_SECONDS = 1\n" if env.get("NETWORK") == "stalled" else "")
+                              + "sys.exit(check_git_sources.main())\n")
             if in_checkout:
                 env["GITHUB_WORKSPACE"] = str(root)
-            output = ""
-            for step in ACTION["runs"]["steps"]:
-                script = step["run"]
-                for old, new in (limits or {}).items():
-                    script = script.replace(old, new)
-                # A process the deadline leaves behind keeps the output open and runs into this timeout.
-                result = subprocess.run([str(tools / "bash"), "-e", "-c", script], cwd=root, text=True, timeout=60,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        env={"PATH": path, "FAKE_RUSTUP": str(root), "WORKSPACE_DIR": "app",
-                                             "DEADLINE": str(ACTION_DIR / "deadline.py"), "CHECK_PATH": str(SCRIPT),
-                                             "INSTALL": str(ROOT / "actions/rust-channel/install.sh"),
-                                             "ALLOWED_PREFIX": "git+https://github.com/storytold/",
-                                             "METADATA_SECONDS": ACTION["inputs"]["metadata-seconds"]["default"], **env})
-                output += result.stdout
-            return result.returncode, output, (root / "calls").read_text().splitlines()
+            os.mkfifo(root / "alive")
+            alive = os.open(root / "alive", os.O_RDONLY | os.O_NONBLOCK)
+            self.addCleanup(os.close, alive)
+            step, = ACTION["runs"]["steps"]
+            result = subprocess.run([str(tools / "bash"), "-e", "-c", step["run"]], cwd=root, text=True, timeout=60,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env={"PATH": str(tools), "FAKE_RUSTUP": str(root), "WORKSPACE_DIR": "app",
+                                         "CHECK_PATH": str(script), "ALLOWED_PREFIX": "git+https://github.com/storytold/",
+                                         "METADATA_SECONDS": ACTION["inputs"]["metadata-seconds"]["default"], **env})
+            if "stalled" in env.values():
+                self.assertEnded(alive)
+            return result.returncode, result.stdout, (root / "calls").read_text().splitlines()
+
+    def assertEnded(self, alive):
+        """The child of hang() wrote its process id, and nothing holds its end of the pipe any more."""
+        process = b""
+        while select.select([alive], [], [], 60)[0]:
+            data = os.read(alive, 32)
+            if not data:
+                self.assertNotEqual(process, b"", "the child did not start")
+                return
+            process += data
+        if process:
+            os.kill(int(process), signal.SIGKILL)
+        self.fail("the child still runs, or never did")
 
     def test_after_a_failed_install_the_lock_is_checked_with_an_installed_toolchain(self):
-        for network, limits in (("blocked", None), ("stalled", {" 120 ": " 1 "})):
+        for network in ("blocked", "stalled"):
             with self.subTest(network=network):
-                status, output, calls = self.action([self.IMAGE], limits, NETWORK=network)
+                status, output, calls = self.action([self.IMAGE], NETWORK=network)
                 self.assertEqual(status, 0, output)
                 self.assertIn("::warning::", output)
                 self.assertEqual(calls, ["install 1.99.1", f"metadata {self.IMAGE}"])
@@ -439,10 +441,10 @@ class MissingToolchainTests(unittest.TestCase):
         self.assertIn(f"Cargo.lock is out of date with the manifests (cargo metadata --locked failed with the {self.IMAGE}", output)
         self.assertEqual(calls, ["install 1.99.1", f"metadata {self.IMAGE}"])
 
-    def test_without_an_installed_toolchain_the_check_fails_and_installs_nothing(self):
-        for network, limits in (("blocked", None), ("stalled", {" 120 ": " 1 "})):
+    def test_without_an_installed_toolchain_the_check_fails_and_installs_nothing_more(self):
+        for network in ("blocked", "stalled"):
             with self.subTest(network=network):
-                status, output, calls = self.action([], limits, NETWORK=network)
+                status, output, calls = self.action([], NETWORK=network)
                 self.assertEqual(status, 1, output)
                 self.assertIn(f"No installed Rust toolchain can check Cargo.lock (tried 1.99.1, {self.IMAGE}, stable)", output)
                 self.assertEqual(calls, ["install 1.99.1"])
@@ -456,21 +458,26 @@ class MissingToolchainTests(unittest.TestCase):
                 self.assertEqual(status, 0, output)
                 self.assertEqual(calls, ["install 1.99.1", f"metadata {expected}"])
 
-    def test_without_a_toolchain_file_rustups_default_is_used(self):
-        # The stand-in keeps the updated stable beside the default, which a job can set to another one.
+    def test_without_a_toolchain_file_rustups_default_is_updated_and_used(self):
         status, output, calls = self.action([self.IMAGE], pin=None)
         self.assertEqual(status, 0, output)
-        self.assertEqual(calls, ["install stable", f"metadata {self.IMAGE}"])
+        self.assertEqual(calls, [f"install {self.IMAGE}", f"metadata {self.IMAGE}"])
 
     def test_a_toolchain_the_job_names_is_installed_and_used(self):
-        status, output, calls = self.action([self.IMAGE], RUSTUP_TOOLCHAIN="nightly-2026-12-01")
-        self.assertEqual(status, 0, output)
-        self.assertEqual(calls, ["install nightly-2026-12-01", "metadata nightly-2026-12-01"])
+        # The variable is the job's, and rustup accepts a path there.
+        for name in ("nightly-2026-12-01", "/opt/rust/toolchain"):
+            with self.subTest(name=name):
+                status, output, calls = self.action([self.IMAGE], RUSTUP_TOOLCHAIN=name)
+                self.assertEqual(status, 0, output)
+                self.assertEqual(calls, [f"install {name}", f"metadata {name}"])
 
-    def test_a_cargo_that_is_not_rustups_needs_no_toolchain(self):
-        status, output, calls = self.action([], other_cargo=True, NETWORK="blocked")
-        self.assertEqual(status, 0, output)
-        self.assertEqual(calls, ["install 1.99.1", "system cargo metadata"])
+    def test_a_cargo_that_is_not_rustups_runs_as_the_job_set_it_up(self):
+        # It is in rustup's folder, and rustup has no toolchain.
+        for env, expected in (({}, "its own rustc"), ({"RUSTUP_TOOLCHAIN": "beta"}, "beta")):
+            with self.subTest(**env):
+                status, output, calls = self.action([], other_cargo=True, NETWORK="blocked", **env)
+                self.assertEqual(status, 0, output)
+                self.assertEqual(calls, [f"system cargo metadata with {expected}"])
 
     def test_a_stalled_fetch_ends_with_an_error(self):
         status, output, calls = self.action(["1.99.1"], FETCH="stalled", METADATA_SECONDS="1")
@@ -478,44 +485,85 @@ class MissingToolchainTests(unittest.TestCase):
         self.assertIn("cargo metadata --locked did not finish within 1 seconds with the 1.99.1 toolchain", output)
         self.assertEqual(calls, ["install 1.99.1", "metadata 1.99.1"])
 
-    def test_an_unreadable_toolchain_file_is_the_checks_error(self):
-        status, output, calls = self.action([self.IMAGE], pin="[toolchain\n")
-        self.assertEqual(status, 1, output)
-        self.assertIn("rust-toolchain.toml is not valid TOML", output)
-        self.assertEqual(calls, [])
+    def test_a_toolchain_file_that_rust_channel_refuses_is_the_checks_error(self):
+        # `rustup run` takes a path, and the stand-in would run this one.
+        for pin, message in (("[toolchain\n", "is not valid TOML"),
+                             ("[toolchain]\nchannel = '/work/app/toolchain'\n", "the channel must be"),
+                             ("[toolchain]\npath = '/work/app/toolchain'\n", "by its path")):
+            with self.subTest(pin=pin):
+                status, output, calls = self.action(["/work/app/toolchain", self.IMAGE], pin=pin)
+                self.assertEqual(status, 1, output)
+                self.assertIn("error: rust-toolchain.toml", output)
+                self.assertIn(message, output)
+                self.assertEqual(calls, [])
         # rustup does not read the file when the job names the toolchain.
         status, output, calls = self.action([], pin="[toolchain\n", RUSTUP_TOOLCHAIN="beta")
         self.assertEqual(status, 0, output)
         self.assertEqual(calls, ["install beta", "metadata beta"])
 
-    def test_a_toolchain_file_that_names_a_path_is_refused(self):
-        # `rustup run` takes a path, and the stand-in would run this one.
-        for pin in ("[toolchain]\nchannel = '/work/app/toolchain'\n", "[toolchain]\npath = '/work/app/toolchain'\n"):
-            for other_cargo in (False, True):
-                with self.subTest(pin=pin, other_cargo=other_cargo):
-                    status, output, calls = self.action(["/work/app/toolchain", self.IMAGE], pin=pin, other_cargo=other_cargo)
-                    self.assertEqual(status, 1, output)
-                    self.assertIn("error: rust-toolchain.toml", output)
-                    self.assertEqual(calls, [])
-
-    def test_a_rustup_in_the_checkout_is_not_run_by_either_step(self):
+    def test_a_rustup_in_the_checkout_is_not_run(self):
         # The tools folder, which PATH names, is part of this checkout.
         status, output, calls = self.action([self.IMAGE], in_checkout=True)
         self.assertEqual(status, 1, output)
         self.assertIn("is not run from ", output)
         self.assertEqual(calls, [])
 
-    def test_a_job_can_name_a_toolchain_by_its_path(self):
-        # The variable is the job's, and rustup accepts a path there.
-        path = "/opt/rust/toolchain"
-        status, output, calls = self.action([path], RUSTUP_TOOLCHAIN=path, NETWORK="blocked")
-        self.assertEqual(status, 0, output)
-        self.assertEqual(calls, [f"install {path}", f"metadata {path}"])
-
     def test_the_older_toolchain_file_is_used(self):
         status, output, calls = self.action([self.IMAGE], pin="1.98.0\n", pin_file="rust-toolchain")
         self.assertEqual(status, 0, output)
         self.assertEqual(calls, ["install 1.98.0", "metadata 1.98.0"])
+
+
+@unittest.skipIf(os.name == "nt" or not shutil.which("rustc"), "needs cargo and shell scripts")
+class RealCargoTests(unittest.TestCase):
+    """The installed cargo, offline, on an app with one path dependency."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.checkout, self.app = self.root / "checkout", self.root / "checkout/app"
+        packages = ""
+        for name, folder, extra in (("app", self.app, 'dependencies = ["dep"]\n'), ("dep", self.app / "dep", "")):
+            (folder / "src").mkdir(parents=True)
+            (folder / "src/lib.rs").touch()
+            manifest = f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
+            (folder / "Cargo.toml").write_text(manifest + ('[dependencies]\ndep = { path = "dep" }\n' if extra else ""))
+            packages += f'\n[[package]]\nname = "{name}"\nversion = "0.1.0"\n{extra}'
+        (self.app / "Cargo.lock").write_text(f"version = 4\n{packages}")
+        sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
+        # Without rustup on PATH, cargo runs as it is and nothing is installed.
+        self.env = {"PATH": f"{sysroot}/bin", "HOME": str(self.root), "CARGO_NET_OFFLINE": "true",
+                    "GITHUB_WORKSPACE": str(self.checkout)}
+
+    def check(self):
+        return subprocess.run([sys.executable, str(SCRIPT), "--directory", str(self.app)], env=self.env, cwd=self.app,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+
+    def test_cargos_verdict_on_the_lock_file_is_the_checks(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        (self.app / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n')
+        result = self.check()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("Cargo.lock is out of date with the manifests", result.stdout)
+
+    def test_no_program_that_a_config_of_the_checkout_names_is_started(self):
+        for folder, key in ((self.app, "rustc-wrapper"), (self.checkout, "rustc")):
+            with self.subTest(folder=folder.name):
+                started, marker = self.root / f"{key}-started", folder / "marker"
+                marker.write_text(f'#!/bin/sh\n: > "{started}"\nexit 1\n')
+                marker.chmod(0o755)
+                (folder / ".cargo").mkdir()
+                (folder / ".cargo/config.toml").write_text(f'[build]\n{key} = "{marker}"\n')
+                result = self.check()
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertFalse(started.exists())
+                # In the workspace cargo starts it.
+                cargo = shutil.which("cargo", path=self.env["PATH"])
+                subprocess.run([cargo, *METADATA, str(self.app / "Cargo.toml")], cwd=self.app, env=self.env, capture_output=True)
+                self.assertTrue(started.exists())
+                shutil.rmtree(folder / ".cargo")
 
 
 class CheckGitSourcesWiringTests(unittest.TestCase):

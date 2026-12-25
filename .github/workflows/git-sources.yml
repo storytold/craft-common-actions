@@ -32,7 +32,7 @@ jobs:
   git-sources:
     name: Git dependencies come from storytold
     runs-on: ubuntu-24.04
-    # Longer than the action's own limits, so that a stalled download ends with the action's error.
+    # Longer than the action's own limits, 8 minutes, so that a stall ends with the action's error.
     timeout-minutes: 10
     steps:
       - name: Harden runner

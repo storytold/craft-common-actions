@@ -557,7 +557,7 @@ class CargoStallTests(unittest.TestCase):
     def test_commands_run_with_a_cargo_network_timeout(self):
         show = 'echo "${HTTP_TIMEOUT-unset}"'
         git_sources = yaml.load((ROOT / 'actions/check-git-sources/action.yml').read_text(),
-                                Loader=yaml.BaseLoader)['runs']['steps'][-1]
+                                Loader=yaml.BaseLoader)['runs']['steps'][0]
         for name, run, env in [
             ('gate', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '0'}),
             ('gate with a limit', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '5'}),
@@ -577,7 +577,7 @@ class CargoStallTests(unittest.TestCase):
         action = yaml.load((ROOT / 'actions/check-git-sources/action.yml').read_text(), Loader=yaml.BaseLoader)
         env = {'CHECK_PATH': f'-cimport os; print(os.environ.get("{name}", "unset"))', 'WORKSPACE_DIR': '.', 'ALLOWED_PREFIX': ''}
         for value, expected in (('', 'false'), ('true', 'true')):
-            self.assertEqual(self.seconds(action['runs']['steps'][-1]['run'], **env, **{name: value}), expected)
+            self.assertEqual(self.seconds(action['runs']['steps'][0]['run'], **env, **{name: value}), expected)
         for workflow, job in (('release', 'git-sources'), ('nightly-unix', 'git-sources'), ('nightly-unsigned', 'git-sources'),
                               ('nightly-windows', 'git-sources'), ('freebsd', 'host-build')):
             with self.subTest(workflow=workflow):
