@@ -57,7 +57,7 @@ jobs:
         run: python3 -m unittest tests/test_install_wasm_bindgen.py
       - name: Write a small web app
         run: |
-          rustup target add wasm32-unknown-unknown
+          rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown
           cargo new --lib "$RUNNER_TEMP/app"
           cd "$RUNNER_TEMP/app"
           cargo add "wasm-bindgen@=$VERSION"

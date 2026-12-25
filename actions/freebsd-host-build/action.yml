@@ -1,9 +1,10 @@
 name: Set up a FreeBSD build on a Linux runner
 description: >-
   Prepares an Ubuntu runner to build a Rust workspace for FreeBSD without a FreeBSD guest. Installs
-  clang and lld, makes a sysroot from the release's base.txz and the named packages, adds the
-  target to the workspace's Rust toolchain, and sets the Cargo, cc and pkg-config variables for the
-  later steps. Run it in the checkout, so that rust-toolchain.toml selects the toolchain.
+  clang and lld, makes a sysroot from the release's base.txz and the named packages, installs or
+  updates the workspace's Rust toolchain with the target, and sets the Cargo, cc and pkg-config
+  variables for the later steps. Run it in the checkout, so that rust-toolchain.toml selects the
+  toolchain.
 
 inputs:
   arch:
@@ -62,8 +63,9 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        # In the checkout, rustc resolves to the toolchain rust-toolchain.toml names, and rustup
-        # installs it on first use.
+        # The guest installs the channel's newest release, so the host updates the image's copy.
+        bash "$GITHUB_ACTION_PATH/../rust-channel/install.sh"
+        # In the checkout, rustc resolves to the toolchain rust-toolchain.toml names.
         sysroot=$(rustc --print sysroot)
         rustup target add --toolchain "${sysroot##*/}" "$CARGO_BUILD_TARGET"
         # Compile and link a program before the long build starts.

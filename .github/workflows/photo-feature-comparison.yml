@@ -28,6 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 057297bb0b0872244ac0910e640db8d87e46572f
+          rustup toolchain install stable --profile minimal --no-self-update
           cargo +stable --version
           sha256sum Cargo.toml Cargo.lock
           mkdir "$RUNNER_TEMP/photo-feature-comparison"

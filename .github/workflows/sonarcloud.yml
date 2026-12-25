@@ -517,6 +517,10 @@ jobs:
           mkdir -p "$(dirname "$target_dir")" "$NEXTEST_EXTRACT_DIR"
           ln -s "$NEXTEST_EXTRACT_DIR/target" "$target_dir"
           echo "$target_dir -> $NEXTEST_EXTRACT_DIR/target"
+      # nextest and the tests that start cargo use the stable release the build job installs. The
+      # runner image's copy can be older.
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Run this shard's tests
         env:
           # nextest runs each test in its own process. %4m merges the profiles of every process of
