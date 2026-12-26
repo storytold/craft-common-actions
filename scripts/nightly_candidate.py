@@ -50,6 +50,15 @@ RETRY_DELAY = 20     # seconds between them
 
 class Retry(n.Unavailable):
     """A new Sonar main analysis landed during collection: collect again, never a refusal by itself."""
+
+
+class NotAnalysed(n.InvalidNightly):
+    """Admission found no Sonar main analysis of C. SonarCloud can register a finished scan's analysis
+    minutes after the workflow ends, so admission waits for it (ANALYSIS_WAIT) before refusing."""
+
+
+ANALYSIS_WAIT = 10 * 60  # seconds admission waits for C's analysis to appear; the validate job allows 20 min
+ANALYSIS_POLL = 60       # seconds between looks
 # Revalidation's fixed reads, one page each, on the normal path where main's latest analysis L is a
 # later commit than C: the Sonar snapshot (C's analysis, gate, latest analysis, the C-in-L compare,
 # C's measures, unresolved and updated-since issue pages, Sonar check list and reread, then the
@@ -646,7 +655,16 @@ def _retrying(collect, now):
 
 
 def admit_candidate(policy, producer, github, sonar, *, now):
-    return _retrying(lambda when: _admit_once(policy, producer, github, sonar, now=when), now)
+    started = time.monotonic()
+    while True:
+        try:
+            return _retrying(lambda when: _admit_once(policy, producer, github, sonar, now=when),
+                             now + (time.monotonic() - started))
+        except NotAnalysed:
+            if time.monotonic() - started + ANALYSIS_POLL > ANALYSIS_WAIT:
+                raise
+            print(f'No Sonar main analysis of candidate C yet; looking again in {ANALYSIS_POLL} s', flush=True)
+            time.sleep(ANALYSIS_POLL)
 
 
 def revalidate_candidate(policy, producer, receipt, github, sonar, *, now):
@@ -658,7 +676,7 @@ def _admit_once(policy, producer, github, sonar, *, now):
     s = contract(policy, producer)
     n.require(type(now) in (int, float) and now >= legacy.timestamp(producer['created_at']), 'invalid current admission time')
     reads = Reads(github, sonar, now)
-    snapshot = _snapshot(reads, s, producer, now)
+    snapshot = _snapshot(reads, s, producer, now, missing=NotAnalysed)
     ancestry = _ancestry(reads, producer['source_commit'], None)
     workflows = _workflows(reads, policy, producer, now)
     # Main may advance beyond C, but may not drop C during collection.
