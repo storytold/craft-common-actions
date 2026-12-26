@@ -166,6 +166,19 @@ on:
         type: boolean
         required: false
         default: false
+      windows-launch-check:
+        # winget-pkgs validation starts installed programs without a desktop and rejects a version
+        # whose app crashes or exits with an error there (Validation-Executable-Error). Set this once
+        # the app reports a failed graphics start in a dialog instead (FilmCraft 0.14.0).
+        description: "Install the x64 MSI and start its programs without a desktop, as winget-pkgs validation does; the Windows build fails if the main app crashes or exits with an error"
+        type: boolean
+        required: false
+        default: false
+      windows-main-exe:
+        description: "The main app's .exe for windows-launch-check (empty: <app-name>.exe)"
+        type: string
+        required: false
+        default: ""
       save-cargo-cache:
         description: >-
           Save each Rust build job's Cargo cache entry (1.2 to 1.7 GB each). Off by default: one
@@ -877,6 +890,13 @@ jobs:
         # standards/processes.md: no custom action may start PowerShell or another script host
         # (PdfCraft 0.23.0's did, and Defender blocked it).
         uses: $/actions/msi-lint
+      # x64 only: the check hasn't been tried on the arm64 runner.
+      - name: Launch check (winget-pkgs validation)
+        if: inputs.windows-launch-check && matrix.arch != 'arm64'
+        uses: $/actions/windows-launch-check
+        with:
+          msi: dist/release/*-windows-${{ matrix.arch }}.msi
+          main-exe: ${{ inputs.windows-main-exe != '' && inputs.windows-main-exe || format('{0}.exe', inputs.app-name) }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-${{ matrix.arch }}
