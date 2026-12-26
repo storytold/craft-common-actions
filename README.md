@@ -1756,7 +1756,7 @@ using `uses` cannot set `timeout-minutes`.
 | Changed paths | 5 |
 | Git sources | 5 |
 | Docker build, per platform / manifest merge | 60 / 15 |
-| SonarCloud, including coverage (`timeout-minutes` input) | 90 |
+| SonarCloud, including coverage (`timeout-minutes` input) | 150 |
 
 A gate that hangs (a test deadlocked, a process waiting on a window) would run until the job
 timeout, and GitHub only reports the job as cancelled. Pass `gate-timeout-minutes`, a few minutes
@@ -1785,8 +1785,8 @@ and nightly workflows always set it. The variable takes precedence over
 `net.git-fetch-with-cli` in a Cargo config file, so a repository that needs the `git` command sets
 `CARGO_NET_GIT_FETCH_WITH_CLI=true` in `env`.
 
-SonarCloud callers whose instrumented workspace tests exceed the 90-minute
-default can pass `timeout-minutes: 120` under the calling job's `with`. This
+SonarCloud callers whose instrumented workspace tests exceed the 150-minute
+default can pass a larger `timeout-minutes` under the calling job's `with`. This
 changes the job's time budget without dropping tests or coverage. Pass
 `fonts-ref` at the app's tested craft-fonts commit when its tests need those
 fonts. The pinned fonts are available both when compiling the test archive and
@@ -1816,9 +1816,39 @@ The environment contains only coverage.py and the runner’s Python standard lib
 caller coverage configuration is ignored so parallel-data settings cannot hide the report.
 Set `sonar.python.coverage.reportPaths=python-coverage.xml` in the caller's Sonar
 configuration and classify its test files as tests. The script runs in full, but
-is omitted from the production coverage report. Missing inputs, failed tests or
-report generation stop the job; empty inputs leave existing callers unchanged.
+is omitted from the production coverage report. Missing inputs or
+report generation stop the job before the scan. Failed tests do not: the scan still runs, and a
+failure step after it fails the job, as Rust and JavaScript/TypeScript test failures do. Empty
+inputs leave existing callers unchanged.
 This step requires the Sonar token, so token-independent CI should also run the tests.
+
+SonarCloud needs the `SONAR_CLOUD_PAT` or `SONAR_TOKEN` secret. Without one, the instrumented
+tests, coverage and scan do not run, because those jobs depend on the token. The job summary says
+so, and what the job concludes depends on the event and on `sonar-required`:
+
+- Fork pull requests never receive secrets. The job writes that summary and succeeds with a
+  notice. Fork analysis is not run, and the check is not evidence of a scan.
+- Dependabot runs never receive Actions secrets, even from this repository, only Dependabot
+  secrets. This covers Dependabot pull requests and pushes alike; the actor is the only guard. They
+  are treated like fork pull requests: the job writes a summary saying analysis did not run because
+  of that, succeeds with a notice, and is never failed by `sonar-required`.
+- Pushes, same-repository pull requests, manual dispatches and `workflow_run` events with no token
+  (Dependabot's runs are covered above). With `sonar-required: false` (the default, for
+  migration) the job succeeds with a warning annotation and a summary saying analysis did not
+  run, so the check is not evidence of a scan.
+  With `sonar-required: true` the job fails and names the missing secret. Set it to `true` once
+  the caller's token is provisioned.
+
+`sonar-required` is one migration switch with two effects. `true` requires the token on trusted
+runs, as above, and enforces the quality gate: the scan passes `-Dsonar.qualitygate.wait=true`, so
+it waits for the SonarCloud quality gate and a failed gate fails the scan step, so the job fails.
+`false` (the default) passes no quality-gate argument, so the gate is not enforced. Both effects
+flip together, per caller, when the caller's token is provisioned.
+
+Rust LCOV preparation is fatal: if `sonar-lcov` cannot rewrite `lcov.info`, the job fails and the
+scan does not run, so no coverage records are silently dropped. This is intended. A caller whose
+current `lcov.info` fails to parse turns red after this change, because the report would otherwise
+be scanned with coverage silently dropped.
 
 Workspaces run their tests as four parallel `cargo nextest` partitions by
 default. One job builds the instrumented test archive; each partition runs from

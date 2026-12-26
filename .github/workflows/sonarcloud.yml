@@ -109,6 +109,19 @@ on:
         type: number
         required: false
         default: 2
+      sonar-required:
+        description: >-
+          Migration flag, false by default. true means the token must be present on trusted runs
+          (push, same-repository pull request, manual dispatch or workflow_run): a missing token
+          fails the scan job and names the missing secret. It also means the quality gate is
+          enforced: the scan waits for the SonarCloud quality gate and fails when the gate fails.
+          false keeps a run with no token green with a warning, and its job summary says analysis
+          did not run, so that check is not evidence of a scan; the quality gate is not enforced.
+          Set true once the caller's token is provisioned. Fork pull requests and Dependabot runs
+          never receive Actions secrets, so they are never failed by it.
+        type: boolean
+        required: false
+        default: false
     secrets:
       SONAR_TOKEN:
         description: "Legacy or repository-level SonarCloud analysis token"
@@ -688,13 +701,56 @@ jobs:
         id: token
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
+          SONAR_REQUIRED: ${{ inputs.sonar-required }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          # Only a pull_request event has a head repository; push and the other events leave it empty.
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPOSITORY: ${{ github.repository }}
         run: |
           if [ -n "$SONAR_TOKEN" ]; then
             echo "available=true" >>"$GITHUB_OUTPUT"
-          else
-            echo "available=false" >>"$GITHUB_OUTPUT"
-            echo "::notice::SONAR_TOKEN is not available (e.g. a fork pull request); skipping SonarCloud scan."
+            exit 0
           fi
+          echo "available=false" >>"$GITHUB_OUTPUT"
+          # Forks never receive secrets. A pull_request whose head repository is not this one, or is
+          # missing, is treated as a fork: it is never a trusted run.
+          if [ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REPOSITORY" != "$BASE_REPOSITORY" ]; then
+            echo "::notice::No SonarCloud token on this fork pull request, so the instrumented tests and SonarCloud analysis did not run."
+            {
+              echo "### SonarCloud did not run"
+              echo
+              echo "This pull request comes from a fork. GitHub does not give forks the \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` secret, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Dependabot-triggered events such as pull requests and pushes get Dependabot secrets,
+          # not Actions secrets. The actor is the only guard, which is deliberately broader than
+          # the events GitHub withholds secrets from: a Dependabot run is never failed here.
+          if [ "$ACTOR" = "dependabot[bot]" ]; then
+            echo "::notice::No SonarCloud token on this Dependabot run, so the instrumented tests and SonarCloud analysis did not run."
+            {
+              echo "### SonarCloud did not run"
+              echo
+              echo "This run was started by Dependabot. GitHub does not give Dependabot runs the \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` Actions secret, only Dependabot secrets, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$SONAR_REQUIRED" = true ]; then
+            echo "::error::No SonarCloud token: add the SONAR_CLOUD_PAT or SONAR_TOKEN secret. This caller sets sonar-required, so a scan that cannot run fails the job."
+            {
+              echo "### SonarCloud did not run"
+              echo
+              echo "No \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` secret is available to this $EVENT_NAME run, so the instrumented tests, coverage and SonarCloud analysis did not run. The job fails because \`sonar-required\` is true."
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "::warning::No SonarCloud token is available to this $EVENT_NAME run, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
+          {
+            echo "### SonarCloud did not run"
+            echo
+            echo "No \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` secret is available to this $EVENT_NAME run, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan. The caller has \`sonar-required\` set to false during migration."
+          } >>"$GITHUB_STEP_SUMMARY"
       - name: Validate SonarCloud project key
         id: project
         if: steps.token.outputs.available == 'true'
@@ -926,12 +982,13 @@ jobs:
       # can hold counts above the sensor's 32-bit limit.
       - name: Prepare Rust LCOV for the sensor
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && hashFiles('lcov.info') != ''
-        # A report it cannot read is left unchanged, and the scan still runs to publish diagnostics.
-        continue-on-error: true
+        # A report it cannot parse fails this step and is left unchanged. The scan is then skipped,
+        # because a scan of the unrewritten report would drop the coverage records it cannot read.
         uses: storytold/craft-common-actions/actions/sonar-lcov@main
         with:
           path: lcov.info
       - name: Generate Python coverage
+        id: python-coverage
         if: steps.token.outputs.available == 'true' && (inputs.python-coverage-source != '' || inputs.python-coverage-script != '')
         shell: bash
         env:
@@ -971,10 +1028,12 @@ jobs:
           # Environment substitution keeps paths literal and shares selection with reporting.
           # shellcheck disable=SC2016
           printf '%s\n' '[run]' 'branch = true' 'source = ${PYTHON_COVERAGE_SOURCE_REAL}' 'omit = ${PYTHON_COVERAGE_SCRIPT_REAL}' > "$coverage_config"
+          # As the Rust and JavaScript/TypeScript coverage does, a red test still lets the scan measure
+          # what ran: record the status, and the failure step after the scan fails the job.
           status=0
           "$coverage_env/bin/python" -m coverage run --rcfile="$coverage_config" "$test_script" || status=$?
           "$coverage_env/bin/python" -m coverage xml --rcfile="$coverage_config" -o python-coverage.xml
-          exit "$status"
+          echo "status=$status" >>"$GITHUB_OUTPUT"
       - name: Set up Node.js for coverage
         if: steps.token.outputs.available == 'true' && inputs.node-coverage-script != ''
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -1019,6 +1078,7 @@ jobs:
             -Dsonar.organization=storytold
             -Dsonar.rust.lcov.reportPaths=lcov.info
             "-Dsonar.cpd.exclusions=${{ steps.project.outputs.cpd }}"
+            ${{ inputs.sonar-required && '-Dsonar.qualitygate.wait=true' || '' }}
       # Report recorded failures after the scan, including when the scanner itself fails.
       - name: Fail on Rust coverage generation failure
         if: ${{ !cancelled() && steps.coverage.outcome == 'failure' }}
@@ -1040,6 +1100,14 @@ jobs:
           NODE_COVERAGE_STATUS: ${{ steps.node-coverage.outputs.status }}
         run: |
           echo "::error::node-coverage-script exited with status $NODE_COVERAGE_STATUS"
+          exit 1
+      - name: Fail on Python test failures
+        if: ${{ !cancelled() && steps.python-coverage.outputs.status != '' && steps.python-coverage.outputs.status != '0' }}
+        shell: bash
+        env:
+          PYTHON_COVERAGE_STATUS: ${{ steps.python-coverage.outputs.status }}
+        run: |
+          echo "::error::python-coverage-script exited with status $PYTHON_COVERAGE_STATUS"
           exit 1
       - name: Fail on Rust shard test failures
         if: ${{ !cancelled() && steps.shard-profiles.outcome == 'success' }}

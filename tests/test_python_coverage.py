@@ -48,14 +48,16 @@ else:
 '''.replace('#!/usr/bin/env python3', '#!' + os.sys.executable, 1))
             stub.chmod(0o700)
             log = root / 'calls.jsonl'
+            output = root / 'github-output'
             environment = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ['PATH'],
-                               RUNNER_TEMP=str(root), CALL_LOG=str(log),
+                               RUNNER_TEMP=str(root), CALL_LOG=str(log), GITHUB_OUTPUT=str(output),
                                TEST_STATUS=str(test_status), REPORT_STATUS=str(report_status),
                                PYTHON_COVERAGE_SOURCE=str(root.parent if outside else source),
                                PYTHON_COVERAGE_SCRIPT='' if missing else str(source / 'absent.py' if nonexistent else script))
             result = subprocess.run(['bash', '-c', self.step['run']], cwd=root,
                                     env=environment, text=True, capture_output=True)
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            self.output = output.read_text() if output.exists() else ''
             return result, calls, str(script)
 
     def test_paths_with_spaces_remain_single_arguments(self):
@@ -65,10 +67,16 @@ else:
         self.assertEqual(run[-1], script)
         self.assertEqual(len([arg for arg in run if arg.startswith('--rcfile=')]), 1)
 
-    def test_failed_tests_still_generate_report_but_fail_job(self):
+    def test_failed_tests_still_generate_report_and_record_status_for_after_the_scan(self):
         result, calls, _ = self.run_coverage(test_status=7)
-        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output, 'status=7\n')
         self.assertTrue(any(args[:3] == ['-m', 'coverage', 'xml'] for args in calls))
+
+    def test_passing_tests_record_success(self):
+        result, _, _ = self.run_coverage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output, 'status=0\n')
 
     def test_failed_report_fails_job(self):
         result, _, _ = self.run_coverage(report_status=9)
