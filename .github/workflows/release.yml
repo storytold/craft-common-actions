@@ -170,7 +170,7 @@ on:
         # winget-pkgs validation starts installed programs without a desktop and rejects a version
         # whose app crashes or exits with an error there (Validation-Executable-Error). Set this once
         # the app reports a failed graphics start in a dialog instead (FilmCraft 0.14.0).
-        description: "Install the x64 MSI and start its programs without a desktop, as winget-pkgs validation does; the Windows build fails if the main app crashes or exits with an error"
+        description: "Install the x64 MSI and start its programs without a desktop, as winget-pkgs validation does; the Windows build fails if the main app exits with an error or any installed program crashes"
         type: boolean
         required: false
         default: false

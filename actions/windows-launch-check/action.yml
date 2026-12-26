@@ -1,5 +1,5 @@
 name: "Windows launch check"
-description: "Installs an MSI and starts its programs without a desktop, as the winget-pkgs validator does; fails if the app crashes or exits with an error"
+description: "Installs an MSI and starts its programs without a desktop, as the winget-pkgs validator does; fails if the main app exits with an error or any installed program crashes"
 
 inputs:
   msi:
