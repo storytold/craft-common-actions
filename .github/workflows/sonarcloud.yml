@@ -724,9 +724,9 @@ jobs:
             } >>"$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # Dependabot runs, pull requests and pushes alike, get Dependabot secrets, not Actions
-          # secrets. The actor is the only guard: they are never a trusted run here and are never
-          # failed by sonar-required.
+          # Dependabot-triggered events such as pull requests and pushes get Dependabot secrets,
+          # not Actions secrets. The actor is the only guard, which is deliberately broader than
+          # the events GitHub withholds secrets from: a Dependabot run is never failed here.
           if [ "$ACTOR" = "dependabot[bot]" ]; then
             echo "::notice::No SonarCloud token on this Dependabot run, so the instrumented tests and SonarCloud analysis did not run."
             {
