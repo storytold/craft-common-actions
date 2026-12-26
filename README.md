@@ -1826,12 +1826,19 @@ SonarCloud needs the `SONAR_CLOUD_PAT` or `SONAR_TOKEN` secret. Without one, the
 tests, coverage and scan do not run, because those jobs depend on the token. The job summary says
 so, and what the job concludes depends on the event and on `sonar-required`:
 
-- Fork pull requests never receive secrets. The job writes that summary and succeeds with a
-  notice. Fork analysis is not run, and the check is not evidence of a scan.
+- Untrusted runs are summary-only, and the workflow decides that itself. It does not rely on GitHub
+  withholding secrets from forks. A run is trusted when its event runs trusted code (`push`,
+  `workflow_dispatch`, `workflow_run`, `merge_group` or `schedule`), or when it is a
+  `pull_request` whose head repository is this repository. Every other run is untrusted by
+  default: a pull request from a fork, a pull request with no head repository, and any event not
+  on that list. An untrusted run starts no shard matrix, build, test or scan, even when a token is
+  present, and the token is not checked. The job writes a summary saying analysis did not run
+  because the run is not from a trusted origin, emits a notice and succeeds, whatever
+  `sonar-required` is. The check is not evidence of a scan.
 - Dependabot runs never receive Actions secrets, even from this repository, only Dependabot
-  secrets. This covers Dependabot pull requests and pushes alike; the actor is the only guard. They
-  are treated like fork pull requests: the job writes a summary saying analysis did not run because
-  of that, succeeds with a notice, and is never failed by `sonar-required`.
+  secrets. This covers Dependabot pull requests and pushes alike; the actor is the only guard. A
+  Dependabot run with no token writes a summary saying analysis did not run because of that,
+  succeeds with a notice, and is never failed by `sonar-required`.
 - Pushes, same-repository pull requests, manual dispatches and `workflow_run` events with no token
   (Dependabot's runs are covered above). With `sonar-required: false` (the default, for
   migration) the job succeeds with a warning annotation and a summary saying analysis did not

@@ -661,6 +661,104 @@ class SonarCloudTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('::error::python-coverage-script exited with status 7', result.stdout)
 
+    def plan_matrix_step(self):
+        workflow = yaml.load((ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
+        return next(step for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'matrix')
+
+    def run_matrix_step(self, **env):
+        # A Rust workspace is present, so only the origin and the token decide whether to shard.
+        defaults = {'SONAR_TOKEN': '', 'SHARDS': '4', 'EVENT_NAME': 'push',
+                    'HEAD_REPOSITORY': '', 'BASE_REPOSITORY': 'storytold/craft-common-actions'}
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / 'Cargo.toml').write_text('[package]\nname = "app"\n')
+            output = Path(temp) / 'output'
+            result = subprocess.run(
+                ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', self.plan_matrix_step()['run']],
+                cwd=temp,
+                env={**os.environ, **defaults, **env, 'GITHUB_OUTPUT': str(output)},
+                capture_output=True,
+                text=True,
+            )
+            return result, output.read_text() if output.exists() else ''
+
+    def trusted_origin_block(self, step):
+        run = step['run']
+        self.assertEqual(run.count('# BEGIN trusted-origin'), 1)
+        self.assertEqual(run.count('# END trusted-origin'), 1)
+        return run[run.index('# BEGIN trusted-origin'):run.index('# END trusted-origin')]
+
+    def test_plan_and_scan_share_one_trusted_origin_rule(self):
+        plan = self.plan_matrix_step()
+        token = next(step for step in self.steps if step.get('id') == 'token')
+        self.assertEqual(self.trusted_origin_block(plan), self.trusted_origin_block(token))
+        for step in (plan, token):
+            with self.subTest(step=step.get('id')):
+                self.assertNotIn('${{', step['run'])
+                self.assertEqual(step['env']['EVENT_NAME'], '${{ github.event_name }}')
+                self.assertEqual(step['env']['HEAD_REPOSITORY'],
+                                 '${{ github.event.pull_request.head.repo.full_name }}')
+                self.assertEqual(step['env']['BASE_REPOSITORY'], '${{ github.repository }}')
+
+    # Untrusted origins: a fork pull request, a pull request with no head repository, and events
+    # that are not on the trusted list (default-deny). Each is tested with a token present.
+    UNTRUSTED_RUNS = (
+        ('pull_request', 'someone/fork'),
+        ('pull_request', ''),
+        ('pull_request_target', 'storytold/craft-common-actions'),
+        ('pull_request_target', ''),
+        ('issue_comment', ''),
+        ('some_future_event', 'storytold/craft-common-actions'),
+        ('', ''),
+    )
+    TRUSTED_RUNS = (
+        ('push', ''),
+        ('workflow_dispatch', ''),
+        ('workflow_run', ''),
+        ('merge_group', ''),
+        ('schedule', ''),
+        ('pull_request', 'storytold/craft-common-actions'),
+    )
+    SYNTHETIC_TOKEN = 'synthetic-token-never-printed'
+
+    def test_untrusted_run_with_token_is_never_sharded(self):
+        for event, head in self.UNTRUSTED_RUNS:
+            with self.subTest(event=event, head=head):
+                result, output = self.run_matrix_step(
+                    SONAR_TOKEN=self.SYNTHETIC_TOKEN, EVENT_NAME=event, HEAD_REPOSITORY=head)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, 'matrix={"shard":[]}\n')
+                self.assertNotIn(self.SYNTHETIC_TOKEN, result.stdout + result.stderr)
+
+    def test_untrusted_run_with_token_is_summary_only_in_the_scan(self):
+        for event, head in self.UNTRUSTED_RUNS:
+            for required in ('false', 'true'):
+                with self.subTest(event=event, head=head, required=required):
+                    result, output, summary = self.run_token_step(
+                        SONAR_TOKEN=self.SYNTHETIC_TOKEN, EVENT_NAME=event,
+                        HEAD_REPOSITORY=head, SONAR_REQUIRED=required)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output, 'available=false\n')
+                    self.assertIn('::notice::', result.stdout)
+                    self.assertNotIn('::error::', result.stdout)
+                    self.assertIn('did not run', summary)
+                    self.assertIn('not from a trusted origin', summary)
+                    self.assertNotIn(self.SYNTHETIC_TOKEN, result.stdout + result.stderr + summary)
+
+    def test_trusted_run_with_token_still_shards_and_scans(self):
+        for event, head in self.TRUSTED_RUNS:
+            for required in ('false', 'true'):
+                with self.subTest(event=event, head=head, required=required):
+                    result, output = self.run_matrix_step(
+                        SONAR_TOKEN=self.SYNTHETIC_TOKEN, EVENT_NAME=event, HEAD_REPOSITORY=head)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.startswith('matrix={"shard":[1,'), output)
+                    result, output, summary = self.run_token_step(
+                        SONAR_TOKEN=self.SYNTHETIC_TOKEN, EVENT_NAME=event,
+                        HEAD_REPOSITORY=head, SONAR_REQUIRED=required)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output, 'available=true\n')
+                    self.assertEqual(summary, '')
+
     def test_fork_pull_requests_reach_the_reusable_summary(self):
         caller = yaml.load((ROOT / '.github/workflows/sonar-scan.yml').read_text(), Loader=yaml.BaseLoader)
         # A job-level if would skip fork pull requests before the reusable workflow writes its summary.
