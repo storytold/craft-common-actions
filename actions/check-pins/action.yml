@@ -1,0 +1,52 @@
+name: Check pinned commits
+description: >-
+  Fail when a git dependency commit the checkout pins (in Cargo.lock, in a Cargo.toml `rev`, or in a
+  Rust constant named in extra-rev-files) is not merged into that dependency's integration branch.
+  Every pin must be a full 40-character commit hash: a branch, a tag, an abbreviated hash, or a git
+  dependency in a Cargo.toml with no rev, fails the step without being looked up. A commit that is
+  the head of an open pull request is named with that pull request. Run it after a
+  full actions/checkout, on a runner whose python3 is 3.11 or newer (ubuntu-24.04 has 3.12).
+
+inputs:
+  github-token:
+    description: >-
+      Token for the GitHub API reads (compare, repository and search), sent only to
+      https://api.github.com. A token with a space, a line break or a character outside printable
+      ASCII fails the step when there are pins to check
+    required: false
+    default: ${{ github.token }}
+  integration-branches:
+    description: >-
+      owner/repo=branch items, separated by commas or newlines: the branch each repository's pinned
+      commits must be on. A repository not listed uses its default branch; a listed branch the
+      repository does not have fails the step
+    required: false
+    default: "storytold/egui=next,storytold/winit=craft/0.30.13,storytold/harfbuzz=rust-subset-15.0.0"
+  extra-rev-files:
+    description: >-
+      One `path:CONSTANT=owner/repo` per line: a Rust string constant in that file that holds a
+      commit of that repository, such as `crates/craft/src/egui_fork.rs:REV=storytold/egui`. A
+      constant that is not in its file fails the step
+    required: false
+    default: ""
+  directory:
+    description: >-
+      The checkout to read, relative to the workspace: the `path` given to actions/checkout, when
+      there is one
+    required: false
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - name: Pinned commits are merged
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/check_pins.py
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        INTEGRATION_BRANCHES: ${{ inputs.integration-branches }}
+        EXTRA_REV_FILES: ${{ inputs.extra-rev-files }}
+        CHECKOUT_DIRECTORY: ${{ inputs.directory }}
+      run: >-
+        python3 "$SCRIPT" --require-git --checkout-path="$CHECKOUT_DIRECTORY"
+        --integration-branches="$INTEGRATION_BRANCHES" --extra-rev-files="$EXTRA_REV_FILES"

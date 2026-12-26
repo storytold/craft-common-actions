@@ -31,7 +31,7 @@ list_name=craft-apt-mirrors.txt
 list_uri="mirror+file:/etc/apt/$list_name"
 arch=${CRAFT_APT_ARCH:-$(dpkg --print-architecture)}
 codename=$(sed -n 's/^VERSION_CODENAME=//p' "$root/etc/os-release" | tr -d '"')
-if [ -z "$codename" ]; then
+if [[ -z "$codename" ]]; then
   echo "::warning::configure-apt-mirrors: no VERSION_CODENAME in /etc/os-release; apt sources left as they are"
   exit 0
 fi
@@ -59,11 +59,11 @@ esac
 # (24.04 and later).
 sources=()
 for file in "$apt_dir/sources.list" "$apt_dir/sources.list.d/ubuntu.sources"; do
-  if [ -f "$file" ]; then
+  if [[ -f "$file" ]]; then
     sources+=("$file")
   fi
 done
-if [ "${#sources[@]}" -eq 0 ]; then
+if [[ "${#sources[@]}" -eq 0 ]]; then
   echo "::warning::configure-apt-mirrors: no sources.list or ubuntu.sources; apt sources left as they are"
   exit 0
 fi
@@ -84,15 +84,23 @@ wait
 ordered=()
 late=()
 for i in "${!mirrors[@]}"; do
-  if [ -e "$results/$i.ok" ]; then
+  if [[ -e "$results/$i.ok" ]]; then
     ordered+=("${mirrors[$i]}")
   else
-    late+=("${mirrors[$i]}")
-    reason=$(tr '\n' ' ' < "$results/$i.err")
-    echo "::warning::configure-apt-mirrors: ${mirrors[$i]} did not serve $codename/InRelease (${reason:-no answer}); apt tries it last"
+    late+=("$i")
   fi
 done
-ordered+=("${late[@]}")
+# A mirror that fails while another one answers is a notice: apt reads from the one that answered.
+# When none answers, apt has nothing to read from first, and that is a warning.
+level=warning
+if [[ "${#ordered[@]}" -gt 0 ]]; then
+  level=notice
+fi
+for i in "${late[@]}"; do
+  reason=$(tr '\n' ' ' < "$results/$i.err")
+  echo "::$level::configure-apt-mirrors: ${mirrors[$i]} did not serve $codename/InRelease (${reason:-no answer}); apt tries it last"
+  ordered+=("${mirrors[$i]}")
+done
 
 {
   for i in "${!ordered[@]}"; do

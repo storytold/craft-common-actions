@@ -14,13 +14,20 @@ on:
         required: false
         default: ""
 
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -37,6 +44,7 @@ jobs:
             archive.ubuntu.com:443
             azure.archive.ubuntu.com:80
             azure.archive.ubuntu.com:443
+            *.blob.core.windows.net:443
             github.com:443
             *.dotsrc.org:443
             *.kernel.org:443
@@ -45,6 +53,7 @@ jobs:
             objects.githubusercontent.com:443
             packages.microsoft.com:443
             release-assets.githubusercontent.com:443
+            results-receiver.actions.githubusercontent.com:443
             security.ubuntu.com:80
             security.ubuntu.com:443
             security.ubuntu.com:443
@@ -52,7 +61,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Run packaging lint
-        uses: storytold/craft-common-actions/actions/packaging-lint@main
+        uses: $/actions/packaging-lint
         with:
           actionlint-version: ${{ inputs.actionlint-version }}
       - name: App-specific packaging checks

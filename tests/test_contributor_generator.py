@@ -108,6 +108,16 @@ class ContributorRefreshTests(unittest.TestCase):
         self.assertIsNone(identities["a" * 40])
         self.assertIsNone(linked["a" * 40])
 
+    def test_api_failure_identifies_endpoint_without_request_payload(self):
+        """Diagnose the failing lookup without printing GraphQL identity inputs."""
+        failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"Not Found")
+        with patch.object(credits.subprocess, "run", return_value=failed):
+            with self.assertRaises(RuntimeError) as caught:
+                credits.run(["gh", "api", "graphql", "--input", "-"], self.root,
+                            input_text="private request payload")
+        self.assertIn("gh api graphql failed", str(caught.exception))
+        self.assertNotIn("private request payload", str(caught.exception))
+
     def test_agent_authored_commit_credits_its_model_and_the_pr_opener(self):
         """An agent's own commit counts for its model and for the person whose PR merged it."""
         (self.root / "text.txt").write_text("agent change\n")
@@ -230,6 +240,66 @@ class ContributorRefreshTests(unittest.TestCase):
         self.assertIn("signature { state signer { login } }", bodies[0]["query"])
         self.assertIsNone(bodies[0]["variables"]["cursor"])
         self.assertEqual(bodies[1]["variables"]["cursor"], "next")
+
+    def test_unavailable_deep_history_resolves_all_reachable_commit_identities(self):
+        """A failed cursor must not omit side-branch commits or weaken name verification."""
+        nodes = []
+        for sha, login in (("a" * 40, "alice"), ("b" * 40, "bob"), ("c" * 40, "carol")):
+            nodes.append(dict(oid=sha, author=dict(user=dict(login=login)),
+                              signature=dict(state="VALID", signer=dict(login=login)),
+                              authors=dict(nodes=[dict(user=dict(login=login))], pageInfo=dict(hasNextPage=False))))
+        first = json.loads(self.history_page(nodes[0]))
+        first["data"]["repository"]["object"]["history"]["pageInfo"] = dict(hasNextPage=True, endCursor="deep")
+        responses = [json.dumps(first), RuntimeError("gh api graphql failed: gh: Not Found"),
+                     "\n".join(node["oid"] for node in nodes),
+                     json.dumps(dict(data=dict(repository=dict(c0=nodes[1], c1=nodes[2]))))]
+        with patch.object(credits, "run", side_effect=responses) as mocked:
+            primary, authors, linked = credits.commit_authors(self.root, "owner/app", "a" * 40)
+        self.assertEqual(primary, {node["oid"]: node["author"]["user"]["login"] for node in nodes})
+        self.assertEqual(linked, primary)
+        self.assertEqual(authors["c" * 40], {"carol": "carol"})
+        request = json.loads(mocked.call_args_list[-1].kwargs["input_text"])["query"]
+        self.assertIn("signature { state signer { login } }", request)
+        self.assertNotIn('object(oid: "' + "a" * 40, request)
+
+    def test_direct_history_lookup_refuses_an_omitted_commit(self):
+        """A successful HTTP response is not permission to publish incomplete attribution."""
+        responses = ["a" * 40, json.dumps(dict(data=dict(repository=dict(c0=None))))]
+        with patch.object(credits, "run", side_effect=responses):
+            with self.assertRaisesRegex(ValueError, "missing requested commit"):
+                list(credits.remaining_commit_pages(self.root, "owner/app", "a" * 40, set()))
+
+    def test_unavailable_author_link_uses_rest_identity_and_keeps_signature_checks(self):
+        """REST attribution recovers a sole author but never authenticates an unsigned name."""
+        sha = "b" * 40
+        first = json.loads(self.history_page())
+        first["data"]["repository"]["object"]["history"]["pageInfo"] = dict(hasNextPage=True, endCursor="deep")
+        for state, expected in (("VALID", "alice"), ("UNSIGNED", None)):
+            with self.subTest(state=state):
+                node = dict(oid=sha, author=dict(email="fixture@example.test"),
+                            signature=dict(state=state, signer=dict(login="alice")),
+                            authors=dict(nodes=[dict(email="fixture@example.test")], pageInfo=dict(hasNextPage=False)))
+                responses = [json.dumps(first), RuntimeError("Not Found"), sha,
+                             RuntimeError("Not Found"), json.dumps(dict(data=dict(repository=dict(c0=node))))]
+                with patch.object(credits, "run", side_effect=responses), \
+                        patch.object(credits, "api", return_value=[dict(sha=sha, login="alice", kind="User")]):
+                    identities, authors, linked = credits.commit_authors(self.root, "owner/app", sha)
+                self.assertEqual(identities[sha], expected)
+                self.assertEqual(linked[sha], "alice")
+                self.assertEqual(authors[sha], {"alice": "alice"})
+
+    def test_rest_recovery_refuses_ambiguous_coauthors(self):
+        """A primary REST identity cannot stand in for several GitHub co-author identities."""
+        sha = "a" * 40
+        node = dict(oid=sha, author=dict(email="first@example.test"),
+                    authors=dict(nodes=[dict(email="first@example.test"), dict(email="second@example.test")],
+                                 pageInfo=dict(hasNextPage=False)))
+        with patch.object(credits, "run", side_effect=[RuntimeError("Not Found"),
+                          json.dumps(dict(data=dict(repository=dict(c0=node))))]), \
+                patch.object(credits, "api") as rest:
+            with self.assertRaisesRegex(ValueError, "complete co-author identities"):
+                credits.direct_commit_nodes(self.root, "owner/app", [sha], "oid author { email user { login } }")
+        rest.assert_not_called()
 
     def test_consent_identity_requires_a_valid_matching_signer(self):
         """Spoofable email attribution cannot authorize names; signed authors or PR openers can."""
@@ -448,6 +518,30 @@ class ContributorRefreshTests(unittest.TestCase):
                         self.root, "owner/app", {"bob": {"consent_source": "recorded request"}},
                         self.identities, {})
                 self.assertEqual(verified["bob"], expected)
+
+    def test_unavailable_permission_keeps_credit_without_optional_names(self):
+        """Restricted release tokens must fail closed for names, not lose credit."""
+        (self.root / "text.txt").write_text("bob contribution\n")
+        self.commit("Contribute", "bob")
+        self.people.write_text('[people.alice]\nsync_github_name = true\n\n'
+                               '[people.bob]\ndisplay_name = "Requested name"\n'
+                               'sync_github_name = true\nconsent_source = "recorded request"\n')
+        self.commit("Record requested names", "alice")
+        original_api = self.api
+
+        def restricted_api(root, endpoint, query, paginate=False):
+            if "/collaborators/" in endpoint:
+                raise RuntimeError("gh: Not Found")
+            return original_api(root, endpoint, query, paginate)
+
+        with patch.object(self, "api", side_effect=restricted_api):
+            rows = {row["login"]: row for row in self.collect()["contributors"]}
+        self.assertGreater(rows["bob"]["commits"], 0)
+        self.assertFalse(rows["bob"]["people_entry"])
+        self.assertNotIn("Requested name", json.dumps(rows))
+        self.assertEqual(rows["alice"]["github_name"], "Alice Public")
+        self.assertEqual([call[0] for call in self.api_calls if call[0].startswith("users/")],
+                         ["users/alice"])
 
     def test_only_merged_pulls_reachable_from_head_count(self):
         """Exclude future/other-branch merges and deduplicate PR records."""

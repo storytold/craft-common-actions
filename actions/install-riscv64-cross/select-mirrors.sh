@@ -51,7 +51,7 @@ for p in "${!pairs[@]}"; do
     fi
     for side in amd64 riscv64; do
       url="$base/dists/$suite/InRelease"
-      if [ "$side" = riscv64 ]; then
+      if [[ "$side" = riscv64 ]]; then
         url="$ports/dists/$suite/InRelease"
       fi
       (
@@ -72,32 +72,32 @@ for p in "${!pairs[@]}"; do
   same=1
   for s in "${!suites[@]}"; do
     for side in amd64 riscv64; do
-      if [ ! -e "$tmp/$p-$s-$side.ok" ]; then
+      if [[ ! -e "$tmp/$p-$s-$side.ok" ]]; then
         answered=0
         echo "::warning::install-riscv64-cross: no ${suites[$s]} InRelease for $side from pair $((p + 1)) ($(tr '\n' ' ' < "$tmp/$p-$s-$side.err"))"
       fi
     done
-    if [ "$answered" = 1 ]; then
+    if [[ "$answered" = 1 ]]; then
       if ! grep -q 'main/binary-riscv64/Packages' "$tmp/$p-$s-riscv64"; then
         answered=0
         echo "::warning::install-riscv64-cross: pair $((p + 1)) lists no riscv64 packages for ${suites[$s]}"
-      elif [ "$(grep -m1 '^Date:' "$tmp/$p-$s-amd64")" != "$(grep -m1 '^Date:' "$tmp/$p-$s-riscv64")" ]; then
+      elif [[ "$(grep -m1 '^Date:' "$tmp/$p-$s-amd64")" != "$(grep -m1 '^Date:' "$tmp/$p-$s-riscv64")" ]]; then
         same=0
       fi
     fi
   done
-  if [ "$answered" = 1 ] && [ "$same" = 1 ]; then
+  if [[ "$answered" = 1 ]] && [[ "$same" = 1 ]]; then
     chosen=$p
     break
   fi
-  if [ "$answered" = 1 ]; then
+  if [[ "$answered" = 1 ]]; then
     echo "::warning::install-riscv64-cross: pair $((p + 1)) serves different amd64 and riscv64 snapshots"
-    if [ -z "$reachable" ]; then
+    if [[ -z "$reachable" ]]; then
       reachable=$p
     fi
   fi
 done
-if [ -z "$chosen" ]; then
+if [[ -z "$chosen" ]]; then
   chosen=${reachable:-0}
   echo "::warning::install-riscv64-cross: no mirror pair serves one snapshot for both architectures; using pair $((chosen + 1)), so apt may report held broken packages"
 fi
@@ -113,10 +113,10 @@ for suite in "${suites[@]}"; do
 done > "$apt_dir/sources.list.d/riscv64.list"
 
 # The image's Ubuntu sources: deb822 stanzas get Enabled: no, one-line entries are commented out.
-if [ -f "$apt_dir/sources.list.d/ubuntu.sources" ] && ! grep -q '^Enabled: no' "$apt_dir/sources.list.d/ubuntu.sources"; then
+if [[ -f "$apt_dir/sources.list.d/ubuntu.sources" ]] && ! grep -q '^Enabled: no' "$apt_dir/sources.list.d/ubuntu.sources"; then
   sed -i '/^Types: /a Enabled: no' "$apt_dir/sources.list.d/ubuntu.sources"
 fi
-if [ -f "$apt_dir/sources.list" ]; then
+if [[ -f "$apt_dir/sources.list" ]]; then
   sed -i -E 's/^(deb|deb-src)([[:space:]])/# install-riscv64-cross: \1\2/' "$apt_dir/sources.list"
 fi
 

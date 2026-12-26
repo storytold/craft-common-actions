@@ -165,5 +165,123 @@ class SelectMirrorsTests(unittest.TestCase):
         self.assertLess(run.index('select-mirrors.sh'), run.index('apt-get update'))
 
 
+MATCH = ROOT / 'actions/install-riscv64-cross/match-versions.sh'
+
+# dpkg-query that lists INSTALLED ("<package> <architecture> <multi-arch>" lines) as the
+# script's -f format does.
+FAKE_DPKG_QUERY = """#!/bin/bash
+cat "$INSTALLED"
+"""
+
+# apt-cache show that prints one record for every "<package> <architecture> <version>" line of
+# RECORDS whose package and architecture an argument names, and fails as apt-cache does when an
+# argument matches nothing.
+FAKE_APT_CACHE = """#!/bin/bash
+[ "$1" = show ] || exit 2
+shift
+status=0
+for arg in "$@"; do
+  found=0
+  while read -r p a v; do
+    if [ "$p:$a" = "$arg" ]; then
+      printf 'Package: %s\\nArchitecture: %s\\nVersion: %s\\nMulti-Arch: same\\n\\n' "$p" "$a" "$v"
+      found=1
+    fi
+  done < "$RECORDS"
+  if [ "$found" = 0 ]; then
+    echo "E: No packages found" >&2
+    status=100
+  fi
+done
+exit $status
+"""
+
+# dpkg on an amd64 runner; version comparisons go to the real dpkg.
+FAKE_DPKG = """#!/bin/bash
+if [ "$1" = --print-architecture ]; then
+  echo amd64
+  exit 0
+fi
+exec /usr/bin/dpkg "$@"
+"""
+
+OLD = '14.2.0-4ubuntu2~24.04.1'
+NEW = '14.2.0-4ubuntu2~24.04.2'
+
+
+@unittest.skipUnless(Path('/usr/bin/dpkg').exists(), 'needs dpkg to compare Debian versions')
+class MatchVersionsTests(unittest.TestCase):
+    def match(self, installed, records):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / 'root'
+            root.mkdir()
+            bin_dir = Path(tmpdir) / 'bin'
+            bin_dir.mkdir()
+            for name, body in (('dpkg-query', FAKE_DPKG_QUERY), ('apt-cache', FAKE_APT_CACHE),
+                               ('dpkg', FAKE_DPKG)):
+                (bin_dir / name).write_text(body, newline='\n')
+                (bin_dir / name).chmod(0o755)
+            (Path(tmpdir) / 'installed').write_text(''.join(f'{line}\n' for line in installed), newline='\n')
+            (Path(tmpdir) / 'records').write_text(''.join(f'{line}\n' for line in records), newline='\n')
+            res = subprocess.run(
+                ['bash', str(MATCH)],
+                env={**os.environ, 'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                     'CRAFT_APT_ROOT': str(root), 'INSTALLED': str(Path(tmpdir) / 'installed'),
+                     'RECORDS': str(Path(tmpdir) / 'records')},
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            pins = root / 'etc/apt/preferences.d/install-riscv64-cross'
+            return res, pins.read_text() if pins.exists() else ''
+
+    def test_an_upload_that_reached_amd64_alone_is_held_back(self):
+        # 11 Dec 2026: gcc-14 ~24.04.2 in noble-security for amd64, its riscv64 build failed.
+        res, pins = self.match(
+            ['libgcc-s1 amd64 same', 'libc6 amd64 same'],
+            [f'libgcc-s1 amd64 {OLD}', f'libgcc-s1 amd64 {NEW}', f'libgcc-s1 riscv64 {OLD}',
+             'libc6 amd64 2.39-0ubuntu8.13', 'libc6 riscv64 2.39-0ubuntu8.13'])
+        self.assertEqual(pins, f'Package: libgcc-s1:amd64\nPin: version {OLD}\nPin-Priority: 1001\n\n'
+                               f'Package: libgcc-s1:riscv64\nPin: version {OLD}\nPin-Priority: 1001\n\n')
+        self.assertIn(f'holding libgcc-s1 at {OLD} (amd64 has {NEW}, riscv64 has {OLD})', res.stdout)
+
+    def test_an_installed_version_riscv64_lacks_is_moved_back(self):
+        res, pins = self.match(['libstdc++6 amd64 same'],
+                               [f'libstdc++6 amd64 {NEW}', f'libstdc++6 riscv64 {OLD}', f'libstdc++6 amd64 {OLD}'])
+        self.assertIn(f'Package: libstdc++6:amd64\nPin: version {OLD}\n', pins)
+
+    def test_a_riscv64_upload_ahead_of_amd64_is_held_back(self):
+        _, pins = self.match(['libatomic1 amd64 same'],
+                             [f'libatomic1 amd64 {OLD}', f'libatomic1 riscv64 {OLD}', f'libatomic1 riscv64 {NEW}'])
+        self.assertIn(f'Package: libatomic1:riscv64\nPin: version {OLD}\n', pins)
+
+    def test_matching_versions_and_other_packages_are_left_alone(self):
+        res, pins = self.match(
+            ['libc6 amd64 same', 'coreutils amd64 foreign', 'zlib1g i386 same', 'amd64-only amd64 same'],
+            ['libc6 amd64 2.39-0ubuntu8.13', 'libc6 riscv64 2.39-0ubuntu8.13', 'libc6 amd64 2.39-0ubuntu8',
+             'libc6 riscv64 2.39-0ubuntu8', f'coreutils amd64 {NEW}', f'coreutils riscv64 {OLD}',
+             f'zlib1g i386 {NEW}', f'zlib1g riscv64 {OLD}', f'amd64-only amd64 {NEW}'])
+        self.assertEqual(pins, '')
+        self.assertNotIn('::', res.stdout)
+
+    def test_apt_cache_failure_with_no_records_is_reported(self):
+        res, pins = self.match(['libgcc-s1 amd64 same'], [])
+        self.assertEqual(pins, '')
+        self.assertEqual(res.stderr, '')
+        self.assertEqual(len(res.stdout.splitlines()), 1)
+        self.assertIn('::warning::install-riscv64-cross: apt-cache show returned no versions '
+                      '(E: No packages found', res.stdout)
+
+    def test_a_package_with_no_shared_version_is_reported(self):
+        res, pins = self.match(['libfoo1 amd64 same'], [f'libfoo1 amd64 {NEW}', f'libfoo1 riscv64 {OLD}'])
+        self.assertEqual(pins, '')
+        self.assertIn('::warning::install-riscv64-cross: libfoo1 has no version that both amd64 and riscv64 have',
+                      res.stdout)
+
+    def test_the_action_holds_versions_between_update_and_install(self):
+        run = yaml.load(ACTION.read_text(), Loader=yaml.BaseLoader)['runs']['steps'][0]['run']
+        self.assertLess(run.index('apt-get update'), run.index('sudo "$GITHUB_ACTION_PATH/match-versions.sh"'))
+        self.assertLess(run.index('match-versions.sh'), run.index('apt-get install'))
+        self.assertIn('--allow-downgrades', run[run.index('apt-get install'):])
+
+
 if __name__ == '__main__':
     unittest.main()

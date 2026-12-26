@@ -5,14 +5,16 @@
 #   *.rpm                 embedded signature (rpmsign), checked by `rpm -K` and dnf's gpgcheck
 #   *.deb                 embedded _gpgorigin member (debsigs), checked by debsig-verify
 #   *.pkg.tar.zst         <file>.sig, the detached signature pacman looks for
-#   other *-linux-* files <file>.asc (AppImage, tar.gz, flatpak, deb, zsync)
+#   other *-linux-* files <file>.asc (AppImage, tar.gz, flatpak, deb, zsync); with
+#                         --include-freebsd, also *-freebsd-*.pkg and *-freebsd-*.tar.gz
+#   *-web-wasm32.zip      <file>.asc with --nightly-packages, which also includes FreeBSD
 #   *.oci-manifest.json   <base>.oci.sig, the containers/image signature Flatpak checks for
 #                         $OCI_REGISTRY@<manifest digest> (served from the remote's
 #                         signature lookaside, <lookaside>/<repository>@sha256=<hex>/signature-1)
 #
 # It also writes release-signing-key.asc and verifies every signature before it returns.
 #
-# Usage: sign-linux.sh DIR
+# Usage: sign-linux.sh DIR [--include-freebsd|--nightly-packages] (the nightly signer passes its validated inventory)
 set -euo pipefail
 
 dir="${1:?usage: sign-linux.sh DIR}"
@@ -32,7 +34,8 @@ check() { gpgv --quiet --keyring "$gpgv_keyring" "$@" 2>/dev/null || { echo "::e
 rpms=(*.rpm)
 if [[ "${#rpms[@]}" -gt 0 ]]; then
   # Ubuntu's rpm macros name /usr/bin/gpg2, which GnuPG 2.2+ no longer installs.
-  rpmsign --resign --define "__gpg $(command -v gpg)" --define "_gpg_name $SIGNING_FPR" --define "_gpg_path $GNUPGHOME" \
+  # rpm prints "Could not set GPG_TTY to stdin" when GPG_TTY is unset and stdin is not a terminal.
+  GPG_TTY="${GPG_TTY-}" rpmsign --resign --define "__gpg $(command -v gpg)" --define "_gpg_name $SIGNING_FPR" --define "_gpg_path $GNUPGHOME" \
     "${rpms[@]}" >/dev/null
   rpm --dbpath "$verify_home/rpmdb" --initdb
   rpmkeys --dbpath "$verify_home/rpmdb" --import release-signing-key.asc
@@ -50,7 +53,14 @@ for f in *.deb; do
     || { echo "::error::bad signature: $f (_gpgorigin)" >&2; exit 1; }
 done
 
-for f in *-linux-*; do
+packages=(*-linux-*)
+if [[ ${2:-} == --nightly-packages ]]; then
+  packages+=(*-web-wasm32.zip)
+fi
+if [[ ${2:-} == --include-freebsd || ${2:-} == --nightly-packages ]]; then
+  packages+=(*-freebsd-*.pkg *-freebsd-*.tar.gz)
+fi
+for f in "${packages[@]}"; do
   case "$f" in
     *.asc | *.sig | *.oci-manifest.json) ;;
     *.pkg.tar.zst)
@@ -64,10 +74,21 @@ for f in *-linux-*; do
   esac
 done
 
+# skopeo standalone-verify compares against the exact signing subkey fingerprint when a key has one.
+oci_verify_fpr="$(
+  GNUPGHOME="$verify_home" gpg --batch --with-colons --list-keys "$SIGNING_FPR" \
+    | awk -F: '
+      $1 == "sub" && $2 !~ /[er]/ && $12 ~ /s/ { want_sub = 1; next }
+      $1 == "fpr" && want_sub { sub_fpr = $10; want_sub = 0; next }
+      $1 == "pub" || $1 == "sub" { want_sub = 0 }
+      END { print (sub_fpr != "" ? sub_fpr : ENVIRON["SIGNING_FPR"]) }
+    '
+)"
+
 for f in *.oci-manifest.json; do
   sig="${f%.oci-manifest.json}.oci.sig"
   skopeo standalone-sign "$f" "${OCI_REGISTRY:?}" "$SIGNING_FPR" -o "$sig"
-  GNUPGHOME="$verify_home" skopeo standalone-verify "$f" "$OCI_REGISTRY" "$SIGNING_FPR" "$sig" >/dev/null \
+  GNUPGHOME="$verify_home" skopeo standalone-verify "$f" "$OCI_REGISTRY" "$oci_verify_fpr" "$sig" >/dev/null \
     || { echo "::error::bad signature: $sig" >&2; exit 1; }
 done
 
