@@ -17,7 +17,9 @@ export CRAFT_FONTS_DIR="$PWD/craft-fonts" CRAFT_FONTS_REQUIRED=1
 if [ -f craft-i18n.rev ]; then export CRAFT_I18N_DIR="$PWD/craft-i18n" CRAFT_I18N_REQUIRED=1; fi
 export CARGO_TARGET_DIR=/var/tmp/craft-target CARGO_HOME=/var/tmp/craft-cargo
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-cargo build --locked --release --bin "$APP"
+# The 20 GB guest runs on a 16 GB host whose swap backs it. At the default -j 4 the host
+# swapped so hard that the runner lost contact (photocraft x86_64, 2026-12-20 and 12-23).
+cargo build --locked --release -j 2 --bin "$APP"
 binary="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/$APP"
 prefix=".craft-nightly/stage"
 mkdir -p "$prefix/bin" "$prefix/libexec/$APP-nightly" "$prefix/share/doc/$APP-nightly" dist/release
