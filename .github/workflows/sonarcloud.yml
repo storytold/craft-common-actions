@@ -111,12 +111,14 @@ on:
         default: 2
       sonar-required:
         description: >-
-          Migration flag, false by default. When a trusted run (push, same-repository pull request,
-          manual dispatch or workflow_run) has no SonarCloud token, true fails the scan job and names
-          the missing secret. false keeps the run green with a warning, and its job summary says that
-          analysis did not run, so that check is not evidence of a scan. Set true once the caller's
-          token is provisioned. Fork pull requests and Dependabot pull requests never receive Actions
-          secrets, so they are never failed by it.
+          Migration flag, false by default. true means the token must be present on trusted runs
+          (push, same-repository pull request, manual dispatch or workflow_run): a missing token
+          fails the scan job and names the missing secret. It also means the quality gate is
+          enforced: the scan waits for the SonarCloud quality gate and fails when the gate fails.
+          false keeps a run with no token green with a warning, and its job summary says analysis
+          did not run, so that check is not evidence of a scan; the quality gate is not enforced.
+          Set true once the caller's token is provisioned. Fork pull requests and Dependabot runs
+          never receive Actions secrets, so they are never failed by it.
         type: boolean
         required: false
         default: false
@@ -722,14 +724,15 @@ jobs:
             } >>"$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # Dependabot pull requests, even from this repository, get Dependabot secrets, not Actions
-          # secrets. They are never a trusted run here and are never failed by sonar-required.
-          if [ "$EVENT_NAME" = pull_request ] && [ "$ACTOR" = "dependabot[bot]" ]; then
-            echo "::notice::No SonarCloud token on this Dependabot pull request, so the instrumented tests and SonarCloud analysis did not run."
+          # Dependabot runs, pull requests and pushes alike, get Dependabot secrets, not Actions
+          # secrets. The actor is the only guard: they are never a trusted run here and are never
+          # failed by sonar-required.
+          if [ "$ACTOR" = "dependabot[bot]" ]; then
+            echo "::notice::No SonarCloud token on this Dependabot run, so the instrumented tests and SonarCloud analysis did not run."
             {
               echo "### SonarCloud did not run"
               echo
-              echo "This is a Dependabot pull request. GitHub does not give Dependabot pull requests the \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` Actions secret, only Dependabot secrets, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
+              echo "This run was started by Dependabot. GitHub does not give Dependabot runs the \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` Actions secret, only Dependabot secrets, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
             } >>"$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -1075,7 +1078,7 @@ jobs:
             -Dsonar.organization=storytold
             -Dsonar.rust.lcov.reportPaths=lcov.info
             "-Dsonar.cpd.exclusions=${{ steps.project.outputs.cpd }}"
-            -Dsonar.qualitygate.wait=true
+            ${{ inputs.sonar-required && '-Dsonar.qualitygate.wait=true' || '' }}
       # Report recorded failures after the scan, including when the scanner itself fails.
       - name: Fail on Rust coverage generation failure
         if: ${{ !cancelled() && steps.coverage.outcome == 'failure' }}

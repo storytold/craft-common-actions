@@ -78,10 +78,11 @@ class SonarCloudTests(unittest.TestCase):
             '${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}',
         )
         self.assertEqual(
-            self.scan['with']['args'].splitlines()[0],
+            self.scan['with']['args'].strip(),
             '"-Dsonar.projectKey=${{ steps.project.outputs.key }}" -Dsonar.organization=storytold '
             '-Dsonar.rust.lcov.reportPaths=lcov.info '
-            '"-Dsonar.cpd.exclusions=${{ steps.project.outputs.cpd }}" -Dsonar.qualitygate.wait=true',
+            '"-Dsonar.cpd.exclusions=${{ steps.project.outputs.cpd }}" '
+            "${{ inputs.sonar-required && '-Dsonar.qualitygate.wait=true' || '' }}",
         )
 
     def run_validation_with_properties(self, properties):
@@ -562,21 +563,23 @@ class SonarCloudTests(unittest.TestCase):
         self.assertEqual(output, 'available=false\n')
         self.assertIn('did not run', summary)
 
-    def test_dependabot_pull_request_without_token_skips_and_says_so(self):
-        # Same-repository Dependabot pull requests get Dependabot secrets, not Actions secrets.
-        for required in ('false', 'true'):
-            with self.subTest(required=required):
-                result, output, summary = self.run_token_step(
-                    EVENT_NAME='pull_request', ACTOR='dependabot[bot]',
-                    HEAD_REPOSITORY='storytold/craft-common-actions', SONAR_REQUIRED=required)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output, 'available=false\n')
-                self.assertNotIn('::error::', result.stdout)
-                self.assertIn('::notice::', result.stdout)
-                self.assertIn('Dependabot', summary)
-                self.assertIn('Actions secret', summary)
-                self.assertIn('did not run', summary)
-                self.assertIn('not evidence of a scan', summary)
+    def test_dependabot_runs_without_token_skip_and_say_so(self):
+        # Dependabot runs get Dependabot secrets, not Actions secrets, on pull requests and pushes.
+        runs = (('pull_request', 'storytold/craft-common-actions'), ('push', ''))
+        for event, head in runs:
+            for required in ('false', 'true'):
+                with self.subTest(event=event, required=required):
+                    result, output, summary = self.run_token_step(
+                        EVENT_NAME=event, ACTOR='dependabot[bot]',
+                        HEAD_REPOSITORY=head, SONAR_REQUIRED=required)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output, 'available=false\n')
+                    self.assertNotIn('::error::', result.stdout)
+                    self.assertIn('::notice::', result.stdout)
+                    self.assertIn('Dependabot', summary)
+                    self.assertIn('Actions secret', summary)
+                    self.assertIn('did not run', summary)
+                    self.assertIn('not evidence of a scan', summary)
 
     def test_only_the_dependabot_actor_gets_the_dependabot_branch(self):
         # A human actor with a similar name is a trusted run and must still fail when required.
@@ -613,8 +616,31 @@ class SonarCloudTests(unittest.TestCase):
                 self.assertIn('did not run', summary)
                 self.assertIn('not evidence of a scan', summary)
 
-    def test_trusted_scan_waits_for_the_quality_gate(self):
-        self.assertIn('-Dsonar.qualitygate.wait=true', self.scan['with']['args'].split())
+    def scan_arguments(self, sonar_required):
+        # Resolve the one expression that decides the quality-gate argument, as Actions does.
+        expression = "${{ inputs.sonar-required && '-Dsonar.qualitygate.wait=true' || '' }}"
+        args = self.scan['with']['args']
+        self.assertEqual(args.count(expression), 1)
+        return args.replace(expression, '-Dsonar.qualitygate.wait=true' if sonar_required else '').split()
+
+    def test_quality_gate_wait_follows_sonar_required(self):
+        self.assertIn('-Dsonar.qualitygate.wait=true', self.scan_arguments(True))
+        self.assertNotIn('-Dsonar.qualitygate.wait=true', self.scan_arguments(False))
+        # The rest of the scanner arguments are the same for both flag values.
+        self.assertEqual(self.scan_arguments(False), [
+            arg for arg in self.scan_arguments(True) if arg != '-Dsonar.qualitygate.wait=true'])
+
+    def test_scan_runs_only_on_the_token_gate_and_never_after_a_cancelled_or_failed_prerequisite(self):
+        # The scan must not run after a fatal LCOV preparation failure: its only condition is the
+        # token gate, so the default success() check skips it when an earlier step fails.
+        condition = self.scan.get('if', '')
+        self.assertEqual(condition, "steps.token.outputs.available == 'true'")
+        self.assertNotIn('cancelled', condition)
+        self.assertNotIn('always', condition)
+        prepare = next(step for step in self.steps if step.get('name') == 'Prepare Rust LCOV for the sensor')
+        self.assertNotIn('continue-on-error', prepare)
+        self.assertNotIn('always', prepare.get('if', ''))
+        self.assertNotIn('cancelled', prepare.get('if', ''))
 
     def test_rust_lcov_preparation_failure_is_fatal(self):
         prepare = next(step for step in self.steps if step.get('name') == 'Prepare Rust LCOV for the sensor')
