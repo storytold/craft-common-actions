@@ -553,7 +553,10 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         workspace = (f"deps/my_app-{h}", f"deps/my_app-{h}.d", f"deps/libmy_app-{h}.rlib", f"deps/import_fuzz-{h}",
                      f".fingerprint/my-app-{h}/lib", f"build/my-app-{h}/output", "my-app", "my-app.d",
                      "examples/demo", f"deps/build-{h}", f"deps/liblibfoo-{h}.rlib",
-                     f"deps/bar-{h}", "liblibfoo.rlib", "bar")
+                     f"deps/bar-{h}", "liblibfoo.rlib", "bar",
+                     # The layout of newer Cargo: build/<package>/<hash>/.
+                     f"build/my-app/{h}/out/import_fuzz-{h}", f"build/my-app/{h}/fingerprint/lib-my_app",
+                     f"build/build/{h}/out/libbuild-{h}.rlib")
         dependencies = (f"deps/libserde-{h}.rlib", f"deps/serde-{h}.d", f".fingerprint/serde-{h}/lib",
                         f"build/serde-{h}/output", f"deps/libmy_app_sys-{h}.rlib",
                         f".fingerprint/my-app-sys-{h}/lib", f"build/my-app-sys-{h}/output",
@@ -562,7 +565,9 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                         f"deps/libfoo-{h}", f"deps/libbar-{h}.rlib", f"deps/libbar-{h}",
                         f"deps/liblibbar-{h}.rlib", "libbar.rlib", f"deps/libdev_only-{h}.rlib",
                         f".fingerprint/dev-only-{h}/lib", f"build/dev-only-{h}/output",
-                        f"deps/my_app-{h}0.d", f"deps/my_app-{h[:-1]}.d")
+                        f"deps/my_app-{h}0.d", f"deps/my_app-{h[:-1]}.d",
+                        f"build/serde/{h}/out/libserde-{h}.rlib", f"build/my-app-sys/{h}/out/output",
+                        f"build/shared-geom/{h}/out/libshared_geom-{h}.rlib")
         for path in workspace:
             self.write(self.guest, profile + path, "workspace")
         for path in dependencies:
