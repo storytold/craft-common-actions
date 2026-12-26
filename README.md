@@ -1202,13 +1202,16 @@ gate and export `CRAFT_PSD_CORPUS` through `$GITHUB_ENV`; a failed fetch stops t
 
 #### Main CI turn
 
-On a push to the default branch, a `main CI turn` job runs first, on `ubuntu-24.04`, and every other
+The turn is off by default (`main-ci-interval-minutes: 0`): every push to the default branch runs
+its whole CI at once and none is superseded, so every commit on main has a CI result. The nightly
+signer admits only a commit whose own main CI run succeeded, so a turn that skips commits leaves
+most nightlies without one. With a positive interval, on a push to the default branch, a `main CI turn` job runs first, on `ubuntu-24.04`, and every other
 job waits for it (actions/main-ci-turn):
 
 - One run of the calling workflow does its work at a time. It runs to the end; a newer push never
   cancels it.
 - When it ends, the run for the newest tip of the default branch starts, at least
-  `main-ci-interval-minutes` (default 30) after the previous start. A gate run counts as ended once
+  `main-ci-interval-minutes` after the previous start. A gate run counts as ended once
   every `gate (<os>)` job has its result and only `cache warm` legs are still running; those legs
   finish beside the next run. With `warm-split`, when the next run's warm legs restore the entry
   before these legs save theirs, the next run's `cache warm (<os>)` merge leg saves nothing.
@@ -1233,8 +1236,8 @@ job waits for it (actions/main-ci-turn):
 - When GitHub cannot be read, or after 300 minutes of waiting, the run starts anyway and the job
   summary says why.
 
-Pull requests, schedules and manual runs skip the turn and run as before. A repository picks its
-own spacing, or turns the turn off with 0:
+Pull requests, schedules and manual runs skip the turn and run as before. A repository that needs
+the turn anyway (runner capacity over a result for every commit) opts in with an interval:
 
 ```yaml
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
