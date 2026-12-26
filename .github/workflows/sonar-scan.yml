@@ -17,12 +17,9 @@ concurrency:
 
 jobs:
   sonarcloud:
-    # SonarCloud needs the SONAR_TOKEN secret, which GitHub does not expose to
-    # pull requests from forks. Skip the scan for fork PRs so they report a
-    # neutral "skipped" status instead of a hard failure; it still runs on pushes
-    # to main and on same-repo pull requests.
-    if: >-
-      github.event_name == 'push' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+    # Runs for every push and pull request, forks included, so the reusable workflow can
+    # write its job summary. GitHub gives fork pull requests no SONAR_TOKEN, so there the
+    # scan does not run and the job succeeds with a notice; it is not skipped, which GitHub
+    # reports as "skipped", and the notice says the check is not evidence of a scan.
     uses: ./.github/workflows/sonarcloud.yml
     secrets: inherit
