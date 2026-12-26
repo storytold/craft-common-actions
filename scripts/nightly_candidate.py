@@ -35,6 +35,13 @@ MAX_READS = 640
 MAX_PAGES = 20
 PAGE_SIZE = 100
 MAX_ITEMS = MAX_PAGES * PAGE_SIZE
+# Whole re-reads of a paginated list whose total changed while it was read, and the pause between them.
+LIST_ATTEMPTS = 3
+LIST_WAIT = 5
+
+
+class _ListMoved(Exception):
+    """A paginated list's total changed between its pages."""
 # Resolved issue rows include messages and other heavy metadata. Keep each
 # request below the transport cap in normal use without reducing the scan's
 # row budget. Oversized responses and the global read bound still fail closed.
@@ -202,6 +209,17 @@ class Reads:
         return result
 
     def rows(self, provider, path, key, identity='id'):
+        # A list can grow while it is read (a workflow the producer's completion triggered adds check
+        # runs to the same commit). A total that changes between pages restarts the whole read, with
+        # the same bounds; only a list that keeps moving is refused.
+        for attempt in range(1, LIST_ATTEMPTS + 1):
+            try:
+                return self._rows(provider, path, key, identity)
+            except _ListMoved:
+                n.require(attempt < LIST_ATTEMPTS, 'missing/changed/unbounded pagination total')
+                time.sleep(LIST_WAIT)
+
+    def _rows(self, provider, path, key, identity):
         result = []; seen = set(); total = None
         for page in range(1, MAX_PAGES + 1):
             suffix = ('&per_page=' if provider == 'github' else '&ps=') + str(PAGE_SIZE) + ('&page=' if provider == 'github' else '&p=') + str(page)
@@ -209,7 +227,9 @@ class Reads:
             rows = reply.get(key)
             paging = reply.get('paging', {})
             count = reply.get('total_count') if provider == 'github' else paging.get('total')
-            n.require(type(count) is int and 0 <= count <= MAX_ITEMS and (total is None or total == count), 'missing/changed/unbounded pagination total')
+            n.require(type(count) is int and 0 <= count <= MAX_ITEMS, 'missing/changed/unbounded pagination total')
+            if total is not None and total != count:
+                raise _ListMoved()
             if provider == 'sonar':
                 n.require(paging.get('pageIndex') == page and paging.get('pageSize') == PAGE_SIZE, 'Sonar pagination position differs')
             n.require(isinstance(rows, list) and len(rows) <= PAGE_SIZE and all(isinstance(r, dict) for r in rows), 'invalid bounded page')
