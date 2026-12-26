@@ -235,8 +235,8 @@ or exits with an error is labelled `Validation-Executable-Error`, and only a Win
 it through, so the version never reaches WinGet. One that reports the failure in a dialog and
 keeps running passes (FilmCraft 0.13.0 failed, 0.14.0 passed).
 
-With `windows-launch-check: true`, the x64 and x86 Windows jobs install the MSI they built and
-start every program in it the same way, through a scheduled task running as SYSTEM:
+With `windows-launch-check: true`, the x64 Windows job installs the MSI it built and starts every
+program in it the same way, through a scheduled task running as SYSTEM. The arm64 job skips the check:
 
 - the main app (`<app-name>.exe`, or `windows-main-exe`) must still be running after 30 seconds
   or exit 0. Exactly one installed program may have that name; with two, the check fails;

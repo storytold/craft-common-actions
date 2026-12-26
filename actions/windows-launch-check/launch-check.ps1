@@ -106,7 +106,12 @@ try {
   $p = Start-Process -FilePath $Exe -PassThru -RedirectStandardOutput "$Base.stdout" -RedirectStandardError "$Base.stderr"
   $null = $p.Handle
   if ($p.WaitForExit($WaitSeconds * 1000)) { $r = "exit $($p.ExitCode)" }
-  else { $r = 'running'; & taskkill.exe /PID $p.Id /T /F | Out-Null }
+  else {
+    $r = 'running'
+    & taskkill.exe /PID $p.Id /T /F | Out-Null
+    # Ask the process, not only taskkill, which also fails when the program has just exited.
+    if (-not $p.WaitForExit(10000)) { $r = "error still running after taskkill (exit $LASTEXITCODE)" }
+  }
 } catch { $r = "error $($_.Exception.Message)" }
 Set-Content -LiteralPath "$Base.result.tmp" -Value $r
 Move-Item -LiteralPath "$Base.result.tmp" -Destination "$Base.result" -Force
@@ -147,8 +152,8 @@ try {
     Start-ScheduledTask -TaskName $task
     $deadline = (Get-Date).AddSeconds($WaitSeconds + 60)
     while (-not (Test-Path "$base.result") -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
-    if (-not (Test-Path "$base.result")) {
-      # The wrapper itself stalled: stop the task and anything still running from the install.
+    if (-not (Test-Path "$base.result") -or (Get-Content "$base.result" -TotalCount 1) -like 'error *') {
+      # The wrapper stalled or couldn't stop the program: stop the task and anything still running from the install.
       Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
       Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $exes -contains $_.Path } |
         ForEach-Object { & taskkill.exe /PID $_.Id /T /F | Out-Null }
