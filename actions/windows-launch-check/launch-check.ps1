@@ -42,7 +42,8 @@ function Get-InstalledExes {
 function Test-IsCrash([int] $code) {
   # 101: Rust panic. Negative values are NTSTATUS errors (0xC0000005 access violation,
   # 0xC0000409 stack buffer overrun, ...) seen as signed 32-bit exit codes.
-  return ($code -eq 101 -or $code -lt 0)
+  # 0x40000015 is STATUS_FATAL_APP_EXIT, the one fatal status that isn't negative.
+  return ($code -eq 101 -or $code -lt 0 -or $code -eq 0x40000015)
 }
 
 # Windows Installer's COM objects have no type information, so members go through InvokeMember.
@@ -86,16 +87,6 @@ if ($present) {
   exit 1
 }
 
-# Install the way the current manifests do: msiexec /qn with no extra properties.
-$before = @(Get-InstalledExes)
-$msiLog = Join-Path $work 'install.log'
-$install = Start-Process msiexec.exe -ArgumentList @('/i', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$msiLog`"") -Wait -PassThru
-if ($install.ExitCode -ne 0 -and $install.ExitCode -ne 3010) {
-  Get-Content $msiLog -Tail 40 -ErrorAction SilentlyContinue
-  Write-Output "::error::msiexec failed with exit code $($install.ExitCode) installing $(Split-Path $Msi -Leaf)"
-  exit 1
-}
-
 # The scheduled task runs this wrapper, which starts the exe and records how it ended. It writes
 # the result to a temporary file and renames it, so the result file only ever appears complete.
 # On a timeout it stops the program and everything it started.
@@ -116,6 +107,16 @@ try {
 Set-Content -LiteralPath "$Base.result.tmp" -Value $r
 Move-Item -LiteralPath "$Base.result.tmp" -Destination "$Base.result" -Force
 '@
+
+# Install the way the current manifests do: msiexec /qn with no extra properties.
+$before = @(Get-InstalledExes)
+$msiLog = Join-Path $work 'install.log'
+$install = Start-Process msiexec.exe -ArgumentList @('/i', "`"$Msi`"", '/qn', '/norestart', '/l*v', "`"$msiLog`"") -Wait -PassThru
+if ($install.ExitCode -ne 0 -and $install.ExitCode -ne 3010) {
+  Get-Content $msiLog -Tail 40 -ErrorAction SilentlyContinue
+  Write-Output "::error::msiexec failed with exit code $($install.ExitCode) installing $(Split-Path $Msi -Leaf)"
+  exit 1
+}
 
 $failed = @()
 $task = 'craft-launch-check'
@@ -144,7 +145,8 @@ try {
     $index++
     $leaf = Split-Path $exe -Leaf
     # Numbered, so two programs with the same file name in different folders never share files.
-    $base = Join-Path $work ("{0:d3}-{1}" -f $index, [IO.Path]::GetFileNameWithoutExtension($exe))
+    # The number alone: a program's name may hold [ or ], which Test-Path reads as a wildcard.
+    $base = Join-Path $work ("{0:d3}" -f $index)
     $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$wrapper`" -Exe `"$exe`" -Base `"$base`" -WaitSeconds $WaitSeconds"
     Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
     Register-ScheduledTask -TaskName $task -User 'SYSTEM' -RunLevel Highest -Force `
