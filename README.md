@@ -373,6 +373,15 @@ Lints all packaging configurations and metadata:
 - AppImage desktop integration and bundled CLI/MCP tests, when the caller provides
   `packaging/linux/apprun-test.sh` or `packaging/linux/apprun-cli-test.sh`. No app-local
   workflow job is needed; a failing script fails the shared lint job.
+- `packaging/linux/postinst.sh` matches [`scripts/linux-postinst.sh`](scripts/linux-postinst.sh)
+  byte for byte, once the app has adopted it (its copy carries the `Source:` line). That script is
+  every app's deb/rpm postinst and postrm: it refreshes the desktop caches and, when a stable
+  (not Nightly) package is installed or upgraded, adds the ArtCraft apt, dnf or zypper repository
+  with the signing key it embeds, unless a source or `.repo` already names it. On rpm that runs
+  in a short background job once the rpm transaction has ended, because rpm can't import a key
+  inside its own transaction. The key is embedded, so nothing is fetched while installing (on
+  dnf, the job's one metadata refresh contacts the repository); it never replaces a file and
+  never fails the install. To opt out, disable the source (`Enabled: no`, `enabled=0`) rather than delete it.
 
 #### Caller Example:
 ```yaml
