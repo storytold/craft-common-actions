@@ -1839,7 +1839,8 @@ so, and what the job concludes depends on the event and on `sonar-required`:
   secrets. This covers Dependabot pull requests and pushes alike; the actor is the only guard. A
   Dependabot run with no token writes a summary saying analysis did not run because of that,
   succeeds with a notice, and is never failed by `sonar-required`.
-- Pushes, same-repository pull requests, manual dispatches and `workflow_run` events with no token
+- Pushes, same-repository pull requests, manual dispatches, `workflow_run`, `schedule` and
+  `merge_group` events with no token
   (Dependabot's runs are covered above). With `sonar-required: false` (the default, for
   migration) the job succeeds with a warning annotation and a summary saying analysis did not
   run, so the check is not evidence of a scan.

@@ -112,7 +112,7 @@ on:
       sonar-required:
         description: >-
           Migration flag, false by default. true means the token must be present on trusted runs
-          (push, same-repository pull request, manual dispatch or workflow_run): a missing token
+          (push, same-repository pull request, manual dispatch, workflow_run, schedule or merge_group): a missing token
           fails the scan job and names the missing secret. It also means the quality gate is
           enforced: the scan waits for the SonarCloud quality gate and fails when the gate fails.
           false keeps a run with no token green with a warning, and its job summary says analysis
