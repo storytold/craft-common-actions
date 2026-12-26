@@ -1828,8 +1828,12 @@ so, and what the job concludes depends on the event and on `sonar-required`:
 
 - Fork pull requests never receive secrets. The job writes that summary and succeeds with a
   notice. Fork analysis is not run, and the check is not evidence of a scan.
-- Pushes, same-repository pull requests, manual dispatches and `workflow_run` events with no
-  token. With `sonar-required: false` (the default, for migration) the job succeeds with a warning
+- Dependabot pull requests never receive Actions secrets, even from this repository, only
+  Dependabot secrets. They are treated like fork pull requests: the job writes a summary saying
+  analysis did not run because of that, succeeds with a notice, and is never failed by
+  `sonar-required`.
+- Pushes, same-repository pull requests (other than Dependabot's), manual dispatches and
+  `workflow_run` events with no token. With `sonar-required: false` (the default, for migration) the job succeeds with a warning
   annotation and a summary saying analysis did not run, so the check is not evidence of a scan.
   With `sonar-required: true` the job fails and names the missing secret. Set it to `true` once
   the caller's token is provisioned.

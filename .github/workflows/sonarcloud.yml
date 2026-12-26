@@ -115,7 +115,8 @@ on:
           manual dispatch or workflow_run) has no SonarCloud token, true fails the scan job and names
           the missing secret. false keeps the run green with a warning, and its job summary says that
           analysis did not run, so that check is not evidence of a scan. Set true once the caller's
-          token is provisioned. Fork pull requests never receive secrets and are never failed by it.
+          token is provisioned. Fork pull requests and Dependabot pull requests never receive Actions
+          secrets, so they are never failed by it.
         type: boolean
         required: false
         default: false
@@ -700,6 +701,7 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
           SONAR_REQUIRED: ${{ inputs.sonar-required }}
           EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
           # Only a pull_request event has a head repository; push and the other events leave it empty.
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REPOSITORY: ${{ github.repository }}
@@ -717,6 +719,17 @@ jobs:
               echo "### SonarCloud did not run"
               echo
               echo "This pull request comes from a fork. GitHub does not give forks the \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` secret, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Dependabot pull requests, even from this repository, get Dependabot secrets, not Actions
+          # secrets. They are never a trusted run here and are never failed by sonar-required.
+          if [ "$EVENT_NAME" = pull_request ] && [ "$ACTOR" = "dependabot[bot]" ]; then
+            echo "::notice::No SonarCloud token on this Dependabot pull request, so the instrumented tests and SonarCloud analysis did not run."
+            {
+              echo "### SonarCloud did not run"
+              echo
+              echo "This is a Dependabot pull request. GitHub does not give Dependabot pull requests the \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` Actions secret, only Dependabot secrets, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
             } >>"$GITHUB_STEP_SUMMARY"
             exit 0
           fi

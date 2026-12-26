@@ -503,7 +503,8 @@ class SonarCloudTests(unittest.TestCase):
     def run_token_step(self, **env):
         token_step = next(step for step in self.steps if step.get('id') == 'token')
         defaults = {'SONAR_TOKEN': '', 'SONAR_REQUIRED': 'false', 'EVENT_NAME': 'push',
-                    'HEAD_REPOSITORY': '', 'BASE_REPOSITORY': 'storytold/craft-common-actions'}
+                    'HEAD_REPOSITORY': '', 'BASE_REPOSITORY': 'storytold/craft-common-actions',
+                    'ACTOR': 'octocat'}
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / 'output'
             summary = Path(temp) / 'summary'
@@ -531,6 +532,7 @@ class SonarCloudTests(unittest.TestCase):
         token_step = next(step for step in self.steps if step.get('id') == 'token')
         self.assertEqual(token_step['env']['SONAR_REQUIRED'], '${{ inputs.sonar-required }}')
         self.assertEqual(token_step['env']['EVENT_NAME'], '${{ github.event_name }}')
+        self.assertEqual(token_step['env']['ACTOR'], '${{ github.actor }}')
         self.assertEqual(token_step['env']['HEAD_REPOSITORY'],
                          '${{ github.event.pull_request.head.repo.full_name }}')
         self.assertEqual(token_step['env']['BASE_REPOSITORY'], '${{ github.repository }}')
@@ -560,12 +562,40 @@ class SonarCloudTests(unittest.TestCase):
         self.assertEqual(output, 'available=false\n')
         self.assertIn('did not run', summary)
 
+    def test_dependabot_pull_request_without_token_skips_and_says_so(self):
+        # Same-repository Dependabot pull requests get Dependabot secrets, not Actions secrets.
+        for required in ('false', 'true'):
+            with self.subTest(required=required):
+                result, output, summary = self.run_token_step(
+                    EVENT_NAME='pull_request', ACTOR='dependabot[bot]',
+                    HEAD_REPOSITORY='storytold/craft-common-actions', SONAR_REQUIRED=required)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, 'available=false\n')
+                self.assertNotIn('::error::', result.stdout)
+                self.assertIn('::notice::', result.stdout)
+                self.assertIn('Dependabot', summary)
+                self.assertIn('Actions secret', summary)
+                self.assertIn('did not run', summary)
+                self.assertIn('not evidence of a scan', summary)
+
+    def test_only_the_dependabot_actor_gets_the_dependabot_branch(self):
+        # A human actor with a similar name is a trusted run and must still fail when required.
+        for actor in ('dependabot', 'dependabot[bot]-impostor', 'octocat'):
+            with self.subTest(actor=actor):
+                result, output, summary = self.run_token_step(
+                    EVENT_NAME='pull_request', ACTOR=actor,
+                    HEAD_REPOSITORY='storytold/craft-common-actions', SONAR_REQUIRED='true')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('::error::', result.stdout)
+                self.assertNotIn('Dependabot', summary)
+
     def test_trusted_run_without_token_fails_when_required_and_names_the_secret(self):
+        # Non-Dependabot trusted runs (the actor is a human) still fail when sonar-required is true.
         for event, head in (('push', ''), ('workflow_dispatch', ''), ('workflow_run', ''),
                             ('pull_request', 'storytold/craft-common-actions')):
             with self.subTest(event=event):
                 result, output, summary = self.run_token_step(
-                    EVENT_NAME=event, HEAD_REPOSITORY=head, SONAR_REQUIRED='true')
+                    EVENT_NAME=event, ACTOR='octocat', HEAD_REPOSITORY=head, SONAR_REQUIRED='true')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('::error::', result.stdout)
                 self.assertIn('SONAR_CLOUD_PAT', result.stdout)
