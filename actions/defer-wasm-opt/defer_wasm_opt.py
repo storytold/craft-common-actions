@@ -213,8 +213,11 @@ def site_path(root, record):
         return None
     # A `..` or a link (dist/ itself, or one in it) can lead to a file that the upload does not place
     # at this path.
-    real_dist = Path(root).resolve() / 'dist'
-    real = path.resolve()
+    try:
+        real_dist = Path(root).resolve() / 'dist'
+        real = path.resolve()
+    except RuntimeError:  # a link loop: Python before 3.13 raises where os.path.realpath returned a path
+        return None
     if not real.is_relative_to(real_dist) or real != real_dist / path.relative_to(dist):
         return None
     if not unchanged(real, record):
@@ -359,12 +362,19 @@ def replay(args):
     replacements = {}
     with tempfile.TemporaryDirectory() as scratch:
         scratch = Path(scratch)
-        real_dist = dist.resolve()
+        try:
+            real_dist = dist.resolve()
+        except RuntimeError:  # a link loop: Python before 3.13 raises where os.path.realpath returned a path
+            real_dist = None
         for record in calls:
             # calls.jsonl comes from the web job's artifact: each call is checked as the stand-in
             # checked it before anything is read or run.
-            path = (root / record['site_path']).resolve()
-            if not path.is_relative_to(real_dist) or not unchanged(path, record):
+            try:
+                path = (root / record['site_path']).resolve()
+                inside = real_dist is not None and path.is_relative_to(real_dist)
+            except RuntimeError:  # a link loop, as above: not the recorded file
+                inside = False
+            if not inside or not unchanged(path, record):
                 print(f'defer-wasm-opt replay: {record["site_path"]} is not the file the web job recorded', file=sys.stderr)
                 return 1
             if (version_number(record['version']) is None or record['level'] not in LEVELS
