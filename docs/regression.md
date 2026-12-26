@@ -112,9 +112,35 @@ Use `--artifact-glob ID PATTERN` when the staged filename varies by release. Quo
 
 `check-release` records elapsed time for catalog validation and package inventory, the test suite, and evidence verification in `release-decision.json` and the job summary. Use Actions step timings to include the tooling checkout and evidence upload.
 
-The reusable `release.yml` runs this command in the universal macOS packaging job when the caller sets `macos-regression-manifest`. The catalog uses the `macos-arm64` target and `macos-universal-dmg` artifact ID. Each attempt writes to a fresh runner directory and uploads its own evidence even when the check fails. After a passing check and evidence upload, the job uploads the DMG for draft creation. A successful retry can replace the previous package upload. A passing `check-release --github-output` passes the approved inventory to the draft job. That job compares the downloaded asset's checksum with the tested digest using the `SHA256SUMS.txt` it already generates. Its summary lists any other checksummed files outside the regression gate, such as a separately packaged CLI zip.
+On a release push or manual run on `release`, a Craft app can set `release-regression-manifests` to a JSON object mapping release targets to catalog paths in its checkout. Each catalog is single-target and declares at least one required release scenario for the staged package.
 
-The version job runs `preflight-release` before build jobs start, including on scheduled dry runs. Both packaging checks require the catalog to resolve inside the app checkout. Preflight validates the catalog against the release job's app, host, artifact IDs, and required coverage, then checks the required fixtures and adapter files. Run the same check locally without a package.
+| Release target | Catalog artifact ID | Staged package |
+| --- | --- | --- |
+| `macos-arm64` | `macos-universal-dmg` | Universal DMG |
+| `windows-x64` | `windows-x64-msi` | x64 MSI |
+| `windows-arm64` | `windows-arm64-msi` | Arm64 MSI |
+| `linux-x64` | `linux-x64-appimage` | x64 AppImage |
+| `linux-arm64` | `linux-arm64-appimage` | Arm64 AppImage |
+
+Existing callers can continue setting `macos-regression-manifest` for the universal macOS job. Choose one input for that target. A packaging job with no catalog reports **0 scenarios configured** with the source commit and package checksum when available. With no catalogs configured, draft creation proceeds after the usual package jobs.
+
+The version job runs `preflight-release` before building, including on scheduled dry runs. It checks that each catalog resolves inside the app checkout and matches the release app, host, artifact ID, and required coverage. It also checks required fixtures and adapter files. Scenario execution runs only during real releases.
+
+Targets in `release-regression-manifests` download the staged packages to fresh GitHub-hosted test runners with read-only repository access and no release environment. Declare an AppImage that the adapter executes in the scenario's `executables` array to restore its execute bit after download. Flatpak and Arch can consume the regular Linux build artifacts independently of these checks. The regression job uploads evidence even when a check fails. The draft job requires all configured approvals and matches the approved package digests against its `SHA256SUMS.txt` before creating or updating the draft.
+
+Apps with an executable `packaging/linux/flatpak-oci.sh` set `stage-flatpak-oci: true` when opting into these catalogs. Their OCI assets then follow the app's publication workflow after the signed draft, so a failed test can't expose an unsigned registry update. An OCI publication retry uses the retained layouts from the successful release run. Once those artifacts expire, producing fresh layouts for a new release version may be necessary.
+
+### Pilot the packaged release gate
+
+Pilot the shared workflow in one desktop app before enabling catalogs across the app fleet. The shared workflow owns package staging and approval evidence. Each app owns its offline fixtures and assertions. A starter suite can check the packaged version on launch, reopen a document after saving an edit, and assert a property of the resulting export.
+
+1. Run an unpublished release candidate with two configured targets in the same workflow run. Confirm that both approve the exact packages added to the draft.
+2. Run a candidate with one deliberately failing assertion. Confirm that the draft stays untouched and the other target still uploads evidence.
+3. Run with both catalog inputs omitted. Confirm that the normal draft path still works. For a pilot app that previously pushed OCI directly, confirm that `stage-flatpak-oci` retains the layouts for later publication.
+
+Record the source commit, Actions run, and candidate checksums for each run. Keep the pilot drafts unpublished.
+
+Run the same preflight locally without a package.
 
 ```sh
 python3 -B "$RUNNER" preflight-release --manifest tests/regression/brush-pressure.json \

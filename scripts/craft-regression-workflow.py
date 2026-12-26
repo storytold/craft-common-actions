@@ -13,9 +13,110 @@ from io import StringIO
 from pathlib import Path
 
 from craft_regression import cli
-from craft_regression.manifest import Invalid, checkout_manifest, file_within, identifier, ids, inventory_path, object_fields, read_json, require
+from craft_regression.manifest import (
+    Invalid, checkout_manifest, file_within, identifier, ids, inventory_path, object_fields,
+    parse_json, read_json, require, validate_candidate,
+)
 from craft_regression.runner import revision
-from craft_regression.summary import append_summary, suite_summary_lines
+from craft_regression.summary import append_github_file, append_summary, suite_summary_lines
+
+
+RELEASE_PACKAGES = {
+    "macos-arm64": ("macos-15", "release-macos-universal", "macos-universal-dmg", "*.dmg"),
+    "windows-x64": ("windows-latest", "release-windows-x64", "windows-x64-msi", "*.msi"),
+    "windows-arm64": ("windows-11-arm", "release-windows-arm64", "windows-arm64-msi", "*.msi"),
+    "linux-x64": ("ubuntu-22.04", "release-linux-x86_64", "linux-x64-appimage", "*.AppImage"),
+    "linux-arm64": ("ubuntu-22.04-arm", "release-linux-aarch64", "linux-arm64-appimage", "*.AppImage"),
+}
+
+
+def macos_release_options(target):
+    if target != "macos-arm64":
+        return []
+    return [
+        "--checkout-baseline=" + os.environ.get("REGRESSION_BASELINE", ""),
+        "--runner-class=" + os.environ.get("REGRESSION_RUNNER_CLASS", ""),
+    ]
+
+
+def preflight_packaged_release():
+    catalogs = parse_json(os.environ["CRAFT_RELEASE_MANIFESTS"], "release-regression-manifests")
+    object_fields(catalogs, (), RELEASE_PACKAGES, label="release-regression-manifests")
+    for target, catalog in catalogs.items():
+        require(isinstance(catalog, str) and catalog.strip() and catalog.isprintable(),
+                f"{target} needs a catalog path")
+
+    app = os.environ["APP_NAME"]
+    dry_run = os.environ.get("CRAFT_RELEASE_DRY_RUN") == "true"
+    if catalogs:
+        require(os.environ["GITHUB_REPOSITORY"].lower() == f"storytold/{app}".lower()
+                and (dry_run or os.environ["GITHUB_EVENT_NAME"] in {"push", "workflow_dispatch"}),
+                "release-regression-manifests requires a Craft app release push or manual run")
+        if not dry_run and os.access("packaging/linux/flatpak-oci.sh", os.X_OK):
+            require(os.environ.get("CRAFT_STAGE_FLATPAK_OCI") == "true",
+                    "set stage-flatpak-oci for a regression-gated release with a Flatpak OCI publisher")
+    require(not ("macos-arm64" in catalogs and os.environ.get("LEGACY_MACOS_MANIFEST")),
+            "configure macos-arm64 in release-regression-manifests or macos-regression-manifest once")
+
+    jobs = []
+    for target, catalog in catalogs.items():
+        runner, package, artifact, _ = RELEASE_PACKAGES[target]
+        code = cli.main([
+            "preflight-release", f"--manifest={catalog}", f"--app={app}", f"--target={target}",
+            "--host", *target.split("-"), "--artifact-id", artifact, *macos_release_options(target),
+        ])
+        if code:
+            return code
+        jobs.append({"target": target, "manifest": catalog, "runner": runner, "package": package})
+
+    append_github_file("GITHUB_OUTPUT", [
+        "package-manifests=" + json.dumps(catalogs, separators=(",", ":")),
+        "package-matrix=" + (json.dumps({"include": jobs}, separators=(",", ":")) if jobs and not dry_run else ""),
+    ])
+    return 0
+
+
+def check_packaged_release():
+    target = os.environ["CRAFT_TARGET"]
+    _, _, artifact, pattern = RELEASE_PACKAGES[target]
+    work = Path(tempfile.mkdtemp(prefix="release-regression-", dir=os.environ["RUNNER_TEMP"]))
+    results = work / "results"
+    append_github_file("GITHUB_OUTPUT", [f"evidence-path={results}"])
+    return cli.main([
+        "check-release", "--manifest=" + os.environ["REGRESSION_MANIFEST"], f"--target={target}",
+        "--artifacts-dir", os.environ["CRAFT_ARTIFACTS_DIR"], "--artifact-glob", artifact, pattern,
+        "--output", str(results), "--github-output", "--restore-executable-modes",
+        *macos_release_options(target),
+    ])
+
+
+def collect_packaged_release_evidence():
+    catalogs = parse_json(os.environ["CRAFT_RELEASE_MANIFESTS"], "release regression targets")
+    app = os.environ["APP_NAME"]
+    source = os.environ["GITHUB_SHA"]
+    artifacts = {}
+    legacy_macos = bool(os.environ.get("LEGACY_MACOS_MANIFEST"))
+    targets = list(catalogs)
+    if legacy_macos:
+        targets.append("macos-arm64")
+    if not targets:
+        return 0
+
+    for target in targets:
+        artifact = RELEASE_PACKAGES[target][2]
+        key = "APPROVED_" + target.replace("-", "_").upper()
+        if target == "macos-arm64" and legacy_macos:
+            key = "APPROVED_LEGACY_MACOS"
+        raw = os.environ[key]
+        require(raw, f"{target} produced no approved candidate")
+        inventory = validate_candidate(parse_json(raw, target), app=app)
+        require(inventory["revision"] == source, f"{target} tested a different source commit")
+        require(inventory["artifacts"].keys() == {artifact}, f"{target} approved unexpected package IDs")
+        artifacts.update(inventory["artifacts"])
+
+    candidate = {"version": 1, "app": app, "revision": source, "artifacts": artifacts}
+    append_github_file("GITHUB_OUTPUT", ["approved-candidate=" + json.dumps(candidate, separators=(",", ":"))])
+    return 0
 
 
 def matrix_outputs(plan, root):
@@ -183,8 +284,17 @@ def verify(directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "plan", "plan-matrix", "run", "summarize", "validate-evidence", "verify"))
+    parser.add_argument("action", choices=(
+        "prepare", "plan", "plan-matrix", "run", "summarize", "validate-evidence", "verify",
+        "preflight-packaged-release", "check-packaged-release", "collect-packaged-release-evidence",
+    ))
     action = parser.parse_args().action
+    if action == "preflight-packaged-release":
+        return preflight_packaged_release()
+    if action == "check-packaged-release":
+        return check_packaged_release()
+    if action == "collect-packaged-release-evidence":
+        return collect_packaged_release_evidence()
     if action == "prepare":
         directory = tempfile.mkdtemp(prefix="craft-regression-", dir=os.environ["RUNNER_TEMP"])
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
