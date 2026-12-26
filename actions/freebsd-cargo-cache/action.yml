@@ -358,6 +358,8 @@ runs:
             hashed = name + "-" + "[0-9a-f]" * 16
             print("/.fingerprint/" + hashed)
             print("/build/" + hashed)
+            # Newer Cargo keeps everything a unit builds under build/<package>/<hash>/ instead.
+            print("/build/" + name + "/")
         for stem in sorted(forms(workspace)):
             patterns = []
             if "lib" + stem not in dependency_stems:
