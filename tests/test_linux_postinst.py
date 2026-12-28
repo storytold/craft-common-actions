@@ -314,8 +314,18 @@ class StandInRoot(unittest.TestCase):
         self.replace_tool("rpm", 'case "$1" in --import) read -r _ _ _ job _ </proc/$PPID/stat; '
                                  'kill -KILL "$job"; exit 1;; *) real "$@";; esac')
         self.run_script("1")
+        # The killed shell can exit before timeout and rpm close their
+        # inherited descriptors. Require release within a bounded wait.
         with (self.root / "run/artcraft-rpm-setup.lock").open("r") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
         self.assertNotIn("etc/yum.repos.d/artcraft.repo", self.tree())
         (self.bin / "rpm").unlink()
         (self.tmp / "real-rpm").rename(self.bin / "rpm")
