@@ -34,6 +34,9 @@ function Assert-InstalledIn([string] $Dir) {
   foreach ($exe in 'fixturewixui.exe', 'fixturewixui-cli.exe') {
     if (-not (Test-Path -LiteralPath (Join-Path $Dir $exe))) { throw "$exe is not in $Dir" }
   }
+  if (-not (Get-ChildItem -LiteralPath $Dir -File -Recurse -Filter 'readme.txt')) {
+    throw "Fixture documentation is missing from $Dir"
+  }
   $registered = (Get-ItemProperty -LiteralPath $AppPaths).'(default)'
   $want = Join-Path $Dir 'fixturewixui.exe'
   if ($registered -ne $want) { throw "App Paths points at '$registered', expected '$want'" }
@@ -82,6 +85,12 @@ Assert-InstalledIn $Custom
 if (Test-Path -LiteralPath $Default) { throw "the upgrade moved the install to $Default" }
 
 Invoke-Msiexec 'uninstall' @('/x', "`"$($Msi['0.0.2'])`"")
-if (Test-Path -LiteralPath (Join-Path $Custom 'fixturewixui.exe')) { throw 'uninstall left fixturewixui.exe behind' }
+if (Test-Path -LiteralPath $Custom) {
+  foreach ($file in Get-ChildItem -LiteralPath $Custom -Recurse -File -Force) {
+    if ($file.Name -in 'fixturewixui.exe', 'fixturewixui-cli.exe', 'readme.txt') {
+      throw "uninstall left $($file.FullName) behind"
+    }
+  }
+}
 if (Test-Path -LiteralPath $AppPaths) { throw 'uninstall left the App Paths registration behind' }
 Write-Output 'PASS fixture MSI install, upgrade and uninstall'
