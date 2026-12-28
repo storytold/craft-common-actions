@@ -218,6 +218,22 @@ class PublisherTests(unittest.TestCase):
                 p.upload_asset(api, release, name, "UNUSED", *self.metadata[name], sleep=lambda s: None)
             self.assertEqual(len(calls), 1)
 
+    def test_just_created_tag_is_read_again_only_after_404(self):
+        replies = [p.APIError(404), p.APIError(404), {"ok": 1}]
+        api = types.SimpleNamespace(calls=[])
+        def request(method, suffix, data=None):
+            api.calls.append((method, suffix)); reply = replies.pop(0)
+            if isinstance(reply, Exception): raise reply
+            return reply
+        api.request = request
+        self.assertEqual(p.read_new_ref(api, "t", sleep=lambda s: None), {"ok": 1})
+        self.assertEqual(api.calls, [("GET", "/git/ref/tags/t")] * 3)
+        replies[:] = [p.APIError(404)] * p.REF_READS
+        with self.assertRaises(p.APIError): p.read_new_ref(api, "t", sleep=lambda s: None)
+        replies[:] = [p.APIError(500)]; api.calls.clear()
+        with self.assertRaises(p.APIError): p.read_new_ref(api, "t", sleep=lambda s: None)
+        self.assertEqual(len(api.calls), 1)
+
     def test_digest_or_asset_set_or_returned_source_mismatch_does_not_publish(self):
         for field in ("bad_digest", "extra", "wrong_source"):
             api = FakeAPI(self.ident, self.metadata); setattr(api, field, True)
