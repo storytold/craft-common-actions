@@ -827,7 +827,7 @@ jobs:
     runs-on: windows-latest
     # Every step has its own bound and the job budget exceeds their sum, so a slow
     # step fails as a step: the tolerant ownership upload can never time the job out.
-    timeout-minutes: 110
+    timeout-minutes: 140
     # Fresh Windows verifier, but NO release environment or platform secrets.
     permissions:
       contents: write
@@ -920,7 +920,8 @@ jobs:
         with:
           subject-path: ${{ steps.final.outputs.subject-path }}
       - name: Publish the signed nightly and preserve ownership
-        timeout-minutes: 15
+        # Room for publish_nightly's upload recovery: a 10-minute reply wait and retries on top of ~10 min.
+        timeout-minutes: 45
         id: publish
         shell: pwsh
         env:

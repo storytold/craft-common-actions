@@ -256,6 +256,7 @@ class PublisherTests(unittest.TestCase):
             connection.reset_mock(); response.status = 201
             transport.exchange("uploads.github.com", "POST", "/repos/storytold/photocraft/releases/1/assets?name=a", file=io.BytesIO(b"x"), size=1)
             connection.assert_called_once_with("uploads.github.com", timeout=p.UPLOAD_TIMEOUT)
+            self.assertGreaterEqual(p.UPLOAD_TIMEOUT, 600)  # GitHub can take minutes to answer a large upload
         with self.assertRaises(n.InvalidNightly): p.HTTPTransport("attacker/photocraft", "FAKE")
 
     def test_same_run_dedicated_artifacts_and_literal_disabled_publication(self):
