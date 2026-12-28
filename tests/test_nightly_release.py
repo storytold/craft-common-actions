@@ -1103,6 +1103,35 @@ class BridgeTests(unittest.TestCase):
             b.previous_publication(api, self.registry, self.policy, self.request, [both])
 
 
+
+class SonarReadRetryTests(unittest.TestCase):
+    def reads(self, replies):
+        calls = []
+        def connection(host, timeout):
+            reply = replies.pop(0); calls.append(host)
+            conn = types.SimpleNamespace(request=lambda *a, **k: None, close=lambda: None)
+            if isinstance(reply, Exception):
+                def fail(): raise reply
+                conn.getresponse = fail
+            else:
+                conn.getresponse = lambda: types.SimpleNamespace(status=reply, read=lambda limit: b'{"ok": 1}')
+            return conn
+        return calls, connection
+
+    def test_5xx_and_transport_failures_are_read_again_and_4xx_is_not(self):
+        sonar = b.SonarTransport()
+        calls, connection = self.reads([502, ConnectionResetError(), 200])
+        with patch.object(b.http.client, "HTTPSConnection", connection):
+            self.assertEqual(sonar.request("GET", "/api/x", sleep=lambda s: None), {"ok": 1})
+        self.assertEqual(calls, ["sonarcloud.io"] * 3)
+        calls, connection = self.reads([503] * b.SONAR_ATTEMPTS)
+        with patch.object(b.http.client, "HTTPSConnection", connection), self.assertRaisesRegex(b.n.Unavailable, "503"):
+            sonar.request("GET", "/api/x", sleep=lambda s: None)
+        calls, connection = self.reads([404, 200])
+        with patch.object(b.http.client, "HTTPSConnection", connection), self.assertRaises(b.n.InvalidNightly):
+            sonar.request("GET", "/api/x", sleep=lambda s: None)
+        self.assertEqual(len(calls), 1)
+
 if __name__ == "__main__": unittest.main()
 
 
