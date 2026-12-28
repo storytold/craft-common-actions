@@ -1,5 +1,6 @@
 """Run the shared deb/rpm postinst against a stand-in root and check the key it embeds."""
 
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/linux-postinst.sh"
 FINGERPRINT = "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"
-TOOLS = ("sh", "cat", "sed", "base64", "mktemp", "grep", "chmod", "mv", "rm", "install", "cmp", "sleep", "timeout", "ln", "date", "mkdir", "rmdir")
+TOOLS = ("sh", "cat", "sed", "base64", "mktemp", "grep", "chmod", "mv", "rm", "install", "cmp", "sleep", "timeout", "ln", "date", "mkdir", "rmdir", "stat", "flock")
 
 
 def fingerprints(key):
@@ -44,13 +45,14 @@ class StandInRoot(unittest.TestCase):
         self.bin.mkdir()
         for tool in TOOLS:
             (self.bin / tool).symlink_to(shutil.which(tool))
-        # An rpm that records every call and answers -qa with the lines in rpm-installed.
+        # A full scan includes siblings. An exact query only returns the requested build.
         self.rpm_calls = self.tmp / "rpm-calls"
         self.installed = self.tmp / "rpm-installed"
         self.installed.write_text("")
         rpm = self.bin / "rpm"
         rpm.write_text(f'#!/bin/sh\necho "$@" >>{self.rpm_calls}\n'
-                       f'[ "$1" = -qa ] && cat {self.installed}\nexit 0\n')
+                       f'case "$1" in -q) grep -F -- "$4 " {self.installed};; '
+                       f'-qa) cat {self.installed};; esac\n')
         rpm.chmod(0o755)
 
     def fake(self, name):
@@ -58,11 +60,15 @@ class StandInRoot(unittest.TestCase):
         tool.write_text("#!/bin/sh\nexit 0\n")
         tool.chmod(0o755)
 
-    def run_script(self, *args, package="texturecraft"):
+    STABLE = "texturecraft-1.2.3-1.x86_64"
+
+    def run_script(self, *args, package="texturecraft", stamp=STABLE):
         env = {"PATH": str(self.bin), "ARTCRAFT_POSTINST_TEST_ROOT": str(self.root)}
         if args[0] == "configure" or not args[0].isdigit():
             env["DPKG_MAINTSCRIPT_PACKAGE"] = package
-        result = subprocess.run(["sh", str(SCRIPT), *args], env=env, capture_output=True, check=False)
+        hook = self.tmp / "hook"
+        hook.write_text(SCRIPT.read_text().replace("@ARTCRAFT_PACKAGE@", stamp))
+        result = subprocess.run(["sh", str(hook), *args], env=env, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
         return result
@@ -114,6 +120,41 @@ class StandInRoot(unittest.TestCase):
                 self.run_script("configure", "")
                 self.assertEqual(self.tree(), before)
 
+    def test_existing_keyring_must_be_accessible_to_apt(self):
+        self.make("etc/apt/sources.list.d")
+        self.run_script("configure", "")
+        key = self.root / "etc/apt/keyrings/artcraft.gpg"
+        source = self.root / "etc/apt/sources.list.d/artcraft.sources"
+        source.unlink()
+        for path, mode in ((key, 0o600), (key.parent, 0o700)):
+            with self.subTest(path=path):
+                old = path.stat().st_mode
+                path.chmod(mode)
+                self.run_script("configure", "")
+                self.assertFalse(source.exists())
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+                path.chmod(old)
+        self.run_script("configure", "")
+        self.assertTrue(source.exists())
+
+    def test_existing_apt_source_must_match_the_whole_url(self):
+        for uri, added in (("https://getartcraft.com/apt-beta", True),
+                           ("https://othergetartcraft.com/apt", True),
+                           ("https://getartcraft.com/apt/", False)):
+            with self.subTest(uri=uri):
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.make("etc/apt/sources.list.d")
+                folder = self.root / "etc/apt/sources.list.d"
+                existing = folder / "artcraft.sources"
+                content = f"URIs: {uri}\nEnabled: no\n"
+                existing.write_text(content)
+                self.run_script("configure", "")
+                self.assertEqual(existing.read_text(), content)
+                self.assertEqual((folder / "artcraft-stable.sources").exists(), added)
+                before = self.tree()
+                self.run_script("configure", "")
+                self.assertEqual(self.tree(), before)
+
     SIGNED = "EdDSA/SHA512, Mon Dec 14 08:10:42 2026, Key ID 006daf6bb0ef334e (none)\n"
 
     def rpm_imports(self):
@@ -130,10 +171,12 @@ class StandInRoot(unittest.TestCase):
                 if zypper:
                     self.fake("zypper")
                 self.make("etc/yum.repos.d", "etc/zypp/repos.d", "run")
-                self.installed.write_text("texturecraft " + self.SIGNED)
+                self.installed.write_text(self.STABLE + " " + self.SIGNED)
                 self.run_script("1")
                 tree = self.tree()
-                self.assertEqual(set(tree), {"etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft", f"{repos}/artcraft.repo"})
+                self.assertEqual(set(tree), {"etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft",
+                                             f"{repos}/artcraft.repo", "run/artcraft-rpm-setup.lock"})
+                self.assertEqual(b"autorefresh=1\n" in tree[f"{repos}/artcraft.repo"][1], zypper)
                 self.assertTrue(all(mode == 0o644 for mode, _ in tree.values()))
                 self.assertIn(b"baseurl=https://getartcraft.com/rpm\n", tree[f"{repos}/artcraft.repo"][1])
                 if shutil.which("gpg"):
@@ -145,9 +188,9 @@ class StandInRoot(unittest.TestCase):
                 self.assertEqual(len(self.rpm_imports()), 1)
 
     def test_rpm_adds_nothing_for_a_nightly_or_unsigned_package_or_a_repo_already_there(self):
-        for installed, existing in (("texturecraft-nightly " + self.SIGNED, None),
-                                    ("texturecraft (none) (none)\n", None),
-                                    ("texturecraft " + self.SIGNED, "[mine]\nenabled=0\nbaseurl=https://getartcraft.com/rpm\n")):
+        for installed, existing in (("texturecraft-nightly-1.2.3-1.x86_64 " + self.SIGNED, None),
+                                    (self.STABLE + " (none) (none)\n", None),
+                                    (self.STABLE + " " + self.SIGNED, "[mine]\nenabled=0\nbaseurl=https://getartcraft.com/rpm\n")):
             with self.subTest(installed=installed, existing=existing):
                 shutil.rmtree(self.root, ignore_errors=True)
                 self.rpm_calls.unlink(missing_ok=True)
@@ -160,12 +203,45 @@ class StandInRoot(unittest.TestCase):
                 self.assertEqual(self.tree(), before)
                 self.assertEqual(self.rpm_imports(), [])
 
+    def test_mixed_installation_requires_the_invoking_stable_signed_package(self):
+        self.make("etc/yum.repos.d", "run")
+        nightly = "texturecraft-nightly-1.2.3-1.x86_64"
+        unsigned = "texturecraft-2.0.0-1.x86_64"
+        self.installed.write_text(self.STABLE + " " + self.SIGNED + nightly + " " + self.SIGNED
+                                  + unsigned + " (none) (none)\n")
+        for stamp in ("skip", nightly, "@ARTCRAFT_PACKAGE@", unsigned):
+            with self.subTest(stamp=stamp):
+                self.run_script("1", stamp=stamp)
+                self.assertEqual(self.tree(), {})
+                self.assertEqual(self.rpm_imports(), [])
+        self.run_script("2")
+        self.assertEqual(len(self.rpm_imports()), 1)
+
+    def test_delayed_job_rechecks_the_package_and_disabled_repo(self):
+        self.make("etc/yum.repos.d", "run")
+        self.installed.write_text(self.STABLE + " " + self.SIGNED)
+        self.replace_tool("flock", f'real "$@" || exit 1; : >{self.installed}')
+        self.run_script("1")
+        self.assertEqual(self.rpm_imports(), [])
+        self.assertFalse((self.root / "etc/pki").exists())
+        self.installed.write_text(self.STABLE + " " + self.SIGNED)
+        (self.bin / "flock").unlink()
+        (self.bin / "flock").symlink_to(shutil.which("flock"))
+        disabled = self.root / "etc/yum.repos.d/admin.repo"
+        self.replace_tool("rpm", f'if [ "$1" = --import ]; then echo "[artcraft]" >{disabled}; '
+                                 f'echo "enabled=0" >>{disabled}; fi; real "$@"')
+        self.run_script("1")
+        self.assertEqual(len(self.rpm_imports()), 1)
+        self.assertFalse((self.root / "etc/yum.repos.d/artcraft.repo").exists())
+        self.run_script("1")
+        self.assertEqual(len(self.rpm_imports()), 1)
+
     def test_rpm_leaves_another_artcraft_repo_and_a_running_job_alone(self):
         dnf_calls = self.tmp / "dnf-calls"
         dnf = self.bin / "dnf"
         dnf.write_text(f'#!/bin/sh\necho "$@" >>{dnf_calls}\n')
         dnf.chmod(0o755)
-        self.installed.write_text("texturecraft " + self.SIGNED)
+        self.installed.write_text(self.STABLE + " " + self.SIGNED)
         for case in ("another artcraft.repo", "a job already running"):
             with self.subTest(case=case):
                 shutil.rmtree(self.root, ignore_errors=True)
@@ -174,7 +250,9 @@ class StandInRoot(unittest.TestCase):
                 if case == "another artcraft.repo":
                     (self.root / "etc/yum.repos.d/artcraft.repo").write_text("[artcraft]\nbaseurl=https://mirror.example/\n")
                 else:
-                    self.make("run/artcraft-rpm-setup")
+                    fd = (self.root / "run/artcraft-rpm-setup.lock").open("w")
+                    self.addCleanup(fd.close)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
                 before = self.tree()
                 self.run_script("1")
                 self.assertEqual(self.tree(), before)
@@ -185,21 +263,27 @@ class StandInRoot(unittest.TestCase):
         self.make("etc/yum.repos.d", "run")
         self.run_script("1")
         self.assertEqual(dnf_calls.read_text(), "-y -q makecache --repo artcraft\n")
-        self.assertFalse((self.root / "run/artcraft-rpm-setup").exists())
+        with (self.root / "run/artcraft-rpm-setup.lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_a_job_that_is_stopped_leaves_no_lock(self):
         self.make("etc/yum.repos.d", "run")
-        self.installed.write_text("texturecraft " + self.SIGNED)
-        # The import's parent is timeout; its parent is the job's shell, which gets the TERM.
+        self.installed.write_text(self.STABLE + " " + self.SIGNED)
+        # The import's parent is timeout; its parent is the job's shell, which gets SIGKILL.
         self.replace_tool("rpm", 'case "$1" in --import) read -r _ _ _ job _ </proc/$PPID/stat; '
-                                 'kill -TERM "$job"; sleep 1; exit 1;; *) real "$@";; esac')
+                                 'kill -KILL "$job"; exit 1;; *) real "$@";; esac')
         self.run_script("1")
-        self.assertFalse((self.root / "run/artcraft-rpm-setup").exists())
+        with (self.root / "run/artcraft-rpm-setup.lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertNotIn("etc/yum.repos.d/artcraft.repo", self.tree())
+        (self.bin / "rpm").unlink()
+        (self.tmp / "real-rpm").rename(self.bin / "rpm")
+        self.run_script("1")
+        self.assertIn("etc/yum.repos.d/artcraft.repo", self.tree())
 
     def test_a_nightly_deb_and_an_rpm_erase_add_no_repository(self):
         self.make("etc/apt/sources.list.d", "etc/yum.repos.d", "run")
-        self.installed.write_text("texturecraft " + self.SIGNED)
+        self.installed.write_text(self.STABLE + " " + self.SIGNED)
         for args, package in ((("configure", ""), "texturecraft-nightly"), (("0",), "")):
             with self.subTest(args=args, package=package):
                 self.run_script(*args, package=package)
@@ -260,6 +344,15 @@ class StandInRoot(unittest.TestCase):
                 else:
                     self.assertTrue(source.is_symlink())
                     self.assertFalse((self.root / "nowhere").exists())
+
+    def test_a_dangling_keyring_link_gets_no_source(self):
+        self.make("etc/apt/sources.list.d", "etc/apt/keyrings")
+        key = self.root / "etc/apt/keyrings/artcraft.gpg"
+        key.symlink_to(self.root / "missing")
+        self.run_script("configure", "")
+        self.assertTrue(key.is_symlink())
+        self.assertFalse((self.root / "missing").exists())
+        self.assertEqual(self.tree(), {})
 
     def test_a_file_created_while_it_is_written_is_kept(self):
         # ln first creates the destination itself, as another process would between the
