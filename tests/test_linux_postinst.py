@@ -7,6 +7,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+from threading import Thread
+import time
 import unittest
 
 
@@ -140,7 +142,13 @@ class StandInRoot(unittest.TestCase):
     def test_existing_apt_source_must_match_the_whole_url(self):
         for uri, added in (("https://getartcraft.com/apt-beta", True),
                            ("https://othergetartcraft.com/apt", True),
-                           ("https://getartcraft.com/apt/", False)):
+                           ("https://getartcraft.com/apt/", False),
+                           ("HTTPS://GetArtCraft.com:443/apt", False),
+                           ("http://getartcraft.com:80/apt", False),
+                           ('"https://getartcraft.com/apt"', False),
+                           ("https://getartcraft.com:80/apt", True),
+                           ("http://getartcraft.com:443/apt", True),
+                           ("https://getartcraft.com/APT", True)):
             with self.subTest(uri=uri):
                 shutil.rmtree(self.root, ignore_errors=True)
                 self.make("etc/apt/sources.list.d")
@@ -236,6 +244,38 @@ class StandInRoot(unittest.TestCase):
         self.run_script("1")
         self.assertEqual(len(self.rpm_imports()), 1)
 
+    def test_rpm_respects_quoted_disabled_source_with_default_port(self):
+        self.make("etc/yum.repos.d", "run")
+        self.installed.write_text(self.STABLE + " " + self.SIGNED)
+        repo = self.root / "etc/yum.repos.d/admin.repo"
+        repo.write_text("[local]\nbaseurl='https://GetArtCraft.com:443/rpm/'\nenabled=0\n")
+        before = self.tree()
+        self.run_script("1")
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.rpm_imports(), [])
+
+    def test_rpm_replacement_waits_for_the_prior_worker(self):
+        self.make("etc/yum.repos.d", "run")
+        self.installed.write_text(self.STABLE + " " + self.SIGNED)
+        started = self.tmp / "waiting"
+        self.replace_tool("flock", f': >{started}; real "$@"')
+        with (self.root / "run/artcraft-rpm-setup.lock").open("w") as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            def release():
+                for _ in range(200):
+                    if started.exists():
+                        break
+                    time.sleep(0.01)
+                time.sleep(0.1)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            worker = Thread(target=release)
+            worker.start()
+            self.run_script("2")
+            worker.join()
+        self.assertTrue(started.exists())
+        self.assertEqual(len(self.rpm_imports()), 1)
+        self.assertTrue((self.root / "etc/yum.repos.d/artcraft.repo").exists())
+
     def test_rpm_leaves_another_artcraft_repo_and_a_running_job_alone(self):
         dnf_calls = self.tmp / "dnf-calls"
         dnf = self.bin / "dnf"
@@ -253,6 +293,7 @@ class StandInRoot(unittest.TestCase):
                     fd = (self.root / "run/artcraft-rpm-setup.lock").open("w")
                     self.addCleanup(fd.close)
                     fcntl.flock(fd, fcntl.LOCK_EX)
+                    self.replace_tool("flock", 'real -w 0.1 9')
                 before = self.tree()
                 self.run_script("1")
                 self.assertEqual(self.tree(), before)
