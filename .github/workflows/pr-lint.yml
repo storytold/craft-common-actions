@@ -105,7 +105,9 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block egress. In Harden-Runner's audit logs (Nov to Dec 2026, every caller) this job reached
+          # only hosts Harden-Runner allows itself: GitHub, the Actions results service and the cache host.
+          egress-policy: block
       - name: Pick the head
         id: pull
         shell: bash
@@ -146,7 +148,9 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block egress. In Harden-Runner's audit logs (Nov to Dec 2026, every caller) this job reached
+          # only hosts Harden-Runner allows itself: GitHub, the Actions results service and the cache host.
+          egress-policy: block
       - name: Set the status to pending
         shell: bash
         env:
@@ -183,7 +187,32 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block egress. The hosts below are the ones this job reached in Harden-Runner's audit logs
+          # (Nov to Dec 2026, every caller). Harden-Runner allows GitHub, the Actions results service and
+          # the cache host itself.
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.head }}
@@ -280,7 +309,9 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block egress. In Harden-Runner's audit logs (Nov to Dec 2026, every caller) this job reached
+          # only hosts Harden-Runner allows itself: GitHub, the Actions results service and the cache host.
+          egress-policy: block
       - name: Set the status to the result
         shell: bash
         env:

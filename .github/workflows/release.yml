@@ -187,6 +187,16 @@ on:
         type: string
         required: false
         default: ""
+      egress-policy:
+        description: "Harden-Runner egress policy for this workflow's Linux jobs that build the caller's code. `audit` (default) only reports outbound connections. `block` lets them reach only the shared allow list in this workflow plus `allowed-endpoints`. Windows and macOS legs always audit"
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra `host:port` entries, separated by spaces or newlines, that the Linux build jobs may reach under `egress-policy: block`, on top of the shared list. Wildcards only as a leading `*.`"
+        type: string
+        required: false
+        default: ""
 
     secrets:
       APPLE_CERTIFICATE:
@@ -269,7 +279,16 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block egress. The hosts below are the ones this job reached in Harden-Runner's audit logs
+          # (Nov to Dec 2026, every caller). Harden-Runner allows GitHub, the Actions results service and
+          # the cache host itself.
+          egress-policy: block
+          allowed-endpoints: >
+            crates.io:443
+            index.crates.io:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -324,7 +343,9 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block egress. In Harden-Runner's audit logs (Nov to Dec 2026, every caller) this job reached
+          # only hosts Harden-Runner allows itself: GitHub, the Actions results service and the cache host.
+          egress-policy: block
       # The `release` environment holds the signing keys and also trusts refs/heads/nightly-signer (the
       # nightly signer's branch). A stable build binds it only on refs/heads/release (see each job's
       # `environment:`), and a real (non-dry) stable run anywhere else stops here, before any build.
@@ -910,7 +931,34 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
+          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
+          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
+          # itself. Windows and macOS legs always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1018,7 +1066,32 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
+          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
+          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
+          # itself. Windows and macOS legs always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            dl.flathub.org:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            getartcraft.com:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            raw.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1202,7 +1275,16 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
+          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
+          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
+          # itself. Windows and macOS legs always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            auth.docker.io:443
+            production.cloudfront.docker.com:443
+            registry-1.docker.io:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1273,7 +1355,41 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
+          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
+          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
+          # itself. Windows and macOS legs always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            0.freebsd.pool.ntp.org:123
+            2.freebsd.pool.ntp.org:123
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            cloudfront.aws.pkgbase.freebsd.org:443
+            crates.io:443
+            download.freebsd.org:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            hpiers.obspm.fr:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            pkg.freebsd.org:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            vuxml.freebsd.org:443
+            ${{ inputs.allowed-endpoints }}
       - name: Check the FreeBSD architecture
         env:
           ARCH: ${{ matrix.arch }}
@@ -1716,7 +1832,19 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
+          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
+          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
+          # itself. Windows and macOS legs always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            crates.io:443
+            index.crates.io:443
+            release-assets.githubusercontent.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1830,7 +1958,14 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
+          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
+          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
+          # itself. Windows and macOS legs always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            release-assets.githubusercontent.com:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1898,7 +2033,34 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
+          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
+          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
+          # itself. Windows and macOS legs always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -2009,7 +2171,18 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
+          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
+          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
+          # itself. Windows and macOS legs always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            crates.io:443
+            index.crates.io:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -2076,7 +2249,26 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block egress. The hosts below are the ones this job reached in Harden-Runner's audit logs
+          # (Nov to Dec 2026, every caller). Harden-Runner allows GitHub, the Actions results service and
+          # the cache host itself.
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
       - name: Require approved regression evidence
         if: inputs.macos-regression-manifest != ''
         env:

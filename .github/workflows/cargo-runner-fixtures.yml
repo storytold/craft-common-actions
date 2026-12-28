@@ -22,7 +22,16 @@ jobs:
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
-          egress-policy: audit
+          # Block egress. The hosts below are the ones this job reached in Harden-Runner's audit logs
+          # (Nov to Dec 2026, every caller). Harden-Runner allows GitHub, the Actions results service and
+          # the cache host itself.
+          egress-policy: block
+          allowed-endpoints: >
+            crates.io:443
+            index.crates.io:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -44,7 +53,21 @@ jobs:
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
-          egress-policy: audit
+          # Block egress. The hosts below are the ones this job reached in Harden-Runner's audit logs
+          # (Nov to Dec 2026, every caller). Harden-Runner allows GitHub, the Actions results service and
+          # the cache host itself.
+          egress-policy: block
+          allowed-endpoints: >
+            0.freebsd.pool.ntp.org:123
+            2.freebsd.pool.ntp.org:123
+            cloudfront.aws.pkgbase.freebsd.org:443
+            crates.io:443
+            index.crates.io:443
+            pkg.freebsd.org:443
+            release-assets.githubusercontent.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false

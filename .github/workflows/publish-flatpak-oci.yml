@@ -53,7 +53,9 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block egress. In Harden-Runner's audit logs (Nov to Dec 2026, every caller) this job reached
+          # only hosts Harden-Runner allows itself: GitHub, the Actions results service and the cache host.
+          egress-policy: block
       - name: Refuse a draft, then find the run that staged this release
         id: find
         env:
@@ -198,7 +200,27 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block egress. The hosts below are the ones this job reached in Harden-Runner's audit logs
+          # (Nov to Dec 2026, every caller). Harden-Runner allows GitHub, the Actions results service and
+          # the cache host itself.
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.locate.outputs.artifact }}-${{ matrix.arch }}

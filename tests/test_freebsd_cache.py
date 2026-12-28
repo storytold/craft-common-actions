@@ -781,6 +781,7 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
         "freebsd-architectures", "has-server", "dry-run", "publish", "allow-fewer-assets",
         "macos-runner", "macos-architectures", "macos-split-build", "macos-cargo-features", "macos-regression-manifest",
         "macos-regression-runner-class", "macos-regression-baseline", "save-cargo-cache", "stage-flatpak-oci",
+        "egress-policy", "allowed-endpoints",  # Harden-Runner's network policy; a build that passes is the same build.
     }
 
     def test_release_cache_key_names_every_input_that_changes_the_freebsd_build(self):

@@ -1759,6 +1759,37 @@ The shared `release.yml` imports the certificate with this action, so an app's o
 calls `release.yml@main` gets main's action, and one that pins `release.yml` to a commit signs with
 that commit's action.
 
+## Egress policy
+
+Every job starts with StepSecurity's Harden-Runner. On Linux it either blocks outbound
+connections to anything outside the job's `allowed-endpoints`, or takes the policy from its caller.
+Harden-Runner itself allows GitHub, the Actions results service and the run's cache host, so the
+lists leave those out. Each list holds the hosts the job reached in Harden-Runner's audit logs over
+11 November to 28 December 2026, across every caller: the apt mirrors (all of them, since
+`configure-apt-mirrors` picks whichever answers), the Rust toolchain and crates.io, Docker Hub,
+the FreeBSD package and NTP hosts, and the like.
+
+The jobs that build the caller's code (`gate.yml`'s build, lint, gate and warm legs, `freebsd.yml`,
+`release.yml`'s Linux, Flatpak, Arch, FreeBSD, RISC-V, web and server builds, the Linux builds in
+`nightly-unsigned.yml`, `docker-build.yml` and `nix.yml`) reach different hosts in different apps,
+so the caller chooses:
+
+```yaml
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      egress-policy: block          # default audit
+      allowed-endpoints: >          # on top of the shared list
+        getartcraft.com:443
+```
+
+With `block`, those jobs reach only the shared list in the workflow plus `allowed-endpoints`.
+Windows and macOS legs always audit. When a job fails under `block`, find the refused host in
+Harden-Runner's report for the run (the insights link its post-step prints), then add it to the
+caller's `allowed-endpoints` when the app needs it, or to the shared list when every app does.
+
+`tests/test_harden_runner_egress.py` fails for a Linux job that audits unless the test lists it
+with the reason. Today that is the jobs with too few runs to take a list from.
+
 ## Job time limits
 
 Limits live on executable jobs in these reusable workflows, since caller jobs
