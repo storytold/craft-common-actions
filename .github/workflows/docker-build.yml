@@ -130,12 +130,12 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
-          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
-          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
-          # itself. Windows and macOS legs always audit.
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
           allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            ghcr.io:443
             auth.docker.io:443
             crates.io:443
             dhi.io:443
@@ -292,12 +292,12 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
-          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
-          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
-          # itself. Windows and macOS legs always audit.
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
           allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            ghcr.io:443
             auth.docker.io:443
             pkg-containers.githubusercontent.com:443
             production.cloudfront.docker.com:443

@@ -38,11 +38,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          # Block egress. The hosts below are the ones this job reached in Harden-Runner's audit logs
-          # (Nov to Dec 2026, every caller). Harden-Runner allows GitHub, the Actions results service and
-          # the cache host itself.
+          # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
           egress-policy: block
           allowed-endpoints: >
+            api.github.com:443
+            github.com:443
             crates.io:443
             index.crates.io:443
             sh.rustup.rs:443

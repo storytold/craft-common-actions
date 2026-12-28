@@ -141,12 +141,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
-          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
-          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
-          # itself. Windows and macOS legs always audit.
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
           allowed-endpoints: >
+            api.github.com:443
+            github.com:443
             *.amazontrust.com:80
             archive.freebsd.org:443
             archive.ubuntu.com:80
@@ -447,12 +446,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          # Audit unless the caller passes egress-policy: block. Then only the hosts below, the ones these
-          # jobs reached in Harden-Runner's audit logs (Nov to Dec 2026, every caller), plus the caller's
-          # allowed-endpoints. Harden-Runner allows GitHub, the Actions results service and the cache host
-          # itself. Windows and macOS legs always audit.
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
           allowed-endpoints: >
+            api.github.com:443
+            github.com:443
             0.freebsd.pool.ntp.org:123
             2.freebsd.pool.ntp.org:123
             *.amazontrust.com:80
@@ -765,6 +763,18 @@ jobs:
           # Compile and link a program against the installed standard library.
           printf 'fn main() {}\n' > "$X/std-check.rs"
           rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
+      # Keep the previous JSON layout and input order for compatible cache entries.
+      - name: Exclude network policy from the FreeBSD build configuration
+        id: cache-config
+        shell: bash
+        env:
+          BUILD_INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          {
+            echo 'configuration<<EOF'
+            jq 'del(."egress-policy", ."allowed-endpoints")' <<< "$BUILD_INPUTS"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
       # The restore copies the debug profile's dependency artifacts into the guest. A restore that
       # times out leaves a partial target, which the build deletes before it starts. After such a
       # restore the package and save steps copy only the profiles this job exports from the guest.
@@ -782,7 +792,7 @@ jobs:
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           # The aarch64 package archives "Set up the aarch64 cross toolchain" extracts into the sysroot.
           target-packages: ${{ matrix.arch == 'aarch64' && '/var/tmp/craft-cross/cache' || '' }}
-          configuration: ${{ toJSON(inputs) }}
+          configuration: ${{ steps.cache-config.outputs.configuration }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
       # Host ENOSPC can kill the runner before it uploads the guest build log.
       # Measure bytes and inodes after the VM and restored cache occupy the host.
@@ -1101,7 +1111,7 @@ jobs:
         with:
           phase: package
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
-          configuration: ${{ toJSON(inputs) }}
+          configuration: ${{ steps.cache-config.outputs.configuration }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
       - name: Build and validate the FreeBSD package
         if: inputs.run-package-check && matrix.arch != 'aarch64'
@@ -1460,7 +1470,7 @@ jobs:
         with:
           phase: save
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
-          configuration: ${{ toJSON(inputs) }}
+          configuration: ${{ steps.cache-config.outputs.configuration }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
           key: ${{ steps.cargo-cache.outputs.key }}
 

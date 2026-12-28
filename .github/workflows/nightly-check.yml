@@ -59,6 +59,8 @@ jobs:
           # The caller's command may need hosts outside the shared list.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
           allowed-endpoints: >
+            api.github.com:443
+            github.com:443
             *.amazontrust.com:80
             archive.ubuntu.com:80
             archive.ubuntu.com:443

@@ -17,9 +17,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          # Block egress. In Harden-Runner's audit logs (Nov to Dec 2026, every caller) this job reached
-          # only hosts Harden-Runner allows itself: GitHub, the Actions results service and the cache host.
+          # Keep GitHub reachable even when domain discovery is unavailable.
           egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Dispatch release-changed event to artcraft-services
         env:
           DISPATCH_TOKEN: ${{ secrets.ARTCRAFT_SERVICES_DISPATCH_TOKEN }}

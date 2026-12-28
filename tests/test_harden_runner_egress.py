@@ -127,6 +127,19 @@ class HardenRunnerEgressTests(unittest.TestCase):
                 self.assertTrue(can_run_on_linux(job))
                 self.assertEqual(step["with"]["egress-policy"], FROM_CALLER)
 
+    def test_github_access_does_not_depend_on_domain_discovery(self):
+        for file, job_id, _, step, _ in STEPS:
+            if step["with"]["egress-policy"] not in ("block", FROM_CALLER):
+                continue
+            with self.subTest(workflow=file, job=job_id):
+                required = {"github.com:443", "api.github.com:443"}
+                if (file, job_id) == ("release.yml", "release"):
+                    required.add("uploads.github.com:443")
+                if (file, job_id) in {("publish-flatpak-oci.yml", "push"), ("release.yml", "flatpak"),
+                                     ("docker-build.yml", "build"), ("docker-build.yml", "merge")}:
+                    required.add("ghcr.io:443")
+                self.assertSetEqual(required.difference(entries(step)), set())
+
     def test_optional_download_and_publication_paths_are_allowed(self):
         lists = {(file, job_id): set(entries(step)) for file, job_id, _, step, _ in STEPS}
         for key in [("freebsd.yml", "host-build"), ("freebsd.yml", "freebsd"), ("release.yml", "freebsd")]:

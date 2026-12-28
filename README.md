@@ -1786,7 +1786,14 @@ the following jobs.
         getartcraft.com:443
 ```
 
-Harden-Runner also allows GitHub, the Actions results service and the run’s cache host.
+Jobs that can block list GitHub and its API explicitly so checkout and API calls can run
+even when StepSecurity's GitHub domain lookup fails. Publishing jobs also list the upload
+or registry hosts they use.
+
+If a non-wildcard host cannot resolve at startup, [Harden-Runner's agent](https://github.com/step-security/agent/blob/v0.18.2/agent.go#L163-L175)
+can revert its rules and leave the job running without egress blocking. Check the job
+annotations for resolution errors, including typos in `allowed-endpoints`.
+
 Windows and macOS legs always audit. When a job fails under `block`, find the refused host in
 Harden-Runner's report for the run (the insights link its post-step prints), then add it to the
 caller's `allowed-endpoints` when the app needs it, or to the shared list when every app does.
