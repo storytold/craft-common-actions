@@ -26,6 +26,8 @@ permissions:
 env:
   # Cargo ends a download that receives under 10 bytes a second for this long, and retries it.
   HTTP_TIMEOUT: 60
+  # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
   # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
   # actions/checkout runs does not print the default branch name hint.
   GIT_CONFIG_COUNT: 1

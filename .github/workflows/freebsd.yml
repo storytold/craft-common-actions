@@ -96,6 +96,9 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
   # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
   HTTP_TIMEOUT: 60
 
@@ -403,6 +406,8 @@ jobs:
       CARGO_TARGET_DIR: /var/tmp/craft-target
       CARGO_INCREMENTAL: 0
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
+      # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -536,7 +541,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ inputs.nightly-app != '' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "HTTP_TIMEOUT CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
+          envs: "HTTP_TIMEOUT CARGO_NET_GIT_FETCH_WITH_CLI CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR

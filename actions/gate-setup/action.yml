@@ -322,6 +322,7 @@ runs:
         set -euo pipefail
         # Ends a stalled fetch of a git dependency, as actions/gate-run explains.
         export HTTP_TIMEOUT="${HTTP_TIMEOUT:-60}"
+        export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-false}"
         printf '%s\n' "$SETUP" > "$RUNNER_TEMP/gate-setup.sh"
         bash -euo pipefail "$RUNNER_TEMP/gate-setup.sh"
 
