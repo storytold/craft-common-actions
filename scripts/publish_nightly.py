@@ -42,6 +42,10 @@ class APIError(Exception):
         self.status = status
         super().__init__(f"GitHub API status {status}")
 
+# GitHub can take minutes to answer a 100-200 MB asset upload; a 30 s reply wait left nightlies
+# as drafts ("The read operation timed out") that the signer may never retry.
+UPLOAD_TIMEOUT = 600
+
 class HTTPTransport:
     """Fixed hosts, no redirects, bounded replies and streamed finite payloads."""
     def __init__(self, repository, token):
@@ -56,7 +60,7 @@ class HTTPTransport:
         headers = {"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "craft-nightly/v1"}
         body = json.dumps(data).encode() if data is not None else None
-        connection = http.client.HTTPSConnection(host, timeout=30)
+        connection = http.client.HTTPSConnection(host, timeout=30 if file is None else UPLOAD_TIMEOUT)
         try:
             if file is None:
                 if body is not None:
