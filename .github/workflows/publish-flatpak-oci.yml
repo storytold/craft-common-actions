@@ -208,6 +208,7 @@ jobs:
             *.amazontrust.com:80
             archive.ubuntu.com:80
             archive.ubuntu.com:443
+            auth.docker.io:443
             azure.archive.ubuntu.com:80
             azure.archive.ubuntu.com:443
             esm.ubuntu.com:443
@@ -218,6 +219,7 @@ jobs:
             packages.microsoft.com:443
             ports.ubuntu.com:80
             ports.ubuntu.com:443
+            registry-1.docker.io:443
             release-assets.githubusercontent.com:443
             security.ubuntu.com:80
             security.ubuntu.com:443

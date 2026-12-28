@@ -1075,6 +1075,7 @@ jobs:
             *.amazontrust.com:80
             archive.ubuntu.com:80
             archive.ubuntu.com:443
+            auth.docker.io:443
             azure.archive.ubuntu.com:80
             azure.archive.ubuntu.com:443
             dl.flathub.org:443
@@ -1088,6 +1089,7 @@ jobs:
             ports.ubuntu.com:80
             ports.ubuntu.com:443
             raw.githubusercontent.com:443
+            registry-1.docker.io:443
             release-assets.githubusercontent.com:443
             security.ubuntu.com:80
             security.ubuntu.com:443
@@ -1364,6 +1366,7 @@ jobs:
             0.freebsd.pool.ntp.org:123
             2.freebsd.pool.ntp.org:123
             *.amazontrust.com:80
+            archive.freebsd.org:443
             archive.ubuntu.com:80
             archive.ubuntu.com:443
             azure.archive.ubuntu.com:80

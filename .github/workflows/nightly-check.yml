@@ -13,6 +13,16 @@ name: "Nightly check"
 on:
   workflow_call:
     inputs:
+      egress-policy:
+        description: "Harden-Runner policy for the Linux job running the caller's command. Set to block to restrict egress to the shared list and allowed-endpoints."
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra host:port entries for the caller's command in block mode, separated by spaces or newlines."
+        type: string
+        required: false
+        default: ""
       python-command:
         description: "The synthetic suites; empty: none"
         type: string
@@ -46,10 +56,8 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          # Block egress. The hosts below are the ones this job reached in Harden-Runner's audit logs
-          # (Nov to Dec 2026, every caller). Harden-Runner allows GitHub, the Actions results service and
-          # the cache host itself.
-          egress-policy: block
+          # The caller's command may need hosts outside the shared list.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
           allowed-endpoints: >
             *.amazontrust.com:80
             archive.ubuntu.com:80
@@ -66,6 +74,7 @@ jobs:
             ports.ubuntu.com:443
             security.ubuntu.com:80
             security.ubuntu.com:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

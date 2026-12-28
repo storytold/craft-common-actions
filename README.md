@@ -1761,18 +1761,22 @@ that commit's action.
 
 ## Egress policy
 
-Every job starts with StepSecurity's Harden-Runner. On Linux it either blocks outbound
-connections to anything outside the job's `allowed-endpoints`, or takes the policy from its caller.
-Harden-Runner itself allows GitHub, the Actions results service and the run's cache host, so the
-lists leave those out. Each list holds the hosts the job reached in Harden-Runner's audit logs over
-11 November to 28 December 2026, across every caller: the apt mirrors (all of them, since
-`configure-apt-mirrors` picks whichever answers), the Rust toolchain and crates.io, Docker Hub,
-the FreeBSD package and NTP hosts, and the like.
+Linux jobs using StepSecurity's Harden-Runner can block outbound connections outside their
+allow lists. Jobs that run the same operations for every caller use fixed lists where audit
+data is available. Jobs with too few recorded runs stay in audit mode.
 
-The jobs that build the caller's code (`gate.yml`'s build, lint, gate and warm legs, `freebsd.yml`,
-`release.yml`'s Linux, Flatpak, Arch, FreeBSD, RISC-V, web and server builds, the Linux builds in
-`nightly-unsigned.yml`, `docker-build.yml` and `nix.yml`) reach different hosts in different apps,
-so the caller chooses:
+The shared lists draw on audit logs from 11 November to 28 December 2026. They also cover
+fallback hosts such as the FreeBSD archive and the mirrors that `configure-apt-mirrors` can
+select, plus optional Docker Hub publication from the Flatpak jobs.
+
+Jobs that run caller commands or build caller code default to `audit`. Set `egress-policy`
+to `block` and use `allowed-endpoints` for extra hosts your app needs. These inputs apply to
+the following jobs.
+
+- The build, lint, gate and cache jobs in `gate.yml`
+- The Linux builds in `freebsd.yml`, `nightly-unsigned.yml`, `docker-build.yml` and `nix.yml`
+- The Linux, Flatpak, Arch, FreeBSD, RISC-V, web, web-optimize and server builds in `release.yml`
+- The synthetic job in `nightly-check.yml` and the lint job in `pr-lint.yml`
 
 ```yaml
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
@@ -1782,13 +1786,13 @@ so the caller chooses:
         getartcraft.com:443
 ```
 
-With `block`, those jobs reach only the shared list in the workflow plus `allowed-endpoints`.
+Harden-Runner also allows GitHub, the Actions results service and the run’s cache host.
 Windows and macOS legs always audit. When a job fails under `block`, find the refused host in
 Harden-Runner's report for the run (the insights link its post-step prints), then add it to the
 caller's `allowed-endpoints` when the app needs it, or to the shared list when every app does.
 
-`tests/test_harden_runner_egress.py` fails for a Linux job that audits unless the test lists it
-with the reason. Today that is the jobs with too few runs to take a list from.
+`tests/test_harden_runner_egress.py` checks the policy on Linux jobs that use Harden-Runner.
+Each job that always audits needs a documented reason in the test.
 
 ## Job time limits
 
