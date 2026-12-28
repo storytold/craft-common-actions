@@ -210,6 +210,24 @@ class PublisherTests(unittest.TestCase):
             api.upload = reset
             with self.assertRaises(n.InvalidNightly):
                 p.upload_asset(api, release, name, "UNUSED", *self.metadata[name], sleep=lambda s: None)
+            # A reply whose digest GitHub has not filled in yet waits for the draft's copy to settle.
+            api = FakeAPI(self.ident, self.metadata); size, digest = self.metadata[name]; reads = []
+            pending = {"name": name, "size": size, "state": "uploaded", "digest": None}
+            def pending_upload(*args): api.assets.append(dict(pending)); return dict(pending)
+            def settle(method, suffix, data=None):
+                reads.append(suffix)
+                if len(reads) == 2: api.assets[0]["digest"] = "sha256:" + digest
+                return api.assets
+            api.upload = pending_upload; api.request = settle
+            p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
+            self.assertEqual(len(api.assets), 1)
+            # A digest that is present but different refuses at once, with no second upload.
+            api = FakeAPI(self.ident, self.metadata); uploads = []
+            def wrong(*args): uploads.append(args); return {**pending, "digest": "sha256:" + "0" * 64}
+            api.upload = wrong
+            with self.assertRaises(n.InvalidNightly):
+                p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
+            self.assertEqual(len(uploads), 1)
             # A client error is not a lost reply: no retry.
             api = FakeAPI(self.ident, self.metadata); calls = []
             def denied(*args): calls.append(args); raise p.APIError(422)
