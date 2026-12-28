@@ -159,27 +159,51 @@ UPLOAD_ATTEMPTS = 3
 UPLOAD_PAUSE = 15  # seconds before an upload is tried again
 
 
+ASSET_READS = 5
+ASSET_PAUSE = 3  # seconds between reads of an asset whose digest GitHub has not filled in yet
+
+
+def settled(asset, digest):
+    return asset.get("state") == "uploaded" and asset.get("digest") == "sha256:" + digest
+
+
 def upload_asset(api, release_id, name, directory, size, digest, sleep=None):
-    """Upload one asset to the still-private draft. A lost reply or reset connection is checked
-    against the draft: an exact asset (size and server digest) is kept, an absent one is uploaded
-    again, and any other asset under the name refuses. Nothing is deleted or overwritten."""
+    """Upload one asset to the still-private draft. A lost reply, reset connection, 5xx, or a reply
+    whose state or digest GitHub has not filled in yet (loopcraft 52249144096) is checked against the
+    draft: the asset under the name is read again until it is exact (name, size, uploaded, server
+    digest), an absent one is uploaded again, and any other asset refuses. Nothing is deleted or
+    overwritten, and a digest that is present but different refuses at once."""
     import time
     sleep = sleep or time.sleep
     for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        failure = None
         try:
-            return verify_asset(api.upload(release_id, name, directory, size), name, size, digest)
+            reply = api.upload(release_id, name, directory, size)
+            if isinstance(reply, dict) and settled(reply, digest):
+                return verify_asset(reply, name, size, digest)
+            # The name and size must already match; only the state or digest may still be pending.
+            n.require(isinstance(reply, dict) and reply.get("name") == name and reply.get("size") == size,
+                      "release asset name/size mismatch")
+            n.require(reply.get("digest") in (None, "", "sha256:" + digest), "release asset digest is absent/mismatched")
         except (OSError, http.client.HTTPException, APIError) as error:
             if isinstance(error, APIError) and error.status < 500:
                 raise
+            failure = error
+        for read in range(1, ASSET_READS + 1):
             assets = api.request("GET", f"/releases/{release_id}/assets?per_page=100")
             n.require(isinstance(assets, list), "release asset list is not a list")
             same = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == name]
-            if same:
-                n.require(len(same) == 1, "duplicate release asset")
+            if not same:
+                break
+            n.require(len(same) == 1, "duplicate release asset")
+            if settled(same[0], digest) or read == ASSET_READS or same[0].get("digest") not in (None, ""):
                 return verify_asset(same[0], name, size, digest)
-            if attempt == UPLOAD_ATTEMPTS:
-                raise
-            sleep(UPLOAD_PAUSE)
+            sleep(ASSET_PAUSE)
+        if attempt == UPLOAD_ATTEMPTS:
+            if failure is not None:
+                raise failure
+            raise n.InvalidNightly(f"release asset upload did not land after {UPLOAD_ATTEMPTS} attempts: {name}")
+        sleep(UPLOAD_PAUSE)
 
 
 REF_READS = 5
