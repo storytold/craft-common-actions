@@ -42,6 +42,10 @@ class APIError(Exception):
         self.status = status
         super().__init__(f"GitHub API status {status}")
 
+# GitHub can take minutes to answer a 100-200 MB asset upload; a 30 s reply wait left nightlies
+# as drafts ("The read operation timed out") that the signer may never retry.
+UPLOAD_TIMEOUT = 600
+
 class HTTPTransport:
     """Fixed hosts, no redirects, bounded replies and streamed finite payloads."""
     def __init__(self, repository, token):
@@ -56,7 +60,7 @@ class HTTPTransport:
         headers = {"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "craft-nightly/v1"}
         body = json.dumps(data).encode() if data is not None else None
-        connection = http.client.HTTPSConnection(host, timeout=30)
+        connection = http.client.HTTPSConnection(host, timeout=30 if file is None else UPLOAD_TIMEOUT)
         try:
             if file is None:
                 if body is not None:
@@ -151,6 +155,33 @@ def verify_asset(asset, name, size, digest):
               "release asset digest is absent/mismatched")
 
 
+UPLOAD_ATTEMPTS = 3
+UPLOAD_PAUSE = 15  # seconds before an upload is tried again
+
+
+def upload_asset(api, release_id, name, directory, size, digest, sleep=None):
+    """Upload one asset to the still-private draft. A lost reply or reset connection is checked
+    against the draft: an exact asset (size and server digest) is kept, an absent one is uploaded
+    again, and any other asset under the name refuses. Nothing is deleted or overwritten."""
+    import time
+    sleep = sleep or time.sleep
+    for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        try:
+            return verify_asset(api.upload(release_id, name, directory, size), name, size, digest)
+        except (OSError, http.client.HTTPException, APIError) as error:
+            if isinstance(error, APIError) and error.status < 500:
+                raise
+            assets = api.request("GET", f"/releases/{release_id}/assets?per_page=100")
+            n.require(isinstance(assets, list), "release asset list is not a list")
+            same = [asset for asset in assets if isinstance(asset, dict) and asset.get("name") == name]
+            if same:
+                n.require(len(same) == 1, "duplicate release asset")
+                return verify_asset(same[0], name, size, digest)
+            if attempt == UPLOAD_ATTEMPTS:
+                raise
+            sleep(UPLOAD_PAUSE)
+
+
 def verify_ref(ref, ident):
     n.require(isinstance(ref, dict) and ref.get("ref") == "refs/tags/" + ident["tag"] and
               isinstance(ref.get("object"), dict) and ref["object"].get("type") == "commit" and
@@ -196,7 +227,7 @@ def publish_packet(api, ident, metadata, directory, guard=None, policy=None, *, 
         # Rehash each finite file immediately before upload, then require the
         # server-computed digest as well. A changed source never becomes public.
         n.require(n.digest_file(directory, name) == (size, digest), "staged source changed before upload")
-        verify_asset(api.upload(release_id, name, directory, size), name, size, digest)
+        upload_asset(api, release_id, name, directory, size, digest)
     assets = api.request("GET", f"/releases/{release_id}/assets?per_page=100")
     n.require(isinstance(assets, list) and len(assets) == len(metadata), "release asset set differs")
     found = set()
