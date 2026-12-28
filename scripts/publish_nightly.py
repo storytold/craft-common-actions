@@ -182,6 +182,24 @@ def upload_asset(api, release_id, name, directory, size, digest, sleep=None):
             sleep(UPLOAD_PAUSE)
 
 
+REF_READS = 5
+REF_PAUSE = 3  # seconds between reads of a just-created tag
+
+
+def read_new_ref(api, tag, sleep=None):
+    """Read back the tag this run just created. GitHub can answer 404 for a moment after the
+    create succeeds (lightcraft 52237389004), so only a 404 is read again, a few times."""
+    import time
+    sleep = sleep or time.sleep
+    for attempt in range(1, REF_READS + 1):
+        try:
+            return api.request("GET", "/git/ref/tags/" + tag)
+        except APIError as error:
+            if error.status != 404 or attempt == REF_READS:
+                raise
+            sleep(REF_PAUSE)
+
+
 def verify_ref(ref, ident):
     n.require(isinstance(ref, dict) and ref.get("ref") == "refs/tags/" + ident["tag"] and
               isinstance(ref.get("object"), dict) and ref["object"].get("type") == "commit" and
@@ -218,7 +236,7 @@ def publish_packet(api, ident, metadata, directory, guard=None, policy=None, *, 
     # orphan ref/draft. Repository policy must stop malicious force-updates;
     # this is not a client-side transaction against an authorized adversary.
     verify_ref(api.create_ref(ident["tag"], ident["source_commit"]), ident)
-    verify_ref(api.request("GET", "/git/ref/tags/" + tag), ident)
+    verify_ref(read_new_ref(api, tag), ident)
     release = api.request("POST", "/releases", {"tag_name": ident["tag"], "target_commitish": ident["source_commit"],
         "name": ident["app"] + " Nightly " + ident["tag"], "draft": True, "prerelease": True, "make_latest": "false",
         "body": body})
