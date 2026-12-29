@@ -495,6 +495,14 @@ class CredentialBoundaryTests(unittest.TestCase):
     run_setup = SettingsTests.run_setup
     closure = SettingsTests.closure
 
+    def test_pinned_workflow_before_intel_remains_admissible(self):
+        fake = FakeGitHub()
+        fake.cca[".github/workflows/nightly-release.yml"] = CALLEE.replace(
+            "  sign-macos-intel:\n    runs-on: native\n    environment: release\n    steps: []\n", "")
+        self.assertNotIn("sign-macos-intel", fake.cca[".github/workflows/nightly-release.yml"])
+        self.closure(fake)
+        self.assertEqual(fake.writes, [])
+
     def test_every_native_signer_requires_literal_release_and_other_jobs_have_none(self):
         for job in sorted(s.SIGNING_JOBS):
             for environment in (None, "other", s.GUARD):

@@ -276,6 +276,124 @@ class SigningTests(unittest.TestCase):
                 self.assertEqual(error.exception.code,1); self.assertFalse(final.parent.exists())
             self.assertEqual(list(Path(outside).iterdir()),[]); self.assertEqual(list(self.receipt_dir.iterdir()),[])
 
+    def test_apple_lookup_retries_failed_lookups_and_gives_up_after_the_limit(self):
+        failures=[s.subprocess.CalledProcessError(68,['stapler']),s.subprocess.TimeoutExpired(['spctl'],120)]
+        timeouts=[]
+        def flaky(timeout):
+            timeouts.append(timeout)
+            if failures: raise failures.pop(0)
+            return 'ok'
+        with patch.object(s.time,'sleep') as sleep:
+            self.assertEqual(s.apple_lookup(flaky),'ok')
+        self.assertEqual([c.args[0] for c in sleep.call_args_list],[s.LOOKUP_WAIT,2*s.LOOKUP_WAIT])
+        self.assertTrue(all(0 < value <= s.LOOKUP_TIMEOUT for value in timeouts))
+        calls=[]
+        def down(timeout):
+            calls.append(timeout); raise s.subprocess.CalledProcessError(68,['stapler'])
+        with patch.object(s.time,'sleep'),self.assertRaises(s.subprocess.CalledProcessError):
+            s.apple_lookup(down)
+        self.assertEqual(len(calls),s.LOOKUP_ATTEMPTS)
+
+    def test_apple_lookup_enforces_shared_deadline_and_bounded_attempt_timeouts(self):
+        now=[0.0]
+        def advance(seconds): now[0]+=seconds
+        def clock(): return now[0]
+        deadline=clock()+s.LOOKUP_BUDGET
+        # First lookup burns 5 quick failures (450 s of waits) before succeeding on attempt 6.
+        stapler_left=s.LOOKUP_ATTEMPTS-1
+        def stapler(timeout):
+            nonlocal stapler_left
+            self.assertLessEqual(timeout,s.LOOKUP_TIMEOUT)
+            self.assertLessEqual(timeout,deadline-clock())
+            if stapler_left:
+                stapler_left-=1; raise s.subprocess.CalledProcessError(68,['stapler'])
+            return 'stapled'
+        # Second lookup times out on every attempt and must stop within the remaining shared budget.
+        spctl_timeouts=[]
+        def spctl(timeout):
+            spctl_timeouts.append(timeout)
+            self.assertLessEqual(timeout,s.LOOKUP_TIMEOUT)
+            self.assertLessEqual(timeout,deadline-clock())
+            advance(timeout)
+            raise s.subprocess.TimeoutExpired(['spctl'],timeout)
+        with patch.object(s.time,'monotonic',side_effect=clock),patch.object(s.time,'sleep',side_effect=advance):
+            self.assertEqual(s.apple_lookup(stapler,deadline=deadline),'stapled')
+            with self.assertRaises(s.subprocess.TimeoutExpired):
+                s.apple_lookup(spctl,deadline=deadline)
+            # Exhausted deadline fails closed without invoking the lookup or sleeping.
+            with self.assertRaises(s.subprocess.TimeoutExpired):
+                s.apple_lookup(lambda timeout:self.fail('must not run past deadline'),deadline=deadline)
+        self.assertGreater(len(spctl_timeouts),0)
+        self.assertLess(len(spctl_timeouts),s.LOOKUP_ATTEMPTS)
+        self.assertLessEqual(clock(),deadline)
+        # Both macOS verify jobs leave setup/teardown headroom beyond the shared lookup budget.
+        release=(ROOT/'.github/workflows/nightly-release.yml').read_text()
+        for job in ('verify-macos','verify-macos-intel'):
+            block=re.split(r'\n  [A-Za-z0-9_-]+:\n',release.split('  '+job+':\n',1)[1],maxsplit=1)[0]
+            limit=int(re.search(r'(?m)^    timeout-minutes: ([0-9]+)$',block)[1])*60
+            self.assertLessEqual(s.LOOKUP_BUDGET+300,limit)
+
+    def test_mac_verify_does_not_retry_gatekeeper_denial_and_shares_lookup_budget(self):
+        archive=self.root/'mac-denial.zip'; archive.write_bytes(b'synthetic zip')
+        details=('Identifier=ai.storyteller.photocraft.nightly\nAuthority=Developer ID Application: Fixture\nTeamIdentifier=ABCDEFGHIJ\n'
+                 'Timestamp=Fixture\nCodeDirectory v=20500 flags=0x10000(runtime) hashes=fixture\n')
+        gatekeeper='/x/PhotoCraft Nightly.app: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Fixture (ABCDEFGHIJ)\n'
+        rejected='/x/PhotoCraft Nightly.app: rejected\nsource=Unnotarized Developer ID\n'
+        env={**self.env,'NIGHTLY_APPLE_TEAM_ID':'ABCDEFGHIJ'}
+        stapler_timeouts=[]
+        def tool(argv,**kw):
+            if 'stapler' in argv: stapler_timeouts.append(kw.get('timeout'))
+            return 'arm64' if str(argv[0])=='/usr/bin/lipo' else ''
+        def make_deny(body,calls):
+            def run(argv,**kw):
+                if argv[0]=='/usr/sbin/spctl':
+                    calls.append(kw.get('timeout'))
+                    return s.subprocess.CompletedProcess(argv,3,body.encode(),b'')
+                return s.subprocess.CompletedProcess(argv,0,details.encode(),b'')
+            return run
+        # Exit 3 is Gatekeeper's completed assessment denial: fail closed immediately with no retries,
+        # even if stdout were somehow crafted to look accepted.
+        for index,body in enumerate((rejected,gatekeeper)):
+            spctl_calls=[]
+            with self.subTest(denial=index),patch.object(s.u,'verify_archive'),patch.object(s,'command',side_effect=tool),\
+                 patch.object(s.subprocess,'run',side_effect=make_deny(body,spctl_calls)),patch.object(s.time,'sleep') as sleep,\
+                 self.assertRaisesRegex(ValueError,'Gatekeeper'):
+                s.mac_verify(archive,self.case.prepared['version'],{},env,self.root/f'mac-deny{index}')
+            self.assertEqual(len(spctl_calls),1)
+            sleep.assert_not_called()
+        self.assertTrue(stapler_timeouts and all(t is not None and 0 < t <= s.LOOKUP_TIMEOUT for t in stapler_timeouts))
+        # A non-denial spctl error (e.g. exit 1 subsystem/lookup failure) IS retried and recovers.
+        spctl_results=[s.subprocess.CompletedProcess(['/usr/sbin/spctl'],1,b'errSecInternalComponent',b''),
+                       s.subprocess.CompletedProcess(['/usr/sbin/spctl'],0,gatekeeper.encode(),b'')]
+        def flaky_spctl(argv,**kw):
+            if argv[0]=='/usr/sbin/spctl': return spctl_results.pop(0)
+            return s.subprocess.CompletedProcess(argv,0,details.encode(),b'')
+        with patch.object(s.u,'verify_archive'),patch.object(s,'command',side_effect=tool),\
+             patch.object(s.subprocess,'run',side_effect=flaky_spctl),patch.object(s.time,'sleep') as sleep:
+            self.assertEqual(s.mac_verify(archive,self.case.prepared['version'],{},env,self.root/'mac-recover'),'ABCDEFGHIJ')
+        self.assertEqual(len(sleep.call_args_list),1)
+        # Stapler retries and spctl timeouts inside mac_verify share one deadline within LOOKUP_BUDGET.
+        now=[0.0]
+        def advance(seconds): now[0]+=seconds
+        stapler_left=[s.LOOKUP_ATTEMPTS-1]
+        def slow_tool(argv,**kw):
+            if 'stapler' in argv:
+                self.assertLessEqual(kw['timeout'],s.LOOKUP_TIMEOUT)
+                if stapler_left[0]:
+                    stapler_left[0]-=1; raise s.subprocess.CalledProcessError(68,argv)
+            return 'arm64' if str(argv[0])=='/usr/bin/lipo' else ''
+        def hanging_spctl(argv,**kw):
+            if argv[0]=='/usr/sbin/spctl':
+                advance(kw['timeout'])
+                raise s.subprocess.TimeoutExpired(argv,kw['timeout'])
+            return s.subprocess.CompletedProcess(argv,0,details.encode(),b'')
+        with patch.object(s.u,'verify_archive'),patch.object(s,'command',side_effect=slow_tool),\
+             patch.object(s.subprocess,'run',side_effect=hanging_spctl),\
+             patch.object(s.time,'monotonic',side_effect=lambda:now[0]),patch.object(s.time,'sleep',side_effect=advance),\
+             self.assertRaises(s.subprocess.TimeoutExpired):
+            s.mac_verify(archive,self.case.prepared['version'],{},env,self.root/'mac-budget')
+        self.assertLessEqual(now[0],s.LOOKUP_BUDGET)
+
     def test_mac_verify_accepts_owned_output_with_links_inside_the_extracted_bundle(self):
         # The boundary confines the verification directory, not bundle contents: framework
         # links are produced by ditto and judged only by codesign/stapler/spctl (mocked here).

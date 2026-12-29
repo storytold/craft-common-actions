@@ -171,7 +171,7 @@ class SignLinuxTests(unittest.TestCase):
 class SigningWiringTests(unittest.TestCase):
     def test_the_release_job_signs_with_the_linux_key(self):
         self.assertIn("LINUX_SIGNING_KEY", WORKFLOW["on"]["workflow_call"]["secrets"])
-        draft = next(s for s in WORKFLOW["jobs"]["release"]["steps"] if s.get("uses", "").startswith("storytold/craft-common-actions/actions/draft-release@"))
+        draft = next(s for s in WORKFLOW["jobs"]["release"]["steps"] if s.get("uses") == "$/actions/draft-release")
         self.assertEqual(draft["with"]["signing-key"], "${{ github.ref == 'refs/heads/release' && secrets.LINUX_SIGNING_KEY || '' }}")
         names = [s.get("name") for s in DRAFT["runs"]["steps"]]
         # Embedded signatures change the rpm and deb files, so they come before the checksums.
@@ -193,7 +193,7 @@ class SigningWiringTests(unittest.TestCase):
         self.assertEqual(job["env"]["OCI_SIGNATURES_READY"], "${{ vars.LINUX_OCI_SIGNATURES_READY }}")
         self.assertLess(imported, names.index("Build the Flatpak bundle"))
         upload = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
-        self.assertEqual(upload["with"]["name"], "staged-flatpak-oci-${{ matrix.arch }}")
+        self.assertEqual(upload["with"]["name"], "staged-flatpak-oci-${{ needs.version.outputs.version }}-${{ matrix.arch }}")
         self.assertEqual(upload["with"]["path"], "dist/release/*.oci-layout.tar")
         stage = next(s for s in job["steps"] if s.get("name") == "Stage Flatpak OCI layout without registry access")
         self.assertIn("dist/release/$base.oci-manifest.json", stage["run"])

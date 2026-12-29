@@ -133,6 +133,8 @@ class CandidateTests(unittest.TestCase):
     def setUp(self):
         self.f = Fixture()
         nap = patch.object(c, 'RETRY_DELAY', 0, create=True); nap.start(); self.addCleanup(nap.stop)
+        # A missing analysis is refused at once in tests; the wait has its own test.
+        wait = patch.object(c, 'ANALYSIS_WAIT', 0); wait.start(); self.addCleanup(wait.stop)
 
     def admit(self, now=NOW):
         return c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=now)
@@ -593,6 +595,19 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(receipt['workflows'][0]['jobs'][0]['name'], 'Test')
             self.assertEqual(self.revalidate(receipt), receipt)
 
+    def test_mutually_exclusive_non_required_jobs_with_one_skipped_sibling_are_admitted(self):
+        # Mutually exclusive non-required helper jobs (e.g. gate / cache replace) can have
+        # one executed sibling and one skipped sibling sharing a display name.
+        ran = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'gate / cache replace',
+               'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
+               'status': 'completed', 'conclusion': 'success', 'completed_at': DONE}
+        skipped = {**ran, 'id': 703, 'conclusion': 'skipped',
+                   'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/704'}
+        with self._jobs_reply([ran, skipped]):
+            receipt = self.admit()
+            self.assertEqual(receipt['workflows'][0]['jobs'][0]['name'], 'Test')
+            self.assertEqual(self.revalidate(receipt), receipt)
+
     def test_duplicate_non_skipped_or_required_job_names_still_refuse(self):
         skipped = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'Other',
                    'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
@@ -736,6 +751,39 @@ class CandidateTests(unittest.TestCase):
         for reply in ({'total_count': 2, 'jobs': [{'id': 1}]}, {'total_count': 2, 'jobs': [{'id': 1}, {'id': 1}]}):
             with patch.object(self.f.github, 'request', return_value=reply), self.assertRaises(ValueError):
                 c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
+
+    @patch.object(c, 'ANALYSIS_WAIT', 10 * 60)
+    def test_admission_waits_for_a_late_sonar_analysis_then_refuses_after_the_bound(self):
+        calls = []
+        def late(*a, **k):
+            calls.append(1)
+            if len(calls) < 3: raise c.NotAnalysed('no Sonar main analysis of exact candidate C')
+            return 'admitted'
+        with patch.object(c, '_admit_once', side_effect=late), patch.object(c.time, 'sleep') as sleep:
+            self.assertEqual(c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0), 'admitted')
+        self.assertEqual(len(calls), 3); self.assertEqual(sleep.call_count, 2)
+        clock = iter(range(0, 10 ** 6, c.ANALYSIS_POLL))
+        with patch.object(c, '_admit_once', side_effect=c.NotAnalysed('no Sonar main analysis of exact candidate C')), \
+             patch.object(c.time, 'sleep'), patch.object(c.time, 'monotonic', side_effect=lambda: next(clock)), \
+             self.assertRaisesRegex(ValueError, 'no Sonar main analysis'):
+            c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0)
+        # Any other refusal is not waited on.
+        with patch.object(c, '_admit_once', side_effect=c.n.InvalidNightly('gate failed')), patch.object(c.time, 'sleep') as sleep, \
+             self.assertRaisesRegex(ValueError, 'gate failed'):
+            c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0)
+        sleep.assert_not_called()
+
+    def test_a_list_that_grows_while_read_is_read_again_and_one_that_keeps_moving_refuses(self):
+        page = lambda total, first: {'total_count': total, 'jobs': [{'id': i} for i in range(first, first + 100)]}
+        # First read: page 1 says 150, page 2 says 151 (a check run landed). Second read is stable.
+        replies = [page(150, 0), page(151, 100), page(151, 0), {'total_count': 151, 'jobs': [{'id': i} for i in range(100, 151)]}]
+        with patch.object(self.f.github, 'request', side_effect=replies), patch.object(c.time, 'sleep') as sleep:
+            rows = c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
+        self.assertEqual([r['id'] for r in rows], list(range(151))); sleep.assert_called_once_with(c.LIST_WAIT)
+        moving = [page(150 + i, 0) if i % 2 == 0 else page(150 + i, 100) for i in range(2 * c.LIST_ATTEMPTS)]
+        with patch.object(self.f.github, 'request', side_effect=moving), patch.object(c.time, 'sleep'), \
+             self.assertRaisesRegex(ValueError, 'pagination total'):
+            c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
 
     def test_actual_security_rating_is_supported_not_replaced_with_count_metric(self):
         self.assertEqual(self.f.policy['sonar']['accepted_conditions'][0]['metric'], 'new_security_rating')

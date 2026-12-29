@@ -30,16 +30,17 @@ CHUNK = 1024 * 1024
 DEFAULT_APP = apps.DEFAULT_APP  # only when NIGHTLY_APP is unset; see nightly_app.current_name()
 # A Linux tar may start its GUI through the canonical launcher (scripts/nightly-launcher.sh.in).
 MAX_LAUNCHER = 4096
-FORMATS = {"linux-x86_64": ("tar_gz", "x86_64-unknown-linux-gnu"), "macos-aarch64": ("portable_zip", "aarch64-apple-darwin")}
+FORMATS = {"linux-x86_64": ("tar_gz", "x86_64-unknown-linux-gnu"), "macos-aarch64": ("portable_zip", "aarch64-apple-darwin"),
+           "macos-x86_64": ("portable_zip", "x86_64-apple-darwin")}
 
 def isolation(app=None):
     app = app or apps.current_name()
     return {"package_identity":apps.App(app).identity, "profile_contract":"nightly", "profile_version":1, "associations":"none"}
 
-def contracts(app=None):
+def contracts(app=None, platforms=()):
     """The private Unix producer contract for every Unix target of the app's registry row."""
     app = app or apps.current_name()
-    names = apps.App(app)
+    names = apps.App(app, apps.macos_registry(apps.load_registry(), app, platforms))
     result = {}
     for platform, (fmt, rust_target) in FORMATS.items():
         if platform not in names.platforms: continue
@@ -56,12 +57,13 @@ CONTRACTS = contracts("photocraft")
 ADMISSION = {
     "linux-x86_64": {"status":"feed-admitted", "feed_admitted":True, "runtime_qualified":False},
     "macos-aarch64": {"status":"feed-admitted", "feed_admitted":True, "runtime_qualified":False},
+    "macos-x86_64": {"status":"feed-admitted", "feed_admitted":True, "runtime_qualified":False},
 }
 
 def pending_contract(pending, platform, app=None):
     """The app's Unix producer row, from its registry row; a pending file, if given, must match it."""
     app = app or apps.current_name()
-    owned = contracts(app)
+    owned = contracts(app, [platform])
     n.require(platform in owned and platform in ADMISSION, "unsupported private Unix target")
     expected = {**owned[platform], "isolation":isolation(app), **ADMISSION[platform]}
     if pending is None:
@@ -113,7 +115,7 @@ def check_prepared(registry, pending, platform, prepared, cargo, version, enviro
 def require_build_policy(platform):
     # macOS compiles and smokes its ad-hoc (linker) signed GUI in the secret-free
     # producer job only; Developer ID/notarization is the separate release signer's job.
-    n.require(platform in CONTRACTS,"unsupported private Unix target")
+    n.require(platform in FORMATS,"unsupported private Unix target")
 
 def canonical_version(version):
     n.require(isinstance(version,str) and len(version)<=128 and re.fullmatch(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-nightly\.([0-9]{8})\.[1-9][0-9]*\.[1-9][0-9]*\.g[0-9a-f]{12}',version), "noncanonical immutable nightly version")
@@ -175,7 +177,7 @@ def verify_launcher(text, app):
 def verify_archive(pending,platform,archive,version,output=None,app=None):
     app = app or apps.current_name()
     row = pending_contract(pending,platform,app)
-    names_ = apps.App(app)
+    names_ = apps.App(app, apps.macos_registry(apps.load_registry(), app, [platform]))
     bundle = names_.bundle; plist_name = bundle+'/Contents/Info.plist'
     gui = names_.binary(platform)
     canonical_version(version)
@@ -209,7 +211,7 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
             required_dirs.update(ancestors)
             if not is_dir: files.add(key)
             names.add(key)
-            if platform=='macos-aarch64':
+            if platform in ('macos-aarch64', 'macos-x86_64'):
                 n.require(name==bundle or name.startswith(bundle+'/'),"Mac ZIP must contain exactly one nightly app bundle")
             n.require(type(size) is int and 0<=size<=n.MAX_ASSET_BYTES,"member exceeds size bound")
             total+=size
@@ -282,7 +284,8 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
                 verify_launcher(launcher[0],app)
         else:
             n.require(launcher is None,"the Mac entrypoint must be the bundle executable")
-            n.require(len(entry_header)>=32 and entry_header[:4]==b'\xcf\xfa\xed\xfe' and int.from_bytes(entry_header[4:8],'little')==0x0100000c and int.from_bytes(entry_header[12:16],'little')==2,"not a thin aarch64 Mach-O payload")
+            cpu_type = 0x01000007 if platform == "macos-x86_64" else 0x0100000c
+            n.require(len(entry_header)>=32 and entry_header[:4]==b'\xcf\xfa\xed\xfe' and int.from_bytes(entry_header[4:8],'little')==cpu_type and int.from_bytes(entry_header[12:16],'little')==2,f"not a thin {platform} Mach-O payload")
             n.require(isinstance(plist,dict) and plist.get('CFBundleExecutable')==PurePosixPath(gui).name and gui==bundle+'/Contents/MacOS/'+PurePosixPath(gui).name and plist.get('CFBundleIdentifier')==names_.identity,"nightly Mac bundle identity mismatch")
             n.require(plist.get(names_.plist_version_key)==version,f"missing/mismatched full {names_.plist_version_key}; numeric fallback forbidden")
             n.require(isinstance(plist.get('CFBundleVersion'),str) and re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,2}){0,2}',plist['CFBundleVersion']),"invalid Apple numeric bundle version")

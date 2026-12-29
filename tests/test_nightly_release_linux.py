@@ -451,13 +451,14 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
     def test_validator_downloads_every_supported_platform_artifact_exactly(self):
         validate = job_block(self.release, 'validate')
         downloads = [step for step in steps(validate) if 'actions/download-artifact@' in step]
-        platforms = ('linux-x86_64', 'macos-aarch64', 'windows-x86_64')
+        platforms = ('linux-x86_64', 'macos-aarch64', 'macos-x86_64', 'windows-x86_64')
         pkg_kinds = (
             'nightly-linux-packages-x86_64',
             'nightly-linux-packages-aarch64',
             'nightly-linux-arch-aarch64',
             'nightly-freebsd-x86_64',
             'nightly-freebsd-aarch64',
+            'nightly-web-wasm32',
         )
         self.assertEqual(len(downloads), len(platforms) + len(pkg_kinds))
         for platform in platforms:

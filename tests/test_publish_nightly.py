@@ -178,8 +178,79 @@ class PublisherTests(unittest.TestCase):
         self.api = FakeAPI(self.ident, self.metadata)
         def fail_upload(*args): raise p.APIError(500)
         self.api.upload = fail_upload
-        with self.assertRaises(p.APIError): self.publish()
+        with patch.object(p, "UPLOAD_PAUSE", 0), self.assertRaises(p.APIError): self.publish()
         self.assertFalse(any(c[0] in {"PATCH", "DELETE"} for c in self.api.calls))
+
+    def test_lost_upload_reply_is_checked_against_the_draft_and_never_clobbers(self):
+        def flaky(lost_after_create, failures):
+            api = FakeAPI(self.ident, self.metadata); real = api.upload; left = [failures]
+            def upload(release_id, name, directory, size):
+                if left[0]:
+                    left[0] -= 1
+                    if lost_after_create: real(release_id, name, directory, size)
+                    raise ConnectionResetError(10054, "forcibly closed")
+                return real(release_id, name, directory, size)
+            api.upload = upload
+            return api
+        with patch.object(p, "UPLOAD_PAUSE", 0):
+            for lost_after_create in (False, True):
+                with self.subTest(lost_after_create=lost_after_create):
+                    self.api = flaky(lost_after_create, 2)
+                    self.publish()
+                    self.assertTrue(self.api.published)
+                    self.assertEqual(sorted(a["name"] for a in self.api.assets), sorted(self.metadata))
+                    self.assertFalse(any(c[0] == "DELETE" for c in self.api.calls))
+            self.api = flaky(False, p.UPLOAD_ATTEMPTS)
+            with self.assertRaises(ConnectionResetError): self.publish()
+            self.assertFalse(self.api.published)
+            # A partial asset under the name is never replaced.
+            api = FakeAPI(self.ident, self.metadata); release = 7; name = sorted(self.metadata)[0]
+            api.assets.append({"name": name, "size": 1, "state": "starter", "digest": None})
+            def reset(*args): raise ConnectionResetError(10054, "forcibly closed")
+            api.upload = reset
+            with self.assertRaises(n.InvalidNightly):
+                p.upload_asset(api, release, name, "UNUSED", *self.metadata[name], sleep=lambda s: None)
+            # A reply whose digest GitHub has not filled in yet waits for the draft's copy to settle.
+            api = FakeAPI(self.ident, self.metadata); size, digest = self.metadata[name]; reads = []
+            pending = {"name": name, "size": size, "state": "uploaded", "digest": None}
+            def pending_upload(*args): api.assets.append(dict(pending)); return dict(pending)
+            def settle(method, suffix, data=None):
+                reads.append(suffix)
+                if len(reads) == 2: api.assets[0]["digest"] = "sha256:" + digest
+                return api.assets
+            api.upload = pending_upload; api.request = settle
+            p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
+            self.assertEqual(len(api.assets), 1)
+            # A digest that is present but different refuses at once, with no second upload.
+            api = FakeAPI(self.ident, self.metadata); uploads = []
+            def wrong(*args): uploads.append(args); return {**pending, "digest": "sha256:" + "0" * 64}
+            api.upload = wrong
+            with self.assertRaises(n.InvalidNightly):
+                p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
+            self.assertEqual(len(uploads), 1)
+            # A client error is not a lost reply: no retry.
+            api = FakeAPI(self.ident, self.metadata); calls = []
+            def denied(*args): calls.append(args); raise p.APIError(422)
+            api.upload = denied
+            with self.assertRaises(p.APIError):
+                p.upload_asset(api, release, name, "UNUSED", *self.metadata[name], sleep=lambda s: None)
+            self.assertEqual(len(calls), 1)
+
+    def test_just_created_tag_is_read_again_only_after_404(self):
+        replies = [p.APIError(404), p.APIError(404), {"ok": 1}]
+        api = types.SimpleNamespace(calls=[])
+        def request(method, suffix, data=None):
+            api.calls.append((method, suffix)); reply = replies.pop(0)
+            if isinstance(reply, Exception): raise reply
+            return reply
+        api.request = request
+        self.assertEqual(p.read_new_ref(api, "t", sleep=lambda s: None), {"ok": 1})
+        self.assertEqual(api.calls, [("GET", "/git/ref/tags/t")] * 3)
+        replies[:] = [p.APIError(404)] * p.REF_READS
+        with self.assertRaises(p.APIError): p.read_new_ref(api, "t", sleep=lambda s: None)
+        replies[:] = [p.APIError(500)]; api.calls.clear()
+        with self.assertRaises(p.APIError): p.read_new_ref(api, "t", sleep=lambda s: None)
+        self.assertEqual(len(api.calls), 1)
 
     def test_digest_or_asset_set_or_returned_source_mismatch_does_not_publish(self):
         for field in ("bad_digest", "extra", "wrong_source"):
@@ -216,6 +287,10 @@ class PublisherTests(unittest.TestCase):
             with self.assertRaises(p.APIError):
                 transport.request("GET", "/releases")
             connection.assert_called_once_with("api.github.com", timeout=30)
+            connection.reset_mock(); response.status = 201
+            transport.exchange("uploads.github.com", "POST", "/repos/storytold/photocraft/releases/1/assets?name=a", file=io.BytesIO(b"x"), size=1)
+            connection.assert_called_once_with("uploads.github.com", timeout=p.UPLOAD_TIMEOUT)
+            self.assertGreaterEqual(p.UPLOAD_TIMEOUT, 600)  # GitHub can take minutes to answer a large upload
         with self.assertRaises(n.InvalidNightly): p.HTTPTransport("attacker/photocraft", "FAKE")
 
     def test_same_run_dedicated_artifacts_and_literal_disabled_publication(self):

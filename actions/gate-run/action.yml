@@ -21,7 +21,17 @@ runs:
       env:
         GATE: ${{ inputs.command }}
         GATE_TIMEOUT: ${{ inputs.timeout-minutes }}
+      # Cargo's default transport for git dependencies (libgit2's own) waits forever on a connection
+      # that stops sending. With any `http` setting cargo uses curl for them, which ends a transfer
+      # that stays under 10 bytes/s for this many seconds, and CARGO_NET_RETRY then retries it.
+      # Cargo reads HTTP_TIMEOUT only when neither CARGO_HTTP_TIMEOUT nor a config file sets
+      # `http.timeout`, and rust-cache, which hashes CARGO_* variables, leaves it out of its key.
+      # From Rust 1.101 cargo fetches with the `git` command by default and passes it no timeout, so
+      # CARGO_NET_GIT_FETCH_WITH_CLI=false keeps cargo's own transport. It is exported here, after
+      # rust-cache, so it is not in the cache key.
       run: |
+        export HTTP_TIMEOUT="${HTTP_TIMEOUT:-60}"
+        export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-false}"
         printf '%s\n' "$GATE" > "$RUNNER_TEMP/gate.sh"
         if [[ ! "$GATE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || ! timeout --version >/dev/null 2>&1; then
           [[ "$GATE_TIMEOUT" =~ ^0*$ ]] || echo "::warning title=Gate timeout not set::gate-timeout-minutes '$GATE_TIMEOUT' needs a whole number of minutes and GNU timeout"

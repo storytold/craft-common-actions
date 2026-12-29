@@ -86,6 +86,13 @@ on:
         type: boolean
         required: false
         default: false
+      cargo-git-fetch-with-cli:
+        description: >-
+          Fetch git dependencies with the git command instead of cargo's own transport, for a
+          repository that needs git's credentials or configuration. Sets CARGO_NET_GIT_FETCH_WITH_CLI.
+        type: boolean
+        required: false
+        default: false
       build-cache:
         description: >-
           Restore and save the instrumented archive build's dependency cache (about 1.3 GB, saved on
@@ -109,6 +116,32 @@ on:
         type: number
         required: false
         default: 2
+      archive-build-env:
+        description: >-
+          Newline-separated NAME=value environment variables for the instrumented coverage build
+          (the sharded test archive, or the single-job cargo llvm-cov build), e.g.
+          VECTORCRAFT_EMBED_FONTS=1 to compile fonts into the test binaries. Each name must be a
+          shell identifier outside the reserved names the workflow itself uses; a malformed line
+          or a reserved name fails the build. Empty sets none. Test shards do not receive these
+          variables; the single-job build also runs its tests with them set.
+        type: string
+        required: false
+        default: ""
+      sonar-required:
+        description: >-
+          Migration flag, false by default. true means the token must be present on trusted runs
+          (push, same-repository pull request, manual dispatch, workflow_run, schedule or merge_group): a missing token
+          fails the scan job and names the missing secret. It also means the quality gate is
+          enforced: the scan waits for the SonarCloud quality gate and fails when the gate fails.
+          false keeps a run with no token green with a warning, and its job summary says analysis
+          did not run, so that check is not evidence of a scan; the quality gate is not enforced.
+          Set true once the caller's token is provisioned. Untrusted runs (fork pull requests, a pull
+          request with no head repository, and unrecognised events) are summary-only whether or not a
+          token is present, so they are never failed by it. Dependabot runs never receive Actions
+          secrets, so they are never failed by it either.
+        type: boolean
+        required: false
+        default: false
     secrets:
       SONAR_TOKEN:
         description: "Legacy or repository-level SonarCloud analysis token"
@@ -130,6 +163,13 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+  # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
+  HTTP_TIMEOUT: 60
+  # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+  CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
 
 jobs:
   plan:
@@ -141,7 +181,7 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           # Ubuntu Pro APT hooks use esm.ubuntu.com for security-update metadata.
@@ -195,6 +235,10 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
           SHARDS: ${{ inputs.shards }}
+          EVENT_NAME: ${{ github.event_name }}
+          # Only a pull_request event has a head repository; push and the other events leave it empty.
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPOSITORY: ${{ github.repository }}
         run: |
           # The matrix caps at 256 jobs, and nextest partitions need whole numbers.
           case "$SHARDS" in
@@ -204,8 +248,19 @@ jobs:
             echo "::error::shards must be at most 256 (the GitHub Actions matrix limit), got $SHARDS"
             exit 1
           fi
-          # Same gate as the scan job: no token or no Rust workspace means no coverage to shard.
-          if [ -n "$SONAR_TOKEN" ] && [ -f Cargo.toml ]; then
+          # BEGIN trusted-origin
+          # Default-deny: only events that run trusted code, or a pull request from this repository,
+          # are trusted. This block is identical in the plan and scan jobs; a test requires that.
+          trusted_origin=false
+          case "$EVENT_NAME" in
+            push|workflow_dispatch|workflow_run|merge_group|schedule) trusted_origin=true ;;
+            pull_request)
+              if [ -n "$HEAD_REPOSITORY" ] && [ "$HEAD_REPOSITORY" = "$BASE_REPOSITORY" ]; then trusted_origin=true; fi ;;
+          esac
+          # END trusted-origin
+          # Same gate as the scan job: an untrusted origin, no token or no Rust workspace means no
+          # coverage to shard. A token on an untrusted run is not even checked for.
+          if [ "$trusted_origin" = true ] && [ -n "$SONAR_TOKEN" ] && [ -f Cargo.toml ]; then
             echo "matrix={\"shard\":[$(seq -s, 1 "$SHARDS")]}" >>"$GITHUB_OUTPUT"
           else
             echo 'matrix={"shard":[]}' >>"$GITHUB_OUTPUT"
@@ -221,7 +276,7 @@ jobs:
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           # Ubuntu Pro APT hooks use esm.ubuntu.com for security-update metadata.
@@ -317,7 +372,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component llvm-tools-preview
           rustup default stable
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-llvm-cov,cargo-nextest@0.9.150
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -346,6 +401,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           SQLX_OFFLINE_INPUT: ${{ inputs.sqlx-offline }}
           CARGO_FEATURES: ${{ inputs.cargo-features }}
+          ARCHIVE_BUILD_ENV: ${{ inputs.archive-build-env }}
         run: |
           # Opt-in build settings; validated because they reach the cargo command line.
           if [[ ! "$CARGO_FEATURES" =~ ^[A-Za-z0-9_/,-]*$ ]]; then
@@ -353,15 +409,54 @@ jobs:
             exit 1
           fi
           if [ "$SQLX_OFFLINE_INPUT" = true ]; then export SQLX_OFFLINE=true; fi
-          features=()
-          if [ -n "$CARGO_FEATURES" ]; then features=(--features "$CARGO_FEATURES"); fi
+          # archive-build-env: NAME=value lines, split on the first '='. Validated because the names
+          # reach every cargo and rustc process; blank lines are skipped. Lines are collected first and
+          # exported only after the working variables below exist. Those variables use the reserved
+          # __craft_archive_ prefix, and names with that prefix are rejected, so no accepted NAME can
+          # collide with a working variable and lose or change its value during export. Names the
+          # runner or this step itself relies on after export (GITHUB_*, RUNNER_*, PATH and the
+          # step's own variables) are likewise rejected, so an accepted line cannot redirect the
+          # step's bookkeeping or be silently overwritten by a later assignment.
+          unset __craft_archive_pairs __craft_archive_line
+          __craft_archive_pairs=()
+          while IFS= read -r __craft_archive_line; do
+            if [[ -z "${__craft_archive_line//[[:space:]]/}" ]]; then continue; fi
+            if [[ ! "$__craft_archive_line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+              echo "::error::archive-build-env lines must be NAME=value, got '$__craft_archive_line'"
+              exit 1
+            fi
+            case "${BASH_REMATCH[1]}" in
+              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|              ARCHIVE_BUILD_ENV|CARGO_FEATURES|SQLX_OFFLINE|RANDOM|SECONDS|LINENO|HISTCMD|PIPESTATUS|FUNCNAME|BASHOPTS|BASH_VERSINFO|BASH_SOURCE|BASH_LINENO|SHELLOPTS|EUID|UID|PPID|GROUPS|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|              RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|CARGO_BUILD_JOBS|RUST_TEST_THREADS|CRAFT_HOSTILE_DIVISOR|PROPTEST_CASES|nextest_config|test_status)
+                echo "::error::archive-build-env name '${BASH_REMATCH[1]}' is reserved for the workflow's own bookkeeping"
+                exit 1 ;;
+            esac
+            __craft_archive_pairs+=("$__craft_archive_line")
+          done <<< "$ARCHIVE_BUILD_ENV"
+          # Feature flags live in positional parameters, which no NAME=value line can set.
+          if [ -n "$CARGO_FEATURES" ]; then set -- --features "$CARGO_FEATURES"; else set --; fi
+          for __craft_archive_line in "${__craft_archive_pairs[@]}"; do export "$__craft_archive_line"; done
           # show-env sets the instrumentation flags the same way the unsharded run gets them.
           # shellcheck disable=SC1090 # generated by cargo-llvm-cov at runtime
           source <(cargo llvm-cov show-env --sh)
-          cargo nextest archive --workspace "${features[@]}" --archive-file nextest-archive.tar.zst
-          # env!("CARGO_BIN_EXE_<name>") compiles this target directory's absolute path into
-          # every test that runs a workspace binary; the shards link it to their extracted copy.
+          # env!("CARGO_BIN_EXE_<name>") and env!("OUT_DIR") compile this target directory's absolute
+          # path into the tests that read them; the shards link it to their extracted copy. Build
+          # script output stays in it even when the caller configures a separate build directory.
           cargo metadata --format-version 1 --no-deps | jq -r .target_directory > target-dir.txt
+          CARGO_BUILD_BUILD_DIR="$(cat target-dir.txt)"
+          export CARGO_BUILD_BUILD_DIR
+          # nextest archives only the files directly in a build script's OUT_DIR. List the OUT_DIR of
+          # each workspace package with a test binary as an extra path, so tests also find the folders
+          # written there.
+          # A `profile.default.archive.include` in the caller's own nextest config replaces this list.
+          nextest_config="$RUNNER_TEMP/nextest-out-dirs.toml"
+          cargo nextest list --workspace "$@" --list-type binaries-only --message-format json > "$RUNNER_TEMP/test-binaries.json"
+          jq -r '"[profile.default]", "archive.include = [",
+            ((."rust-build-meta"."build-script-out-dirs" // {}) | [.[]] | unique[] |
+              "  { path = \(tojson), relative-to = \"target\", depth = \"infinite\", on-missing = \"error\" },"),
+            "]"' "$RUNNER_TEMP/test-binaries.json" > "$nextest_config"
+          cat "$nextest_config"
+          cargo nextest archive --workspace "$@" --archive-file nextest-archive.tar.zst \
+            --tool-config-file "craft-sonarcloud:$nextest_config"
       - name: Record the toolchain that built the archive
         run: |
           rustc -vV | sed -n 's/^release: //p' > rustc-release.txt
@@ -387,7 +482,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           # Ubuntu Pro APT hooks use esm.ubuntu.com for security-update metadata.
@@ -465,7 +560,7 @@ jobs:
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.150
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -500,6 +595,10 @@ jobs:
           mkdir -p "$(dirname "$target_dir")" "$NEXTEST_EXTRACT_DIR"
           ln -s "$NEXTEST_EXTRACT_DIR/target" "$target_dir"
           echo "$target_dir -> $NEXTEST_EXTRACT_DIR/target"
+      # nextest and the tests that start cargo use the stable release the build job installs. The
+      # runner image's copy can be older.
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Run this shard's tests
         env:
           # nextest runs each test in its own process. %4m merges the profiles of every process of
@@ -513,6 +612,8 @@ jobs:
           NEXTEST_EXTRACT_DIR: ${{ runner.temp }}/nextest-archive
         run: |
           mkdir -p profraw
+          # The same property test cases on every run, so a random case fails no unrelated change.
+          export PROPTEST_RNG_SEED=1592629887
           if [ "${SAMPLED_RUST_TESTS:-false}" = true ]; then
             export CRAFT_HOSTILE_DIVISOR=8 PROPTEST_CASES=64
             echo 'Rust coverage uses the Workspace gate case budgets (hostile divisor 8, proptest cases 64).'
@@ -611,7 +712,7 @@ jobs:
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           # Ubuntu Pro APT hooks use esm.ubuntu.com for security-update metadata.
@@ -667,13 +768,67 @@ jobs:
         id: token
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
+          SONAR_REQUIRED: ${{ inputs.sonar-required }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          # Only a pull_request event has a head repository; push and the other events leave it empty.
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPOSITORY: ${{ github.repository }}
         run: |
+          # BEGIN trusted-origin
+          # Default-deny: only events that run trusted code, or a pull request from this repository,
+          # are trusted. This block is identical in the plan and scan jobs; a test requires that.
+          trusted_origin=false
+          case "$EVENT_NAME" in
+            push|workflow_dispatch|workflow_run|merge_group|schedule) trusted_origin=true ;;
+            pull_request)
+              if [ -n "$HEAD_REPOSITORY" ] && [ "$HEAD_REPOSITORY" = "$BASE_REPOSITORY" ]; then trusted_origin=true; fi ;;
+          esac
+          # END trusted-origin
+          # An untrusted run is summary-only even when a token is present: it runs no build, test or
+          # scan, so fork code never sees the token. Both sonar-required values exit 0 here.
+          if [ "$trusted_origin" != true ]; then
+            echo "available=false" >>"$GITHUB_OUTPUT"
+            echo "::notice::This $EVENT_NAME run is not from a trusted origin, so the instrumented tests and SonarCloud analysis did not run."
+            {
+              echo "### SonarCloud did not run"
+              echo
+              echo "This $EVENT_NAME run is not from a trusted origin: it is a pull request from a fork, a pull request with no head repository, or an event this workflow does not treat as trusted. Analysis did not run because the run is not from a trusted origin, even if a token is present. The instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ -n "$SONAR_TOKEN" ]; then
             echo "available=true" >>"$GITHUB_OUTPUT"
-          else
-            echo "available=false" >>"$GITHUB_OUTPUT"
-            echo "::notice::SONAR_TOKEN is not available (e.g. a fork pull request); skipping SonarCloud scan."
+            exit 0
           fi
+          echo "available=false" >>"$GITHUB_OUTPUT"
+          # Dependabot-triggered events such as pull requests and pushes get Dependabot secrets,
+          # not Actions secrets. The actor is the only guard, which is deliberately broader than
+          # the events GitHub withholds secrets from: a Dependabot run is never failed here.
+          if [ "$ACTOR" = "dependabot[bot]" ]; then
+            echo "::notice::No SonarCloud token on this Dependabot run, so the instrumented tests and SonarCloud analysis did not run."
+            {
+              echo "### SonarCloud did not run"
+              echo
+              echo "This run was started by Dependabot. GitHub does not give Dependabot runs the \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` Actions secret, only Dependabot secrets, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$SONAR_REQUIRED" = true ]; then
+            echo "::error::No SonarCloud token: add the SONAR_CLOUD_PAT or SONAR_TOKEN secret. This caller sets sonar-required, so a scan that cannot run fails the job."
+            {
+              echo "### SonarCloud did not run"
+              echo
+              echo "No \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` secret is available to this $EVENT_NAME run, so the instrumented tests, coverage and SonarCloud analysis did not run. The job fails because \`sonar-required\` is true."
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "::warning::No SonarCloud token is available to this $EVENT_NAME run, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan."
+          {
+            echo "### SonarCloud did not run"
+            echo
+            echo "No \`SONAR_CLOUD_PAT\` or \`SONAR_TOKEN\` secret is available to this $EVENT_NAME run, so the instrumented tests, coverage and SonarCloud analysis did not run. This check is not evidence of a scan. The caller has \`sonar-required\` set to false during migration."
+          } >>"$GITHUB_STEP_SUMMARY"
       - name: Validate SonarCloud project key
         id: project
         if: steps.token.outputs.available == 'true'
@@ -760,7 +915,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component llvm-tools-preview
           rustup default stable
-      - uses: step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8 # v2.87.32
+      - uses: step-security/taiki-e-install-action@2918670274e9ac3f5d8d56832c877ff0aaf089e4 # v2.90.11
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         with:
           tool: cargo-llvm-cov
@@ -799,6 +954,7 @@ jobs:
           SQLX_OFFLINE_INPUT: ${{ inputs.sqlx-offline }}
           CARGO_FEATURES: ${{ inputs.cargo-features }}
           RUST_TEST_THREADS_INPUT: ${{ inputs.rust-test-threads }}
+          ARCHIVE_BUILD_ENV: ${{ inputs.archive-build-env }}
           SAMPLED_RUST_TESTS: ${{ inputs.sampled-rust-tests }}
         run: |
           # Opt-in build settings; validated because they reach the cargo command line.
@@ -811,17 +967,43 @@ jobs:
             exit 1
           fi
           if [ "$SQLX_OFFLINE_INPUT" = true ]; then export SQLX_OFFLINE=true; fi
+          # archive-build-env: NAME=value lines, split on the first '='. Validated because the names
+          # reach every cargo and rustc process; blank lines are skipped. Lines are collected first and
+          # exported only after the working variables below exist. Those variables use the reserved
+          # __craft_archive_ prefix, and names with that prefix are rejected, so no accepted NAME can
+          # collide with a working variable and lose or change its value during export. Names the
+          # runner or this step itself relies on after export (GITHUB_*, RUNNER_*, PATH and the
+          # step's own variables) are likewise rejected, so an accepted line cannot redirect the
+          # step's bookkeeping or be silently overwritten by a later assignment.
+          unset __craft_archive_pairs __craft_archive_line
+          __craft_archive_pairs=()
+          while IFS= read -r __craft_archive_line; do
+            if [[ -z "${__craft_archive_line//[[:space:]]/}" ]]; then continue; fi
+            if [[ ! "$__craft_archive_line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+              echo "::error::archive-build-env lines must be NAME=value, got '$__craft_archive_line'"
+              exit 1
+            fi
+            case "${BASH_REMATCH[1]}" in
+              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|              ARCHIVE_BUILD_ENV|CARGO_FEATURES|SQLX_OFFLINE|RANDOM|SECONDS|LINENO|HISTCMD|PIPESTATUS|FUNCNAME|BASHOPTS|BASH_VERSINFO|BASH_SOURCE|BASH_LINENO|SHELLOPTS|EUID|UID|PPID|GROUPS|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|              RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|CARGO_BUILD_JOBS|RUST_TEST_THREADS|CRAFT_HOSTILE_DIVISOR|PROPTEST_CASES|nextest_config|test_status)
+                echo "::error::archive-build-env name '${BASH_REMATCH[1]}' is reserved for the workflow's own bookkeeping"
+                exit 1 ;;
+            esac
+            __craft_archive_pairs+=("$__craft_archive_line")
+          done <<< "$ARCHIVE_BUILD_ENV"
+          # Feature flags live in positional parameters, which no NAME=value line can set.
+          if [ -n "$CARGO_FEATURES" ]; then set -- --features "$CARGO_FEATURES"; else set --; fi
+          for __craft_archive_line in "${__craft_archive_pairs[@]}"; do export "$__craft_archive_line"; done
           if [ -n "$RUST_TEST_THREADS_INPUT" ]; then export RUST_TEST_THREADS="$RUST_TEST_THREADS_INPUT"; fi
+          # The same property test cases on every run, so a random case fails no unrelated change.
+          export PROPTEST_RNG_SEED=1592629887
           if [ "${SAMPLED_RUST_TESTS:-false}" = true ]; then
             export CRAFT_HOSTILE_DIVISOR=8 PROPTEST_CASES=64
             echo 'Rust coverage uses the Workspace gate case budgets (hostile divisor 8, proptest cases 64).'
           fi
-          features=()
-          if [ -n "$CARGO_FEATURES" ]; then features=(--features "$CARGO_FEATURES"); fi
           # Run every instrumented test and remember failures, but still create coverage so
           # SonarCloud can publish diagnostics before this workflow reports a red result.
           set +e
-          cargo llvm-cov --workspace "${features[@]}" --no-report --no-fail-fast \
+          cargo llvm-cov --workspace "$@" --no-report --no-fail-fast \
             --ignore-filename-regex "$COVERAGE_IGNORE"
           test_status=$?
           set -e
@@ -905,12 +1087,13 @@ jobs:
       # can hold counts above the sensor's 32-bit limit.
       - name: Prepare Rust LCOV for the sensor
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && hashFiles('lcov.info') != ''
-        # A report it cannot read is left unchanged, and the scan still runs to publish diagnostics.
-        continue-on-error: true
+        # A report it cannot parse fails this step and is left unchanged. The scan is then skipped,
+        # because a scan of the unrewritten report would drop the coverage records it cannot read.
         uses: storytold/craft-common-actions/actions/sonar-lcov@main
         with:
           path: lcov.info
       - name: Generate Python coverage
+        id: python-coverage
         if: steps.token.outputs.available == 'true' && (inputs.python-coverage-source != '' || inputs.python-coverage-script != '')
         shell: bash
         env:
@@ -950,13 +1133,15 @@ jobs:
           # Environment substitution keeps paths literal and shares selection with reporting.
           # shellcheck disable=SC2016
           printf '%s\n' '[run]' 'branch = true' 'source = ${PYTHON_COVERAGE_SOURCE_REAL}' 'omit = ${PYTHON_COVERAGE_SCRIPT_REAL}' > "$coverage_config"
+          # As the Rust and JavaScript/TypeScript coverage does, a red test still lets the scan measure
+          # what ran: record the status, and the failure step after the scan fails the job.
           status=0
           "$coverage_env/bin/python" -m coverage run --rcfile="$coverage_config" "$test_script" || status=$?
           "$coverage_env/bin/python" -m coverage xml --rcfile="$coverage_config" -o python-coverage.xml
-          exit "$status"
+          echo "status=$status" >>"$GITHUB_OUTPUT"
       - name: Set up Node.js for coverage
         if: steps.token.outputs.available == 'true' && inputs.node-coverage-script != ''
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
       - name: Generate JavaScript/TypeScript coverage
@@ -998,6 +1183,7 @@ jobs:
             -Dsonar.organization=storytold
             -Dsonar.rust.lcov.reportPaths=lcov.info
             "-Dsonar.cpd.exclusions=${{ steps.project.outputs.cpd }}"
+            ${{ inputs.sonar-required && '-Dsonar.qualitygate.wait=true' || '' }}
       # Report recorded failures after the scan, including when the scanner itself fails.
       - name: Fail on Rust coverage generation failure
         if: ${{ !cancelled() && steps.coverage.outcome == 'failure' }}
@@ -1019,6 +1205,14 @@ jobs:
           NODE_COVERAGE_STATUS: ${{ steps.node-coverage.outputs.status }}
         run: |
           echo "::error::node-coverage-script exited with status $NODE_COVERAGE_STATUS"
+          exit 1
+      - name: Fail on Python test failures
+        if: ${{ !cancelled() && steps.python-coverage.outputs.status != '' && steps.python-coverage.outputs.status != '0' }}
+        shell: bash
+        env:
+          PYTHON_COVERAGE_STATUS: ${{ steps.python-coverage.outputs.status }}
+        run: |
+          echo "::error::python-coverage-script exited with status $PYTHON_COVERAGE_STATUS"
           exit 1
       - name: Fail on Rust shard test failures
         if: ${{ !cancelled() && steps.shard-profiles.outcome == 'success' }}

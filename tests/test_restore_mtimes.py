@@ -117,12 +117,61 @@ class RestoreMtimesTests(unittest.TestCase):
             listed = [line for line in lines[start + 1:] if not line.startswith('external checkouts')]
             self.assertEqual(len(listed), 50)
 
+    def test_an_entry_built_in_another_checkout_leaves_every_source_new(self):
+        # A cluster entry (/home/runner/_work/...) restored on a GitHub-hosted runner
+        # (/home/runner/work/...): its xtask and test binaries hold the cluster's path, so the
+        # workspace crates must rebuild here (storytold/craft-common-actions#527).
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            commit(app, 'kept.rs', 'a')
+            Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n')
+            self.run_step(app, 'record')
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+
+            self.run_step(app, 'restore')
+            self.assertEqual(os.stat(app / 'kept.rs').st_mtime, OLD)
+            os.utime(app / 'kept.rs')
+            Path(app, '.ci-cache-meta/checkout').write_text('/home/runner/_work/app/app\n')
+            self.assertIn('rebuilds the workspace crates', self.run_step(app, 'restore'))
+            self.assertGreater(os.stat(app / 'kept.rs').st_mtime, OLD)
+            # An entry saved before the checkout was recorded may come from either runner kind.
+            Path(app, '.ci-cache-meta/checkout').unlink()
+            self.run_step(app, 'restore')
+            self.assertGreater(os.stat(app / 'kept.rs').st_mtime, OLD)
+
     def test_without_a_marker_nothing_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             git(tmp, 'init', '-q', tmp)
             commit(tmp, 'kept.rs', 'a')
             self.assertIn('no cache marker', self.run_step(tmp, 'restore'))
             self.assertGreater(os.stat(Path(tmp, 'kept.rs')).st_mtime, OLD)
+
+    def test_corrupt_ci_cache_meta_does_not_fail_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            commit(app, 'kept.rs', 'a')
+            Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n', encoding='utf-8')
+            self.run_step(app, 'record')
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+            # Control: a valid marker with the same local origin succeeds and rewinds kept.rs.
+            control_out = self.run_step(app, 'restore')
+            self.assertNotIn('cannot be fetched', control_out)
+            self.assertEqual(os.stat(app / 'kept.rs').st_mtime, OLD)
+            # Corrupt marker: leaves current mtime untouched and reports fetch failure.
+            fresh = Path(app, 'kept.rs').stat().st_mtime + 100
+            os.utime(app / 'kept.rs', (fresh, fresh))
+            before = os.stat(app / 'kept.rs').st_mtime
+            (app / '.ci-cache-meta' / 'commit').write_text('not-a-valid-sha\ntruncated\n', encoding='utf-8')
+            out = self.run_step(app, 'restore')
+            self.assertEqual(os.stat(app / 'kept.rs').st_mtime, before)
+            self.assertNotIn('no cache marker', out)
+            self.assertIn('cannot be fetched', out)
 
 
 if __name__ == '__main__':
