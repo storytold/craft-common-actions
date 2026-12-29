@@ -19,12 +19,18 @@
 # The image's own Ubuntu sources are disabled: the lists written here cover every suite the job
 # installs from, and the image's mirrors would only add a second snapshot to mix in.
 #
-# Usage: select-mirrors.sh [--pair-failed]
+# Usage: select-mirrors.sh [--no-cloud-init-wait] [--pair-failed]
+#   --no-cloud-init-wait  the caller has already waited for cloud-init.
 #   --pair-failed  a download from the pair chosen last failed or ran out of time: for the rest of
 #                  the job that pair comes after the others, the latest addition last. It is still
 #                  used when no other pair serves one snapshot.
 set -euo pipefail
 
+cloud_init_wait=1
+if [[ "${1-}" == --no-cloud-init-wait ]]; then
+  cloud_init_wait=
+  shift
+fi
 pair_failed=
 if [[ "$#" -eq 1 && "${1-}" == --pair-failed ]]; then
   pair_failed=1
@@ -34,7 +40,9 @@ elif [[ "$#" -ne 0 ]]; then
 fi
 
 # cloud-init may still be about to write ubuntu.sources (and re-enable it); wait for it first.
-"$(dirname "${BASH_SOURCE[0]}")/../configure-apt-mirrors/wait-for-cloud-init.sh"
+if [[ -n "$cloud_init_wait" ]]; then
+  "$(dirname "${BASH_SOURCE[0]}")/../configure-apt-mirrors/wait-for-cloud-init.sh"
+fi
 
 # CRAFT_APT_ROOT stands in for / in tests.
 root=${CRAFT_APT_ROOT:-}

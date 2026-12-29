@@ -126,16 +126,21 @@ fi
 """
 
 
-# Stands in for configure-apt-mirrors: logs each call with its argument, and fails when
+# Stands in for configure-apt-mirrors: logs each call with its arguments, and fails when
 # MIRRORS_FAIL is set.
 FAKE_MIRRORS = """#!/bin/bash
-echo "mirrors$*" >> "$APT_LOG"
+echo "mirrors$(printf %s "$@")" >> "$APT_LOG"
 [ -z "${MIRRORS_FAIL:-}" ]
 """
 
-# The real timeout, with the limit of each call logged.
+# The real timeout, with the limit of each apt-get call logged. The wait for cloud-init, the only
+# call without --kill-after, goes to the operation log with its limit.
 FAKE_TIMEOUT = """#!/bin/bash
-echo "$2" >> "$LIMIT_LOG"
+if [[ "$1" == --kill-after=* ]]; then
+  echo "$2" >> "$LIMIT_LOG"
+else
+  echo "cloud-init:$1" >> "$APT_LOG"
+fi
 exec /usr/bin/timeout "$@"
 """
 
@@ -159,6 +164,7 @@ class StalledMirrorTests(unittest.TestCase):
                 ('apt-get', FAKE_APT),
                 ('configure-apt-mirrors', FAKE_MIRRORS),
                 ('timeout', FAKE_TIMEOUT),
+                ('cloud-init', '#!/bin/bash\n'),
                 ('sudo', '#!/bin/bash\n: > "$SUDO_LOG"\nexec "$@"\n'),
                 ('sleep', '#!/bin/bash\n'),
                 ('rm', '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RM_LOG"\n[[ "$*" == "-f /var/lib/man-db/auto-update" ]]\n'),
@@ -180,6 +186,7 @@ class StalledMirrorTests(unittest.TestCase):
                      'ARGUMENT_LOG': str(argument_log),
                      'APT_LOG': str(log), 'RM_LOG': str(rm_log), 'STALL_OP': stall_op, 'STALLS': str(stalls),
                      'CRAFT_CONFIGURE_MIRRORS': str(bin_dir / 'configure-apt-mirrors'),
+                     'CRAFT_CLOUD_INIT': str(bin_dir / 'cloud-init'),
                      'MIRRORS_FAIL': '1' if mirrors_fail else ''},
                 capture_output=True,
                 text=True,
@@ -192,7 +199,8 @@ class StalledMirrorTests(unittest.TestCase):
             self.arguments = argument_log.read_text()
             self.assertEqual({line.rsplit(' -- ', 1)[1] for line in self.arguments.splitlines() if ' install ' in line},
                              {'curl git'} if 'download' in log.read_text() else set())
-            ops = log.read_text().split()
+            self.log = log.read_text().split()
+            ops = [op.replace('--no-cloud-init-wait', '') for op in self.log if not op.startswith('cloud-init')]
             if not keep_mirror_calls:
                 ops = [op for op in ops if not op.startswith('mirrors')]
             return res, ops
@@ -241,6 +249,16 @@ class StalledMirrorTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(ops, ['mirrors', 'update', 'mirrors--lead-was-slow', 'update', 'mirrors', 'download',
                                'install', 'autoclean'])
+
+    def test_cloud_init_is_waited_for_once_before_the_first_mirror_check(self):
+        for op in ('update', 'download'):
+            with self.subTest(op=op):
+                self.run_install(op, stalls=99, exit_code='124')
+                self.assertEqual(self.log[:2], ['cloud-init:1', 'mirrors--no-cloud-init-wait'])
+                self.assertEqual([entry for entry in self.log[1:] if entry.startswith('cloud-init')], [])
+                checks = [entry for entry in self.log if entry.startswith('mirrors')]
+                self.assertEqual(len(checks), 4)
+                self.assertEqual([entry for entry in checks if '--no-cloud-init-wait' not in entry], [])
 
     def test_an_update_that_keeps_running_out_of_time_marks_the_mirror_for_the_download(self):
         _, ops = self.run_install('update', stalls=99, keep_mirror_calls=True)
@@ -317,8 +335,8 @@ class PlainAptTests(unittest.TestCase):
         # A renamed script would otherwise leave a stale name in the list.
         self.assertEqual(set(found), self.LIMITED)
 
-    def test_download_limits_use_at_most_two_thirds_of_the_shortest_timeout(self):
-        """The download limits alone add up to at most two thirds of the shortest timeout.
+    def test_the_limits_use_at_most_two_thirds_of_the_shortest_timeout(self):
+        """The wait for cloud-init and the downloads add up to at most two thirds of the shortest timeout.
 
         The remaining third is for the mirror checks, the pauses between attempts and the rest of the job.
         """
@@ -340,7 +358,8 @@ class PlainAptTests(unittest.TestCase):
                         env = step.get('env', {})
                         limit = int(env.get('APT_NETWORK_TIMEOUT', '300'))
                         last = int(env.get('APT_NETWORK_LAST_TIMEOUT', '600'))
-                        self.assertLessEqual(5 * limit + last, min(timeouts) * 60 * 2 / 3)
+                        # One wait for cloud-init and five downloads take up to `limit`, the last download `last`.
+                        self.assertLessEqual(6 * limit + last, min(timeouts) * 60 * 2 / 3)
                         checked += 1
         self.assertGreater(checked, 5)
 
@@ -608,6 +627,23 @@ class ConfigureAptMirrorsTests(unittest.TestCase):
                                   cloud_init=True)
         self.assertEqual(out['etc/apt/sources.list.d/ubuntu.sources'], NOBLE_SOURCES.replace(
             'mirror+file:/etc/apt/apt-mirrors.txt', 'mirror+file:/etc/apt/craft-apt-mirrors.txt'))
+
+    def test_a_caller_that_waited_for_cloud_init_skips_the_wait(self):
+        # The fake cloud-init writes the image's sources, without the comment, when it is asked to wait.
+        sources = 'etc/apt/sources.list.d/ubuntu.sources'
+        for args, kept in (((), False), (('--no-cloud-init-wait',), True),
+                           (('--no-cloud-init-wait', '--lead-was-slow'), True)):
+            with self.subTest(args=args):
+                _, out = self.configure({'etc/apt/apt-mirrors.txt': IMAGE_MIRRORS,
+                                         sources: '# kept\n' + NOBLE_SOURCES}, cloud_init=True, first_args=args)
+                self.assertEqual('# kept' in out[sources], kept)
+                self.assertIn('mirror+file:/etc/apt/craft-apt-mirrors.txt', out[sources])
+
+    def test_the_slow_lead_is_marked_without_a_wait_for_cloud_init(self):
+        _, out = self.configure({'etc/apt/apt-mirrors.txt': IMAGE_MIRRORS,
+                                 'etc/apt/sources.list.d/ubuntu.sources': NOBLE_SOURCES},
+                                runs=2, later_args=['--no-cloud-init-wait', '--lead-was-slow'])
+        self.assertEqual(out['slow'], ['http://azure.archive.ubuntu.com/ubuntu/'])
 
     def test_deb822_sources_read_the_new_list_and_keep_their_other_fields(self):
         _, out = self.configure({'etc/apt/apt-mirrors.txt': IMAGE_MIRRORS,

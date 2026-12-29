@@ -16,7 +16,8 @@ fi
 
 here=$(dirname "${BASH_SOURCE[0]}")
 # Seconds the update and the download may each take, seconds the last download may take, and how
-# many attempts are made. The tests set shorter ones.
+# many attempts are made. The wait for cloud-init gets as long as one update. Jobs with a short
+# timeout set shorter ones.
 timeout=${APT_NETWORK_TIMEOUT-300}
 last_timeout=${APT_NETWORK_LAST_TIMEOUT-600}
 attempts=3
@@ -46,11 +47,15 @@ trap 'rm -f "$sources"' EXIT
 apt_sources=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
 opts=("${apt_sources[@]}" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
 
+# cloud-init may still be about to write the image's apt sources. This waits once, not before every
+# attempt: a cloud-init that never finishes would use up the job's time.
+sudo env CRAFT_CLOUD_INIT_TIMEOUT="$timeout" "$here/../configure-apt-mirrors/wait-for-cloud-init.sh"
+
 pair_failed=
 for ((attempt = 1; ; attempt++)); do
   # amd64 and riscv64 from one pair of mirrors serving the same snapshot, with fallbacks outside
   # ubuntu.com; the script explains the choice.
-  sudo "$here/select-mirrors.sh" ${pair_failed:+--pair-failed}
+  sudo "$here/select-mirrors.sh" --no-cloud-init-wait ${pair_failed:+--pair-failed}
   cat "$lists"/{amd64-primary,amd64-security,riscv64}.list > "$sources"
   limit=$timeout
   status=0

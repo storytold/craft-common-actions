@@ -151,6 +151,18 @@ class SelectMirrorsTests(unittest.TestCase):
         _, _, image = self.select(cloud_init=True)
         self.assertEqual(image['etc/apt/sources.list.d/ubuntu.sources'].count('Enabled: no'), 2)
 
+    def test_a_caller_that_waited_for_cloud_init_skips_the_wait(self):
+        # The fake cloud-init writes the image's sources, without the comment, when it is asked to wait.
+        sources = 'etc/apt/sources.list.d/ubuntu.sources'
+        for args, kept in (([], False), (['--no-cloud-init-wait'], True)):
+            with self.subTest(args=args):
+                _, _, image = self.select({sources: '# kept\n' + NOBLE_SOURCES}, calls=[args], cloud_init=True)
+                self.assertEqual('# kept' in image[sources], kept)
+                self.assertEqual(image[sources].count('Enabled: no'), 2)
+
+    def test_a_failed_pair_is_marked_without_a_wait_for_cloud_init(self):
+        self.assertEqual(self.select(calls=[[], ['--no-cloud-init-wait', '--pair-failed']])[1], DOTSRC)
+
     def test_one_line_image_sources_are_commented_out(self):
         _, _, image = self.select({'etc/apt/sources.list': '# comment\n'
                                    'deb mirror+file:/etc/apt/apt-mirrors.txt noble main\n'
@@ -207,10 +219,18 @@ n=$(grep -c "^$op$" "$APT_LOG")
 if [ "$op" = "$STALL_OP" ] && [ "$n" -le "$STALLS" ]; then exit "$APT_EXIT"; fi
 """
 
-# Stands in for the scripts that sit beside install.sh: logs the call, and writes empty lists.
+# Stands in for the scripts that sit beside install.sh: logs the call with its long options, and
+# writes empty lists.
 FAKE_HELPER = """#!/bin/bash
-echo "$(basename "$0" .sh)${1:+$([[ "$1" == --* ]] && echo "$1")}" >> "$APT_LOG"
+options=
+for arg in "$@"; do [[ "$arg" == --* ]] && options+=$arg; done
+echo "$(basename "$0" .sh)$options" >> "$APT_LOG"
 touch "$CRAFT_APT_ROOT"/etc/apt/sources.list.d/{amd64-primary,amd64-security,riscv64}.list
+"""
+
+# Stands in for wait-for-cloud-init.sh: logs the call with its limit.
+FAKE_WAIT = """#!/bin/bash
+echo "cloud-init:${CRAFT_CLOUD_INIT_TIMEOUT:-}" >> "$APT_LOG"
 """
 
 
@@ -226,14 +246,18 @@ class InstallTests(unittest.TestCase):
             (tmp / 'root/etc/apt/sources.list.d').mkdir(parents=True)
             bin_dir = tmp / 'bin'
             bin_dir.mkdir()
+            here = tmp / 'install-riscv64-cross'
+            here.mkdir()
+            (tmp / 'configure-apt-mirrors').mkdir()
             for path, body in ((bin_dir / 'apt-get', FAKE_APT),
                                (bin_dir / 'sudo', '#!/bin/bash\n: > "$SUDO_LOG"\nexec "$@"\n'),
                                (bin_dir / 'dpkg', '#!/bin/bash\necho "dpkg$1" >> "$APT_LOG"\n'),
                                (bin_dir / 'sleep', '#!/bin/bash\n'),
                                (bin_dir / 'timeout', '#!/bin/bash\necho "$2" >> "$LIMIT_LOG"\nshift 2\n"$@"\n'),
-                               (tmp / 'select-mirrors.sh', FAKE_HELPER),
-                               (tmp / 'match-versions.sh', FAKE_HELPER + f'exit {match_exit}\n'),
-                               (tmp / 'install.sh', INSTALL.read_text())):
+                               (tmp / 'configure-apt-mirrors/wait-for-cloud-init.sh', FAKE_WAIT),
+                               (here / 'select-mirrors.sh', FAKE_HELPER),
+                               (here / 'match-versions.sh', FAKE_HELPER + f'exit {match_exit}\n'),
+                               (here / 'install.sh', INSTALL.read_text())):
                 path.write_text(body, newline='\n')
                 path.chmod(0o755)
             log = tmp / 'apt.log'
@@ -242,14 +266,25 @@ class InstallTests(unittest.TestCase):
             log.touch()
             limit_log.touch()
             res = subprocess.run(
-                [str(tmp / 'install.sh'), *args],
+                [str(here / 'install.sh'), *args],
                 env={**env, 'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}", 'APT_LOG': str(log),
                      'LIMIT_LOG': str(limit_log), 'CRAFT_APT_ROOT': str(tmp / 'root'), 'STALL_OP': stall_op,
                      'STALLS': str(stalls), 'APT_EXIT': exit_code, 'SUDO_LOG': str(sudo_log)},
                 capture_output=True, text=True, timeout=60)
             self.sudo_called = sudo_log.exists()
             self.limits = limit_log.read_text().split()
-            return res, log.read_text().split()
+            self.log = log.read_text().split()
+            return res, [op.replace('--no-cloud-init-wait', '') for op in self.log if not op.startswith('cloud-init')]
+
+    def test_cloud_init_is_waited_for_once_before_the_first_mirror_choice(self):
+        for op in ('update', 'download'):
+            with self.subTest(op=op):
+                self.install(op, stalls=99, limit_overrides={'APT_NETWORK_TIMEOUT': '90'})
+                self.assertEqual(self.log[:3], ['dpkg--add-architecture', 'cloud-init:90',
+                                                'select-mirrors--no-cloud-init-wait'])
+                self.assertEqual([entry for entry in self.log[2:] if entry.startswith('cloud-init')], [])
+                self.assertEqual([entry for entry in self.log if entry.startswith('select-mirrors')][1:],
+                                 ['select-mirrors--no-cloud-init-wait--pair-failed'] * 2)
 
     def test_unknown_arguments_are_rejected_before_sudo(self):
         res, ops = self.install(args=['--pair-failed', 'extra'])

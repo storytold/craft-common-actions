@@ -25,7 +25,8 @@ if [[ "$#" -eq 0 ]]; then
 fi
 
 # Seconds one attempt at a mirror download may take, seconds the last attempt at the packages may
-# take, and how many attempts are made. Jobs with a short timeout set shorter ones.
+# take, and how many attempts are made. The wait for cloud-init gets as long as one attempt. Jobs
+# with a short timeout set shorter ones.
 timeout=${APT_NETWORK_TIMEOUT-300}
 last_timeout=${APT_NETWORK_LAST_TIMEOUT-600}
 attempts=3
@@ -52,6 +53,11 @@ if [[ -n "$debs" ]]; then
   opts+=(-o "Dir::Cache::Archives=$debs" -o APT::Sandbox::User=root)
 fi
 
+# cloud-init may still be about to write the image's apt sources. This waits once, not before every
+# attempt: a cloud-init that never finishes would use up the job's time. If it writes them later, the
+# next mirror check changes them again.
+sudo env CRAFT_CLOUD_INIT_TIMEOUT="$timeout" "$(dirname "${BASH_SOURCE[0]}")/../configure-apt-mirrors/wait-for-cloud-init.sh"
+
 # Acquire timeouts don't end a connection that stays open and sends nothing: one such stall held a
 # job for 58 minutes until its own timeout. So each mirror download also has a wall-clock limit and
 # is retried. Only downloads are limited; dpkg is never killed.
@@ -65,7 +71,7 @@ lead_was_slow=
 network() {
   local attempt status limit
   for ((attempt = 1; ; attempt++)); do
-    sudo "$configure_mirrors" ${lead_was_slow:+--lead-was-slow} || echo "::warning::install-apt-packages: configuring the apt mirrors failed; keeping the current sources"
+    sudo "$configure_mirrors" --no-cloud-init-wait ${lead_was_slow:+--lead-was-slow} || echo "::warning::install-apt-packages: configuring the apt mirrors failed; keeping the current sources"
     limit=$timeout
     if [[ "$1" == install ]] && [[ "$attempt" -ge "$attempts" ]]; then
       limit=$last_timeout
