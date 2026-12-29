@@ -1348,8 +1348,10 @@ every pull request next to the gate.
 
 Findings show up as annotations on the pull request; a failing scan also lists every finding as
 `file:line` in the log, since GitHub shows only the first few annotations of a step. An
-error-severity finding fails the job. ast-grep is pinned and its download checked against a
-SHA256 kept in the action, since its releases publish none; pass `sha256` with another `version`.
+error-severity finding fails the job. With `shared-rules` set, the shared rules are scanned even when
+the repository's own scan finds something, and the job fails if either scan does. ast-grep is pinned
+and its download checked against a SHA256 kept in the action, since its releases publish none; pass
+`sha256` with another `version`.
 
 The rules of [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
 (Craft CLI conventions) are kept here, so an app does not copy them. `shared-rules` names the sets to

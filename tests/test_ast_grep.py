@@ -143,7 +143,157 @@ class AstGrepTests(unittest.TestCase):
         step = next(s for s in ACTION['runs']['steps'] if s.get('name') == 'Shared rules')
         self.assertNotIn('${{', step['run'])
         self.assertIn('[a-z0-9][a-z0-9-]*', step['run'])
-        self.assertEqual(step['if'], "inputs.shared-rules != ''")
+        self.assertEqual(step['if'], "steps.app.outcome == 'success' && inputs.shared-rules != ''")
+
+    def test_the_action_path_comes_from_the_environment_not_a_workflow_expression(self):
+        for s in ACTION['runs']['steps']:
+            with self.subTest(step=s.get('name')):
+                self.assertNotIn('github.action_path', s.get('run', ''))
+                for value in s.get('env', {}).values():
+                    self.assertNotIn('github.action_path', value)
+        shared = next(s for s in ACTION['runs']['steps'] if s.get('name') == 'Shared rules')
+        self.assertIn('$GITHUB_ACTION_PATH/shared', shared['run'])
+
+    def test_the_result_step_runs_after_both_scans_and_fails_on_either(self):
+        result = next(s for s in ACTION['runs']['steps'] if s.get('name') == 'Result')
+        self.assertEqual(result['if'], "always() && steps.app.outcome != 'skipped'")
+        self.assertEqual(result['env']['APP_STATUS'], '${{ steps.app.outputs.status }}')
+        self.assertEqual(result['env']['SHARED_STATUS'], '${{ steps.shared.outputs.status }}')
+
+
+# Stands in for ast-grep: each call is logged, and a scan reports a finding when its scope (app or
+# shared) is named in FAKE_FINDINGS. Only the calls the action makes are answered.
+FAKE_AST_GREP = r'''#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+case "$1" in
+    --version) echo "ast-grep 0.0.0"; exit 0 ;;
+    test) exit 0 ;;
+    scan)
+        config=""
+        while (($#)); do
+            if [[ $1 == --config ]]; then config=$2; shift; fi
+            shift
+        done
+        scope=app
+        [[ $config == *shared-sgconfig.yml ]] && scope=shared
+        if [[ " $FAKE_FINDINGS " == *" $scope "* ]]; then
+            echo "finding in $scope rules"
+            exit 1
+        fi
+        exit 0 ;;
+esac
+exit 2
+'''
+
+
+class AstGrepScanTests(unittest.TestCase):
+    """Runs the action's step scripts in the order the job runs them, with the expressions in each
+    step's env resolved from the inputs and from earlier steps' outcomes and outputs."""
+
+    def run_action(self, *, config, shared, findings=''):
+        steps = {s['name']: s for s in ACTION['runs']['steps']}
+        inputs = {'config': config, 'shared-rules': shared, 'paths': '.'}
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / 'bin').mkdir()
+            fake = workspace / 'bin/ast-grep'
+            fake.write_text(FAKE_AST_GREP)
+            fake.chmod(0o755)
+            repo = workspace / 'repo'
+            (repo / 'src').mkdir(parents=True)
+            (repo / 'sgconfig.yml').write_text('ruleDirs:\n  - src\n')
+            (repo / 'src/main.rs').write_text('fn main() {}\n')
+            log = workspace / 'calls.log'
+            outcomes, outputs, text, final = {}, {}, '', None
+            for step_id, name in (('app', 'Rule tests and scan'), ('shared', 'Shared rules'), ('result', 'Result')):
+                # Each step's `if:` as the action states it.
+                runs = {
+                    'app': True,
+                    'shared': outcomes.get('app') == 'success' and shared != '',
+                    'result': 'app' in outcomes,
+                }[step_id]
+                if not runs:
+                    outcomes[step_id] = 'skipped'
+                    continue
+                context = {'inputs': inputs, 'steps': {
+                    sid: {'outcome': outcomes.get(sid, 'skipped'), 'outputs': outputs.get(sid, {})}
+                    for sid in ('app', 'shared')
+                }}
+                step = steps[name]
+                env = {
+                    **os.environ,
+                    'PATH': f"{workspace / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                    'RUNNER_TEMP': str(workspace),
+                    'GITHUB_ACTION_PATH': (ROOT / 'actions/ast-grep').as_posix(),
+                    'GITHUB_OUTPUT': str(workspace / f'output-{step_id}'),
+                    'FAKE_LOG': str(log),
+                    'FAKE_FINDINGS': findings,
+                    **{k: resolve(v, context) for k, v in step.get('env', {}).items()},
+                }
+                result = subprocess.run(
+                    [shutil.which('bash') or 'bash', '--noprofile', '--norc', '-s'],
+                    cwd=repo, env=env, input=step['run'].encode(), capture_output=True, timeout=30,
+                )
+                text += result.stdout.decode() + result.stderr.decode()
+                outcomes[step_id] = 'success' if result.returncode == 0 else 'failure'
+                output_file = workspace / f'output-{step_id}'
+                outputs[step_id] = dict(
+                    line.split('=', 1) for line in output_file.read_text().splitlines()
+                ) if output_file.exists() else {}
+                if step_id == 'result':
+                    final = result.returncode
+            calls = log.read_text().splitlines() if log.exists() else []
+            return final, text, calls
+
+    def test_a_finding_in_the_repository_scan_still_runs_the_shared_scan(self):
+        final, out, calls = self.run_action(config='sgconfig.yml', shared='rfc-0018', findings='app')
+        self.assertNotEqual(final, 0, out)
+        self.assertIn('finding in app rules', out)
+        self.assertTrue(any(c.startswith('scan --config') and 'shared-sgconfig.yml' in c for c in calls), calls)
+
+    def test_findings_from_both_scans_are_reported_and_fail_the_job(self):
+        final, out, calls = self.run_action(config='sgconfig.yml', shared='rfc-0018', findings='app shared')
+        self.assertNotEqual(final, 0, out)
+        self.assertIn('finding in app rules', out)
+        self.assertIn('finding in shared rules', out)
+        app_scans = [c for c in calls if c.startswith('scan --config sgconfig.yml ')]
+        shared_scans = [c for c in calls if c.startswith('scan --config') and 'shared-sgconfig.yml' in c]
+        self.assertEqual(len(app_scans), 2, calls)
+        self.assertEqual(len(shared_scans), 2, calls)
+
+    def test_clean_repository_and_shared_rules_pass(self):
+        final, out, _ = self.run_action(config='sgconfig.yml', shared='rfc-0018 rfc-0018-string-error')
+        self.assertEqual(final, 0, out)
+
+    def test_a_finding_only_in_the_shared_rules_fails_the_job(self):
+        final, out, _ = self.run_action(config='sgconfig.yml', shared='rfc-0018', findings='shared')
+        self.assertNotEqual(final, 0, out)
+        self.assertIn('finding in shared rules', out)
+
+    def test_shared_rules_alone_run_without_a_repository_config(self):
+        final, out, calls = self.run_action(config='', shared='rfc-0018', findings='shared')
+        self.assertNotEqual(final, 0, out)
+        self.assertFalse([c for c in calls if c.startswith('scan --config sgconfig.yml ')], calls)
+        self.assertIn('finding in shared rules', out)
+
+    def test_a_blank_shared_rules_value_names_no_set_and_is_refused(self):
+        for config in ('sgconfig.yml', ''):
+            with self.subTest(config=config):
+                final, out, calls = self.run_action(config=config, shared='   ')
+                self.assertNotEqual(final, 0, out)
+                self.assertIn('names no rule set', out)
+                self.assertEqual(calls, [])
+
+
+def resolve(value, context):
+    """The value of a `${{ inputs.x }}` or `${{ steps.x.outputs.y }}` expression; others as written."""
+    match = re.fullmatch(r'\$\{\{\s*(.+?)\s*\}\}', value)
+    if not match:
+        return value
+    node = context
+    for part in match.group(1).split('.'):
+        node = node.get(part, '') if isinstance(node, dict) else ''
+    return node
 
 
 if __name__ == '__main__':
