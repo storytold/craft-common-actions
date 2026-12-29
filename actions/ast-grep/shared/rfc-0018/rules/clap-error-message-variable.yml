@@ -13,9 +13,14 @@ rule:
   # block is not a sibling of the call and is out of scope.
   all:
     - any:
-        - pattern: $CMD.error($KIND, $MSG)
-        - pattern: Error::raw($KIND, $MSG)
-        - pattern: clap::Error::raw($KIND, $MSG)
+        # The kind argument must be an ErrorKind variant: an unrelated two-argument
+        # error method (diagnostics.error(span, message)) is not clap.
+        - pattern: $CMD.error(ErrorKind::$KIND, $MSG)
+        - pattern: $CMD.error(clap::ErrorKind::$KIND, $MSG)
+        - pattern: $CMD.error(clap::error::ErrorKind::$KIND, $MSG)
+        - pattern: Error::raw(ErrorKind::$KIND, $MSG)
+        - pattern: clap::Error::raw(ErrorKind::$KIND, $MSG)
+        - pattern: clap::Error::raw(clap::ErrorKind::$KIND, $MSG)
     - any:
         - follows:
             stopBy:
@@ -28,6 +33,13 @@ rule:
               - pattern: "let $MSG: String = $VAL;"
               - pattern: let $MSG = $SRC.to_string();
               - pattern: let $MSG = String::from($$$);
+              # A plain string or raw-string literal binding.
+              - all:
+                  - kind: let_declaration
+                  - regex: '=\s*(r#*"(?s:.*)"#*|"(?s:.*)")\s*;?$'
+                  - has:
+                      field: pattern
+                      pattern: $MSG
               # .to_owned() only on a string literal: on anything else it may clone a typed error.
               - all:
                   - kind: let_declaration
@@ -48,6 +60,13 @@ rule:
                 - pattern: "let $MSG: String = $VAL;"
                 - pattern: let $MSG = $SRC.to_string();
                 - pattern: let $MSG = String::from($$$);
+                # A plain string or raw-string literal binding.
+                - all:
+                    - kind: let_declaration
+                    - regex: '=\s*(r#*"(?s:.*)"#*|"(?s:.*)")\s*;?$'
+                    - has:
+                        field: pattern
+                        pattern: $MSG
                 # .to_owned() only on a string literal: on anything else it may clone a typed error.
                 - all:
                     - kind: let_declaration

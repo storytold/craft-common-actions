@@ -8,9 +8,14 @@ note: |
   .to_string() or a SCREAMING_CASE const keeps the message apart from the error's type.
 rule:
   any:
-    - pattern: $CMD.error($KIND, $MSG)
-    - pattern: Error::raw($KIND, $MSG)
-    - pattern: clap::Error::raw($KIND, $MSG)
+    # The kind argument must be an ErrorKind variant: an unrelated two-argument
+    # error method (diagnostics.error(span, "missing field")) is not clap.
+    - pattern: $CMD.error(ErrorKind::$KIND, $MSG)
+    - pattern: $CMD.error(clap::ErrorKind::$KIND, $MSG)
+    - pattern: $CMD.error(clap::error::ErrorKind::$KIND, $MSG)
+    - pattern: Error::raw(ErrorKind::$KIND, $MSG)
+    - pattern: clap::Error::raw(ErrorKind::$KIND, $MSG)
+    - pattern: clap::Error::raw(clap::ErrorKind::$KIND, $MSG)
 constraints:
   MSG:
     any:

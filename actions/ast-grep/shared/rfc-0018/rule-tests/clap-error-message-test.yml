@@ -4,6 +4,8 @@ valid:
   - cmd.error(ErrorKind::ArgumentConflict, Conflict { a, b })
   - sub.error(kind, self)
   - log.error("not a clap error")
+  - diagnostics.error(span, "missing field")
+  - diagnostics.error(Severity::Error, "missing field")
   - cmd.error(ErrorKind::ValueValidation, e.to_owned())
 invalid:
   - cmd.error(ErrorKind::ArgumentConflict, "configure automation roots on the desktop app")

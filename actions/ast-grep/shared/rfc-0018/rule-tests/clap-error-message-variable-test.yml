@@ -35,6 +35,11 @@ valid:
         let message = e;
         cmd.error(ErrorKind::ValueValidation, message)
     }
+  - |
+    fn unrelated(diagnostics: &mut Diagnostics, span: Span) {
+        let message = format!("missing field");
+        diagnostics.error(span, message);
+    }
 invalid:
   - |
     fn nested(cmd: &mut Command, ok: bool) -> Option<clap::Error> {
@@ -64,5 +69,15 @@ invalid:
   - |
     fn from(cmd: &mut Command) -> clap::Error {
         let message = String::from("bad value");
+        cmd.error(ErrorKind::InvalidValue, message)
+    }
+  - |
+    fn plain(cmd: &mut Command) -> clap::Error {
+        let message = "bad value";
+        cmd.error(ErrorKind::InvalidValue, message)
+    }
+  - |
+    fn raw(cmd: &mut Command) -> clap::Error {
+        let message = r#"bad value"#;
         cmd.error(ErrorKind::InvalidValue, message)
     }
