@@ -1664,12 +1664,17 @@ jobs:
           RAN: ${{ needs.select.outputs.shards }}
           BUILD: ${{ inputs.archive-command != '' }}
           LINT: ${{ inputs.lint-command != '' }}
+          LINT_RESULT: ${{ needs.lint.result }}
           MARKDOWN_ONLY: ${{ needs.select.outputs.markdown-only }}
           SELECT_RESULT: ${{ needs.select.result }}
         run: |
           set -uo pipefail
           status=0
-          if [ "${LINT:-false}" = true ] && [ "$(cat "$RESULT/gate-lint-$OS" 2>/dev/null)" != success ]; then
+          # The marker is a snapshot from before the lint job's post steps, and a rerun whose
+          # replacement upload fails can leave a stale one, so the lint job's own final result
+          # must agree. It is aggregate over the lint matrix: a post-marker failure on one
+          # runner fails every gate leg, which is conservative but never green on a failed lint.
+          if [ "${LINT:-false}" = true ] && { [ "$(cat "$RESULT/gate-lint-$OS" 2>/dev/null)" != success ] || [ "${LINT_RESULT:-}" != success ]; }; then
             echo "::error::lint ($OS) did not pass"
             status=1
           fi

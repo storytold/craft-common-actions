@@ -3296,12 +3296,12 @@ class ShardEnvironmentTests(unittest.TestCase):
 class ResultTests(unittest.TestCase):
     STEP = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
 
-    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', lint='false', ran='', log=False):
+    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', lint='false', lint_result='success', ran='', log=False):
         with tempfile.TemporaryDirectory() as directory:
             for marker, leg_status in markers.items():
                 Path(directory, marker).write_text(leg_status + '\n')
             status, out, _, _ = run_script(self.STEP['run'], {'RESULT': directory, 'OS': os, 'SHARDS': shards,
-                                                              'BUILD': build, 'LINT': lint, 'RAN': ran})
+                                                              'BUILD': build, 'LINT': lint, 'LINT_RESULT': lint_result, 'RAN': ran})
             return (status, re.findall(r'::error::(.*)', out)) + ((out,) if log else ())
 
     def test_passes_when_every_shard_passed(self):
@@ -3346,6 +3346,12 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(self.run_step({**shards, 'gate-lint-ubuntu-24.04': 'failure'}, lint='true'),
                          (1, ['lint (ubuntu-24.04) did not pass']))
         self.assertEqual(self.run_step({**shards, 'gate-lint-ubuntu-24.04': 'success'}, lint='true'), (0, []))
+        # A success marker alone is not enough: it predates the lint job's post steps and can be
+        # stale from an earlier attempt, so a failed lint job fails the gate check anyway.
+        self.assertEqual(self.run_step({**shards, 'gate-lint-ubuntu-24.04': 'success'}, lint='true',
+                                       lint_result='failure'),
+                         (1, ['lint (ubuntu-24.04) did not pass']))
+        self.assertEqual(JOBS['result']['steps'][-1]['env']['LINT_RESULT'], '${{ needs.lint.result }}')
         # Even on a markdown-only run, a failed lint leg fails the gate check.
         status, out, _, _ = run_script(self.STEP['run'], {'RESULT': '/nonexistent', 'OS': 'ubuntu-24.04', 'SHARDS': '3',
                                                           'LINT': 'true', 'MARKDOWN_ONLY': 'true',
