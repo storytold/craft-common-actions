@@ -613,11 +613,12 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: ${{ steps.subject.outputs.subject-path }}
-  build-macos-intel:
+  compile-macos-intel:
+    # Compiles and packages the x86_64 app for build-macos-intel. Intel runners take far longer to compile.
     needs: [admit-app, git-sources, select-platforms]
     if: needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main' && contains(fromJSON(needs.select-platforms.outputs.platforms), 'macos-x86_64')
-    # Same Intel runner as the stable macOS build; no secrets, environment, OIDC or cache.
-    runs-on: macos-15-intel
+    # No secrets, environment, OIDC or cache.
+    runs-on: macos-15
     timeout-minutes: 240
     permissions:
       contents: read
@@ -627,8 +628,9 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
     outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      unsigned-sha256: ${{ steps.seal.outputs.unsigned-sha256 }}
+      artifact-id: ${{ steps.hand-over.outputs.artifact-id }}
+      plan-sha256: ${{ steps.hash.outputs.plan-sha256 }}
+      archive-sha256: ${{ steps.hash.outputs.archive-sha256 }}
     steps:
       - *build-macos-select-python-for-nightly-helpers
       - *build-macos-harden-runner
@@ -646,8 +648,7 @@ jobs:
           set -euo pipefail
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(uname -m)" = x86_64
-          test "$(/usr/sbin/sysctl -in sysctl.proc_translated)" != 1
+          test "$(uname -m)" = arm64
           python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan --platform macos-x86_64 --output .unsigned-plan
       - *build-macos-storytold-craft-common-actions-actions-checkout-craft-fonts
       - *build-macos-storytold-craft-common-actions-actions-checkout-craft-i18n
@@ -672,8 +673,91 @@ jobs:
           identity="$(python3 -I -B .nightly-tools/scripts/nightly_app.py env --app-name "$NIGHTLY_APP" --export \
             --version "$NIGHTLY_VERSION" --sha "$NIGHTLY_SOURCE_COMMIT" --date "$NIGHTLY_BUILD_DATE")"
           eval "$identity"
-          bash packaging/macos/nightly.sh --arch x86_64
-      - name: Smoke only in the credentialless compiler job
+          # nightly.sh accepts only a shell of the architecture it packages, so it runs under Rosetta. The
+          # cargo placed first on PATH leaves Rosetta again: without it, the compiler and the linker that
+          # cargo starts would run translated too.
+          shim="$RUNNER_TEMP/cargo-shim"
+          mkdir -p "$shim"
+          printf '#!/bin/bash\nexec arch -arm64 %q "$@"\n' "$(command -v cargo)" >"$shim/cargo"
+          chmod 755 "$shim/cargo"
+          PATH="$shim:$PATH" arch -x86_64 /bin/bash packaging/macos/nightly.sh --arch x86_64
+      - name: Hash the plan and the compiled archive
+        id: hash
+        shell: bash
+        env:
+          BUILT_ASSET: ${{ steps.plan.outputs.built-asset }}
+        run: |
+          set -euo pipefail
+          plan="$(shasum -a 256 .unsigned-plan/plan.json)"
+          archive="$(shasum -a 256 "$RUNNER_TEMP/nightly-dist/macos-x86_64/$BUILT_ASSET")"
+          {
+            echo "plan-sha256=${plan%% *}"
+            echo "archive-sha256=${archive%% *}"
+          } >>"$GITHUB_OUTPUT"
+      # Not a release input: the signer reads only the sealed nightly-unsigned-* artifacts.
+      - name: Hand the archive to its check on an Intel Mac
+        id: hand-over
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-unchecked-macos-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nightly-dist/macos-x86_64/${{ steps.plan.outputs.built-asset }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+  build-macos-intel:
+    needs: [admit-app, git-sources, select-platforms, compile-macos-intel]
+    if: needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main' && contains(fromJSON(needs.select-platforms.outputs.platforms), 'macos-x86_64')
+    # Checks and seals the compiled app on an Intel Mac; no secrets, environment, OIDC or cache.
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      # The compile job's hash, so the attester accepts only the bytes that were compiled.
+      unsigned-sha256: ${{ needs.compile-macos-intel.outputs.archive-sha256 }}
+    steps:
+      - *build-macos-select-python-for-nightly-helpers
+      - *build-macos-harden-runner
+      - *build-macos-checkout
+      - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
+      - *build-macos-checkout-5
+      - name: Prepare exact original-run identity without editing source
+        id: plan
+        shell: bash
+        env:
+          DEFINING_SHA: ${{ job.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = x86_64
+          test "$(/usr/sbin/sysctl -in sysctl.proc_translated)" != 1
+          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan --platform macos-x86_64 --output .unsigned-plan
+      - name: Fetch the compiled archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.compile-macos-intel.outputs.artifact-id }}
+          path: ${{ runner.temp }}/nightly-dist/macos-x86_64
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Require the archive that was compiled for this plan
+        shell: bash
+        env:
+          PLAN_SHA256: ${{ needs.compile-macos-intel.outputs.plan-sha256 }}
+          ARCHIVE_SHA256: ${{ needs.compile-macos-intel.outputs.archive-sha256 }}
+          BUILT_ASSET: ${{ steps.plan.outputs.built-asset }}
+        run: |
+          set -euo pipefail
+          # The plan names the run attempt and the stable release that the version is based on.
+          if ! shasum -a 256 -c - <<<"$PLAN_SHA256  .unsigned-plan/plan.json"; then
+            echo '::error::The plan differs from the one the archive was compiled for: only this job was rerun, or the stable release changed. Rerun all jobs.'
+            exit 1
+          fi
+          shasum -a 256 -c - <<<"$ARCHIVE_SHA256  $RUNNER_TEMP/nightly-dist/macos-x86_64/$BUILT_ASSET"
+      - name: Smoke only in this credentialless Intel job
         shell: bash
         env:
           EXACT_VERSION: ${{ steps.plan.outputs.version }}
@@ -691,7 +775,6 @@ jobs:
             --executable "$RUNNER_TEMP/nightly-compiler-smoke/$gui" \
             --profile-root "$RUNNER_TEMP/nightly-compiler-profile" --version "$EXACT_VERSION"
       - name: Seal only the exact unsigned compiler bytes
-        id: seal
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
