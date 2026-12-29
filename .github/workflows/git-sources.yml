@@ -27,17 +27,30 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
 
 jobs:
   git-sources:
     name: Git dependencies come from storytold
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # Longer than the action's own limits, 8 minutes, so that a stall ends with the action's error.
+    timeout-minutes: 10
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.23.0
+        uses: step-security/harden-runner@v2.24.0
         with:
-          egress-policy: audit
+          # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            crates.io:443
+            index.crates.io:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false

@@ -74,6 +74,11 @@ class InitialNightlyVersionTests(unittest.TestCase):
             self.assertEqual(b.release_base(self.registry, []),
                              {"kind": "initial-nightly", "version": "0.1.0"})
 
+    def test_boxcraft_starts_at_reviewed_version_before_stable_release(self):
+        with patch.object(b, "app_name", return_value="boxcraft"):
+            self.assertEqual(b.release_base(self.registry, []),
+                             {"kind": "initial-nightly", "version": "0.1.0"})
+
     def test_loopcraft_starts_at_reviewed_version_before_stable_release(self):
         with patch.object(b, "app_name", return_value="loopcraft"):
             self.assertEqual(b.release_base(self.registry, []),
@@ -233,6 +238,24 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "quality refusal"):
                 b.initial_admission(self.policy, self.env, 100, 1, self.fx.api, object(), self.registry, now=self.fx.now)
         self.assertFalse(any("artifacts" in suffix for _, suffix in self.fx.api.calls))
+
+    def test_equal_published_commit_is_up_to_date_even_when_its_quality_analysis_has_aged_out(self):
+        self.fx.api.calls.clear()
+        aged = b.n.Unavailable("candidate C was analysed too long ago")
+        with patch.object(b.c, "admit_candidate", side_effect=aged) as quality, patch.object(b, "publication_state", side_effect=b.UpToDate("candidate already published; equal source is skipped, not renewed")):
+            with self.assertRaisesRegex(b.UpToDate, "already published"):
+                b.initial_admission(self.policy, self.env, 100, 1, self.fx.api, object(), self.registry, now=self.fx.now)
+        quality.assert_not_called()
+        self.assertFalse(any("artifacts" in suffix for _, suffix in self.fx.api.calls))
+
+    def test_aged_out_analysis_still_refuses_a_commit_that_is_not_published(self):
+        aged = b.n.Unavailable("candidate C was analysed too long ago")
+        for early in (self.plan, b.n.InvalidNightly("synthetic freshness refusal"), b.n.Unavailable("synthetic outage")):
+            with self.subTest(early=early):
+                effect = early if isinstance(early, Exception) else None
+                with patch.object(b.c, "admit_candidate", side_effect=aged), patch.object(b, "publication_state", side_effect=effect, return_value=self.plan):
+                    with self.assertRaisesRegex(b.n.Unavailable, "too long ago"):
+                        b.initial_admission(self.policy, self.env, 100, 1, self.fx.api, object(), self.registry, now=self.fx.now)
 
     def test_successful_early_snapshot_precedes_artifacts_and_returns_separate_roles(self):
         observed = []
@@ -1079,6 +1102,35 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             b.previous_publication(api, self.registry, self.policy, self.request, [both])
 
+
+
+class SonarReadRetryTests(unittest.TestCase):
+    def reads(self, replies):
+        calls = []
+        def connection(host, timeout):
+            reply = replies.pop(0); calls.append(host)
+            conn = types.SimpleNamespace(request=lambda *a, **k: None, close=lambda: None)
+            if isinstance(reply, Exception):
+                def fail(): raise reply
+                conn.getresponse = fail
+            else:
+                conn.getresponse = lambda: types.SimpleNamespace(status=reply, read=lambda limit: b'{"ok": 1}')
+            return conn
+        return calls, connection
+
+    def test_5xx_and_transport_failures_are_read_again_and_4xx_is_not(self):
+        sonar = b.SonarTransport()
+        calls, connection = self.reads([502, ConnectionResetError(), 200])
+        with patch.object(b.http.client, "HTTPSConnection", connection):
+            self.assertEqual(sonar.request("GET", "/api/x", sleep=lambda s: None), {"ok": 1})
+        self.assertEqual(calls, ["sonarcloud.io"] * 3)
+        calls, connection = self.reads([503] * b.SONAR_ATTEMPTS)
+        with patch.object(b.http.client, "HTTPSConnection", connection), self.assertRaisesRegex(b.n.Unavailable, "503"):
+            sonar.request("GET", "/api/x", sleep=lambda s: None)
+        calls, connection = self.reads([404, 200])
+        with patch.object(b.http.client, "HTTPSConnection", connection), self.assertRaises(b.n.InvalidNightly):
+            sonar.request("GET", "/api/x", sleep=lambda s: None)
+        self.assertEqual(len(calls), 1)
 
 if __name__ == "__main__": unittest.main()
 

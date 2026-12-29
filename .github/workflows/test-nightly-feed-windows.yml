@@ -42,6 +42,10 @@ jobs:
     env:
       NIGHTLY_FEED_TEST_ROOT: ${{ github.workspace }}/.feed-test
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false

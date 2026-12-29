@@ -48,9 +48,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_main_build_and_attester_are_separate_and_credential_bound(self):
         graph = jobs(self.unsigned)
-        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-macos-intel", "attest-macos-intel", "build-linux", "attest-linux", "build-linux-packages", "build-linux-flatpak", "build-linux-arch-arm", "build-freebsd-packages", "attest-linux-packages"})
+        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-macos-intel", "attest-macos-intel", "build-linux", "attest-linux", "build-linux-packages", "build-linux-flatpak", "build-linux-arch-arm", "build-freebsd-packages", "build-web", "attest-linux-packages"})
         self.assertEqual(graph["select-platforms"].count("secrets."), 0); self.assertIn("permissions: {}", graph["select-platforms"])
         self.assertIn("cargo metadata --locked", graph["git-sources"])
+        web = graph["build-web"]
+        self.assertIn("if: inputs.web-packages", web)
+        self.assertIn("trunk-version: ${{ inputs.trunk-version }}", web)
+        self.assertIn("contents: read", web)
+        for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", ": write"):
+            self.assertNotIn(forbidden, web)
+        self.assertIn("!inputs.web-packages || needs.build-web.result == 'success'", graph["attest-linux-packages"])
         self.assertIn("-Nightly -BuildOnly", graph["build"])
         self.assertIn("bash packaging/macos/nightly.sh --arch aarch64", graph["build-macos"])
         self.assertIn("default: '[\"windows-x86_64\"]'", self.unsigned)
@@ -84,7 +91,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn("needs: validate", graph[name])
             self.assertIn("needs.validate.outputs.admitted == 'true' && contains(fromJSON(needs.validate.outputs.platforms), '"+platform+"')", graph[name])
             self.assertIn("--platform "+platform, graph[name])
-        self.assertEqual(graph["validate"].count("if: steps.admit.outputs.admitted == 'true'"), 11)  # 4 platform + 5 package downloads, validate, upload
+        self.assertEqual(graph["validate"].count("if: steps.admit.outputs.admitted == 'true'"), 12)  # 4 platform + 6 package downloads, validate, upload
         self.assertIn("needs: [validate, sign-windows, sign-macos, verify-macos, smoke-macos, sign-macos-intel, verify-macos-intel, smoke-macos-intel, sign-linux, verify-linux]", graph["publish"])
 
     def test_each_release_job_checks_the_real_official_release_dispatch(self):
@@ -106,7 +113,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                          "artifact-ids: ${{ steps.admit.outputs.artifact-id-macos-aarch64 }}", "path: .unsigned/windows-x86_64",
                          "path: .unsigned/macos-aarch64", "digest-mismatch: error"):
             self.assertIn(required, validator)
-        self.assertEqual(validator.count("merge-multiple: true"), 9)  # 4 platform + 5 package downloads
+        self.assertEqual(validator.count("merge-multiple: true"), 10)  # 4 platform + 6 package downloads
 
     def test_only_signer_has_release_environment_and_only_leaf_step_exports_keys(self):
         graph = jobs(self.release)
@@ -170,13 +177,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("if ($LASTEXITCODE -ne 0) { throw", block)
         self.assertNotRegex(self.release, r"(?m)^    continue-on-error:")
 
-    def test_no_key_ci_can_only_check_out_source_and_run_unit_tests(self):
+    def test_no_key_ci_only_audits_runner_checks_out_source_and_runs_unit_tests(self):
         self.assertEqual(set(jobs(self.safe)), {"offline"})
         for forbidden in ("environment:", "secrets.", "secrets: inherit", "id-token:", "contents: write", "attestations:", "GH_TOKEN", "release.yml@", "nightly-release.yml@", "nightly-unsigned.yml@", "nightly_release_entry.py", "gh workflow"):
             self.assertNotIn(forbidden, self.safe)
         uses = re.findall(r"uses:\s*(\S+)", self.safe)
-        self.assertEqual(len(uses), 1)
-        self.assertTrue(uses[0].startswith("actions/checkout@"))
+        self.assertEqual(len(uses), 2)
+        self.assertRegex(uses[0], r"^step-security/harden-runner@[0-9a-f]{40}$")
+        self.assertIn("egress-policy: audit", self.safe)
+        self.assertTrue(uses[1].startswith("actions/checkout@"))
         # The release-ref branch is merged; pull requests and manual dispatch remain.
         self.assertNotRegex(self.safe, r"(?m)^  push:")
         self.assertIn("python3 -m unittest discover", self.safe)

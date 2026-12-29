@@ -42,7 +42,7 @@ jobs:
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.23.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@v7.0.1

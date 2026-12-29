@@ -43,7 +43,7 @@ jobs:
           - { runner: ubuntu-24.04-arm, outage: true }
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.23.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >

@@ -71,6 +71,72 @@
       "repository": "storytold/artcraft",
       "targets": []
     },
+    "boxcraft": {
+      "default_branch": "main",
+      "initial_nightly_version": "0.1.0",
+      "display_name": "BoxCraft",
+      "entrypoints": {
+        "linux-x86_64": {
+          "binary": "boxcraft-bin",
+          "entrypoint": "boxcraft"
+        },
+        "macos-aarch64": {
+          "binary": "BoxCraft Nightly.app/Contents/MacOS/BoxCraft",
+          "entrypoint": "BoxCraft Nightly.app/Contents/MacOS/BoxCraft"
+        },
+        "windows-x86_64": {
+          "binary": "boxcraft.exe",
+          "entrypoint": "boxcraft.exe"
+        }
+      },
+      "env_prefix": "BOXCRAFT",
+      "note": "BoxCraft nightly-v1 Windows x86_64 GUI ZIP (boxcraft.exe at the archive root), Linux x86_64 GUI tar.gz started through the canonical launcher (boxcraft) with boxcraft-bin beside it, and macOS aarch64 notarized app ZIP (BoxCraft Nightly.app), published together in one release.",
+      "repository": "storytold/boxcraft",
+      "targets": [
+        {
+          "asset_pattern": "boxcraft-{version}-windows-x86_64-nightly.zip",
+          "isolation": {
+            "associations": "none",
+            "package_identity": "ai.storyteller.boxcraft.nightly",
+            "profile_contract": "nightly",
+            "profile_version": 1
+          },
+          "target": {
+            "arch": "x86_64",
+            "format": "portable_zip",
+            "os": "windows"
+          }
+        },
+        {
+          "asset_pattern": "boxcraft-{version}-linux-x86_64-nightly.tar.gz",
+          "isolation": {
+            "associations": "none",
+            "package_identity": "ai.storyteller.boxcraft.nightly",
+            "profile_contract": "nightly",
+            "profile_version": 1
+          },
+          "target": {
+            "arch": "x86_64",
+            "format": "tar_gz",
+            "os": "linux"
+          }
+        },
+        {
+          "asset_pattern": "boxcraft-{version}-macos-aarch64-nightly.zip",
+          "isolation": {
+            "associations": "none",
+            "package_identity": "ai.storyteller.boxcraft.nightly",
+            "profile_contract": "nightly",
+            "profile_version": 1
+          },
+          "target": {
+            "arch": "aarch64",
+            "format": "portable_zip",
+            "os": "macos"
+          }
+        }
+      ]
+    },
     "cadcraft": {
       "default_branch": "main",
       "display_name": "CADCraft",

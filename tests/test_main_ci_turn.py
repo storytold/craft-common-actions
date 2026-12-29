@@ -46,9 +46,26 @@ class Decide:
 
 
 class DecideTests(unittest.TestCase):
-    def test_a_commit_that_is_no_longer_the_tip_is_superseded_by_a_newer_run(self):
-        for newer in ([turn_job(status='in_progress')], [], [turn_job(minutes_ago=1)]):
-            self.assertEqual(Decide(tip='d')((run(101, 'd'), newer)), 'superseded')
+    def test_a_commit_that_is_no_longer_the_tip_is_superseded_only_by_a_newer_run_that_started(self):
+        self.assertEqual(Decide(tip='d')((run(101, 'd'), [turn_job(minutes_ago=1)])), 'superseded')
+
+    def test_a_newer_queued_or_waiting_run_never_ends_a_started_turn(self):
+        # The nightly builds the tip of the moment; a push right after it must not leave that commit untested.
+        for newer in ([turn_job(status='in_progress')], [turn_job(status='queued')], []):
+            with self.subTest(newer=newer):
+                self.assertEqual(Decide(tip='d')((run(101, 'd'), newer)), 'run')
+
+    def test_a_newer_run_whose_turn_job_is_not_listed_yet_never_ends_a_started_turn(self):
+        # The jobs API can list a run's other jobs before its turn job; queued or preliminary work is not a start.
+        self.assertEqual(Decide(tip='d')((run(101, 'd'), [leg('build', status='queued', prefix='')])), 'run')
+        # A preliminary job, running or finished, is not the start of the newer run's work.
+        for status in ('in_progress', 'completed'):
+            with self.subTest(preliminary=status):
+                preliminary = [leg('cold cache clear', status=status, prefix=''), leg('build', status='queued', prefix='')]
+                self.assertEqual(Decide(tip='d')((run(101, 'd'), preliminary)), 'run')
+        # Work with a result in a newer run without a turn job did start: the older run yields.
+        started = [leg('build', status='completed', prefix=''), leg('test', prefix='')]
+        self.assertEqual(Decide(tip='d')((run(101, 'd'), started)), 'superseded')
 
     def test_an_old_commit_is_still_tested_when_no_newer_run_will_test_anything(self):
         # The tip's turn was cancelled (an older turn joined the group after it), or the tip did
