@@ -44,11 +44,13 @@ def main(argv=None, stdin=None):
     if not any(p.strip() for p in paths):
         print('error: the package file list is empty', file=sys.stderr)
         return 1
-    missing = missing_files(paths, args.cli, args.subcommand)
+    # The action passes `subcommands` and the ones `binary --help` lists, which can overlap.
+    subcommands = list(dict.fromkeys(args.subcommand))
+    missing = missing_files(paths, args.cli, subcommands)
     for text in missing:
         print(f'error: the package does not install the {text}', file=sys.stderr)
     if not missing:
-        print(f'{args.cli}: completions and {1 + len(args.subcommand)} man pages are installed')
+        print(f'{args.cli}: completions and {1 + len(subcommands)} man pages are installed')
     return 1 if missing else 0
 
 
