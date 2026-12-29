@@ -26,7 +26,8 @@ import urllib.parse
 import urllib.request
 
 CRATES = re.compile(r'^(?P<prefix>.+?)-rust-[0-9a-f]{64}-(?P<entry>.+-crates-[A-Za-z_]+-[a-z0-9]+)-(?P<run>[0-9]+)-(?P<attempt>[0-9]+)-')
-RUST = re.compile(r'^(?P<name>.+-rust-.+)-(?P<os>Linux|Windows_NT|Darwin)-(?P<arch>[a-z0-9]+)-[0-9a-f]{8}-[0-9a-f]{8}$')
+# The end of a `<name with -rust- inside>-<os>-<arch>-<hash>-<hash>` key; the name is what precedes it.
+RUST = re.compile(r'-(?P<os>Linux|Windows_NT|Darwin)-(?P<arch>[a-z0-9]+)-[0-9a-f]{8}-[0-9a-f]{8}$')
 PROFILE = re.compile(r'-[0-9a-f]{64}(?=-)')
 POLL_SECONDS = 30
 # Polls after the last saving job, while the cache list does not show an entry it saved yet.
@@ -38,9 +39,10 @@ def family(key, content_names):
     m = CRATES.match(key)
     if m:
         return 'rolling', f"{m['prefix']}-rust-{m['entry']}"
-    m = RUST.match(key)
-    if m:
-        return 'replaced', f"{PROFILE.sub('', m['name'])}-{m['os']}-{m['arch']}"
+    m = RUST.search(key)
+    name = key[:m.start()] if m else ''
+    if m and '\n' not in name and '-rust-' in name[1:-1]:
+        return 'replaced', f"{PROFILE.sub('', name)}-{m['os']}-{m['arch']}"
     for name in content_names:
         if re.fullmatch(re.escape(name) + r'-[0-9a-f]{64}', key):
             return 'replaced', name

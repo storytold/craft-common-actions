@@ -27,6 +27,11 @@ permissions:
   contents: read
   actions: read
 
+env:
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -37,6 +42,10 @@ jobs:
       report_artifact_prefix: ${{ steps.plan.outputs.report_artifact_prefix }}
       source_ref: ${{ steps.plan.outputs.source_ref }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@v7.0.1
         with:
           path: app

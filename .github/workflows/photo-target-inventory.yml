@@ -17,7 +17,16 @@ jobs:
     steps:
       - uses: step-security/harden-runner@v2.24.0
         with:
-          egress-policy: audit
+          # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            crates.io:443
+            index.crates.io:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
       - uses: actions/checkout@v7.0.1
         with:
           repository: storytold/photocraft
@@ -28,6 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 057297bb0b0872244ac0910e640db8d87e46572f
+          rustup toolchain install stable --profile minimal --no-self-update
           cargo +stable --version
           sha256sum Cargo.toml Cargo.lock
           timeout 60s cargo +stable metadata --offline --no-deps --format-version 1 > "$RUNNER_TEMP/photo-metadata.json"

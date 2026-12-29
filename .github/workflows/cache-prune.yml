@@ -1,0 +1,100 @@
+name: "Cache prune"
+
+# actions/cache-prune after each CI attempt on the default branch, so the repository stays within
+# its 10 GB Actions cache budget, where GitHub evicts entries a run still needs. It prunes the
+# default branch. With `refill-workflow`, it also starts that workflow on the default branch when the branch holds no
+# cache entry whose key matches `refill-key-pattern`, unless a run of it is queued or in progress
+# or one already ran on the branch's head commit. The caller keeps the trigger:
+#
+#   on:
+#     workflow_run:
+#       workflows: [CI]
+#       types: [completed]
+#       branches: [main]
+#   jobs:
+#     cache-prune:
+#       if: github.event.workflow_run.event != 'pull_request'
+#       permissions: { actions: write, contents: read }
+#       uses: storytold/craft-common-actions/.github/workflows/cache-prune.yml@main
+on:
+  workflow_call:
+    inputs:
+      refill-workflow:
+        description: "A workflow file of the caller (print.yml, say) that saves a cache entry pull requests restore; empty: no refill"
+        type: string
+        required: false
+        default: ""
+      refill-key-pattern:
+        description: "With refill-workflow: an extended regular expression that a key of that workflow's entry matches; an invalid one fails the step"
+        type: string
+        required: false
+        default: ""
+      concurrency-group:
+        description: "Concurrency group of the job; runs in one group wait for each other"
+        type: string
+        required: false
+        default: cache-prune
+
+permissions:
+  contents: read
+
+jobs:
+  cache-prune:
+    name: cache prune
+    concurrency:
+      group: ${{ inputs.concurrency-group }}
+      cancel-in-progress: false
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      # The refill step reads the default branch's head commit.
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.24.0
+        with:
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+      # A failed pass warns; the next run's prune deletes what it missed.
+      - name: Prune replaced cache entries
+        uses: storytold/craft-common-actions/actions/cache-prune@main
+        continue-on-error: true
+      - name: Refill the cache entry of ${{ inputs.refill-workflow }}
+        if: inputs.refill-workflow != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW: ${{ inputs.refill-workflow }}
+          PATTERN: ${{ inputs.refill-key-pattern }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PATTERN" ]; then
+            echo "::error::refill-workflow needs refill-key-pattern"
+            exit 1
+          fi
+          keys=$(gh api --paginate "repos/$REPO/actions/caches?ref=refs/heads/$BRANCH&per_page=100" --jq '.actions_caches[].key')
+          # grep exits 1 for no match and 2 for an invalid expression, which must not start a refill.
+          found=0
+          grep -Eq -- "$PATTERN" <<<"$keys" || found=$?
+          if [ "$found" -gt 1 ]; then
+            echo "::error::refill-key-pattern is not a valid extended regular expression: $PATTERN"
+            exit 1
+          fi
+          if [ "$found" = 0 ]; then
+            echo "$BRANCH holds a cache entry of $WORKFLOW."
+            exit 0
+          fi
+          head=$(gh api "repos/$REPO/commits/$BRANCH" --jq .sha)
+          runs=$(gh run list --repo "$REPO" --workflow "$WORKFLOW" --branch "$BRANCH" --limit 50 --json status,headSha)
+          if jq -e --arg head "$head" 'any(.[]; .status != "completed" or .headSha == $head)' <<<"$runs" >/dev/null; then
+            echo "$BRANCH has no cache entry of $WORKFLOW; a run of it on $BRANCH is queued, in progress or already ran on $head."
+            exit 0
+          fi
+          gh workflow run "$WORKFLOW" --repo "$REPO" --ref "$BRANCH"
+          echo "::notice::$BRANCH had no cache entry of $WORKFLOW; started it on $BRANCH at $head."

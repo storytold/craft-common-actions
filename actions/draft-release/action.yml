@@ -30,6 +30,10 @@ inputs:
     description: "ASCII-armored OpenPGP secret key (LINUX_SIGNING_KEY) that signs the Linux packages and SHA256SUMS.txt; empty publishes them unsigned"
     required: false
     default: ""
+  checksums:
+    description: "Compute (and sign, when signing-key is set) SHA256SUMS.txt; set to 'false' when another workflow owns the release checksums"
+    required: false
+    default: "true"
   tested-candidate:
     description: "JSON inventory approved by the release regression check. Its assets must match the draft checksums."
     required: false
@@ -75,19 +79,40 @@ runs:
       shell: bash
       working-directory: artifacts
       env:
+        CHECKSUMS: ${{ inputs.checksums }}
         SIGNING_ENABLED: ${{ steps.key.outputs.enabled }}
         TESTED_CANDIDATE: ${{ inputs.tested-candidate }}
       run: |
-        if [ -n "$TESTED_CANDIDATE" ] && { [ -e SHA256SUMS.txt ] || [ -L SHA256SUMS.txt ]; }; then
+        checksums="${CHECKSUMS-true}"
+        case "$checksums" in
+          true|false) ;;
+          *)
+            echo "::error::Invalid checksums input '$checksums' (expected 'true' or 'false')." >&2
+            exit 1
+            ;;
+        esac
+        if [ "$checksums" = "false" ]; then
+          if [ -n "${TESTED_CANDIDATE:-}" ]; then
+            echo '::error::tested-candidate requires checksums=true.' >&2
+            exit 1
+          fi
+          if [ -e SHA256SUMS.txt ] || [ -L SHA256SUMS.txt ] || [ -e SHA256SUMS.txt.asc ] || [ -L SHA256SUMS.txt.asc ]; then
+            echo '::error::Staged release artifacts contain SHA256SUMS.txt(.asc) while checksums=false.' >&2
+            exit 1
+          fi
+          echo "Skipping SHA256SUMS.txt generation (checksums=false)."
+          exit 0
+        fi
+        if [ -n "${TESTED_CANDIDATE:-}" ] && { [ -e SHA256SUMS.txt ] || [ -L SHA256SUMS.txt ]; }; then
           echo '::error::Staged release artifacts already contain SHA256SUMS.txt.' >&2
           exit 1
         fi
         sha256sum -- * | tee SHA256SUMS.txt
-        if [ -n "$TESTED_CANDIDATE" ]; then
+        if [ -n "${TESTED_CANDIDATE:-}" ]; then
           printf '%s\n' "$TESTED_CANDIDATE" | python3 -B "$GITHUB_ACTION_PATH/../../scripts/craft-regression.py" \
             verify-release-assets --expected-revision "$GITHUB_SHA"
         fi
-        if [ "$SIGNING_ENABLED" = "true" ]; then
+        if [ "${SIGNING_ENABLED:-false}" = "true" ]; then
           gpg --batch --yes --local-user "$SIGNING_FPR" --armor --detach-sign -o SHA256SUMS.txt.asc SHA256SUMS.txt
           gpgv --quiet --keyring "$SIGNING_PUBKEY" SHA256SUMS.txt.asc SHA256SUMS.txt
         fi
@@ -147,9 +172,17 @@ runs:
             echo "Release **$title** at \`${GITHUB_SHA::9}\`:"
           fi
           echo
-          sed 's/^/    /' SHA256SUMS.txt
+          if [ -f SHA256SUMS.txt ]; then
+            sed 's/^/    /' SHA256SUMS.txt
+          else
+            printf '    %s\n' *
+          fi
           if [ -n "${SIGNING_FPR:-}" ]; then
             echo
-            echo "Linux packages and SHA256SUMS.txt signed with \`$SIGNING_FPR\` (release-signing-key.asc)."
+            if [ -f SHA256SUMS.txt.asc ]; then
+              echo "Linux packages and SHA256SUMS.txt signed with \`$SIGNING_FPR\` (release-signing-key.asc)."
+            else
+              echo "Linux packages signed with \`$SIGNING_FPR\` (release-signing-key.asc)."
+            fi
           fi
         } >>"$GITHUB_STEP_SUMMARY"

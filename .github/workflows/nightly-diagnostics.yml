@@ -68,6 +68,10 @@ jobs:
       ready: ${{ steps.diagnostic.outputs.ready }}
       version: ${{ steps.diagnostic.outputs.version }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.24.0
+        with:
+          egress-policy: audit
       - name: Read exact application source
         uses: actions/checkout@v7.0.1
         with:

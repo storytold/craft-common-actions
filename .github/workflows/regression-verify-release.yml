@@ -34,6 +34,10 @@ jobs:
       CRAFT_REPORT_PREFIX: ${{ inputs.report_artifact_prefix }}
       CRAFT_MATRIX_RESULT: ${{ inputs.matrix_result }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@v7.0.1
         with:
           path: app

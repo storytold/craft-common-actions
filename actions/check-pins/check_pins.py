@@ -402,7 +402,10 @@ def rev_lines(text, wanted, budget=None):
         return {}
     budget[0] -= len(text) * len(revs)
     # Lines end at `\n` only, as in TOML (splitlines would also end one at U+2028 and others).
-    lines, found = re.findall(r'[^\n]*\n|[^\n]+\Z', text), {}
+    lines, found = [line + '\n' for line in text.split('\n')], {}
+    lines[-1] = lines[-1][:-1]
+    if not lines[-1]:
+        lines.pop()
     # ends[count]: the characters in the first count lines.
     ends = [0]
     for line in lines:
@@ -863,10 +866,9 @@ SIMPLE_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t', '\\': '\\', '0': '\0', "'": "
 def unescape(body):
     """The value of a Rust string literal's body with its escapes decoded, a backslash before a line
     end removing the line end and the whitespace after it; None when an escape is not valid Rust."""
-    invalid = False
+    invalid = [False]
 
     def decode(match):
-        nonlocal invalid
         simple, byte, code, line_end, other = match.groups()
         if simple:
             return SIMPLE_ESCAPES[simple]
@@ -879,11 +881,11 @@ def unescape(body):
                 return chr(value)
         elif line_end:
             return ''
-        invalid = True
+        invalid[0] = True
         return other or ''
 
     value = RUST_ESCAPE.sub(decode, body)
-    return None if invalid else value
+    return None if invalid[0] else value
 
 
 def valid_repo(name):

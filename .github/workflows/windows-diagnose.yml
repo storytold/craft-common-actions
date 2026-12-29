@@ -27,6 +27,13 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+  # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
+  HTTP_TIMEOUT: 60
+  # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
 
 jobs:
   diagnose:
@@ -42,6 +49,10 @@ jobs:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@v7.0.1
         with:
           repository: ${{ inputs.repository }}
@@ -55,6 +66,15 @@ jobs:
           Get-MpComputerStatus | Select-Object AMRunningMode, RealTimeProtectionEnabled, AntivirusSignatureVersion | Format-List
           Get-MpPreference | Select-Object DisableRealtimeMonitoring, ExclusionPath, ExclusionProcess | Format-List
           fsutil fsinfo volumeinfo D:
+
+      # Before the launch benchmark, so that it times the rustc the build uses.
+      - name: Install Rust
+        shell: bash
+        run: |
+          if [ -f rust-toolchain.toml ]; then channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml); fi
+          rustup toolchain install "${channel:-stable}" --profile minimal --no-self-update
+          rustup default "${channel:-stable}"
+          rustc --version
 
       # Process start-up cost: rustc is launched once per unit, so a 1.5x ratio here against a Linux
       # run of the same loop means the gap is per-process cost and only fewer processes help.
@@ -87,14 +107,6 @@ jobs:
         if: matrix.variant == 'baseline' || matrix.variant == 'defender-exclusions'
         shell: pwsh
         run: '"CARGO_TARGET_DIR=D:\t" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'
-
-      - name: Install Rust
-        shell: bash
-        run: |
-          if [ -f rust-toolchain.toml ]; then channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml); fi
-          rustup toolchain install "${channel:-stable}" --profile minimal --no-self-update
-          rustup default "${channel:-stable}"
-          rustc --version
 
       - name: Build
         shell: bash
