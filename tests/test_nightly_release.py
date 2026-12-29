@@ -1,6 +1,8 @@
 """Synthetic bridge integration only; no hosted, native, key or provider qualification."""
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -783,6 +785,62 @@ class BridgeTests(unittest.TestCase):
         for path in (".github/workflows/nightly.yml@release", ".github/workflows/other.yml@main",
                      ".github/workflows/nightly.yml@refs/heads/main"):
             with self.subTest(path=path), self.assertRaises(ValueError): plan(path)
+
+    def test_every_producer_builds_the_original_plan_when_a_stable_release_lands_in_between(self):
+        platforms = [WINDOWS, MAC, "macos-x86_64", LINUX]
+        env = {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "storytold/photocraft",
+            "GITHUB_SHA": "a"*40, "GITHUB_RUN_ID": "100", "GITHUB_RUN_NUMBER": "10", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_WORKFLOW_REF": "storytold/photocraft/.github/workflows/nightly.yml@refs/heads/main",
+            "TOOLING_REVISION": "b"*40, "NIGHTLY_APP": "photocraft", "NIGHTLY_PLATFORMS": json.dumps(platforms)}
+        def stable(release_id, version):
+            return {"id": release_id, "tag_name": "v"+version, "draft": False, "prerelease": False,
+                "published_at": "2026-11-21T00:00:00Z"}
+        run = copy.deepcopy(self.fx.api.rows["/actions/runs/100"])
+        listing = "/releases?per_page=20&page=1"
+        api = fixtures.API({"/actions/runs/100": run, listing: [stable(2, "1.2.3")]})
+        def main(*argv, **extra):
+            """Run one workflow step's command and return the outputs it writes."""
+            output = self.root/"github-output"; output.write_text("")
+            with patch.object(sys, "argv", ["nightly_release.py", *argv]), \
+                 patch.dict(os.environ, {**env, "GITHUB_OUTPUT": str(output), **extra}), \
+                 patch.object(b.pub, "HTTPTransport", return_value=api), patch("nightly_invocation.require_invocation"):
+                b.main()
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+        original = main("main-plan")
+        # The next stable release is published while the producers wait for their runners.
+        api.rows[listing] = [stable(3, "1.3.0"), stable(2, "1.2.3")]
+        api.calls.clear()
+        for platform in platforms:
+            with self.subTest(platform=platform):
+                directory = self.root/("plan-"+platform)
+                reused = main("main-reuse-plan", "--platform", platform, "--output", str(directory), ORIGINAL_PLAN=original["plan"])
+                self.assertEqual({key: reused[key] for key in ("version", "build-date", "source-commit")},
+                                 {key: original[key] for key in ("version", "build-date", "source-commit")})
+                self.assertIn(platform, reused["asset"])
+                self.assertEqual(json.loads((directory/"plan.json").read_text()), json.loads(original["plan"]))
+        self.assertNotIn(("GET", listing), api.calls)
+        # The seal reads the stable releases itself: it refuses the older base and accepts an unchanged one.
+        built = self.root/"built"; built.mkdir()
+        (built/json.loads(original["plan"])["platforms"][LINUX]["built_asset"]).write_bytes(b"synthetic")
+        def seal(name):
+            return main("main-seal", "--platform", LINUX, "--directory", str(built),
+                "--plan", str(self.root/("plan-"+LINUX)/"plan.json"), "--output", str(self.root/name))
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+            seal("refused")
+        self.assertIn("stable identity changed", errors.getvalue())
+        api.rows[listing] = [stable(2, "1.2.3")]
+        self.assertIn("unsigned-sha256", seal("sealed"))
+        # A partial rerun keeps the plan of the first attempt, and a missing plan is never computed again.
+        run.update(run_attempt=2); api.rows["/actions/runs/100"] = run
+        for plan, reason in ((original["plan"], "Re-run all jobs"), ("", "JSON required"), ("{}", "no stable base")):
+            errors = io.StringIO()
+            with self.subTest(reason=reason):
+                with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+                    main("main-reuse-plan", "--platform", LINUX, "--output", str(self.root/"rerun"),
+                        ORIGINAL_PLAN=plan, GITHUB_RUN_ATTEMPT="2")
+                self.assertIn(reason, errors.getvalue())
+                self.assertFalse((self.root/"rerun").exists())
 
     def test_previous_publication_lineage_after_a_long_gap_uses_the_bounded_compare_page(self):
         api, release = self.history()

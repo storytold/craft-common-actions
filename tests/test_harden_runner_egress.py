@@ -18,6 +18,7 @@ ENDPOINT = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9
 
 NO_RUNS = "no run in the audit logs (Nov to Dec 2026) to take an allow list from"
 FEW_RUNS = "too few runs in the audit logs to trust an allow list"
+NEW_JOB = "Harden-Runner added in #567 or #481 (Dec 2026); no audit runs yet to take an allow list from"
 AUDIT = {
     ("cold-cache-clear.yml", "cold-cache-clear"): NO_RUNS,
     ("flatpak-oci.yml", "publish-oci"): NO_RUNS,
@@ -25,18 +26,42 @@ AUDIT = {
     ("freebsd-toolchain-diagnostic.yml", "setup"): FEW_RUNS,
     ("gate.yml", "result"): NO_RUNS,
     ("main-ci-turn.yml", "turn"): NO_RUNS,
+    ("nightly-diagnostics.yml", "metadata"): NEW_JOB,
     ("nightly-notify-website.yml", "notify-website"): NO_RUNS,
     ("nightly-oci.yml", "push-oci"): NO_RUNS,
+    ("nightly-release-no-key.yml", "offline"): NEW_JOB,
+    ("nightly-release.yml", "sign-linux"): NEW_JOB,
+    ("nightly-release.yml", "verify-linux"): NEW_JOB,
     ("nightly-signing-unix.yml", "linux"): NO_RUNS,
     ("nightly-unix.yml", "git-sources"): NO_RUNS,
     ("nightly-unix.yml", "linux"): NO_RUNS,
+    ("nightly-unix.yml", "linux-signing-config"): NEW_JOB,
+    ("nightly-unix.yml", "macos-signing-config"): NEW_JOB,
+    ("nightly-unsigned.yml", "attest"): NEW_JOB,
+    ("nightly-unsigned.yml", "attest-linux"): NEW_JOB,
+    ("nightly-unsigned.yml", "attest-linux-packages"): NEW_JOB,
+    ("nightly-unsigned.yml", "attest-macos"): NEW_JOB,
+    ("nightly-unsigned.yml", "attest-macos-intel"): NEW_JOB,
+    ("nightly-unsigned.yml", "select-platforms"): NEW_JOB,
     ("nightly-windows.yml", "git-sources"): NO_RUNS,
+    ("nightly-windows.yml", "signing-config"): NEW_JOB,
+    ("nightly.yml", "attest-nightly"): NEW_JOB,
     ("nightly.yml", "identity"): NO_RUNS,
+    ("nightly.yml", "publish-nightly"): NEW_JOB,
+    ("nightly.yml", "stage-nightly"): NEW_JOB,
+    ("nightly.yml", "status"): NEW_JOB,
     ("photo-boot-measurement.yml", "bootstrap"): FEW_RUNS,
     ("photo-runtime-plan-audit.yml", "planned-graph"): FEW_RUNS,
     ("photo-target-projection.yml", "planned-graph"): FEW_RUNS,
     ("photo-unit-graph.yml", "planned-graph"): FEW_RUNS,
+    ("regression-matrix.yml", "plan"): NEW_JOB,
+    ("regression-verify-release.yml", "verify"): NEW_JOB,
     ("supply-chain.yml", "attest"): NO_RUNS,
+    ("test-craft-regression.yml", "test"): NEW_JOB,
+    ("test-mysql-test-fixture.yml", "smoke"): NEW_JOB,
+    ("test-mysql-test-fixture.yml", "smoke-default"): NEW_JOB,
+    ("test-nightly-feed-windows.yml", "reads"): NEW_JOB,
+    ("test-windows-install-policy.yml", "reusable-workflow-log"): NEW_JOB,
 }
 
 

@@ -393,6 +393,58 @@ class SonarCloudTests(unittest.TestCase):
                         self.assertEqual(env_file.read_text(),
                                          f'CRAFT_PDF_TEST_FONT_DIR={runner_temp}/craft-pdf-test-fonts\n')
 
+    def test_mysql_fixture_exports_the_callers_test_url_variable(self):
+        workflow = yaml.load(
+            (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
+        inputs = workflow['on']['workflow_call']['inputs']
+        self.assertEqual(inputs['mysql-test-url-env']['default'], '')
+        self.assertNotIn('linux-test-mysql', inputs)
+        for job, runner_name in [('coverage', "Run this shard's tests"),
+                                 ('sonarcloud', 'Generate Rust coverage')]:
+            steps = workflow['jobs'][job]['steps']
+            start = next(step for step in steps
+                         if step.get('name') == 'Start socket-only test MySQL')
+            export = next(step for step in steps
+                          if step.get('name') == 'Export socket-only test MySQL URL')
+            runner = next(step for step in steps if step.get('name') == runner_name)
+            self.assertLess(steps.index(start), steps.index(export))
+            self.assertLess(steps.index(export), steps.index(runner))
+            self.assertIn("inputs.mysql-test-url-env != ''", start['if'])
+            self.assertIn("inputs.mysql-test-url-env != ''", export['if'])
+            self.assertEqual(start['if'], export['if'])
+            if job == 'sonarcloud':
+                # Python and Node coverage run in this job at any shard count, so the
+                # fixture must start for them too, not only for unsharded Rust.
+                for enabled in ('inputs.shards <= 1', "inputs.python-coverage-source != ''",
+                                "inputs.python-coverage-script != ''",
+                                "inputs.node-coverage-script != ''"):
+                    self.assertIn(enabled, start['if'])
+            self.assertIn('socket=/tmp/mysql.sock', export['run'])
+            self.assertIn('>> "$GITHUB_ENV"', export['run'])
+            # The variable name reaches GITHUB_ENV, so anything that is not a plain
+            # uppercase name must fail before it can inject another variable.
+            for name in ('lowercase', 'HAS-DASH', 'INJECTED=value', 'A\nINJECTED=value'):
+                with tempfile.TemporaryDirectory() as temp:
+                    env_file = Path(temp) / 'env'
+                    result = subprocess.run(
+                        ['bash', '-e', '-o', 'pipefail', '-c', export['run']], cwd=temp,
+                        env={**os.environ, 'MYSQL_TEST_URL_ENV': name,
+                             'GITHUB_ENV': str(env_file)},
+                        capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('mysql-test-url-env must be an uppercase', result.stdout)
+                    self.assertFalse(env_file.exists())
+
+    def test_the_fixture_creates_the_database_the_exported_url_selects(self):
+        workflow = yaml.load(
+            (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
+        export = next(step for step in workflow['jobs']['coverage']['steps']
+                      if step.get('name') == 'Export socket-only test MySQL URL')
+        database = re.search(r'mysql://root@localhost/(\w+)\?', export['run']).group(1)
+        start = (ROOT / 'actions/mysql-test-fixture/start.sh').read_text()
+        # A caller that opens the advertised URL needs this database to exist.
+        self.assertRegex(start, rf"CREATE DATABASE IF NOT EXISTS {database}'")
+
     def test_sharding_defaults_to_four_and_keeps_the_unsharded_path(self):
         workflow = yaml.load(
             (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)

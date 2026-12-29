@@ -323,7 +323,7 @@ jobs:
 
       - name: Lockfile unchanged
         shell: bash
-        run: git diff --exit-code -- Cargo.lock
+        run: git diff --exit-code HEAD -- Cargo.lock
 
   # Runs after a failure and a cancellation too, so no status stays pending.
   report:
