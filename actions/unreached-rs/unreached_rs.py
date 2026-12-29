@@ -389,8 +389,8 @@ def unreached(root, extra=()):
         more, more_seen = set(reached), set(seen)
         try:
             scan_workspace(directory, root, extra, more, more_seen)
-        except (OSError, ValueError, TypeError, AttributeError, NotImplementedError):
-            continue  # A fixture's manifests can be broken on purpose. What was read of them does not count.
+        except Exception:  # A fixture's manifests can be broken in any way. What was read of them does not count.
+            continue
         reached, seen = more, more_seen
     for f in extra:
         if f.is_file():
