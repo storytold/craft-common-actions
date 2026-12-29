@@ -21,6 +21,7 @@ FEW_RUNS = "too few runs in the audit logs to trust an allow list"
 NEW_JOB = "Harden-Runner added in #567 or #481 (Dec 2026); no audit runs yet to take an allow list from"
 AUDIT = {
     ("cold-cache-clear.yml", "cold-cache-clear"): NO_RUNS,
+    ("docker-build.yml", "attest"): NO_RUNS,
     ("flatpak-oci.yml", "publish-oci"): NO_RUNS,
     ("freebsd-download-diagnostic.yml", "download"): FEW_RUNS,
     ("freebsd-toolchain-diagnostic.yml", "setup"): FEW_RUNS,
