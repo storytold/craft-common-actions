@@ -30,6 +30,12 @@ runs:
       # CARGO_NET_GIT_FETCH_WITH_CLI=false keeps cargo's own transport. It is exported here, after
       # rust-cache, so it is not in the cache key.
       run: |
+        # An empty command is a no-op (gate.yml's unsharded leg is optional); a whitespace-only one is a
+        # mistake that would pass without running anything.
+        if [[ -n "$GATE" && -z "${GATE//[[:space:]]/}" ]]; then
+          echo "::error::the gate command is whitespace only; nothing ran" >&2
+          exit 1
+        fi
         export HTTP_TIMEOUT="${HTTP_TIMEOUT:-60}"
         export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-false}"
         printf '%s\n' "$GATE" > "$RUNNER_TEMP/gate.sh"

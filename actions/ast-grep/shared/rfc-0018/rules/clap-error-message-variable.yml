@@ -1,0 +1,118 @@
+id: clap-error-message-variable
+language: rust
+severity: error
+message: clap error built from a string held in a variable
+note: |
+  The message was built with format!, .to_string(), String::from or a literal's .to_owned() a
+  few lines up. Give it a variant on a
+  #[derive(thiserror::Error)] enum instead, with the parts as fields, and pass the variant.
+rule:
+  # In this order: the call binds $MSG, then the nearest `let` of that name before the call, or
+  # before a statement holding it, in the same block must build a string. The search stops at the
+  # first `let` of the name, so a later binding shadows an earlier one; a `let` inside a sibling
+  # block is not a sibling of the call and is out of scope.
+  #
+  # The enclosing-block search does not look past a block that rebinds the name with a `let` that
+  # does not build a string: that inner binding is the one the call sees. This is an approximation:
+  # a rebinding in a block that is not the nearest one can still be missed, and a `let` of the name
+  # in an enclosing block (before or after the call) that does not build a string makes the call
+  # pass. Both only let a call pass, never flag clean code.
+  all:
+    - any:
+        # The kind argument must be an ErrorKind variant: an unrelated two-argument
+        # error method (diagnostics.error(span, message)) is not clap.
+        - pattern: $CMD.error(ErrorKind::$KIND, $MSG)
+        - pattern: $CMD.error(clap::ErrorKind::$KIND, $MSG)
+        - pattern: $CMD.error(clap::error::ErrorKind::$KIND, $MSG)
+        - pattern: Error::raw(ErrorKind::$KIND, $MSG)
+        - pattern: Error::raw(clap::ErrorKind::$KIND, $MSG)
+        - pattern: Error::raw(clap::error::ErrorKind::$KIND, $MSG)
+        - pattern: clap::Error::raw(ErrorKind::$KIND, $MSG)
+        - pattern: clap::Error::raw(clap::ErrorKind::$KIND, $MSG)
+        - pattern: clap::Error::raw(clap::error::ErrorKind::$KIND, $MSG)
+    - any:
+        - follows:
+            stopBy:
+              kind: let_declaration
+              has:
+                field: pattern
+                pattern: $MSG
+            any:
+              - pattern: let $MSG = format!($$$);
+              - pattern: "let $MSG: String = $VAL;"
+              - pattern: let $MSG = $SRC.to_string();
+              - pattern: let $MSG = String::from($$$);
+              # A plain string or raw-string literal binding.
+              - all:
+                  - kind: let_declaration
+                  - regex: '=\s*(r#*"(?s:.*)"#*|"(?s:.*)")\s*;?$'
+                  - has:
+                      field: pattern
+                      pattern: $MSG
+              # .to_owned() only on a string literal: on anything else it may clone a typed error.
+              - all:
+                  - kind: let_declaration
+                  - regex: '=\s*"(?s:.*)"\s*\.to_owned\(\)\s*;?$'
+                  - has:
+                      field: pattern
+                      pattern: $MSG
+        - all:
+            - inside:
+                stopBy: end
+                follows:
+                  stopBy:
+                    kind: let_declaration
+                    has:
+                      field: pattern
+                      pattern: $MSG
+                  any:
+                    - pattern: let $MSG = format!($$$);
+                    - pattern: "let $MSG: String = $VAL;"
+                    - pattern: let $MSG = $SRC.to_string();
+                    - pattern: let $MSG = String::from($$$);
+                    # A plain string or raw-string literal binding.
+                    - all:
+                        - kind: let_declaration
+                        - regex: '=\s*(r#*"(?s:.*)"#*|"(?s:.*)")\s*;?$'
+                        - has:
+                            field: pattern
+                            pattern: $MSG
+                    # .to_owned() only on a string literal: on anything else it may clone a typed error.
+                    - all:
+                        - kind: let_declaration
+                        - regex: '=\s*"(?s:.*)"\s*\.to_owned\(\)\s*;?$'
+                        - has:
+                            field: pattern
+                            pattern: $MSG
+            # A block around the call that binds the name to something other than a string shadows
+            # the outer binding found above, so the call passes.
+            - not:
+                inside:
+                  kind: block
+                  stopBy: end
+                  has:
+                    kind: let_declaration
+                    has:
+                      field: pattern
+                      pattern: $MSG
+                    not:
+                      any:
+                        - pattern: let $MSG = format!($$$);
+                        - pattern: "let $MSG: String = $VAL;"
+                        - pattern: let $MSG = $SRC.to_string();
+                        - pattern: let $MSG = String::from($$$);
+                        - all:
+                            - kind: let_declaration
+                            - regex: '=\s*(r#*"(?s:.*)"#*|"(?s:.*)")\s*;?$'
+                            - has:
+                                field: pattern
+                                pattern: $MSG
+                        - all:
+                            - kind: let_declaration
+                            - regex: '=\s*"(?s:.*)"\s*\.to_owned\(\)\s*;?$'
+                            - has:
+                                field: pattern
+                                pattern: $MSG
+constraints:
+  MSG:
+    kind: identifier

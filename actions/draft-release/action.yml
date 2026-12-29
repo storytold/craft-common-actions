@@ -16,11 +16,11 @@ inputs:
     description: "GitHub token for authenticating gh CLI"
     required: true
   retain:
-    description: "Retain existing draft assets; uploads still replace assets with matching names"
+    description: "Retain existing draft assets; uploads still replace assets with matching names. Required with allow-published, so a published release keeps its assets"
     required: false
     default: "false"
   allow-published:
-    description: "Allow uploading assets to an existing published release; uploads still replace assets with matching names"
+    description: "Allow uploading assets to an existing published release; requires retain: 'true' (its assets are never deleted), and uploads still replace assets with matching names"
     required: false
     default: "false"
   tag-prefix:
@@ -103,8 +103,9 @@ runs:
           echo "Skipping SHA256SUMS.txt generation (checksums=false)."
           exit 0
         fi
-        if [ -n "${TESTED_CANDIDATE:-}" ] && { [ -e SHA256SUMS.txt ] || [ -L SHA256SUMS.txt ]; }; then
-          echo '::error::Staged release artifacts already contain SHA256SUMS.txt.' >&2
+        # This action owns and regenerates both checksum files: a staged copy, file or symlink, is refused.
+        if [ -e SHA256SUMS.txt ] || [ -L SHA256SUMS.txt ] || [ -e SHA256SUMS.txt.asc ] || [ -L SHA256SUMS.txt.asc ]; then
+          echo '::error::Staged release artifacts already contain SHA256SUMS.txt(.asc); this action generates both.' >&2
           exit 1
         fi
         sha256sum -- * | tee SHA256SUMS.txt
@@ -137,6 +138,11 @@ runs:
         if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
           if [ "$draft" != "true" ] && [ "$ALLOW_PUBLISHED" != "true" ]; then
             echo "::error::Release $tag is already published. Bump the version (cargo xtask version set) before pushing to release."
+            exit 1
+          fi
+          # A published release keeps its assets: updating one without retain would delete them first.
+          if [ "$draft" != "true" ] && [ "$RETAIN" != "true" ]; then
+            echo "::error::Release $tag is published: updating it needs retain: 'true', so its assets are not deleted."
             exit 1
           fi
           # Separate platform workflows share a draft; only remove all assets when this run owns them all.
