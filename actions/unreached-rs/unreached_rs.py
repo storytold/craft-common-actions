@@ -386,10 +386,12 @@ def unreached(root, extra=()):
         for f in crate_files(crate):
             candidates[f.resolve()] = f
     for directory in nested_workspaces(root, [f for f in extra if f.resolve() not in reached]):
+        more, more_seen = set(reached), set(seen)
         try:
-            scan_workspace(directory, root, extra, reached, seen)
+            scan_workspace(directory, root, extra, more, more_seen)
         except (OSError, ValueError, TypeError, AttributeError, NotImplementedError):
-            continue  # A fixture's manifests can be broken on purpose.
+            continue  # A fixture's manifests can be broken on purpose. What was read of them does not count.
+        reached, seen = more, more_seen
     for f in extra:
         if f.is_file():
             candidates.setdefault(f.resolve(), f)

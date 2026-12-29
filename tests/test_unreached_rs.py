@@ -155,13 +155,19 @@ class UnreachedRsTests(unittest.TestCase):
                           "tests/fixtures/type/Cargo.toml": "[workspace]\nmembers = [42]\n",
                           "tests/fixtures/type/src/lib.rs": "",
                           "tests/fixtures/absolute/Cargo.toml": '[workspace]\nmembers = ["/absolute/member"]\n',
-                          "tests/fixtures/absolute/src/lib.rs": ""})
+                          "tests/fixtures/absolute/src/lib.rs": "",
+                          "tests/fixtures/patch/Cargo.toml": '[package]\nname = "p"\nversion = "1.0.0"\n[workspace]\n'
+                                                             '[patch.crates-io]\nq = { path = "q" }\n',
+                          "tests/fixtures/patch/src/lib.rs": "",
+                          "tests/fixtures/patch/q/Cargo.toml": "[package\n",
+                          "tests/fixtures/patch/q/src/lib.rs": ""})
         git(self.root, "add", "-A")
         git(self.root, "commit", "-qm", "broken manifests to read")
         self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^", "--allow", "**/fixtures/**"), (0, []))
         self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^"),
                          (1, ["tests/fixtures/absolute/src/lib.rs", "tests/fixtures/broken/src/lib.rs",
-                              "tests/fixtures/member/a/src/lib.rs", "tests/fixtures/type/src/lib.rs"]))
+                              "tests/fixtures/member/a/src/lib.rs", "tests/fixtures/patch/q/src/lib.rs",
+                              "tests/fixtures/patch/src/lib.rs", "tests/fixtures/type/src/lib.rs"]))
 
     def test_diff_mode_without_base_passes(self):
         self.assertEqual(run(self.root, "--mode", "diff"), (0, []))
