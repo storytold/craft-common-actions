@@ -2436,7 +2436,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    timeout-minutes: 10
+    timeout-minutes: 30
     name: Draft GitHub Release
     if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}
     needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd-build, freebsd, web, web-optimize, server]
@@ -2479,6 +2479,9 @@ jobs:
             exit 1
           fi
       - uses: $/actions/draft-release
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
         with:
           version: ${{ needs.version.outputs.version }}
           app-title: ${{ inputs.app-title }}
