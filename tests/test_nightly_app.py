@@ -17,7 +17,7 @@ import nightly_app as names_tool
 REGISTRY = json.loads((ROOT / 'nightly-apps.json').read_text())
 APPS = sorted(REGISTRY['apps'])
 WORKFLOWS = sorted((ROOT / '.github/workflows').glob('nightly*.yml'))
-LINUX_PACKAGE_JOBS = ('build-linux-packages', 'build-linux-flatpak', 'build-linux-arch-arm')
+LINUX_PACKAGE_JOBS = ('build-linux-packages', 'build-linux-flatpak', 'build-linux-arch-arm', 'build-linux-arch-intel')
 
 
 def check(app, kind, value):
@@ -220,16 +220,17 @@ class PackageCheckBehaviourTests(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn('could not read', output)
 
-    def test_aarch64_arch_job_checks_the_app_name_and_refuses_partial_reads(self):
-        name = 'Build aarch64 Arch package with reviewed tooling revision'
-        package = 'designcraft-1.2.3-nightly.1-linux-aarch64.pkg.tar.zst'
-        self.assertEqual(self.run_step('build-linux-arch-arm', name, 'designcraft', {package: 'pkgname = ai.storyteller.designcraft.nightly\n'})[0], 0)
-        for body in ('pkgname = ai.storyteller.photocraft.nightly\n', 'pkgname = ai.storyteller.designcraft.nightly\nFAIL-AFTER\n'):
-            with self.subTest(body=body):
-                code, output = self.run_step('build-linux-arch-arm', name, 'designcraft', {package: body})
-                self.assertEqual(code, 1, output)
+    def test_arch_jobs_check_the_app_name_and_refuse_partial_reads(self):
+        for job, arch in (('build-linux-arch-arm', 'aarch64'), ('build-linux-arch-intel', 'x86_64')):
+            name = f'Build {arch} Arch package with reviewed tooling revision'
+            package = f'designcraft-1.2.3-nightly.1-linux-{arch}.pkg.tar.zst'
+            self.assertEqual(self.run_step(job, name, 'designcraft', {package: 'pkgname = ai.storyteller.designcraft.nightly\n'})[0], 0)
+            for body in ('pkgname = ai.storyteller.photocraft.nightly\n', 'pkgname = ai.storyteller.designcraft.nightly\nFAIL-AFTER\n'):
+                with self.subTest(job=job, body=body):
+                    code, output = self.run_step(job, name, 'designcraft', {package: body})
+                    self.assertEqual(code, 1, output)
 
-    def test_truncated_real_pkg_tar_zst_refuses_in_both_arch_checks(self):
+    def test_truncated_real_pkg_tar_zst_refuses_in_every_arch_check(self):
         # Real GNU tar and zstd: .PKGINFO is the first member, so a truncated archive prints the
         # right pkgname before tar fails. The check must refuse it, and accept the intact archive.
         import shutil, subprocess, tempfile
@@ -249,7 +250,9 @@ class PackageCheckBehaviourTests(unittest.TestCase):
                 ('build-linux-packages', 'Verify built Linux package versions and nightly identities',
                  'designcraft-1.2.3-nightly.1-linux-x86_64.pkg.tar.zst'),
                 ('build-linux-arch-arm', 'Build aarch64 Arch package with reviewed tooling revision',
-                 'designcraft-1.2.3-nightly.1-linux-aarch64.pkg.tar.zst')):
+                 'designcraft-1.2.3-nightly.1-linux-aarch64.pkg.tar.zst'),
+                ('build-linux-arch-intel', 'Build x86_64 Arch package with reviewed tooling revision',
+                 'designcraft-1.2.3-nightly.1-linux-x86_64.pkg.tar.zst')):
             for label, body, expected in (('intact', intact, 0), ('truncated', truncated, 1)):
                 with self.subTest(job=job, archive=label), patch_stubs(real):
                     code, output = self.run_step(job, name, 'designcraft', {filename: body}, binary=True)
@@ -694,8 +697,9 @@ class GeneralizedWorkflowTests(unittest.TestCase):
                 self.assertIn("needs.admit-app.outputs.ok == 'true'", job['if'])
                 self.assertIn('admit-app', job['needs'])
         gated = {name for name, job in jobs.items() if "needs.admit-app.outputs.ok == 'true'" in job.get('if', '')}
-        self.assertEqual(gated, {'git-sources', 'select-platforms', 'build', 'build-macos', 'build-macos-intel', 'build-linux',
-                                 'build-linux-packages', 'build-linux-flatpak', 'build-linux-arch-arm', 'attest-linux-packages'})
+        self.assertEqual(gated, {'git-sources', 'select-platforms', 'build', 'build-macos', 'build-macos-intel', 'nightly-identity', 'build-linux',
+                                 'build-linux-packages', 'build-linux-flatpak', 'build-linux-arch-arm', 'build-linux-arch-intel',
+                                 'attest-linux-packages'})
 
     def test_release_signer_takes_the_app_name(self):
         inputs = self.RELEASE['on']['workflow_call']['inputs']

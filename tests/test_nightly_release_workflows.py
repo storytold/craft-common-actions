@@ -44,7 +44,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_main_build_and_attester_are_separate_and_credential_bound(self):
         graph = jobs(self.unsigned)
-        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-macos-intel", "attest-macos-intel", "build-linux", "attest-linux", "build-linux-packages", "build-linux-flatpak", "build-linux-arch-arm", "build-freebsd-packages", "build-web", "attest-linux-packages"})
+        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-macos-intel", "attest-macos-intel", "nightly-identity", "build-linux", "attest-linux", "build-linux-packages", "build-linux-flatpak", "build-linux-arch-arm", "build-linux-arch-intel", "build-freebsd-packages", "build-web", "attest-linux-packages"})
         self.assertEqual(graph["select-platforms"].count("secrets."), 0); self.assertIn("permissions: {}", graph["select-platforms"])
         self.assertIn("cargo metadata --locked", graph["git-sources"])
         web = graph["build-web"]
