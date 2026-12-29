@@ -50,7 +50,10 @@ keylessly before a receipt exists. The trust value is the identity native
 verification must report; a plug-in's claim alone is never accepted.
 
 Producer (`nightly-unsigned.yml`, main): the caller lists `platforms`
-(default `["windows-x86_64"]`). macOS builds on `macos-15` with
+(default `["windows-x86_64"]`). `nightly-identity` computes the plan of the run (version,
+build date and asset names) once, and every build job uses that plan. The seal steps and
+the attest jobs compute the plan again from the current stable release and refuse a
+difference. macOS builds on `macos-15` with
 `bash packaging/macos/nightly.sh --arch aarch64`, no secrets or environment, runs
 the inventory and the ad-hoc `--version` smoke there, then hands off the ZIP as
 `<asset>.unsigned.zip` to a fresh Ubuntu attester. The x86_64 app is compiled on

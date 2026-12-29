@@ -423,7 +423,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('bash packaging/linux/nightly.sh --arch x86_64', build)
         # The app's <PREFIX>_BUILD_CHANNEL comes from its registry row, scoped to the compile step.
         self.assertIn('nightly_app.py env --app-name "$NIGHTLY_APP" --export', build)
-        self.assertIn('main-plan --platform linux-x86_64', build)
+        self.assertIn('main-reuse-plan --platform linux-x86_64', build)
         self.assertIn('main-seal --platform linux-x86_64', build)
         self.assertIn('name: nightly-unsigned-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}', build)
         self.assertLess(build.index('unpack-private'), build.index('main-seal'))

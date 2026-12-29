@@ -48,7 +48,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(graph["select-platforms"].count("secrets."), 0); self.assertIn("permissions: {}", graph["select-platforms"])
         self.assertIn("cargo metadata --locked", graph["git-sources"])
         web = graph["build-web"]
-        self.assertIn("if: inputs.web-packages", web)
+        self.assertIn("if: inputs.web-packages && ", web)
         self.assertIn("trunk-version: ${{ inputs.trunk-version }}", web)
         self.assertIn("contents: read", web)
         for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", ": write"):
@@ -60,15 +60,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for build, attest, platform in (("build", "attest", "windows-x86_64"), ("build-macos", "attest-macos", "macos-aarch64"), ("build-macos-intel", "attest-macos-intel", "macos-x86_64")):
             # Another job compiles the Intel app; build-macos-intel checks and seals it.
             compiler = "compile-macos-intel" if build == "build-macos-intel" else build
-            self.assertIn("needs: [admit-app, git-sources, select-platforms]", graph[compiler])
-            self.assertIn("needs: [admit-app, git-sources, select-platforms"+(", "+compiler if compiler != build else "")+"]", graph[build])
+            self.assertIn("needs: [admit-app, git-sources, select-platforms, nightly-identity]", graph[compiler])
+            self.assertIn("needs: [admit-app, git-sources, select-platforms, nightly-identity"+(", "+compiler if compiler != build else "")+"]", graph[build])
             for job in {compiler, build}:
                 self.assertIn("contains(fromJSON(needs.select-platforms.outputs.platforms), '"+platform+"')", graph[job])
                 self.assertNotIn("fromJSON(inputs.platforms)", graph[job])
                 for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", "actions/cache", "save-cache", "restore-cache", "APPLE_", "KEYCHAIN"):
                     self.assertNotIn(forbidden, graph[job])
             self.assertIn("nightly_smoke.py", graph[build])
-            for mode in ("main-plan", "main-seal"):
+            for mode in ("main-reuse-plan", "main-seal"):
                 self.assertIn("nightly_release_entry.py "+mode+" --platform "+platform+" --", graph[build])
             self.assertIn("name: nightly-unsigned-"+platform+"-${{ github.run_id }}-${{ github.run_attempt }}", graph[build])
             attester = graph[attest]

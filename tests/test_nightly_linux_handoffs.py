@@ -133,6 +133,29 @@ class LinuxPackageHandoffTests(unittest.TestCase):
                 if failed in ("build-linux-arch-intel", "build-linux-flatpak"):
                     self.assertNotIn(FINAL, artifacts)
 
+    def test_only_one_job_computes_the_plan_and_every_build_job_reuses_it(self):
+        scripts = {name: [step for step in job.get("steps", []) if "nightly_release_entry.py main-" in step.get("run", "")]
+                   for name, job in JOBS.items()}
+        self.assertEqual([name for name, steps in scripts.items() if any("main-plan" in step["run"] for step in steps)],
+                         ["nightly-identity"])
+        reusing = {name for name, steps in scripts.items() if any("main-reuse-plan" in step["run"] for step in steps)}
+        self.assertLessEqual({name for name, steps in scripts.items() if any("main-seal" in step["run"] for step in steps)}, reusing)
+        self.assertLessEqual({"compile-macos-intel", "build-linux-packages", "build-linux-flatpak"}, reusing)
+        for name in reusing:
+            with self.subTest(job=name):
+                self.assertIn("nightly-identity", JOBS[name]["needs"])
+                step = next(step for step in scripts[name] if "main-reuse-plan" in step["run"])
+                self.assertEqual(step["env"]["ORIGINAL_PLAN"], "${{ needs.nightly-identity.outputs.plan }}")
+
+    def test_the_plan_serves_every_platform_and_the_linux_jobs_only_linux(self):
+        for platform in ("windows-x86_64", "macos-aarch64", "linux-x86_64"):
+            context = {"needs.admit-app.outputs.ok": "true", "github.ref": "refs/heads/main", "inputs.web-packages": True,
+                       "needs.select-platforms.outputs.platforms": f'["{platform}"]'}
+            with self.subTest(platform=platform):
+                self.assertTrue(evaluate(JOBS["nightly-identity"]["if"], context))
+                for name in ("build-freebsd-packages", "build-web"):
+                    self.assertEqual(evaluate(JOBS[name]["if"], context), platform == "linux-x86_64")
+
     def test_every_linux_job_first_refuses_a_partial_rerun(self):
         for name in ("git-sources", "select-platforms"):
             self.assertEqual(JOBS[name]["outputs"]["run-attempt"], "${{ github.run_attempt }}")
