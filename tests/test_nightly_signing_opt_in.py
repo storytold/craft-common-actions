@@ -79,7 +79,8 @@ class SigningOptInTests(unittest.TestCase):
                 self.assertIn("stage-nightly", jobs[name]["needs"])
 
     def test_status_does_not_demand_a_signed_build_while_signing_is_off(self):
-        step = load("nightly.yml")["jobs"]["status"]["steps"][0]
+        steps = load("nightly.yml")["jobs"]["status"]["steps"]
+        step, = [step for step in steps if step.get("name") == "Summarize the installable-only path and real barriers"]
         self.assertEqual(step["env"]["PRODUCTION_SIGNING"], FORWARD)
         self.assertIn('if [ "$BUILD_REQUESTED" = true ] && [ "$PRODUCTION_SIGNING" = true ]; then', step["run"])
 
