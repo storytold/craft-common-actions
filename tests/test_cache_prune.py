@@ -2,7 +2,9 @@
 from pathlib import Path
 import contextlib
 import io
+import os
 import re
+import subprocess
 import sys
 import unittest
 import unittest.mock
@@ -728,6 +730,77 @@ class DefinitionTests(unittest.TestCase):
                     self.assertEqual(setup[0]['with']['rust-cache'], f'${{{{ !({archive_shard}) }}}}')
                     tolerated.remove(download['name'])
                 self.assertEqual(tolerated, {'Trim the cache entry to this build'})
+
+
+class FailClosedTests(unittest.TestCase):
+    """Inputs that cannot be read as intended stop the run before any cache API call."""
+
+    def run_main(self, **env_extra):
+        env = {'PRUNE_REPO': 'o/r', 'GH_TOKEN': 't', 'PRUNE_REF': 'refs/heads/main', 'PRUNE_RUN': '1',
+               'PRUNE_ATTEMPT': '1', 'PRUNE_RUN_REF': 'refs/heads/main', **env_extra}
+        with unittest.mock.patch.dict(prune.os.environ, env, clear=True), \
+                unittest.mock.patch.object(prune, 'Api') as api, \
+                unittest.mock.patch.object(prune, 'prune', return_value=0) as general, \
+                unittest.mock.patch.object(prune, 'clear_rolling', return_value=0) as clear, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            status = prune.main()
+        return status, out.getvalue(), api, general, clear
+
+    def test_a_dry_run_value_that_is_not_true_or_false_deletes_nothing(self):
+        for value in ('yes', 'no', 'on', '', '1', 'true false'):
+            with self.subTest(value=value):
+                status, out, api, general, clear = self.run_main(PRUNE_DRY_RUN=value)
+                self.assertEqual(status, 1)
+                self.assertIn('dry-run must be true or false', out)
+                api.assert_not_called()
+                general.assert_not_called()
+
+    def test_a_dry_run_value_is_trimmed_and_case_insensitive(self):
+        for value, expected in ((' TRUE\n', True), ('False', False)):
+            with self.subTest(value=value):
+                status, _, _, general, _ = self.run_main(PRUNE_DRY_RUN=value)
+                self.assertEqual(status, 0)
+                self.assertEqual(general.call_args.args[3], expected)
+
+    def test_a_rolling_family_without_clear_on_save_does_not_fall_through_to_the_general_prune(self):
+        status, out, api, general, clear = self.run_main(PRUNE_DRY_RUN='false', PRUNE_ROLLING_FAMILY='v2-rust-gate-crates-Linux-x64')
+        self.assertEqual(status, 1)
+        self.assertIn('rolling-family needs clear-rolling-on-save', out)
+        general.assert_not_called()
+        clear.assert_not_called()
+
+    def test_clear_on_save_with_its_family_still_runs(self):
+        status, _, _, general, clear = self.run_main(PRUNE_DRY_RUN='false', PRUNE_CLEAR_ROLLING_ON_SAVE='^gate',
+                                                     PRUNE_ROLLING_FAMILY='v2-rust-gate-crates-Linux-x64')
+        self.assertEqual(status, 0)
+        clear.assert_called_once()
+        general.assert_not_called()
+
+
+class ColdCacheClearInputTests(unittest.TestCase):
+    def check_step(self):
+        workflow = yaml.load((ROOT / '.github/workflows/cold-cache-clear.yml').read_text(), Loader=yaml.BaseLoader)
+        steps = workflow['jobs']['cold-cache-clear']['steps']
+        names = [s.get('name') for s in steps]
+        return steps[names.index('Check the inputs')], names
+
+    def run_check(self, build_job, rolling_family):
+        step, _ = self.check_step()
+        return subprocess.run(['bash', '-c', step['run']], capture_output=True, text=True,
+                              env={**os.environ, 'BUILD_JOB': build_job, 'ROLLING_FAMILY': rolling_family})
+
+    def test_blank_inputs_stop_the_job_before_the_prune(self):
+        _, names = self.check_step()
+        self.assertLess(names.index('Check the inputs'), names.index('Delete the old rolling entries before the save'))
+        for build_job, family in (('', 'v2-rust-gate-crates-Linux-x64'), ('  \t', 'v2-rust-gate-crates-Linux-x64'),
+                                  ('^gate / build', ''), ('^gate / build', ' \n ')):
+            with self.subTest(build_job=build_job, family=family):
+                res = self.run_check(build_job, family)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn('nothing deleted', res.stderr)
+
+    def test_filled_inputs_pass_the_check(self):
+        self.assertEqual(self.run_check('^gate / build', 'v2-rust-gate-crates-Linux-x64').returncode, 0)
 
 
 if __name__ == '__main__':

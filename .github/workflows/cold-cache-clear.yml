@@ -57,6 +57,20 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+      - name: Check the inputs
+        env:
+          BUILD_JOB: ${{ inputs.build-job }}
+          ROLLING_FAMILY: ${{ inputs.rolling-family }}
+        run: |
+          # A blank value would make cache-prune's clear step match nothing, or delete the wrong entries.
+          if [[ -z "${BUILD_JOB//[[:space:]]/}" ]]; then
+            echo "::error::build-job is blank; nothing deleted" >&2
+            exit 1
+          fi
+          if [[ -z "${ROLLING_FAMILY//[[:space:]]/}" ]]; then
+            echo "::error::rolling-family is blank; nothing deleted" >&2
+            exit 1
+          fi
       - name: Delete the old rolling entries before the save
         uses: storytold/craft-common-actions/actions/cache-prune@main
         with:

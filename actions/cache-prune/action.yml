@@ -101,7 +101,7 @@ inputs:
     required: false
     default: "Post Setup"
   dry-run:
-    description: "List what would be deleted without deleting it (true/false)"
+    description: "List what would be deleted without deleting it (true/false; any other value fails the step before anything is deleted)"
     required: false
     default: "false"
   token:
