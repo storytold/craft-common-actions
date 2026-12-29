@@ -105,6 +105,22 @@ class UnreachedRsTests(unittest.TestCase):
                          (1, ["src/added_orphan.rs", "src/orphan.rs"]))
         self.assertEqual(run(self.root, "--mode", "diff", "--base", base, "--allow", "src/*orphan.rs"), (0, []))
 
+    def test_changed_modules_of_an_excluded_path_patch(self):
+        git(self.root, "init", "-q")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "base")
+        write(self.root, {
+            "Cargo.toml": CRATE["Cargo.toml"] + '[workspace]\nexclude = ["vendor/patched"]\n'
+                          '[dependencies]\npatched = "1"\n[patch.crates-io]\npatched = { path = "vendor/patched" }\n',
+            "vendor/patched/Cargo.toml": '[package]\nname = "patched"\nversion = "1.0.0"\n',
+            "vendor/patched/src/lib.rs": "mod used;\n",
+            "vendor/patched/src/used.rs": "",
+            "vendor/patched/src/orphan.rs": "",
+        })
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "vendor the patch")
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^"), (1, ["vendor/patched/src/orphan.rs"]))
+
     def test_diff_mode_without_base_passes(self):
         self.assertEqual(run(self.root, "--mode", "diff"), (0, []))
 
