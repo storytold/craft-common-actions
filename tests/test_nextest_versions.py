@@ -17,6 +17,7 @@ PIN = 'cargo-nextest@0.9.150'
 NEXTEST_NAMES = ('cargo-nextest', 'nextest')
 GATE = '.github/workflows/gate.yml'
 SONAR = '.github/workflows/sonarcloud.yml'
+PR_LINT = '.github/workflows/pr-lint.yml'
 GATE_SETUP = 'actions/gate-setup/action.yml'
 INSTALL_ACTIONS = ('taiki-e/install-action@', 'step-security/taiki-e-install-action@')
 MIRROR_V2_87_32 = 'step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8'
@@ -115,8 +116,8 @@ class NextestVersionTests(unittest.TestCase):
     def assert_fixed_installers(self, documents):
         # Discover every tool/default site, not just fixtures for the three known sites.
         found = list(nextest_tool_values(documents))
-        self.assertEqual(len(found), 3, 'expected gate default and both coverage installers')
-        self.assertEqual(sorted(filename for filename, _, _, _ in found), [GATE, SONAR, SONAR])
+        self.assertEqual(len(found), 4, 'expected gate and pr-lint defaults and both coverage installers')
+        self.assertEqual(sorted(filename for filename, _, _, _ in found), sorted([GATE, PR_LINT, SONAR, SONAR]))
         for filename, path, _, specs in found:
             # Either name installs the tool, so either name has to reach this assertion.
             nextest = [spec for spec in specs if is_nextest(spec)]
@@ -128,7 +129,7 @@ class NextestVersionTests(unittest.TestCase):
         self.assert_fixed_installers(self.documents)
 
     def test_discovers_the_documented_alias_at_every_site(self):
-        # Spelling every installer with the alias must still inventory the same three sites, so an
+        # Spelling every installer with the alias must still inventory the same four sites, so an
         # alias installer is examined rather than skipped.
         changed = deepcopy(self.documents)
         for filename, path, value, _ in nextest_tool_values(self.documents):
@@ -136,6 +137,7 @@ class NextestVersionTests(unittest.TestCase):
         found = list(nextest_tool_values(changed))
         self.assertEqual(sorted((filename, value) for filename, _, value, _ in found),
                          sorted([(GATE, 'nextest@0.9.150'),
+                                 (PR_LINT, 'nextest@0.9.150'),
                                  (SONAR, 'cargo-llvm-cov,nextest@0.9.150'),
                                  (SONAR, 'nextest@0.9.150')]))
 

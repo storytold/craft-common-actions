@@ -247,10 +247,10 @@ class NightlyTests(unittest.TestCase):
             n.build_feed(self.registry, self.ident, self.version, self.root)
         production = json.loads((ROOT / "nightly-apps.json").read_text())
         self.assertGreaterEqual(len(production["apps"]), 18)
-        self.assertEqual(len(production["apps"]), 21)
-        # PhotoCraft's three platforms plus eighteen apps' nightly rows (canonical launcher).
+        self.assertEqual(len(production["apps"]), 22)
+        # PhotoCraft's three platforms plus nineteen apps' nightly rows (canonical launcher).
         self.assertEqual([name for name, row in production["apps"].items() if row["targets"]],
-                         sorted(("photocraft",) + ('anicraft', 'cadcraft', 'craft-anything', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'loopcraft', 'materialcraft', 'pdfcraft', 'soundcraft', 'stencilcraft', 'texturecraft', 'vectorcraft', 'wordcraft')))
+                         sorted(("photocraft",) + ('anicraft', 'boxcraft', 'cadcraft', 'craft-anything', 'deckcraft', 'designcraft', 'effectcraft', 'figcraft', 'filmcraft', 'gridcraft', 'lightcraft', 'loopcraft', 'materialcraft', 'pdfcraft', 'soundcraft', 'stencilcraft', 'texturecraft', 'vectorcraft', 'wordcraft')))
         # One release carries every admitted platform: Windows, Linux and the notarized macOS app.
         self.assertEqual([row["target"] for row in production["apps"]["photocraft"]["targets"]],
                          [{"os": "windows", "arch": "x86_64", "format": "portable_zip"},
