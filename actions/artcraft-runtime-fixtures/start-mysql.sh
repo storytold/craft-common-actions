@@ -7,7 +7,9 @@ if [ -e "$socket" ] || [ -L "$socket" ]; then
   echo "::error::Refusing to replace an existing MySQL socket" >&2
   exit 1
 fi
-root="$(mktemp -d "$RUNNER_TEMP/artcraft-mysql.XXXXXX")"
+# Not under RUNNER_TEMP: the runner image confines mysqld with AppArmor, which denies it that
+# path (errno 13 for a directory the runner owns) and allows the temporary directory.
+root="$(mktemp -d "${TMPDIR:-/tmp}/artcraft-mysql.XXXXXX")"
 chmod 700 "$root"
 export ARTCRAFT_MYSQL_ROOT="$root"
 echo "ARTCRAFT_MYSQL_ROOT=$root" >> "$GITHUB_ENV"

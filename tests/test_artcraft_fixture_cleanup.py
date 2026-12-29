@@ -10,7 +10,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'actions/artcraft-runtime-fixture
 
 class CleanupTests(unittest.TestCase):
     def run_cleanup(self, base, root):
-        return subprocess.run([sys.executable, str(SCRIPT)], env={**os.environ, 'RUNNER_TEMP': str(base), 'ARTCRAFT_MYSQL_ROOT': str(root)}, capture_output=True, text=True)
+        return subprocess.run([sys.executable, str(SCRIPT)], env={**os.environ, 'TMPDIR': str(base), 'ARTCRAFT_MYSQL_ROOT': str(root)}, capture_output=True, text=True)
 
     def test_traversal_and_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as td:

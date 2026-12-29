@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import tempfile
 import time
 
 
@@ -12,7 +13,7 @@ def cleanup():
     if not raw:
         return
     root = Path(raw)
-    base = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    base = Path(tempfile.gettempdir()).resolve(strict=True)  # where start-mysql.sh creates it
     if (not root.is_absolute() or root.parent != base
             or not re.fullmatch(r"artcraft-mysql\.[A-Za-z0-9]{6}", root.name)
             or root.is_symlink()):
