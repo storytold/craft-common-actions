@@ -275,6 +275,17 @@ def crate_roots(crate, ws_package=None):
     return roots
 
 
+def owning_crate(path, root):
+    """The nearest directory at or above `path`, inside `root`, that holds a Cargo.toml, or None."""
+    d = path.parent
+    while True:
+        if (d / "Cargo.toml").is_file():
+            return d
+        if d == root or d.parent == d:
+            return None
+        d = d.parent
+
+
 def crate_files(crate):
     """Every .rs file under the crate (repository paths, symlinks not followed), skipping target/ and
     nested directories with their own manifest."""
@@ -364,6 +375,16 @@ def unreached(root, extra=()):
                 if crate.is_relative_to(root) and any(f.is_relative_to(crate) for f in extra) and (crate / "Cargo.toml").is_file():
                     targets.add(crate)
     for crate in targets:
+        for r in crate_roots(crate, ws_package):
+            scan(r, r.resolve().parent, reached, seen)
+    # A changed file can sit in a package of its own, such as a cargo-fuzz directory with its own
+    # manifest and [workspace], that no workspace membership reaches: its explicit targets reach it.
+    scanned = {c.resolve() for c in targets}
+    for f in extra:
+        crate = owning_crate(f.resolve(), root)
+        if crate is None or crate.resolve() in scanned or "package" not in load(crate / "Cargo.toml"):
+            continue
+        scanned.add(crate.resolve())
         for r in crate_roots(crate, ws_package):
             scan(r, r.resolve().parent, reached, seen)
     for f in extra:
