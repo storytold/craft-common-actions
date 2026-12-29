@@ -97,29 +97,41 @@ class InstallAptPackagesTests(unittest.TestCase):
 
 
 
-# apt-get that logs its operation and stalls (sends nothing, never exits) while STALLS says so.
+# apt-get that logs its operation and stalls (sends nothing, never exits) while STALLS says so, or
+# exits with APT_EXIT instead of stalling.
 FAKE_APT = """#!/bin/bash
 op=update
 for arg in "$@"; do case "$arg" in update|install|autoclean) op=$arg ;; --download-only) op=download ;; esac; done
 echo "$op" >> "$APT_LOG"
 n=$(grep -c "^$op$" "$APT_LOG")
-if [ "$op" = "${STALL_OP:-}" ] && [ "$n" -le "${STALLS:-0}" ]; then exec /usr/bin/sleep 60; fi
+if [ "$op" = "${STALL_OP:-}" ] && [ "$n" -le "${STALLS:-0}" ]; then
+  if [ -n "${APT_EXIT:-}" ]; then exit "$APT_EXIT"; fi
+  exec /usr/bin/sleep 60
+fi
 """
 
 
-# Stands in for configure-apt-mirrors: logs each call, and fails when MIRRORS_FAIL is set.
+# Stands in for configure-apt-mirrors: logs each call with its argument, and fails when
+# MIRRORS_FAIL is set.
 FAKE_MIRRORS = """#!/bin/bash
-echo mirrors >> "$APT_LOG"
+echo "mirrors$*" >> "$APT_LOG"
 [ -z "${MIRRORS_FAIL:-}" ]
+"""
+
+# The real timeout, with the limit of each call logged.
+FAKE_TIMEOUT = """#!/bin/bash
+echo "$2" >> "$LIMIT_LOG"
+exec /usr/bin/timeout "$@"
 """
 
 
 class StalledMirrorTests(unittest.TestCase):
     """The install step against a fake apt-get, with a one-second limit per mirror download."""
 
-    def run_install(self, stall_op='', stalls=0, mirrors_fail=False, keep_mirror_calls=False):
+    def run_install(self, stall_op='', stalls=0, mirrors_fail=False, keep_mirror_calls=False, exit_code=''):
         install_step = next(s for s in steps() if s.get('name') == 'Install packages')
         self.assertEqual(install_step['env']['APT_NETWORK_TIMEOUT'], '300')
+        self.assertGreater(int(install_step['env']['APT_NETWORK_LAST_TIMEOUT']), 300)
         with tempfile.TemporaryDirectory() as tmpdir:
             bin_dir = Path(tmpdir) / 'bin'
             bin_dir.mkdir()
@@ -127,6 +139,7 @@ class StalledMirrorTests(unittest.TestCase):
             for name, body in [
                 ('apt-get', FAKE_APT),
                 ('configure-apt-mirrors', FAKE_MIRRORS),
+                ('timeout', FAKE_TIMEOUT),
                 ('sudo', '#!/bin/bash\nexec "$@"\n'),
                 ('sleep', '#!/bin/bash\n'),
                 ('rm', '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RM_LOG"\n[[ "$*" == "-f /var/lib/man-db/auto-update" ]]\n'),
@@ -137,10 +150,12 @@ class StalledMirrorTests(unittest.TestCase):
             log.touch()
             rm_log = Path(tmpdir) / 'rm.log'
             rm_log.touch()
+            limit_log = Path(tmpdir) / 'limit.log'
             res = subprocess.run(
                 ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', install_step['run']],
                 env={**os.environ, 'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}", 'HOME': tmpdir,
                      'PACKAGE_LIST': 'curl git ', 'APT_NETWORK_TIMEOUT': '1', 'APT_NETWORK_ATTEMPTS': '3',
+                     'APT_NETWORK_LAST_TIMEOUT': '2', 'LIMIT_LOG': str(limit_log), 'APT_EXIT': exit_code,
                      'APT_LOG': str(log), 'RM_LOG': str(rm_log), 'STALL_OP': stall_op, 'STALLS': str(stalls),
                      'CONFIGURE_MIRRORS': str(bin_dir / 'configure-apt-mirrors'),
                      'MIRRORS_FAIL': '1' if mirrors_fail else ''},
@@ -149,9 +164,10 @@ class StalledMirrorTests(unittest.TestCase):
                 timeout=120,
             )
             self.assertEqual(rm_log.read_text().splitlines(), ['-f /var/lib/man-db/auto-update'])
+            self.limits = limit_log.read_text().split()
             ops = log.read_text().split()
             if not keep_mirror_calls:
-                ops = [op for op in ops if op != 'mirrors']
+                ops = [op for op in ops if not op.startswith('mirrors')]
             return res, ops
 
     def test_a_stalled_update_is_retried(self):
@@ -180,8 +196,26 @@ class StalledMirrorTests(unittest.TestCase):
     def test_the_mirrors_are_checked_before_every_download_attempt(self):
         res, ops = self.run_install('update', stalls=1, keep_mirror_calls=True)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual(ops, ['mirrors', 'update', 'mirrors', 'update', 'mirrors', 'download',
+        self.assertEqual(ops, ['mirrors', 'update', 'mirrors--lead-was-slow', 'update', 'mirrors', 'download',
                                'install', 'autoclean'])
+
+    def test_an_update_that_keeps_running_out_of_time_marks_the_mirror_for_the_download(self):
+        _, ops = self.run_install('update', stalls=99, keep_mirror_calls=True)
+        self.assertEqual(ops[-4:], ['mirrors--lead-was-slow', 'download', 'install', 'autoclean'])
+
+    def test_apt_killed_after_its_time_limit_marks_the_mirror(self):
+        _, ops = self.run_install('download', stalls=1, exit_code='137', keep_mirror_calls=True)
+        self.assertEqual(ops[2:6], ['mirrors', 'download', 'mirrors--lead-was-slow', 'download'])
+
+    def test_a_download_that_fails_within_its_time_does_not_mark_the_mirror(self):
+        _, ops = self.run_install('download', stalls=1, exit_code='100', keep_mirror_calls=True)
+        self.assertEqual(ops[2:6], ['mirrors', 'download', 'mirrors', 'download'])
+
+    def test_only_the_last_attempt_at_the_packages_gets_the_longer_limit(self):
+        self.run_install('update', stalls=99)
+        self.assertEqual(self.limits, ['1', '1', '1', '1'])
+        self.run_install('download', stalls=2)
+        self.assertEqual(self.limits, ['1', '1', '1', '2'])
 
     def test_a_failed_mirror_check_keeps_the_sources_and_installs(self):
         res, ops = self.run_install(mirrors_fail=True)
@@ -201,6 +235,9 @@ class StalledMirrorTests(unittest.TestCase):
 
 
 # curl that fails, as an unresolvable name does, for the hosts in DOWN, and logs what it fetched.
+# The hosts in SLOW answer, but the speed check's Packages.gz runs out of time after 1.5 MB; the
+# hosts in NO_RANGES run out of time while sending the whole file, after 9 MB; the hosts in
+# NO_INDEX do not have that file.
 FAKE_CURL = """#!/bin/bash
 url=${@: -1}
 echo "$url" >> "$CURL_LOG"
@@ -212,6 +249,36 @@ for down in ${DOWN:-}; do
     exit 6
   fi
 done
+finish_download() {
+  if [[ -n "$write_size" ]]; then
+    printf '%s' "$1"
+  fi
+  if [[ -n "$max_time" ]]; then
+    exit 28
+  fi
+  exit 0
+}
+case "$url" in
+  */Packages.gz)
+    max_time=
+    write_size=
+    while [[ "$#" -gt 1 ]]; do
+      case "$1" in
+        --max-time) max_time=1 ;;
+        -w)
+          if [[ "$2" == '%{size_download}' ]]; then
+            write_size=1
+          fi
+          shift
+          ;;
+      esac
+      shift
+    done
+    for slow in ${SLOW:-}; do if [ "$host" = "$slow" ]; then finish_download 1500000; fi; done
+    for whole in ${NO_RANGES:-}; do if [ "$host" = "$whole" ]; then finish_download 9000000; fi; done
+    for missing in ${NO_INDEX:-}; do if [ "$host" = "$missing" ]; then exit 22; fi; done
+    ;;
+esac
 """
 
 # cloud-init that, like the real one on 11 Nov 2026, writes the image's ubuntu.sources (from
@@ -263,7 +330,9 @@ RISCV_LIST = 'deb [arch=amd64] https://archive.ubuntu.com/ubuntu noble main univ
 class ConfigureAptMirrorsTests(unittest.TestCase):
     """configure-apt-mirrors.sh against a fake /etc and a fake curl."""
 
-    def configure(self, files, arch='amd64', codename='noble', down='', runs=1, cloud_init=False):
+    def configure(self, files, arch='amd64', codename='noble', down='', runs=1, cloud_init=False,
+                  slow='', no_ranges='', no_index='', first_args=(), later_args=()):
+        """Runs the script with `first_args` on the first run and `later_args` after that."""
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / 'root'
             files = {'etc/os-release': f'NAME="Ubuntu"\nVERSION_CODENAME={codename}\n', **files}
@@ -280,11 +349,12 @@ class ConfigureAptMirrorsTests(unittest.TestCase):
             (bin_dir / 'cloud-init').chmod(0o755)
             image_sources = Path(tmpdir) / 'image.sources'
             image_sources.write_text(NOBLE_SOURCES, newline='\n')
-            for _ in range(runs):
+            for run in range(runs):
                 res = subprocess.run(
-                    ['bash', str(MIRRORS)],
+                    ['bash', str(MIRRORS), *(later_args if run else first_args)],
                     env={**os.environ, 'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                          'CRAFT_APT_ROOT': str(root), 'CRAFT_APT_ARCH': arch, 'DOWN': down,
+                         'SLOW': slow, 'NO_RANGES': no_ranges, 'NO_INDEX': no_index,
                          'CURL_LOG': str(curl_log), 'IMAGE_SOURCES': str(image_sources),
                          'CRAFT_CLOUD_INIT': str(bin_dir / 'cloud-init') if cloud_init else 'no-cloud-init-here'},
                     capture_output=True, text=True, timeout=60)
@@ -292,6 +362,8 @@ class ConfigureAptMirrorsTests(unittest.TestCase):
             mirror_list = root / 'etc/apt/craft-apt-mirrors.txt'
             result = {name: (root / name).read_text() for name in files}
             result['list'] = mirror_list.read_text().splitlines() if mirror_list.exists() else None
+            slow_list = root / 'etc/apt/craft-apt-slow-mirrors.txt'
+            result['slow'] = slow_list.read_text().splitlines() if slow_list.exists() else []
             result['curl'] = curl_log.read_text().split()
             srv = root / 'etc/apt/apt.conf.d/99craft-no-srv'
             result['srv'] = srv.read_text() if srv.exists() else None
@@ -341,6 +413,71 @@ class ConfigureAptMirrorsTests(unittest.TestCase):
         self.assertIn('::warning::configure-apt-mirrors: https://mirrors.dotsrc.org/ubuntu/ did not serve '
                       'noble/InRelease (curl: (6) Could not resolve host: mirrors.dotsrc.org', res.stdout)
         self.assertNotIn('::notice::', res.stdout)
+
+    def hosts(self, **options):
+        res, out = self.configure({'etc/apt/sources.list.d/ubuntu.sources': NOBLE_SOURCES}, **options)
+        return res, out, [re.sub(r'^https?://|/ubuntu/\t.*$', '', line) for line in out['list']]
+
+    def test_a_mirror_that_answers_but_sends_slowly_goes_behind_the_others(self):
+        res, out, hosts = self.hosts(slow='azure.archive.ubuntu.com')
+        self.assertEqual(hosts, ['archive.ubuntu.com', 'security.ubuntu.com', 'mirrors.edge.kernel.org',
+                                 'mirrors.dotsrc.org', 'azure.archive.ubuntu.com'])
+        self.assertIn('::notice::configure-apt-mirrors: http://azure.archive.ubuntu.com/ubuntu/ did not send', res.stdout)
+        # Only the mirrors up to the first fast one are measured.
+        self.assertEqual([url for url in out['curl'] if url.endswith('Packages.gz')], [
+            'http://azure.archive.ubuntu.com/ubuntu/dists/noble/universe/binary-amd64/Packages.gz',
+            'https://archive.ubuntu.com/ubuntu/dists/noble/universe/binary-amd64/Packages.gz'])
+
+    def test_a_slow_mirror_stays_ahead_of_one_that_does_not_answer(self):
+        _, _, hosts = self.hosts(slow='azure.archive.ubuntu.com', down='archive.ubuntu.com')
+        self.assertEqual(hosts[-2:], ['azure.archive.ubuntu.com', 'archive.ubuntu.com'])
+
+    def test_a_mirror_without_the_measured_file_keeps_its_place(self):
+        _, _, hosts = self.hosts(no_index='azure.archive.ubuntu.com')
+        self.assertEqual(hosts[0], 'azure.archive.ubuntu.com')
+
+    def test_a_fast_mirror_that_sends_the_whole_file_keeps_its_place(self):
+        _, _, hosts = self.hosts(no_ranges='azure.archive.ubuntu.com')
+        self.assertEqual(hosts[0], 'azure.archive.ubuntu.com')
+
+    def test_every_mirror_slow_keeps_the_image_order_and_measures_once(self):
+        everything = f'{UBUNTU_HOSTS} mirrors.edge.kernel.org mirrors.dotsrc.org'
+        _, out, hosts = self.hosts(slow=everything, runs=2)
+        self.assertEqual(hosts, ['azure.archive.ubuntu.com', 'archive.ubuntu.com', 'security.ubuntu.com',
+                                 'mirrors.edge.kernel.org', 'mirrors.dotsrc.org'])
+        self.assertEqual(sum(url.endswith('Packages.gz') for url in out['curl']), len(hosts))
+
+    def test_each_download_that_ran_out_of_time_moves_on_to_another_mirror(self):
+        _, _, hosts = self.hosts(runs=3, later_args=['--lead-was-slow'])
+        self.assertEqual(hosts, ['security.ubuntu.com', 'mirrors.edge.kernel.org', 'mirrors.dotsrc.org',
+                                 'azure.archive.ubuntu.com', 'archive.ubuntu.com'])
+        # After all five were slow, the one marked longest ago leads again.
+        _, _, hosts = self.hosts(runs=7, later_args=['--lead-was-slow'])
+        self.assertEqual(hosts, ['archive.ubuntu.com', 'security.ubuntu.com', 'mirrors.edge.kernel.org',
+                                 'mirrors.dotsrc.org', 'azure.archive.ubuntu.com'])
+
+    def test_lead_was_slow_without_an_earlier_list_keeps_the_image_order(self):
+        _, out, hosts = self.hosts(first_args=['--lead-was-slow'])
+        self.assertEqual(hosts, ['azure.archive.ubuntu.com', 'archive.ubuntu.com', 'security.ubuntu.com',
+                                 'mirrors.edge.kernel.org', 'mirrors.dotsrc.org'])
+        self.assertEqual(out['slow'], [])
+
+    def test_a_timed_out_mirror_goes_last_when_none_answers(self):
+        everything = f'{UBUNTU_HOSTS} mirrors.edge.kernel.org mirrors.dotsrc.org'
+        _, _, hosts = self.hosts(down=everything, runs=2, later_args=['--lead-was-slow'])
+        self.assertEqual((hosts[0], hosts[-1]), ('archive.ubuntu.com', 'azure.archive.ubuntu.com'))
+
+    def test_unknown_arguments_are_an_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = {**os.environ, 'CRAFT_APT_ROOT': root, 'CRAFT_APT_ARCH': 'amd64',
+                   'CRAFT_CLOUD_INIT': 'no-cloud-init-here'}
+            for args in [('--slow',), ('',), ('--lead-was-slow', '--lead-was-slow')]:
+                with self.subTest(args=args):
+                    res = subprocess.run(['bash', str(MIRRORS), *args], env=env,
+                                         capture_output=True, text=True, timeout=10)
+                    self.assertEqual(res.returncode, 2)
+                    self.assertIn(f'::error::configure-apt-mirrors: unknown arguments: {" ".join(args)}',
+                                  res.stdout)
 
     def test_cloud_init_rewriting_the_sources_is_waited_out(self):
         res, out = self.configure({'etc/apt/apt-mirrors.txt': IMAGE_MIRRORS,

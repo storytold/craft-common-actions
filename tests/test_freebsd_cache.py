@@ -779,6 +779,7 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
         "photocraft-024-publish",  # This cannot affect a normal FreeBSD build.
         "app-title", "web-craft-fonts", "web-defer-wasm-opt", "version", "contributors-artifact", "has-web", "has-riscv64",
         "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
+        "freebsd-host-build",  # The job then restores and saves no cache.
         "freebsd-architectures", "has-server", "dry-run", "publish", "allow-fewer-assets",
         "macos-runner", "macos-architectures", "macos-split-build", "macos-cargo-features", "macos-regression-manifest",
         "macos-regression-runner-class", "macos-regression-baseline", "save-cargo-cache", "stage-flatpak-oci",

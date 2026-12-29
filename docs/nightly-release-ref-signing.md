@@ -50,11 +50,18 @@ keylessly before a receipt exists. The trust value is the identity native
 verification must report; a plug-in's claim alone is never accepted.
 
 Producer (`nightly-unsigned.yml`, main): the caller lists `platforms`
-(default `["windows-x86_64"]`). macOS builds on `macos-15-xlarge` with
+(default `["windows-x86_64"]`). `nightly-identity` computes the plan of the run (version,
+build date and asset names) once, and every build job uses that plan. The seal steps and
+the attest jobs compute the plan again from the current stable release and refuse a
+difference. macOS builds on `macos-15` with
 `bash packaging/macos/nightly.sh --arch aarch64`, no secrets or environment, runs
 the inventory and the ad-hoc `--version` smoke there, then hands off the ZIP as
-`<asset>.unsigned.zip` to a fresh Ubuntu attester. The release signer requires every
-admitted platform's artifact from the one producer run.
+`<asset>.unsigned.zip` to a fresh Ubuntu attester. The x86_64 app is compiled on
+`macos-15` too (`compile-macos-intel`, with `nightly.sh --arch x86_64` under Rosetta
+and cargo running natively). `build-macos-intel` then requires the plan and the ZIP that
+were compiled, runs the inventory and the smoke, and seals the ZIP on `macos-15-intel`.
+If only that job failed, rerun all jobs: the plan names the run attempt. The release
+signer requires every admitted platform's artifact from the one producer run.
 
 Signer (`nightly-release.yml`, release branch):
 
@@ -85,7 +92,8 @@ has run on a Mac or against Apple's services from this repository.
 
 - `nightly-unsigned.yml` is reusable only. A credentialless main compiler preserves
   the existing Git-dependency guard, builds `package.ps1 -Nightly -BuildOnly`, and
-  smokes only in that compiler job. A fresh Ubuntu attester has no app checkout,
+  smokes only in that compiler job. The Intel macOS app is smoked in the equally
+  credentialless `build-macos-intel`. A fresh Ubuntu attester has no app checkout,
   platform secrets, payload execution or cache. It recomputes the exact source/run
   identity and hashes the payload against the independent compiler-job output.
 - `nightly-release.yml` is reusable only and serializes the entire PhotoCraft signer

@@ -54,3 +54,6 @@ if ! timeout 60s "$mysqld" --no-defaults --daemonize --datadir="$root/data" \
 fi
 timeout 15s mysql --no-defaults --protocol=SOCKET --socket="$socket" -uroot --batch \
   --skip-column-names -e 'SELECT 1' | grep -Fxq 1
+# The URL that sonarcloud.yml exports selects this database, so create it before the tests connect.
+timeout 15s mysql --no-defaults --protocol=SOCKET --socket="$socket" -uroot \
+  -e 'CREATE DATABASE IF NOT EXISTS coverage_test'

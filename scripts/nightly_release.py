@@ -174,8 +174,8 @@ def unsigned_manifest(plan, producer, platform, payload_sha256):
         "unsigned_sha256": payload_sha256}
 
 
-def unsigned_plan(api, registry, environment):
-    """Main compiler/isolated attester only; this is NOT release admission."""
+def unsigned_producer(api, registry, environment):
+    """The verified run, attempt and source commit that this job belongs to."""
     n.trusted_context(registry, app_name(), environment)
     import nightly_invocation as invocation
     invocation.require_invocation(environment, environment.get("NIGHTLY_MANUAL_ACTORS", "[]"))
@@ -183,9 +183,28 @@ def unsigned_plan(api, registry, environment):
     # verified_run still binds this canonical path to the real GITHUB_WORKFLOW_REF.
     path = p.run_workflow_path(row, "main")
     actual = p.verified_run({**row, "path": path}, environment)
-    producer = {**actual, "run_id": actual["id"], "run_attempt": actual["attempt"],
+    return {**actual, "run_id": actual["id"], "run_attempt": actual["attempt"],
         "tooling_revision": r.tooling_revision(environment.get("TOOLING_REVISION"))}
+
+
+def unsigned_plan(api, registry, environment):
+    """Main compiler/isolated attester only; this is NOT release admission."""
+    producer = unsigned_producer(api, registry, environment)
     return identity_plan(registry, producer, release_base(registry, p.releases(api))), producer
+
+
+def reused_plan(api, registry, environment):
+    """The plan main-plan handed over in ORIGINAL_PLAN, without reading the stable releases again.
+
+    main-seal and the attesters still compute their own plan from the current stable release.
+    """
+    producer = unsigned_producer(api, registry, environment)
+    plan = loads(environment.get("ORIGINAL_PLAN", "").encode())
+    n.require(isinstance(plan, dict) and isinstance(plan.get("stable_base"), dict)
+        and isinstance(plan["stable_base"].get("version"), str), "original plan names no stable base")
+    n.require(plan == identity_plan(registry, producer, plan["stable_base"]),
+        'original plan belongs to another run, attempt, commit or platform list; use "Re-run all jobs"')
+    return plan, producer
 
 
 def finite_files(directory, names):
@@ -841,7 +860,7 @@ def source_policy(source, environment):
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("main-plan", "main-seal", "main-subject", "main-packages-subject",
+    parser.add_argument("mode", choices=("main-plan", "main-reuse-plan", "main-seal", "main-subject", "main-packages-subject",
         "admit", "validate", "guard", "sign", "verify-platform", "final", "publish"))
     for name in ("source", "directory", "output", "plan", "state", "platform", "expected-sha256", "producer-run-id",
             "producer-run-attempt", "packet", "ownership", "combined", "linux-packages", "formats"):
@@ -852,16 +871,20 @@ def main():
         if args.platform is not None:
             n.require(args.platform in plat.SUPPORTED, "unsupported release-ref platform")
         if args.mode.startswith("main-"):
-            n.require(args.platform, "exact producer platform required")
+            # main-plan serves every producer of the run, so it takes no platform.
+            n.require((args.platform is None) == (args.mode == "main-plan"), "exact producer platform required")
             platforms = json.loads(env.get("NIGHTLY_PLATFORMS", "[]"))
             n.require(isinstance(platforms, list), "expected a producer platform list")
             registry = apps.macos_registry(registry, app_name(), platforms)
             repository = n.trusted_context(registry, app_name(), env)["repository"]
             api = pub.HTTPTransport(repository, env.get("GH_TOKEN", ""))
-            plan, producer = unsigned_plan(api, registry, env)
+            if args.mode == "main-plan":
+                plan, _ = unsigned_plan(api, registry, env)
+                outputs({"plan": json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False), **plan_outputs(plan)}); return
+            plan, producer = (reused_plan if args.mode == "main-reuse-plan" else unsigned_plan)(api, registry, env)
             n.require(args.platform in plan["platforms"], "platform is not an admitted registry target")
             names = plan["platforms"][args.platform]
-            if args.mode == "main-plan":
+            if args.mode == "main-reuse-plan":
                 n.require(args.output, "new plan output required")
                 output = owned_output(args.output); output.mkdir(parents=True, exist_ok=False)
                 write_json(output/"plan.json", plan)

@@ -23,6 +23,10 @@ on:
         description: Deprecated compatibility input. OpenPGP nightlies always build the FreeBSD tarballs and native packages.
         type: boolean
         default: false
+      freebsd-host-build:
+        description: "Compile the FreeBSD programs on Linux runners and only package them in the VM"
+        type: boolean
+        default: false
       linux-package-formats:
         description: "Reviewed literal JSON list of Linux distro package formats to build alongside linux-x86_64; default none keeps the tarball path independent"
         type: string
@@ -115,6 +119,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      run-attempt: ${{ github.run_attempt }}
     env:
       # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
       CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
@@ -187,6 +193,7 @@ jobs:
     outputs:
       platforms: ${{ steps.select.outputs.platforms }}
       linux-package-formats: ${{ steps.select-packages.outputs.formats }}
+      run-attempt: ${{ github.run_attempt }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -216,6 +223,7 @@ jobs:
         env:
           PLATFORMS: ${{ steps.select.outputs.platforms }}
           LINUX_PACKAGE_FORMATS: ${{ inputs.linux-package-formats }}
+          WEB_PACKAGES: ${{ inputs.web-packages }}
         run: |
           python3 -I -B - <<'PY'
           import json, os, sys
@@ -229,12 +237,15 @@ jobs:
               sys.exit('linux-package-formats must be a JSON array of distinct supported formats')
           if fmts and 'linux-x86_64' not in platforms:
               sys.exit('linux-package-formats requires linux-x86_64 in platforms')
+          # The web ZIP is built only with the Linux jobs, so without linux-x86_64 it would be dropped silently.
+          if os.environ['WEB_PACKAGES'] == 'true' and 'linux-x86_64' not in platforms:
+              sys.exit('web-packages requires linux-x86_64 in platforms')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
               stream.write('formats='+json.dumps(sorted(fmts), separators=(',', ':'))+'\n')
           PY
 
   build:
-    needs: [admit-app, git-sources, select-platforms]
+    needs: [admit-app, git-sources, select-platforms, nightly-identity]
     if: needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main' && contains(fromJSON(needs.select-platforms.outputs.platforms), 'windows-x86_64')
     runs-on: windows-latest
     timeout-minutes: 240
@@ -284,9 +295,10 @@ jobs:
         env:
           DEFINING_SHA: ${{ job.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
+          ORIGINAL_PLAN: ${{ needs.nightly-identity.outputs.plan }}
         run: |
           if ((git -C .nightly-tools rev-parse HEAD) -cne $env:DEFINING_SHA) { throw 'tooling checkout differs' }
-          python -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan --platform windows-x86_64 --output .unsigned-plan
+          python -I -B .nightly-tools/scripts/nightly_release_entry.py main-reuse-plan --platform windows-x86_64 --output .unsigned-plan
           if ($LASTEXITCODE -ne 0) { throw 'unsigned producer identity refused' }
       - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
@@ -403,7 +415,7 @@ jobs:
         with:
           subject-path: ${{ steps.subject.outputs.subject-path }}
   build-macos:
-    needs: [admit-app, git-sources, select-platforms]
+    needs: [admit-app, git-sources, select-platforms, nightly-identity]
     if: needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main' && contains(fromJSON(needs.select-platforms.outputs.platforms), 'macos-aarch64')
     # Same larger Arm runner as the stable macOS build; no secrets, environment, OIDC or cache.
     runs-on: macos-15
@@ -478,12 +490,13 @@ jobs:
         env:
           DEFINING_SHA: ${{ job.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
+          ORIGINAL_PLAN: ${{ needs.nightly-identity.outputs.plan }}
         run: |
           set -euo pipefail
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -m)" = arm64
-          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan --platform macos-aarch64 --output .unsigned-plan
+          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-reuse-plan --platform macos-aarch64 --output .unsigned-plan
       - &build-macos-storytold-craft-common-actions-actions-checkout-craft-fonts
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
@@ -606,11 +619,12 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: ${{ steps.subject.outputs.subject-path }}
-  build-macos-intel:
-    needs: [admit-app, git-sources, select-platforms]
+  compile-macos-intel:
+    # Compiles and packages the x86_64 app for build-macos-intel. Intel runners take far longer to compile.
+    needs: [admit-app, git-sources, select-platforms, nightly-identity]
     if: needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main' && contains(fromJSON(needs.select-platforms.outputs.platforms), 'macos-x86_64')
-    # Same Intel runner as the stable macOS build; no secrets, environment, OIDC or cache.
-    runs-on: macos-15-intel
+    # No secrets, environment, OIDC or cache.
+    runs-on: macos-15
     timeout-minutes: 240
     permissions:
       contents: read
@@ -620,8 +634,9 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
     outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      unsigned-sha256: ${{ steps.seal.outputs.unsigned-sha256 }}
+      artifact-id: ${{ steps.hand-over.outputs.artifact-id }}
+      plan-sha256: ${{ steps.hash.outputs.plan-sha256 }}
+      archive-sha256: ${{ steps.hash.outputs.archive-sha256 }}
     steps:
       - *build-macos-select-python-for-nightly-helpers
       - *build-macos-harden-runner
@@ -635,13 +650,13 @@ jobs:
         env:
           DEFINING_SHA: ${{ job.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
+          ORIGINAL_PLAN: ${{ needs.nightly-identity.outputs.plan }}
         run: |
           set -euo pipefail
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(uname -m)" = x86_64
-          test "$(/usr/sbin/sysctl -in sysctl.proc_translated)" != 1
-          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan --platform macos-x86_64 --output .unsigned-plan
+          test "$(uname -m)" = arm64
+          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-reuse-plan --platform macos-x86_64 --output .unsigned-plan
       - *build-macos-storytold-craft-common-actions-actions-checkout-craft-fonts
       - *build-macos-storytold-craft-common-actions-actions-checkout-craft-i18n
       - id: rust
@@ -665,8 +680,92 @@ jobs:
           identity="$(python3 -I -B .nightly-tools/scripts/nightly_app.py env --app-name "$NIGHTLY_APP" --export \
             --version "$NIGHTLY_VERSION" --sha "$NIGHTLY_SOURCE_COMMIT" --date "$NIGHTLY_BUILD_DATE")"
           eval "$identity"
-          bash packaging/macos/nightly.sh --arch x86_64
-      - name: Smoke only in the credentialless compiler job
+          # nightly.sh accepts only a shell of the architecture it packages, so it runs under Rosetta. The
+          # cargo placed first on PATH leaves Rosetta again: without it, the compiler and the linker that
+          # cargo starts would run translated too.
+          shim="$RUNNER_TEMP/cargo-shim"
+          mkdir -p "$shim"
+          printf '#!/bin/bash\nexec arch -arm64 %q "$@"\n' "$(command -v cargo)" >"$shim/cargo"
+          chmod 755 "$shim/cargo"
+          PATH="$shim:$PATH" arch -x86_64 /bin/bash packaging/macos/nightly.sh --arch x86_64
+      - name: Hash the plan and the compiled archive
+        id: hash
+        shell: bash
+        env:
+          BUILT_ASSET: ${{ steps.plan.outputs.built-asset }}
+        run: |
+          set -euo pipefail
+          plan="$(shasum -a 256 .unsigned-plan/plan.json)"
+          archive="$(shasum -a 256 "$RUNNER_TEMP/nightly-dist/macos-x86_64/$BUILT_ASSET")"
+          {
+            echo "plan-sha256=${plan%% *}"
+            echo "archive-sha256=${archive%% *}"
+          } >>"$GITHUB_OUTPUT"
+      # Not a release input: the signer reads only the sealed nightly-unsigned-* artifacts.
+      - name: Hand the archive to its check on an Intel Mac
+        id: hand-over
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-unchecked-macos-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nightly-dist/macos-x86_64/${{ steps.plan.outputs.built-asset }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+  build-macos-intel:
+    needs: [admit-app, git-sources, select-platforms, nightly-identity, compile-macos-intel]
+    if: needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main' && contains(fromJSON(needs.select-platforms.outputs.platforms), 'macos-x86_64')
+    # Checks and seals the compiled app on an Intel Mac; no secrets, environment, OIDC or cache.
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      # The compile job's hash, so the attester accepts only the bytes that were compiled.
+      unsigned-sha256: ${{ needs.compile-macos-intel.outputs.archive-sha256 }}
+    steps:
+      - *build-macos-select-python-for-nightly-helpers
+      - *build-macos-harden-runner
+      - *build-macos-checkout
+      - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
+      - *build-macos-checkout-5
+      - name: Prepare exact original-run identity without editing source
+        id: plan
+        shell: bash
+        env:
+          DEFINING_SHA: ${{ job.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+          ORIGINAL_PLAN: ${{ needs.nightly-identity.outputs.plan }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = x86_64
+          test "$(/usr/sbin/sysctl -in sysctl.proc_translated)" != 1
+          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-reuse-plan --platform macos-x86_64 --output .unsigned-plan
+      - name: Fetch the compiled archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.compile-macos-intel.outputs.artifact-id }}
+          path: ${{ runner.temp }}/nightly-dist/macos-x86_64
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Require the archive that was compiled for this plan
+        shell: bash
+        env:
+          PLAN_SHA256: ${{ needs.compile-macos-intel.outputs.plan-sha256 }}
+          ARCHIVE_SHA256: ${{ needs.compile-macos-intel.outputs.archive-sha256 }}
+          BUILT_ASSET: ${{ steps.plan.outputs.built-asset }}
+        run: |
+          set -euo pipefail
+          # The plan names the run attempt and the stable release that the version is based on.
+          if ! shasum -a 256 -c - <<<"$PLAN_SHA256  .unsigned-plan/plan.json"; then
+            echo '::error::The plan differs from the one the archive was compiled for. Rerun all jobs.'
+            exit 1
+          fi
+          shasum -a 256 -c - <<<"$ARCHIVE_SHA256  $RUNNER_TEMP/nightly-dist/macos-x86_64/$BUILT_ASSET"
+      - name: Smoke only in this credentialless Intel job
         shell: bash
         env:
           EXACT_VERSION: ${{ steps.plan.outputs.version }}
@@ -684,7 +783,6 @@ jobs:
             --executable "$RUNNER_TEMP/nightly-compiler-smoke/$gui" \
             --profile-root "$RUNNER_TEMP/nightly-compiler-profile" --version "$EXACT_VERSION"
       - name: Seal only the exact unsigned compiler bytes
-        id: seal
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -736,10 +834,55 @@ jobs:
         run: |
           python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-subject --platform macos-x86_64 --directory .unsigned
       - *attest-macos-attest-actual-independently-hashed-unsigned-payload-never-a-caller-digest
+  nightly-identity:
+    # Computes the plan of this run (version, build date and asset names) once. Every build job uses
+    # it, so a stable release published in the meantime can't give two of them different versions.
+    # The seal steps and the attest jobs compute the plan again and refuse one that differs.
+    needs: [admit-app, git-sources, select-platforms]
+    if: needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      version: ${{ steps.plan.outputs.version }}
+      build-date: ${{ steps.plan.outputs.build-date }}
+    steps:
+      # Artifact names end in the attempt number and the signer reads one attempt. "Re-run failed jobs"
+      # keeps the outputs of the jobs that succeeded. Every build job needs git-sources and
+      # select-platforms, so all of them run again when either of those two does.
+      - &refuse-partial-linux-rerun
+        name: Refuse a rerun of only some build jobs
+        env:
+          SOURCES_ATTEMPT: ${{ needs.git-sources.outputs.run-attempt }}
+          PLATFORMS_ATTEMPT: ${{ needs.select-platforms.outputs.run-attempt }}
+        run: |
+          if [[ "$GITHUB_RUN_ATTEMPT" != "$SOURCES_ATTEMPT" && "$GITHUB_RUN_ATTEMPT" != "$PLATFORMS_ATTEMPT" ]]; then
+            echo "::error::attempt $GITHUB_RUN_ATTEMPT reruns only some build jobs, and the artifacts of one nightly must all come from one attempt; use \"Re-run all jobs\""
+            exit 1
+          fi
+      - *build-macos-select-python-for-nightly-helpers
+      - *build-macos-harden-runner
+      - *build-macos-checkout
+      - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
+      - *build-macos-checkout-5
+      - name: Prepare exact original-run identity
+        id: plan
+        env:
+          DEFINING_SHA: ${{ job.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan
+
   build-linux:
     # Linux joins the same producer run as Windows (one release, every admitted platform).
     # Off unless the caller lists linux-x86_64; no secrets, environment, OIDC, cache or version mutation.
-    needs: [admit-app, git-sources, select-platforms]
+    needs: [admit-app, git-sources, select-platforms, nightly-identity]
     if: contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') && needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     timeout-minutes: 240
@@ -747,8 +890,6 @@ jobs:
       contents: read
       actions: read
     outputs:
-      version: ${{ steps.plan.outputs.version }}
-      build-date: ${{ steps.plan.outputs.build-date }}
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       unsigned-sha256: ${{ steps.seal.outputs.unsigned-sha256 }}
     env:
@@ -756,6 +897,7 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
     steps:
+      - *refuse-partial-linux-rerun
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -822,12 +964,13 @@ jobs:
         env:
           DEFINING_SHA: ${{ job.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
+          ORIGINAL_PLAN: ${{ needs.nightly-identity.outputs.plan }}
         run: |
           set -euo pipefail
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -m)" = x86_64
-          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan --platform linux-x86_64 --output .unsigned-plan
+          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-reuse-plan --platform linux-x86_64 --output .unsigned-plan
       - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
           ref: ${{ inputs.craft-fonts-ref }}
@@ -890,7 +1033,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   attest-linux:
-    needs: build-linux
+    needs: [git-sources, select-platforms, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -901,6 +1044,7 @@ jobs:
     outputs:
       unsigned-sha256: ${{ steps.subject.outputs.unsigned-sha256 }}
     steps:
+      - *refuse-partial-linux-rerun
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -946,7 +1090,7 @@ jobs:
 
   build-linux-packages:
     name: Linux packages ${{ matrix.arch }}
-    needs: [admit-app, git-sources, select-platforms]
+    needs: [admit-app, git-sources, select-platforms, nightly-identity]
     if: contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') && needs.select-platforms.outputs.linux-package-formats != '[]' && needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -964,6 +1108,7 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
     steps:
+      - *refuse-partial-linux-rerun
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1033,11 +1178,12 @@ jobs:
         env:
           DEFINING_SHA: ${{ job.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
+          ORIGINAL_PLAN: ${{ needs.nightly-identity.outputs.plan }}
         run: |
           set -euo pipefail
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan --platform linux-x86_64 --output .unsigned-plan
+          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-reuse-plan --platform linux-x86_64 --output .unsigned-plan
       - name: Derive the app's nightly Linux package names
         id: names
         env:
@@ -1104,52 +1250,11 @@ jobs:
             exit 1
           fi
           echo "path=${tarballs[0]}" >> "$GITHUB_OUTPUT"
-      - name: Build x86_64 Arch package with reviewed tooling revision and smoke-test side-by-side install
-        if: matrix.arch == 'x86_64' && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch')
-        env:
-          TARBALL: ${{ steps.tarball.outputs.path }}
-          TARGET_ARCH: ${{ matrix.arch }}
-          VERSION: ${{ steps.plan.outputs.version }}
-          GITHUB_ACTION_PATH: ${{ github.workspace }}/.nightly-tools/actions/arch-package
-          APP: ${{ steps.names.outputs.app }}
-          ARCH_PKG: ${{ steps.names.outputs.arch }}
-          ARCH_STABLE_PKG: ${{ steps.names.outputs.arch-stable }}
-        run: |
-          set -euo pipefail
-          bash .nightly-tools/actions/arch-package/run.sh
-          smoke_dir="$(mktemp -d .arch-side-by-side.XXXXXX)"
-          trap 'rm -rf "$PWD/$smoke_dir"' EXIT
-          # The container's non-root builder has a different UID from the runner.
-          chmod 0755 "$smoke_dir"
-          # Build a synthetic stable fixture from the ordinary payload (not the Arch nightly
-          # launcher), stripping nightly-only launcher binaries so apps whose nightly tarball
-          # already ships bin/${APP}-nightly don't falsely collide with the nightly Arch package.
-          stable_stage="$smoke_dir/stable-stage/${APP}-0.0.1-linux-x86_64"
-          mkdir -p "$stable_stage"
-          tar -xzf "dist/release/${APP}-${VERSION}-linux-x86_64.tar.gz" -C "$stable_stage" --strip-components=1
-          rm -f "$stable_stage/bin/${APP}-nightly" "$stable_stage/bin/${APP}-nightly-cli"
-          if [[ ! -e "$stable_stage/bin/${APP}" && -e "$stable_stage/bin/${APP}-bin" ]]; then
-            mv "$stable_stage/bin/${APP}-bin" "$stable_stage/bin/${APP}"
-          fi
-          tar -C "$smoke_dir/stable-stage" -czf "$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz" "${APP}-0.0.1-linux-x86_64"
-          chmod 0644 "$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz"
-          TARBALL="$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz" \
-            TARGET_ARCH="x86_64" \
-            OUTPUT_DIR="$smoke_dir/out" \
-            PKGREL="1" \
-            ARCH_LICENSE="LicenseRef-Proprietary" \
-            bash .nightly-tools/actions/arch-package/run.sh
-          cp "dist/release/${APP}-${VERSION}-linux-x86_64.pkg.tar.zst" "$smoke_dir/out/"
-          docker run --rm -v "$PWD/$smoke_dir/out:/pkgs:ro" -e APP -e ARCH_PKG -e ARCH_STABLE_PKG \
-            archlinux:base-devel@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91 \
-            bash -euxc 'sed -n "/^\[options\]/,/^\[/{/^\[options\]/p;/^\[/!p}" /etc/pacman.conf > /tmp/pacman.conf && pacman --config /tmp/pacman.conf -U --noconfirm --assume-installed glibc=2.39 --assume-installed gcc-libs=14.1 --assume-installed hicolor-icon-theme=0.18 --assume-installed libxkbcommon=1.7 --assume-installed libxkbcommon-x11=1.7 --assume-installed vulkan-icd-loader=1.3 "/pkgs/$APP-0.0.1-linux-x86_64.pkg.tar.zst" /pkgs/"$APP"-*-nightly.*-linux-x86_64.pkg.tar.zst && pacman --config /tmp/pacman.conf -Qi "$ARCH_STABLE_PKG" "$ARCH_PKG" && test -x "/usr/bin/$APP" && test -x "/usr/bin/$APP-nightly"'
-          rm -rf "$smoke_dir"
-          trap - EXIT
-      - name: Upload aarch64 tarball handoff for Arch package job
-        if: matrix.arch == 'aarch64' && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch')
+      - name: Upload tarball handoff for the Arch package job of this architecture
+        if: contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nightly-linux-arch-aarch64-tarball-${{ github.run_id }}-${{ github.run_attempt }}
+          name: nightly-linux-arch-${{ matrix.arch }}-tarball-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.tarball.outputs.path }}
           if-no-files-found: error
           retention-days: 14
@@ -1170,9 +1275,11 @@ jobs:
             --executable "$smoke_exe" \
             --profile-root "$RUNNER_TEMP/pkg-smoke-profile" --version "$VERSION"
       - name: Remove duplicate unsigned tarballs after packaging
+        # The x86_64 Arch job still reads the ordinary tarball.
         if: >-
           !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') &&
-          !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci')
+          !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci') &&
+          !(matrix.arch == 'x86_64' && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch'))
         env:
           VERSION: ${{ steps.plan.outputs.version }}
           ARCH: ${{ matrix.arch }}
@@ -1209,19 +1316,24 @@ jobs:
               *) echo "::error::unexpected package or version mismatch in $name (expected *-${VERSION}-linux-${ARCH}.*)"; exit 1 ;;
             esac
           done
-      - name: Upload Linux package staging handoff for Flatpak/OCI job
-        if: contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') || contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci')
+      - name: Upload Linux package staging handoff for the Flatpak/OCI and x86_64 Arch jobs
+        if: >-
+          contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') ||
+          contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci') ||
+          (matrix.arch == 'x86_64' && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-linux-packages-staging-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/release/*
           if-no-files-found: error
           retention-days: 1
+      # With Arch and without Flatpak/OCI, build-linux-arch-intel uploads the x86_64 package set.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: >-
           !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') &&
           !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci') &&
-          (matrix.arch == 'x86_64' || needs.select-platforms.outputs.linux-package-formats != '["arch"]')
+          ((matrix.arch == 'x86_64' && !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch')) ||
+           (matrix.arch == 'aarch64' && needs.select-platforms.outputs.linux-package-formats != '["arch"]'))
         with:
           name: nightly-linux-packages-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/release/*
@@ -1230,10 +1342,13 @@ jobs:
 
   build-linux-flatpak:
     name: Linux Flatpak ${{ matrix.arch }}
-    needs: [admit-app, select-platforms, build-linux-packages]
+    needs: [admit-app, git-sources, select-platforms, nightly-identity, build-linux-packages, build-linux-arch-intel]
+    # The Arch job is skipped when the caller lists no arch format, so each result is checked here.
     if: >-
+      !cancelled() && needs.build-linux-packages.result == 'success' &&
       contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') &&
       (contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') || contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci')) &&
+      (!contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch') || needs.build-linux-arch-intel.result == 'success') &&
       needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
@@ -1247,6 +1362,7 @@ jobs:
           - { arch: x86_64, runner: ubuntu-24.04 }
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     steps:
+      - *refuse-partial-linux-rerun
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1310,11 +1426,12 @@ jobs:
         env:
           DEFINING_SHA: ${{ job.workflow_sha }}
           GH_TOKEN: ${{ github.token }}
+          ORIGINAL_PLAN: ${{ needs.nightly-identity.outputs.plan }}
         run: |
           set -euo pipefail
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-plan --platform linux-x86_64 --output .unsigned-plan
+          python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-reuse-plan --platform linux-x86_64 --output .unsigned-plan
       - name: Export the app's build variables
         uses: storytold/craft-common-actions/actions/export-app-build-env@main
         with:
@@ -1335,6 +1452,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-linux-packages-staging-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/release
+          digest-mismatch: error
+      # The x86_64 Arch package goes into the same final artifact, the one the signer reads.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arch == 'x86_64' && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch')
+        with:
+          name: nightly-linux-arch-staging-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/release
           digest-mismatch: error
       - name: Build Flatpak bundle and OCI layout
@@ -1413,7 +1537,7 @@ jobs:
 
   build-linux-arch-arm:
     name: Arch Linux aarch64
-    needs: [admit-app, select-platforms, build-linux-packages]
+    needs: [admit-app, git-sources, select-platforms, build-linux-packages]
     if: contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch') && needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -1421,7 +1545,9 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: Harden runner
+      - *refuse-partial-linux-rerun
+      - &build-linux-arch-harden-runner
+        name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
@@ -1493,15 +1619,140 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-linux-arch-intel:
+    name: Arch Linux x86_64
+    needs: [admit-app, git-sources, select-platforms, build-linux-packages]
+    if: contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch') && needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      APP_NAME: ${{ inputs.app-name }}
+    steps:
+      - *refuse-partial-linux-rerun
+      - *build-linux-arch-harden-runner
+      - *build-macos-checkout
+      - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
+      - *build-macos-checkout-5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-linux-arch-x86_64-tarball-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/arch-nightly
+          digest-mismatch: error
+      # The side-by-side test makes its stable package from the ordinary tarball in this set.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-linux-packages-staging-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/release
+          digest-mismatch: error
+      - name: Derive the app's nightly Linux package names
+        id: names
+        env:
+          DEFINING_SHA: ${{ job.workflow_sha }}
+        run: |
+          test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
+          python3 -I -B .nightly-tools/scripts/nightly_app.py names --app-name "$APP_NAME" >> "$GITHUB_OUTPUT"
+      - name: Find x86_64 tarball and read the version in its name
+        id: tarball
+        run: |
+          shopt -s nullglob
+          tarballs=()
+          for f in dist/arch-nightly/"$APP_NAME"-*-linux-x86_64.tar.gz; do
+            case "${f##*/}" in *-cli-*|*-server-*) ;; *) tarballs+=("$f") ;; esac
+          done
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::expected one x86_64 tarball in dist/arch-nightly, found ${#tarballs[@]}: ${tarballs[*]}"
+            exit 1
+          fi
+          version="${tarballs[0]##*/"$APP_NAME"-}"
+          echo "path=${tarballs[0]}" >> "$GITHUB_OUTPUT"
+          echo "version=${version%-linux-x86_64.tar.gz}" >> "$GITHUB_OUTPUT"
+      - name: Build x86_64 Arch package with reviewed tooling revision
+        env:
+          TARBALL: ${{ steps.tarball.outputs.path }}
+          VERSION: ${{ steps.tarball.outputs.version }}
+          TARGET_ARCH: x86_64
+          GITHUB_ACTION_PATH: ${{ github.workspace }}/.nightly-tools/actions/arch-package
+        run: |
+          set -euo pipefail
+          bash .nightly-tools/actions/arch-package/run.sh
+          package="dist/release/${APP_NAME}-${VERSION}-linux-x86_64.pkg.tar.zst"
+          # A separate assignment keeps pipefail: a read or decompression error after partial output refuses.
+          value="$(tar --zstd -xOf "$package" .PKGINFO | sed -n 's/^pkgname = //p')" || { echo "::error::could not read .PKGINFO of $package"; exit 1; }
+          python3 -I -B .nightly-tools/scripts/nightly_app.py check --app-name "$APP_NAME" \
+            --kind arch --value "$value" || { echo "::error::$package has the wrong pkgname"; exit 1; }
+      - name: Smoke-test side-by-side install of the nightly and stable Arch packages
+        env:
+          VERSION: ${{ steps.tarball.outputs.version }}
+          GITHUB_ACTION_PATH: ${{ github.workspace }}/.nightly-tools/actions/arch-package
+          APP: ${{ steps.names.outputs.app }}
+          ARCH_PKG: ${{ steps.names.outputs.arch }}
+          ARCH_STABLE_PKG: ${{ steps.names.outputs.arch-stable }}
+        run: |
+          set -euo pipefail
+          smoke_dir="$(mktemp -d .arch-side-by-side.XXXXXX)"
+          trap 'rm -rf "$PWD/$smoke_dir"' EXIT
+          # The container's non-root builder has a different UID from the runner.
+          chmod 0755 "$smoke_dir"
+          # Build a synthetic stable fixture from the ordinary payload (not the Arch nightly
+          # launcher), stripping nightly-only launcher binaries so apps whose nightly tarball
+          # already ships bin/${APP}-nightly don't falsely collide with the nightly Arch package.
+          stable_stage="$smoke_dir/stable-stage/${APP}-0.0.1-linux-x86_64"
+          mkdir -p "$stable_stage"
+          tar -xzf "dist/release/${APP}-${VERSION}-linux-x86_64.tar.gz" -C "$stable_stage" --strip-components=1
+          rm -f "$stable_stage/bin/${APP}-nightly" "$stable_stage/bin/${APP}-nightly-cli"
+          if [[ ! -e "$stable_stage/bin/${APP}" && -e "$stable_stage/bin/${APP}-bin" ]]; then
+            mv "$stable_stage/bin/${APP}-bin" "$stable_stage/bin/${APP}"
+          fi
+          tar -C "$smoke_dir/stable-stage" -czf "$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz" "${APP}-0.0.1-linux-x86_64"
+          chmod 0644 "$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz"
+          TARBALL="$smoke_dir/${APP}-0.0.1-linux-x86_64.tar.gz" \
+            TARGET_ARCH="x86_64" \
+            OUTPUT_DIR="$smoke_dir/out" \
+            PKGREL="1" \
+            ARCH_LICENSE="LicenseRef-Proprietary" \
+            bash .nightly-tools/actions/arch-package/run.sh
+          cp "dist/release/${APP}-${VERSION}-linux-x86_64.pkg.tar.zst" "$smoke_dir/out/"
+          docker run --rm -v "$PWD/$smoke_dir/out:/pkgs:ro" -e APP -e ARCH_PKG -e ARCH_STABLE_PKG \
+            archlinux:base-devel@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91 \
+            bash -euxc 'sed -n "/^\[options\]/,/^\[/{/^\[options\]/p;/^\[/!p}" /etc/pacman.conf > /tmp/pacman.conf && pacman --config /tmp/pacman.conf -U --noconfirm --assume-installed glibc=2.39 --assume-installed gcc-libs=14.1 --assume-installed hicolor-icon-theme=0.18 --assume-installed libxkbcommon=1.7 --assume-installed libxkbcommon-x11=1.7 --assume-installed vulkan-icd-loader=1.3 "/pkgs/$APP-0.0.1-linux-x86_64.pkg.tar.zst" /pkgs/"$APP"-*-nightly.*-linux-x86_64.pkg.tar.zst && pacman --config /tmp/pacman.conf -Qi "$ARCH_STABLE_PKG" "$ARCH_PKG" && test -x "/usr/bin/$APP" && test -x "/usr/bin/$APP-nightly"'
+          rm -rf "$smoke_dir"
+          trap - EXIT
+      # Flatpak/OCI callers: build-linux-flatpak adds this package to the final x86_64 artifact.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') || contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci')
+        with:
+          name: nightly-linux-arch-staging-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/release/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+      # Other callers: this job uploads the final x86_64 artifact, without the tarball.
+      - name: Remove duplicate unsigned tarballs after packaging
+        env:
+          VERSION: ${{ steps.tarball.outputs.version }}
+        run: rm -f dist/release/*-"${VERSION}"-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: >-
+          !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') &&
+          !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci')
+        with:
+          name: nightly-linux-packages-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 14
+
   build-web:
-    if: inputs.web-packages
+    if: inputs.web-packages && contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64')
     name: WebAssembly nightly ZIP
-    needs: build-linux
+    needs: [git-sources, select-platforms, nightly-identity]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
       contents: read
     steps:
+      - *refuse-partial-linux-rerun
       - *build-macos-harden-runner
       - *build-macos-checkout
       - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
@@ -1520,8 +1771,8 @@ jobs:
       - uses: storytold/craft-common-actions/actions/install-wasm-bindgen@main
       - name: Package the browser app with the producer's nightly identity
         env:
-          VERSION: ${{ needs.build-linux.outputs.version }}
-          BUILD_DATE: ${{ needs.build-linux.outputs.build-date }}
+          VERSION: ${{ needs.nightly-identity.outputs.version }}
+          BUILD_DATE: ${{ needs.nightly-identity.outputs.build-date }}
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
           CRAFT_FONTS_REQUIRED: '1'
         run: |
@@ -1543,27 +1794,33 @@ jobs:
           retention-days: 14
 
   build-freebsd-packages:
-    needs: [build-linux]
+    needs: [select-platforms, nightly-identity]
+    # attest-linux-packages, the only job that reads these packages, runs for linux-x86_64 only.
+    if: contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64')
     uses: $/.github/workflows/freebsd.yml
     permissions:
       contents: read
     with:
       nightly-app: ${{ inputs.app-name }}
-      nightly-version: ${{ needs.build-linux.outputs.version }}
-      nightly-date: ${{ needs.build-linux.outputs.build-date }}
+      nightly-version: ${{ needs.nightly-identity.outputs.version }}
+      nightly-date: ${{ needs.nightly-identity.outputs.build-date }}
       craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
       architectures: '["x86_64","aarch64"]'
       skip-tests: true
+      host-build: ${{ inputs.freebsd-host-build }}
+      egress-policy: ${{ inputs.egress-policy }}
+      allowed-endpoints: ${{ inputs.allowed-endpoints }}
 
   attest-linux-packages:
-    needs: [admit-app, select-platforms, build-linux-packages, build-linux-flatpak, build-linux-arch-arm, build-freebsd-packages, build-web]
+    needs: [admit-app, git-sources, select-platforms, build-linux, build-linux-packages, build-linux-flatpak, build-linux-arch-arm, build-linux-arch-intel, build-freebsd-packages, build-web]
     if: >-
       !cancelled() && contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') &&
+      needs.build-linux.result == 'success' &&
       needs.build-freebsd-packages.result == 'success' &&
       (!inputs.web-packages || needs.build-web.result == 'success') &&
       (needs.select-platforms.outputs.linux-package-formats == '[]' || needs.build-linux-packages.result == 'success') &&
       (!(contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') || contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci')) || needs.build-linux-flatpak.result == 'success') &&
-      (!contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch') || needs.build-linux-arch-arm.result == 'success') &&
+      (!contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch') || (needs.build-linux-arch-arm.result == 'success' && needs.build-linux-arch-intel.result == 'success')) &&
       needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1573,6 +1830,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # A partial rerun of build-freebsd-packages is refused here: a job that calls a reusable
+      # workflow has no steps of its own.
+      - *refuse-partial-linux-rerun
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:

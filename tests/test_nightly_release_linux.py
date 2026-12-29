@@ -423,12 +423,12 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('bash packaging/linux/nightly.sh --arch x86_64', build)
         # The app's <PREFIX>_BUILD_CHANNEL comes from its registry row, scoped to the compile step.
         self.assertIn('nightly_app.py env --app-name "$NIGHTLY_APP" --export', build)
-        self.assertIn('main-plan --platform linux-x86_64', build)
+        self.assertIn('main-reuse-plan --platform linux-x86_64', build)
         self.assertIn('main-seal --platform linux-x86_64', build)
         self.assertIn('name: nightly-unsigned-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}', build)
         self.assertLess(build.index('unpack-private'), build.index('main-seal'))
         attest = job_block(self.unsigned, 'attest-linux')
-        self.assertIn('needs: build-linux', attest)
+        self.assertIn('needs: [git-sources, select-platforms, build-linux]', attest)
         self.assertNotIn('ref: ${{ github.sha }}', attest)  # No application checkout beside OIDC.
         self.assertIn('id-token: write', attest); self.assertIn('main-subject --platform linux-x86_64', attest)
         self.assertIn('EXPECTED_COMPILER_SHA256: ${{ needs.build-linux.outputs.unsigned-sha256 }}', attest)
