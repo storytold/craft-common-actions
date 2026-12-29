@@ -239,12 +239,14 @@ jobs:
           TAG: ${{ inputs.tag }}
           ARCH: ${{ matrix.arch }}
         run: gh release download "$TAG" --pattern "*-linux-$ARCH.oci-manifest.json" --dir signed
-      - name: Configure apt mirrors
-        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
       - name: Install skopeo
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends skopeo
+        uses: $/actions/install-apt-packages
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
+        with:
+          cache: false
+          packages: skopeo
       - name: Push the layout the release signed
         env:
           RELEASE_VERSION: ${{ needs.locate.outputs.version }}

@@ -11,6 +11,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION = ROOT / 'actions/install-apt-packages/action.yml'
+SCRIPT = ROOT / 'actions/install-apt-packages/install.sh'
 MIRRORS = ROOT / 'actions/configure-apt-mirrors/configure-apt-mirrors.sh'
 
 
@@ -38,17 +39,30 @@ class InstallAptPackagesTests(unittest.TestCase):
         self.assertIn('github.ref_name == github.event.repository.default_branch', condition)
         self.assertIn("cache-hit != 'true'", condition)
 
-    def test_install_step_uses_option_terminator(self):
-        install_step = next(s for s in steps() if s.get('name') == 'Install packages')
-        self.assertIn('install -y --no-install-recommends -- $PACKAGE_LIST', install_step['run'])
+    def test_without_a_cache_nothing_is_restored_or_saved(self):
+        for step in steps():
+            if 'actions/cache' in step.get('uses', ''):
+                with self.subTest(step=step['name']):
+                    self.assertTrue(re.match(r"inputs\.cache == 'true'(\s+&&|$)", step['if']), step['if'])
 
-    def _run_key_step(self, packages):
+    def test_cache_takes_only_true_or_false(self):
+        for cache in ('true', 'false'):
+            with self.subTest(cache=cache):
+                self.assertEqual(self._run_key_step('curl', cache)[0].returncode, 0)
+        for cache in ('', 'no', 'True'):
+            with self.subTest(cache=cache):
+                res, outputs = self._run_key_step('curl', cache)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(outputs, {})
+                self.assertIn("::error::install-apt-packages: cache must be 'true' or 'false'", res.stdout)
+
+    def _run_key_step(self, packages, cache='true'):
         key_step = next(s for s in steps() if s.get('id') == 'key')
         with tempfile.TemporaryDirectory() as tmpdir:
             out_file = Path(tmpdir) / "output"
             res = subprocess.run(
                 ['bash', '-euo', 'pipefail', '-c', key_step['run']],
-                env={**os.environ, 'PACKAGES': packages, 'GITHUB_OUTPUT': str(out_file)},
+                env={**os.environ, 'PACKAGES': packages, 'CACHE': cache, 'GITHUB_OUTPUT': str(out_file)},
                 capture_output=True,
                 text=True,
             )
@@ -103,6 +117,7 @@ FAKE_APT = """#!/bin/bash
 op=update
 for arg in "$@"; do case "$arg" in update|install|autoclean) op=$arg ;; --download-only) op=download ;; esac; done
 echo "$op" >> "$APT_LOG"
+echo "$*" >> "$ARGUMENT_LOG"
 n=$(grep -c "^$op$" "$APT_LOG")
 if [ "$op" = "${STALL_OP:-}" ] && [ "$n" -le "${STALLS:-0}" ]; then
   if [ -n "${APT_EXIT:-}" ]; then exit "$APT_EXIT"; fi
@@ -128,10 +143,14 @@ exec /usr/bin/timeout "$@"
 class StalledMirrorTests(unittest.TestCase):
     """The install step against a fake apt-get, with a one-second limit per mirror download."""
 
-    def run_install(self, stall_op='', stalls=0, mirrors_fail=False, keep_mirror_calls=False, exit_code=''):
+    def run_install(self, stall_op='', stalls=0, mirrors_fail=False, keep_mirror_calls=False, exit_code='',
+                    cache='true', short_limits=True, limit_overrides=None):
         install_step = next(s for s in steps() if s.get('name') == 'Install packages')
-        self.assertEqual(install_step['env']['APT_NETWORK_TIMEOUT'], '300')
-        self.assertGreater(int(install_step['env']['APT_NETWORK_LAST_TIMEOUT']), 300)
+        limits = {'APT_NETWORK_TIMEOUT': '1', 'APT_NETWORK_LAST_TIMEOUT': '2'}
+        env = {name: value for name, value in os.environ.items() if name not in limits}
+        if short_limits:
+            env.update(limits)
+        env.update(limit_overrides or {})
         with tempfile.TemporaryDirectory() as tmpdir:
             bin_dir = Path(tmpdir) / 'bin'
             bin_dir.mkdir()
@@ -140,35 +159,54 @@ class StalledMirrorTests(unittest.TestCase):
                 ('apt-get', FAKE_APT),
                 ('configure-apt-mirrors', FAKE_MIRRORS),
                 ('timeout', FAKE_TIMEOUT),
-                ('sudo', '#!/bin/bash\nexec "$@"\n'),
+                ('sudo', '#!/bin/bash\n: > "$SUDO_LOG"\nexec "$@"\n'),
                 ('sleep', '#!/bin/bash\n'),
                 ('rm', '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RM_LOG"\n[[ "$*" == "-f /var/lib/man-db/auto-update" ]]\n'),
             ]:
                 (bin_dir / name).write_text(body, newline='\n')
                 (bin_dir / name).chmod(0o755)
             log = Path(tmpdir) / 'apt.log'
-            log.touch()
             rm_log = Path(tmpdir) / 'rm.log'
-            rm_log.touch()
+            sudo_log = Path(tmpdir) / 'sudo.log'
             limit_log = Path(tmpdir) / 'limit.log'
+            argument_log = Path(tmpdir) / 'arguments.log'
+            for path in (log, rm_log, limit_log, argument_log):
+                path.touch()
             res = subprocess.run(
                 ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', install_step['run']],
-                env={**os.environ, 'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}", 'HOME': tmpdir,
-                     'PACKAGE_LIST': 'curl git ', 'APT_NETWORK_TIMEOUT': '1', 'APT_NETWORK_ATTEMPTS': '3',
-                     'APT_NETWORK_LAST_TIMEOUT': '2', 'LIMIT_LOG': str(limit_log), 'APT_EXIT': exit_code,
+                env={**env, 'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}", 'HOME': tmpdir,
+                     'GITHUB_ACTION_PATH': str(ACTION.parent), 'CACHE': cache, 'SUDO_LOG': str(sudo_log),
+                     'PACKAGE_LIST': 'curl git ', 'LIMIT_LOG': str(limit_log), 'APT_EXIT': exit_code,
+                     'ARGUMENT_LOG': str(argument_log),
                      'APT_LOG': str(log), 'RM_LOG': str(rm_log), 'STALL_OP': stall_op, 'STALLS': str(stalls),
-                     'CONFIGURE_MIRRORS': str(bin_dir / 'configure-apt-mirrors'),
+                     'CRAFT_CONFIGURE_MIRRORS': str(bin_dir / 'configure-apt-mirrors'),
                      'MIRRORS_FAIL': '1' if mirrors_fail else ''},
                 capture_output=True,
                 text=True,
                 timeout=120,
             )
-            self.assertEqual(rm_log.read_text().splitlines(), ['-f /var/lib/man-db/auto-update'])
+            self.sudo_called = sudo_log.exists()
+            if self.sudo_called:
+                self.assertEqual(rm_log.read_text().splitlines(), ['-f /var/lib/man-db/auto-update'])
             self.limits = limit_log.read_text().split()
+            self.arguments = argument_log.read_text()
+            self.assertEqual({line.rsplit(' -- ', 1)[1] for line in self.arguments.splitlines() if ' install ' in line},
+                             {'curl git'} if 'download' in log.read_text() else set())
             ops = log.read_text().split()
             if not keep_mirror_calls:
                 ops = [op for op in ops if not op.startswith('mirrors')]
             return res, ops
+
+    def test_invalid_limits_are_rejected_before_sudo_or_apt(self):
+        for name in ('APT_NETWORK_TIMEOUT', 'APT_NETWORK_LAST_TIMEOUT'):
+            for value in ('', '0', '00', '01', '5m', '-1'):
+                with self.subTest(name=name, value=value):
+                    res, ops = self.run_install(limit_overrides={name: value})
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                    self.assertIn(f'::error::install-apt-packages: {name} must be a positive decimal integer',
+                                  res.stdout)
+                    self.assertFalse(self.sudo_called)
+                    self.assertEqual(ops, [])
 
     def test_a_stalled_update_is_retried(self):
         res, ops = self.run_install('update', stalls=1)
@@ -192,6 +230,11 @@ class StalledMirrorTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(ops, ['update', 'download', 'download', 'download'])
         self.assertIn('::error::install-apt-packages: downloading the packages failed 3 times', res.stdout)
+
+    def test_a_failed_final_install_stops_before_autoclean(self):
+        res, ops = self.run_install('install', stalls=1, exit_code='100')
+        self.assertEqual(res.returncode, 100, res.stdout + res.stderr)
+        self.assertEqual(ops, ['update', 'download', 'install'])
 
     def test_the_mirrors_are_checked_before_every_download_attempt(self):
         res, ops = self.run_install('update', stalls=1, keep_mirror_calls=True)
@@ -223,15 +266,95 @@ class StalledMirrorTests(unittest.TestCase):
         self.assertEqual(ops, ['update', 'download', 'install', 'autoclean'])
         self.assertIn('::warning::install-apt-packages: configuring the apt mirrors failed', res.stdout)
 
-    def test_the_mirror_script_sits_where_the_action_looks(self):
-        install_step = next(s for s in steps() if s.get('name') == 'Install packages')
-        self.assertEqual(install_step['env']['CONFIGURE_MIRRORS'],
-                         '${{ github.action_path }}/../configure-apt-mirrors/configure-apt-mirrors.sh')
+    def test_without_a_cache_apt_uses_its_own_download_folder(self):
+        res, ops = self.run_install(cache='false')
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(ops, ['update', 'download', 'install'])
+        self.assertNotIn('Dir::Cache::Archives', self.arguments)
+        self.run_install()
+        self.assertIn('Dir::Cache::Archives=', self.arguments)
+
+    def test_downloads_get_five_minutes_and_the_last_one_ten_by_default(self):
+        self.run_install('download', stalls=2, exit_code='100', short_limits=False)
+        self.assertEqual(self.limits, ['300', '300', '300', '600'])
+
+    def test_the_script_needs_packages_and_a_folder_to_keep(self):
+        for args, message in (([], 'no packages given'), (['--keep-debs'], '--keep-debs needs a directory'),
+                              (['--keep-debs', '/tmp/debs'], 'no packages given')):
+            with self.subTest(args=args):
+                res = subprocess.run(['bash', str(SCRIPT), *args], capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 2)
+                self.assertIn(f'::error::install-apt-packages: {message}', res.stdout)
+
+    def test_the_mirror_script_sits_where_the_script_looks(self):
+        self.assertIn('$(dirname "${BASH_SOURCE[0]}")/../configure-apt-mirrors/configure-apt-mirrors.sh',
+                      SCRIPT.read_text())
         self.assertTrue(MIRRORS.is_file())
 
     def test_a_partly_failed_update_is_an_error_so_it_is_retried(self):
-        install_step = next(s for s in steps() if s.get('name') == 'Install packages')
-        self.assertIn('network update -o APT::Update::Error-Mode=any', install_step['run'])
+        self.assertIn('network update -o APT::Update::Error-Mode=any', SCRIPT.read_text())
+
+
+class PlainAptTests(unittest.TestCase):
+    """A plain apt-get install has no time limit and stays on a slow mirror."""
+
+    # The two scripts that set the limits and run the final install.
+    LIMITED = {'actions/install-apt-packages/install.sh', 'actions/install-riscv64-cross/install.sh'}
+    PLAIN = re.compile(r'^(?!\s*#).*\bapt(-get)?\s.*?\b(update|install)\b')
+    TIMED = re.compile(r'\btimeout\s+--kill-after=\S+\s+\S+\s+apt-get\s')
+
+    def test_packages_are_installed_through_a_script_with_time_limits(self):
+        found = {}
+        for folder in ('actions', '.github/workflows', 'scripts'):
+            for path in sorted((ROOT / folder).rglob('*')):
+                if path.suffix not in ('.yml', '.yaml', '.sh', '.py'):
+                    continue
+                for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+                    if 'sudo' in line and self.PLAIN.search(line) and not self.TIMED.search(line):
+                        found.setdefault(path.relative_to(ROOT).as_posix(), []).append(f'{number}: {line.strip()}')
+        plain = {name: lines for name, lines in found.items() if name not in self.LIMITED}
+        self.assertEqual(plain, {}, 'install these packages with actions/install-apt-packages')
+        # A renamed script would otherwise leave a stale name in the list.
+        self.assertEqual(set(found), self.LIMITED)
+
+    def test_download_limits_use_at_most_two_thirds_of_the_shortest_timeout(self):
+        """The download limits alone add up to at most two thirds of the shortest timeout.
+
+        The remaining third is for the mirror checks, the pauses between attempts and the rest of the job.
+        """
+        checked = 0
+        for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
+            for name, job in yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)['jobs'].items():
+                for step in job.get('steps', []):
+                    called = step.get('uses', '') + step.get('run', '')
+                    if not re.search(
+                            r'actions/(install-(apt-packages|linux-deps|riscv64-cross)|freebsd-host-build|'
+                            r'packaging-lint|sign-rpms)(/install\.sh|@|$)', called):
+                        continue
+                    timeouts = [int(minutes) for minutes in (job.get('timeout-minutes', ''),
+                                                             step.get('timeout-minutes', ''))
+                                if minutes.isdigit()]
+                    if not timeouts:
+                        continue
+                    with self.subTest(workflow=path.name, job=name, step=step.get('name', called)):
+                        env = step.get('env', {})
+                        limit = int(env.get('APT_NETWORK_TIMEOUT', '300'))
+                        last = int(env.get('APT_NETWORK_LAST_TIMEOUT', '600'))
+                        self.assertLessEqual(5 * limit + last, min(timeouts) * 60 * 2 / 3)
+                        checked += 1
+        self.assertGreater(checked, 5)
+
+    def test_only_the_final_install_runs_without_a_time_limit(self):
+        for name in sorted(self.LIMITED):
+            if not name.endswith('.sh'):
+                continue
+            with self.subTest(script=name):
+                lines = [line for line in (ROOT / name).read_text().splitlines()
+                         if re.match(r'\s*sudo .*\bapt-get\b', line) and 'autoclean' not in line]
+                unlimited = [line for line in lines if ' timeout --kill-after=30 ' not in line]
+                self.assertEqual(len(unlimited), 1, unlimited)
+                self.assertEqual(unlimited, lines[-1:])
+                self.assertIn(' --no-download ', unlimited[0])
 
 
 # curl that fails, as an unresolvable name does, for the hosts in DOWN, and logs what it fetched.

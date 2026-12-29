@@ -18,7 +18,20 @@
 #
 # The image's own Ubuntu sources are disabled: the lists written here cover every suite the job
 # installs from, and the image's mirrors would only add a second snapshot to mix in.
+#
+# Usage: select-mirrors.sh [--pair-failed]
+#   --pair-failed  a download from the pair chosen last failed or ran out of time: for the rest of
+#                  the job that pair comes after the others, the latest addition last. It is still
+#                  used when no other pair serves one snapshot.
 set -euo pipefail
+
+pair_failed=
+if [[ "$#" -eq 1 && "${1-}" == --pair-failed ]]; then
+  pair_failed=1
+elif [[ "$#" -ne 0 ]]; then
+  echo "::error::install-riscv64-cross: unknown arguments: $*"
+  exit 2
+fi
 
 # cloud-init may still be about to write ubuntu.sources (and re-enable it); wait for it first.
 "$(dirname "${BASH_SOURCE[0]}")/../configure-apt-mirrors/wait-for-cloud-init.sh"
@@ -65,9 +78,31 @@ for p in "${!pairs[@]}"; do
 done
 wait
 
+# The index of the pair chosen last, and those of the failed pairs, one per line, the latest
+# addition last.
+chosen_file="$apt_dir/craft-riscv64-pair.txt"
+failed_file="$apt_dir/craft-riscv64-failed-pairs.txt"
+touch "$failed_file"
+if [[ -n "$pair_failed" ]] && [[ -s "$chosen_file" ]]; then
+  last=$(cat "$chosen_file")
+  { grep -vxF -- "$last" "$failed_file" || true; } > "$tmp/failed"
+  echo "$last" >> "$tmp/failed"
+  cat "$tmp/failed" > "$failed_file"
+  echo "::notice::install-riscv64-cross: a download from pair $((last + 1)) failed; the other pairs come first now"
+fi
+order=()
+for p in "${!pairs[@]}"; do
+  if ! grep -qxF -- "$p" "$failed_file"; then
+    order+=("$p")
+  fi
+done
+while IFS= read -r p; do
+  order+=("$p")
+done < "$failed_file"
+
 chosen=""
 reachable=""
-for p in "${!pairs[@]}"; do
+for p in "${order[@]}"; do
   answered=1
   same=1
   for s in "${!suites[@]}"; do
@@ -98,10 +133,11 @@ for p in "${!pairs[@]}"; do
   fi
 done
 if [[ -z "$chosen" ]]; then
-  chosen=${reachable:-0}
+  chosen=${reachable:-${order[0]}}
   echo "::warning::install-riscv64-cross: no mirror pair serves one snapshot for both architectures; using pair $((chosen + 1)), so apt may report held broken packages"
 fi
 read -r amd64 security ports <<< "${pairs[$chosen]}"
+echo "$chosen" > "$chosen_file"
 
 mkdir -p "$apt_dir/sources.list.d"
 for suite in "$codename" "$codename-updates"; do
