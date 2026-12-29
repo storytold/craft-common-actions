@@ -427,6 +427,16 @@ class SonarCloudTests(unittest.TestCase):
                     self.assertIn('mysql-test-url-env must be an uppercase', result.stdout)
                     self.assertFalse(env_file.exists())
 
+    def test_the_fixture_creates_the_database_the_exported_url_selects(self):
+        workflow = yaml.load(
+            (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
+        export = next(step for step in workflow['jobs']['coverage']['steps']
+                      if step.get('name') == 'Export socket-only test MySQL URL')
+        database = re.search(r'mysql://root@localhost/(\w+)\?', export['run']).group(1)
+        start = (ROOT / 'actions/mysql-test-fixture/start.sh').read_text()
+        # A caller that opens the advertised URL needs this database to exist.
+        self.assertRegex(start, rf"CREATE DATABASE IF NOT EXISTS {database}'")
+
     def test_sharding_defaults_to_four_and_keeps_the_unsharded_path(self):
         workflow = yaml.load(
             (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)

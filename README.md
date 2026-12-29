@@ -1937,7 +1937,8 @@ single-job coverage job) before the tests run: a MySQL with fresh data in a dire
 reached only through the Unix socket `/tmp/mysql.sock`. The fixture passes
 `--skip-networking` and `--mysqlx=OFF`, so it opens no TCP listener, and it does not start the
 system service or read any production configuration. The named variable is exported for the
-test steps as `mysql://root@localhost/coverage_test?socket=/tmp/mysql.sock&ssl-mode=DISABLED`;
+test steps as `mysql://root@localhost/coverage_test?socket=/tmp/mysql.sock&ssl-mode=DISABLED`,
+and the fixture creates the empty `coverage_test` database that URL selects;
 the name must be an uppercase environment variable name. The default is empty, so existing
 callers are unchanged.
 If the runner image lacks `mysqld` or `mysql`, or the socket path already exists, the job fails

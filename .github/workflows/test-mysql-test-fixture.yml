@@ -62,6 +62,9 @@ jobs:
             -e 'SELECT x FROM ci_socket_smoke.proof' | grep -Fxq 1
           mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot -NB \
             -e 'SELECT @@skip_networking' | grep -Fxq 1
+          # Connect to the database that sonarcloud.yml's exported URL selects (coverage_test), as a caller would.
+          mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock --ssl-mode=DISABLED -uroot \
+            -NB coverage_test -e 'SELECT DATABASE()' | grep -Fxq coverage_test
           mysqladmin --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot shutdown
 
   # Omits expected-mysql-version, so the fixture uses whatever MySQL the image installs. This is
@@ -92,4 +95,7 @@ jobs:
             -e 'SELECT x FROM ci_socket_smoke.proof' | grep -Fxq 1
           mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot -NB \
             -e 'SELECT @@skip_networking' | grep -Fxq 1
+          # Connect to the database that sonarcloud.yml's exported URL selects (coverage_test), as a caller would.
+          mysql --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock --ssl-mode=DISABLED -uroot \
+            -NB coverage_test -e 'SELECT DATABASE()' | grep -Fxq coverage_test
           mysqladmin --no-defaults --protocol=SOCKET --socket=/tmp/mysql.sock -uroot shutdown
