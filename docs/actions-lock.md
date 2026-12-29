@@ -18,11 +18,14 @@ gh actions-lock
 Commit `.github/workflows/actions.lock` with the workflow change. `gh actions-lock --verify`
 reproduces the CI check locally and exits non-zero when the lockfile is stale.
 
-Plain `gh actions-lock` does not advance a locked branch ref. To move a branch ref, such as
-`storytold/craft-common-actions@main`, to its current upstream commit, run
-`gh actions-lock --relock` and review the lockfile diff before committing.
+A workflow that runs `storytold/craft-common-actions/actions/<name>@main` steps stays out of the
+lockfile, because an entry would hold those steps at one commit instead of `main`. Do not onboard
+it: pass the other workflows to `gh actions-lock` by path, and pin that workflow's other actions
+inline to full commit SHAs. `storytold/craft-common-actions` must never appear in the lockfile.
 
 Rules for pins:
+- In a workflow outside the lockfile (one with `storytold/craft-common-actions/actions/<name>@main`
+  steps), every other action from another repository carries an inline commit SHA.
 - In workflows covered by the lockfile, use full version tags (`actions/checkout@v7.0.1`). The run
   uses the commit recorded in the lockfile (see [What enforces the lockfile](#what-enforces-the-lockfile)).
 - Same-repository actions are referenced as `$/actions/<name>`, which loads the action from the
@@ -61,8 +64,12 @@ the call; that run onboards the calling workflow too.
 It installs gh-actions-lock v0.5.1 from the official release asset (`linux-amd64`) through
 [`actions/verified-tool-download`](../actions/verified-tool-download/action.yml), which fails
 unless the file matches the SHA-256 pinned in the workflow, so neither the tag nor the release can
-change which binary runs. `--verify` writes nothing; it fails on drift between the workflows and
-the lockfile, on a workflow that is not onboarded, and on a locked commit the runner would reject.
+change which binary runs. `--verify` runs on the workflows listed in the lockfile and writes nothing; it fails on drift
+between those workflows and the lockfile and on a locked commit the runner would reject. Before
+it, the same step fails when the lockfile records `storytold/craft-common-actions`, and when a
+workflow outside the lockfile has step actions but no
+`storytold/craft-common-actions/actions/<name>@main` step, or has another repository's action
+that is not at a full commit SHA.
 
 To move to a newer release, change `version`, `url` and `sha256` together in `lockfile.yml`, taking
 the checksum from the release asset's digest
@@ -98,12 +105,9 @@ Sources: [Workflow dependency lockfiles](https://docs.github.com/en/actions/conc
   not pin which commit of the reusable workflow runs: `@main` still takes the current `main`. The
   actions inside that reusable workflow are locked by this repository's lockfile, as of the commit
   of the workflow that runs.
-- **When `storytold/craft-common-actions/actions/<name>@main` steps change.** These steps in this
-  repository's workflows are locked like any other action: `storytold/craft-common-actions@main`
-  is recorded at one commit, and the shared workflows run those actions at that commit until
-  `gh actions-lock --relock` advances it. A change to such an action reaches callers only after a
-  relock pull request merges. Steps written as `$/actions/<name>` load at the workflow's own commit
-  and are not affected.
+- **Workflows with `storytold/craft-common-actions/actions/<name>@main` steps.** They have no
+  lockfile entry, so those steps run the current `main`, and the runner does not enforce a
+  lockfile for them. Their other actions are pinned by the inline commit SHAs the check requires.
 - Container images, the runner image, inputs and secrets.
 
 ## Why Dependabot updates it

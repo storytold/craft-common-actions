@@ -81,7 +81,7 @@ jobs:
       ok: ${{ steps.admit.outputs.ok }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Keep GitHub reachable even when domain discovery is unavailable.
           egress-policy: block
@@ -95,7 +95,7 @@ jobs:
           DEFINING_SHA: ${{ job.workflow_sha }}
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -126,7 +126,7 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
           egress-policy: block
@@ -138,7 +138,7 @@ jobs:
             sh.rustup.rs:443
             static.crates.io:443
             static.rust-lang.org:443
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -196,7 +196,7 @@ jobs:
       run-attempt: ${{ github.run_attempt }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Require a JSON array of distinct supported platform IDs
@@ -257,10 +257,10 @@ jobs:
       unsigned-sha256: ${{ steps.seal.outputs.unsigned-sha256 }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -273,7 +273,7 @@ jobs:
         run: |
           python -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
           if ($LASTEXITCODE -ne 0) { throw 'unreviewed defining workflow' }
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -308,7 +308,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
           targets: x86_64-pc-windows-msvc
-      - uses: step-security/dtolnay-rust-toolchain@v1.0.0
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -351,7 +351,7 @@ jobs:
         run: |
           python -I -B .nightly-tools/scripts/nightly_release_entry.py main-seal --platform windows-x86_64 --directory dist --plan .unsigned-plan/plan.json --output .unsigned-handoff
           if ($LASTEXITCODE -ne 0) { throw 'compiler handoff refused' }
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: nightly-unsigned-windows-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -372,7 +372,7 @@ jobs:
       unsigned-sha256: ${{ steps.subject.outputs.unsigned-sha256 }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
@@ -383,7 +383,7 @@ jobs:
           DEFINING_SHA: ${{ job.workflow_sha }}
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -397,7 +397,7 @@ jobs:
         run: |
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           python3 -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$COMPILER_ARTIFACT" --expected-sha256 "$COMPILER_SHA256"
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: .unsigned
@@ -411,7 +411,7 @@ jobs:
         run: |
           python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-subject --platform windows-x86_64 --directory .unsigned
       - name: Attest actual independently hashed unsigned payload, never a caller digest
-        uses: actions/attest-build-provenance@v4.2.2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: ${{ steps.subject.outputs.subject-path }}
   build-macos:
@@ -433,12 +433,12 @@ jobs:
     steps:
       - &build-macos-select-python-for-nightly-helpers
         name: Select Python for nightly helpers
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
       - &build-macos-harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -453,7 +453,7 @@ jobs:
             static.rust-lang.org:443
             ${{ inputs.allowed-endpoints }}
       - &build-macos-checkout
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -467,7 +467,7 @@ jobs:
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
       - &build-macos-checkout-5
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -508,7 +508,7 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - &build-macos-step-security-dtolnay-rust-toolchain
-        uses: step-security/dtolnay-rust-toolchain@v1.0.0
+        uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -555,7 +555,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-seal --platform macos-aarch64 --directory "$RUNNER_TEMP/nightly-dist/macos-aarch64" --plan .unsigned-plan/plan.json --output .unsigned-handoff
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: nightly-unsigned-macos-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -574,7 +574,7 @@ jobs:
       attestations: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
@@ -587,7 +587,7 @@ jobs:
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
       - &attest-macos-checkout
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -601,7 +601,7 @@ jobs:
         run: |
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           python3 -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$COMPILER_ARTIFACT" --expected-sha256 "$COMPILER_SHA256"
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build-macos.outputs.artifact-id }}
           path: .unsigned
@@ -616,7 +616,7 @@ jobs:
           python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-subject --platform macos-aarch64 --directory .unsigned
       - &attest-macos-attest-actual-independently-hashed-unsigned-payload-never-a-caller-digest
         name: Attest actual independently hashed unsigned payload, never a caller digest
-        uses: actions/attest-build-provenance@v4.2.2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: ${{ steps.subject.outputs.subject-path }}
   compile-macos-intel:
@@ -787,7 +787,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-seal --platform macos-x86_64 --directory "$RUNNER_TEMP/nightly-dist/macos-x86_64" --plan .unsigned-plan/plan.json --output .unsigned-handoff
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: nightly-unsigned-macos-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -806,7 +806,7 @@ jobs:
       attestations: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
@@ -820,7 +820,7 @@ jobs:
         run: |
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           python3 -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$COMPILER_ARTIFACT" --expected-sha256 "$COMPILER_SHA256"
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build-macos-intel.outputs.artifact-id }}
           path: .unsigned
@@ -899,11 +899,11 @@ jobs:
     steps:
       - *refuse-partial-linux-rerun
       - name: Select Python for nightly helpers
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -932,7 +932,7 @@ jobs:
             static.crates.io:443
             static.rust-lang.org:443
             ${{ inputs.allowed-endpoints }}
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -943,7 +943,7 @@ jobs:
           DEFINING_SHA: ${{ job.workflow_sha }}
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -983,7 +983,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
           targets: x86_64-unknown-linux-gnu
-      - uses: step-security/dtolnay-rust-toolchain@v1.0.0
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -1024,7 +1024,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-seal --platform linux-x86_64 --directory "$RUNNER_TEMP/nightly-dist/linux-x86_64" --plan .unsigned-plan/plan.json --output .unsigned-handoff
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: nightly-unsigned-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1046,7 +1046,7 @@ jobs:
     steps:
       - *refuse-partial-linux-rerun
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
@@ -1057,7 +1057,7 @@ jobs:
           DEFINING_SHA: ${{ job.workflow_sha }}
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -1071,7 +1071,7 @@ jobs:
         run: |
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           python3 -B .nightly-tools/scripts/nightly_artifacts.py download-contract --artifact-id "$COMPILER_ARTIFACT" --expected-sha256 "$COMPILER_SHA256"
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.build-linux.outputs.artifact-id }}
           path: .unsigned
@@ -1084,7 +1084,7 @@ jobs:
           EXPECTED_COMPILER_SHA256: ${{ needs.build-linux.outputs.unsigned-sha256 }}
         run: python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-subject --platform linux-x86_64 --directory .unsigned
       - name: Attest actual independently hashed unsigned payload, never a caller digest
-        uses: actions/attest-build-provenance@v4.2.2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: ${{ steps.subject.outputs.subject-path }}
 
@@ -1110,11 +1110,11 @@ jobs:
     steps:
       - *refuse-partial-linux-rerun
       - name: Select Python for nightly helpers
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -1146,7 +1146,7 @@ jobs:
             static.crates.io:443
             static.rust-lang.org:443
             ${{ inputs.allowed-endpoints }}
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -1157,7 +1157,7 @@ jobs:
           DEFINING_SHA: ${{ job.workflow_sha }}
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -1207,7 +1207,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
           targets: ${{ matrix.target }}
-      - uses: step-security/dtolnay-rust-toolchain@v1.0.0
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -1252,7 +1252,7 @@ jobs:
           echo "path=${tarballs[0]}" >> "$GITHUB_OUTPUT"
       - name: Upload tarball handoff for the Arch package job of this architecture
         if: contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch')
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-linux-arch-${{ matrix.arch }}-tarball-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.tarball.outputs.path }}
@@ -1321,14 +1321,14 @@ jobs:
           contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') ||
           contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci') ||
           (matrix.arch == 'x86_64' && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch'))
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-linux-packages-staging-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/release/*
           if-no-files-found: error
           retention-days: 1
       # With Arch and without Flatpak/OCI, build-linux-arch-intel uploads the x86_64 package set.
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: >-
           !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'flatpak') &&
           !contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'oci') &&
@@ -1364,11 +1364,11 @@ jobs:
     steps:
       - *refuse-partial-linux-rerun
       - name: Select Python for nightly helpers
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -1394,7 +1394,7 @@ jobs:
             security.ubuntu.com:80
             security.ubuntu.com:443
             ${{ inputs.allowed-endpoints }}
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -1405,7 +1405,7 @@ jobs:
           DEFINING_SHA: ${{ job.workflow_sha }}
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -1449,7 +1449,7 @@ jobs:
           if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-linux-packages-staging-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/release
@@ -1528,7 +1528,7 @@ jobs:
         run: |
           shopt -s nullglob
           rm -f dist/release/*-"${VERSION}"-linux-"${ARCH}".tar.gz
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-linux-packages-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/release/*
@@ -1548,7 +1548,7 @@ jobs:
       - *refuse-partial-linux-rerun
       - &build-linux-arch-harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -1559,7 +1559,7 @@ jobs:
             production.cloudfront.docker.com:443
             registry-1.docker.io:443
             ${{ inputs.allowed-endpoints }}
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -1570,13 +1570,13 @@ jobs:
           DEFINING_SHA: ${{ job.workflow_sha }}
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: .nightly-tools
           persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-linux-arch-aarch64-tarball-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/linux
@@ -1612,7 +1612,7 @@ jobs:
             python3 -I -B .nightly-tools/scripts/nightly_app.py check --app-name "$APP_NAME" \
               --kind arch --value "$value" || { echo "::error::$f has the wrong pkgname"; exit 1; }
           done
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-linux-arch-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/release/*.pkg.tar.zst
@@ -1786,7 +1786,7 @@ jobs:
           unzip -tq "$zip"
           mkdir "$RUNNER_TEMP/web-nightly"
           mv "$zip" "$RUNNER_TEMP/web-nightly/$NIGHTLY_APP-$VERSION-web-wasm32.zip"
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-web-wasm32-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/web-nightly/*.zip
@@ -1834,7 +1834,7 @@ jobs:
       # workflow has no steps of its own.
       - *refuse-partial-linux-rerun
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
@@ -1845,39 +1845,39 @@ jobs:
           DEFINING_SHA: ${{ job.workflow_sha }}
         run: |
           python3 -I -B -c "import os,re; p=os.environ['TOOLING_REVISION']; s=os.environ['DEFINING_SHA']; assert re.fullmatch('[0-9a-f]{40}',s) and s!='0'*40; assert os.environ['DEFINING_REPOSITORY']=='storytold/craft-common-actions'; assert (p=='main' and os.environ['DEFINING_REF']=='storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main') or (re.fullmatch('[0-9a-f]{40}',p) and p!='0'*40 and s==p)"
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: .nightly-tools
           persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.web-packages
         with:
           name: nightly-web-wasm32-${{ github.run_id }}-${{ github.run_attempt }}
           path: .linux-packages
           merge-multiple: true
           digest-mismatch: error
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-freebsd-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: .linux-packages
           merge-multiple: true
           digest-mismatch: error
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nightly-freebsd-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
           path: .linux-packages
           merge-multiple: true
           digest-mismatch: error
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.select-platforms.outputs.linux-package-formats != '[]'
         with:
           name: nightly-linux-packages-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: .linux-packages
           merge-multiple: true
           digest-mismatch: error
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: >-
           contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'deb') ||
           contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'rpm') ||
@@ -1889,7 +1889,7 @@ jobs:
           path: .linux-packages
           merge-multiple: true
           digest-mismatch: error
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch')
         with:
           name: nightly-linux-arch-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1911,6 +1911,6 @@ jobs:
           fi
           python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-packages-subject --platform linux-x86_64 --directory .linux-packages --formats "$LINUX_PACKAGE_FORMATS"
       - name: Attest Linux package payloads
-        uses: actions/attest-build-provenance@v4.2.2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: ${{ steps.subject.outputs.subject-path }}

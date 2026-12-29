@@ -23,8 +23,8 @@ class ActionsLockHelperTests(unittest.TestCase):
             'actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9',
         )
         self.assertEqual(
-            resolve_pinned_ref('Swatinem/rust-cache@v2.9.3', workflow='.github/workflows/release.yml'),
-            'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
+            resolve_pinned_ref('Actions/cache@v6.1.0', workflow='.github/workflows/nix.yml'),
+            'Actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9',
         )
 
     def test_rejects_unpinned_branch_floating_or_unlisted_refs(self):

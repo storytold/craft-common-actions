@@ -148,7 +148,7 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -205,7 +205,7 @@ jobs:
             echo "::error::host-build with nightly-app needs skip-tests"
             exit 1
           fi
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check out craft-fonts
@@ -417,7 +417,7 @@ jobs:
           ls -l ~/craft-freebsd-tests
       - name: Upload the tests
         if: matrix.arch == 'x86_64' && !inputs.skip-tests
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.archive.outputs.artifact }}
           path: ~/craft-freebsd-tests/
@@ -482,7 +482,7 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -519,7 +519,7 @@ jobs:
             static.rust-lang.org:443
             vuxml.freebsd.org:443
             ${{ inputs.allowed-endpoints }}
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check out craft-fonts
@@ -553,7 +553,7 @@ jobs:
       - name: Download the tests built on Linux
         if: inputs.host-build && !inputs.skip-tests
         timeout-minutes: 15
-        uses: actions/download-artifact@v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.host-build.outputs.tests }}
           path: ~/craft-freebsd-tests
@@ -643,7 +643,7 @@ jobs:
           printf 'Host *\n  LogLevel ERROR\n' >> ~/.ssh/config
           chmod 600 ~/.ssh/config
       - name: Start the FreeBSD VM
-        uses: step-security/freebsd-vm@v1.5.9
+        uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # v1.5.9
         with:
           release: ${{ inputs.freebsd-release == '15.1-STABLE' && '15.1' || inputs.freebsd-release }}
           # Always an x86_64 guest, which KVM accelerates: aarch64 is cross-compiled in it,
@@ -1474,7 +1474,7 @@ jobs:
           nightly-program: ${{ inputs.host-build && inputs.nightly-app != '' && '/var/tmp/craft-freebsd-nightly' || '' }}
       - name: Upload unsigned FreeBSD nightly assets
         if: inputs.nightly-app != ''
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-freebsd-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .craft-nightly/output/

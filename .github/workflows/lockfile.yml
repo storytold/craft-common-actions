@@ -59,4 +59,33 @@ jobs:
         run: |
           install -m 0755 "$ARCHIVE" "$RUNNER_TEMP/gh-actions-lock"
           "$RUNNER_TEMP/gh-actions-lock" --version
-          "$RUNNER_TEMP/gh-actions-lock" --verify
+          # A workflow that runs storytold/craft-common-actions/actions/<name>@main steps stays out
+          # of the lockfile: an entry would hold those steps at one commit instead of main. Its
+          # other actions are then pinned inline to a full commit SHA, which is checked here.
+          lock=.github/workflows/actions.lock
+          cca='storytold/craft-common-actions/actions/[^@[:space:]]+@main'
+          if grep -n "storytold/craft-common-actions@" "$lock"; then
+            echo "::error::$lock must not record storytold/craft-common-actions; take the workflows that use its actions out of the lockfile"
+            exit 1
+          fi
+          mapfile -t locked < <(sed -n "/^workflows:/,/^dependencies:/s/^    '\(.*\)':\$/\1/p" "$lock")
+          bad=0
+          for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
+            [[ -f "$wf" ]] || continue
+            if printf '%s\n' "${locked[@]}" | grep -qxF "$wf"; then continue; fi
+            # Step actions from other repositories; local actions and reusable workflow calls are not locked.
+            remote=$(sed -nE "s/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*['\"]?([^'\"[:space:]#]+).*/\2/p" "$wf" \
+              | grep -vE '^(\$/|\./|docker://)|/\.github/workflows/' || true)
+            [[ -n "$remote" ]] || continue
+            if ! grep -qE "^$cca\$" <<<"$remote"; then
+              echo "::error file=$wf::not in $lock and runs no craft-common-actions@main step: run gh actions-lock"
+              bad=1
+            fi
+            unpinned=$(grep -vE "^$cca\$|@[0-9a-f]{40}\$" <<<"$remote" || true)
+            if [[ -n "$unpinned" ]]; then
+              echo "::error file=$wf::not in $lock, so pin to a full commit SHA: $(tr '\n' ' ' <<<"$unpinned")"
+              bad=1
+            fi
+          done
+          [[ "$bad" == 0 ]]
+          "$RUNNER_TEMP/gh-actions-lock" --verify "${locked[@]}"
