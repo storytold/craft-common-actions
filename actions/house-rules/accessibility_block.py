@@ -152,7 +152,7 @@ def apply_block(current: str, rendered: str) -> str:
     """Replace the block with `rendered`, or put it first when there is none. Local text is kept."""
     block, span = parse_block(current) if current else (None, None)
     if span is None:
-        bom = "﻿" if current.startswith("﻿") else ""
+        bom = "\ufeff" if current.startswith("\ufeff") else ""
         return bom + rendered + current[len(bom) :]
     start, end = span
     return current[:start] + rendered + current[end:]
@@ -168,6 +168,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "write":
         try:
             write_block(args.directory, args.source, args.revision)
+        except (OSError, UnicodeDecodeError) as error:
+            # A directory, an unreadable file or bytes that are not UTF-8 where ACCESSIBILITY.md belongs.
+            print(f"accessibility: could not write ACCESSIBILITY.md: {error}")
+            return 2
         except (RuntimeError, ValueError) as error:
             print(error)
             return 2
@@ -180,7 +184,12 @@ def main(argv: list[str] | None = None) -> int:
     if not path.is_file():
         # Only application repositories carry ACCESSIBILITY.md; nothing to check elsewhere.
         return 0
-    failures, warnings = check_text(path.read_text(encoding="utf-8"), args.source)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        print(f"accessibility: could not check ACCESSIBILITY.md: {error}")
+        return 2
+    failures, warnings = check_text(text, args.source)
     for warning in warnings:
         print(f"::warning::{warning}" if os.environ.get("GITHUB_ACTIONS") else f"warning: {warning}")
     for failure in failures:
