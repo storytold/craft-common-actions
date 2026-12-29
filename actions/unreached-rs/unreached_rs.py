@@ -333,7 +333,8 @@ def changed_files(root, base, token=""):
         fetched = git(root, "fetch", "--no-tags", "--depth=1", "origin", base, token=token)
         if fetched.returncode:
             # Skipping here would pass a change that was never checked, so the run fails. A push's
-            # previous head that a force-push removed lands here too; rerun with the base available.
+            # previous head that a force-push removed lands here too; a new push, or unreached-rs-mode: off
+            # for that run, is the way out (gate.yml does not expose the base).
             message = f"unreached-rs: cannot fetch base {base}: {fetched.stderr.decode(errors='replace').strip()}"
             print(f"::error::{message}")
             raise SystemExit(1)

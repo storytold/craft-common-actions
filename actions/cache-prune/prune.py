@@ -508,7 +508,8 @@ def main():
     env = os.environ
     # Checked before anything is read from the API: a value that is not true or false must not
     # fall through to a real deletion.
-    dry_text = env.get('PRUNE_DRY_RUN', 'false').strip().lower()
+    # A blank value is the input's default (false), as a caller forwarding an unset string input sends.
+    dry_text = env.get('PRUNE_DRY_RUN', '').strip().lower() or 'false'
     if dry_text not in ('true', 'false'):
         print(f"::error::dry-run must be true or false, not {env.get('PRUNE_DRY_RUN')!r}; nothing deleted")
         return 1

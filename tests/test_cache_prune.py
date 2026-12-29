@@ -747,7 +747,7 @@ class FailClosedTests(unittest.TestCase):
         return status, out.getvalue(), api, general, clear
 
     def test_a_dry_run_value_that_is_not_true_or_false_deletes_nothing(self):
-        for value in ('yes', 'no', 'on', '', '1', 'true false'):
+        for value in ('yes', 'no', 'on', '1', 'true false'):
             with self.subTest(value=value):
                 status, out, api, general, clear = self.run_main(PRUNE_DRY_RUN=value)
                 self.assertEqual(status, 1)
@@ -756,7 +756,7 @@ class FailClosedTests(unittest.TestCase):
                 general.assert_not_called()
 
     def test_a_dry_run_value_is_trimmed_and_case_insensitive(self):
-        for value, expected in ((' TRUE\n', True), ('False', False)):
+        for value, expected in ((' TRUE\n', True), ('False', False), ('', False), ('  ', False)):
             with self.subTest(value=value):
                 status, _, _, general, _ = self.run_main(PRUNE_DRY_RUN=value)
                 self.assertEqual(status, 0)
