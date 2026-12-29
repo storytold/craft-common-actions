@@ -609,9 +609,17 @@ With `host-build`:
   `--doc`, `--no-run`, `--manifest-path`, `--target`, `--target-dir`, `--artifact-dir`, more than one
   test name before `--` and harness options that nextest lacks fail the job. `--manifest-path`,
   `--target`, `--target-dir` and `--artifact-dir` in `cargo-build-extra-args` fail it too;
-- `test-runner` must be `nextest`, and `custom-test-command` and `nightly-app` must be empty;
+- `test-runner` must be `nextest`, and `custom-test-command` must be empty;
 - the job fails if a workspace library has doc tests, because a Linux runner cannot run them for
   FreeBSD.
+
+`nightly-unsigned.yml` compiles the FreeBSD nightly this way with `freebsd-host-build: true` (default
+`false`). The `build on Linux` jobs then run only `cargo build --locked --release --bin <app>`, with
+16 codegen units as in the VM and `build-jobs` compiles at a time (4 by default; the VM uses 2). A VM
+job for each architecture packages the program when both are compiled, and the `x86_64` one also
+starts it to check its version. For a nightly, `cargo-build-extra-args` has no effect and the job
+does not look for doc tests. A caller that sets `nightly-app` and `host-build` in `freebsd.yml`
+itself has to set `skip-tests` too.
 
 Tests (default and custom) run as an ordinary user, `craft-test`, not root: root is never
 refused a file, so a test that expects "permission denied" would fail. The build and packaging
@@ -1583,7 +1591,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/checkout-craft-i18n`: Checks out `storytold/craft-i18n` at the caller's `craft-i18n.rev`, if any, and sets `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`.
 - `actions/resolve-version`: Slices version from `packaging/env.sh` and validates format.
 - `actions/freebsd-host-build`: Prepares an Ubuntu runner to build a Rust workspace for FreeBSD without a VM: installs clang and lld, makes a sysroot in `/var/tmp/craft-freebsd`, installs or updates the channel `rust-toolchain.toml` names (else `stable`) with the target, and sets `CARGO_BUILD_TARGET` and the linker, C compiler and pkg-config variables for later steps. `base.txz` is checked against the release's `MANIFEST`, the package catalog against the signing key `base.txz` ships, and each package against the catalog. Inputs: `arch` (`x86_64` or `aarch64`), `release` (for example `15.1`) and `packages`, all required, and `test-args`, which the outputs `archive-args`, `run-args` and `doc-args` split between `cargo nextest archive`, `cargo nextest run` and `cargo test --doc` as JSON arrays (`doc-args` is `null` when the arguments select targets or a test).
-- `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`).
+- `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`); `nightly-compile` (default `false`; `true` only compiles the nightly program on this Linux runner, after `actions/freebsd-host-build`, and writes it to `.craft-nightly/output/`); `nightly-program` (empty by default; a folder outside the checkout with the program that `nightly-compile` wrote in another job for the same version and architecture, which the guest packages instead of compiling one).
 - `actions/install-wix`: Installs WiX toolset and UI/Util extensions.
 - `actions/install-nfpm`: Installs `nfpm` with strict SHA256 checksum verification.
 - `actions/install-linux-deps`: Installs Linux system build libraries and nfpm.

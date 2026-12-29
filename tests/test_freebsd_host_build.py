@@ -321,13 +321,15 @@ class ToolchainTests(unittest.TestCase):
 
 class WorkflowTests(unittest.TestCase):
     def evaluate(self, expression, **inputs):
-        defaults = {"host-build": False, "skip-tests": False, "run-package-check": False, "architectures": ""}
+        defaults = {"host-build": False, "skip-tests": False, "run-package-check": False, "architectures": "", "nightly-app": ""}
+        built = inputs.pop("built", "success")
 
         class Workflow(Expression):
             def call(self, name, args):
                 return args[1] in args[0] if name == "contains" else super().call(name, args)
 
         return Workflow({"inputs": {**defaults, **inputs}, "cancelled": False, "matrix": {"arch": "x86_64"},
+                         "needs": {"host-build": {"result": built}},
                          "github": {"event_name": "push"}})(expression if "${{" in expression else "${{ " + expression + " }}")
 
     def test_host_build_is_opt_in(self):
@@ -345,6 +347,25 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(inputs=inputs):
                 self.assertEqual(bool(self.evaluate(GUEST["if"], **{"host-build": True}, **inputs)), expected)
 
+    def test_a_nightly_is_compiled_on_linux_and_packaged_for_each_architecture(self):
+        nightly = {"nightly-app": "app", "skip-tests": True, "architectures": '["x86_64","aarch64"]'}
+        unsigned = yaml.load((ROOT / ".github/workflows/nightly-unsigned.yml").read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(unsigned["on"]["workflow_call"]["inputs"]["freebsd-host-build"]["default"], "false")
+        forwarded = unsigned["jobs"]["build-freebsd-packages"]["with"]["host-build"]
+        for host_build in (False, True):
+            with self.subTest(host_build=host_build):
+                inputs = {**nightly, "host-build": self.evaluate(forwarded, **{"freebsd-host-build": host_build})}
+                self.assertTrue(self.evaluate(GUEST["if"], **inputs))
+                program = step(GUEST, "Create FreeBSD 15.1 native packages")["with"]["nightly-program"]
+                download = step(GUEST, "Download the nightly program compiled on Linux")
+                self.assertEqual(self.evaluate(program, **inputs), download["with"]["path"] if host_build else "")
+                self.assertEqual(bool(self.evaluate(download["if"], **inputs)), host_build)
+        # A failed compile of either architecture packages nothing.
+        self.assertFalse(self.evaluate(GUEST["if"], **nightly, **{"host-build": True, "built": "failure"}))
+        for name, expected in (("Compile the nightly program", True), ("Build the workspace and its tests", False)):
+            self.assertEqual(bool(self.evaluate(step(HOST, name)["if"], **nightly)), expected)
+            self.assertEqual(bool(self.evaluate(step(HOST, name)["if"])), not expected)
+
     def test_the_guest_builds_or_runs_the_tests_but_never_both(self):
         for host_build in (False, True):
             for name, expected in (("Build and test", not host_build), ("Run the tests built on Linux", host_build),
@@ -356,9 +377,11 @@ class WorkflowTests(unittest.TestCase):
     def test_unsupported_inputs_stop_before_the_build(self):
         check = step(HOST, "Validate the inputs")
         self.assertLess(HOST["steps"].index(check), 2)
-        valid = {"ARCH": "x86_64", "TEST_RUNNER": "nextest", "CUSTOM_TESTS": "false", "NIGHTLY_APP": "", "CARGO_BUILD_JOBS": "4"}
+        valid = {"ARCH": "x86_64", "TEST_RUNNER": "nextest", "CUSTOM_TESTS": "false", "NIGHTLY_APP": "", "SKIP_TESTS": "false",
+                 "CARGO_BUILD_JOBS": "4"}
         for change, code in (({}, 0), ({"ARCH": "aarch64"}, 0), ({"ARCH": "riscv64"}, 1), ({"TEST_RUNNER": "cargo-test"}, 1),
-                             ({"CUSTOM_TESTS": "true"}, 1), ({"NIGHTLY_APP": "app"}, 1), ({"CARGO_BUILD_JOBS": "5"}, 1)):
+                             ({"CUSTOM_TESTS": "true"}, 1), ({"NIGHTLY_APP": "app"}, 1),
+                             ({"NIGHTLY_APP": "app", "SKIP_TESTS": "true"}, 0),({"CARGO_BUILD_JOBS": "5"}, 1)):
             with self.subTest(change=change):
                 result = subprocess.run(["bash", "-e", "-c", check["run"]], env={**os.environ, **valid, **change},
                                         capture_output=True, check=False)

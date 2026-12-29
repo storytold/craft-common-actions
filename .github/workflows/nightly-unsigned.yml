@@ -23,6 +23,10 @@ on:
         description: Deprecated compatibility input. OpenPGP nightlies always build the FreeBSD tarballs and native packages.
         type: boolean
         default: false
+      freebsd-host-build:
+        description: "Compile the FreeBSD programs on Linux runners and only package them in the VM"
+        type: boolean
+        default: false
       linux-package-formats:
         description: "Reviewed literal JSON list of Linux distro package formats to build alongside linux-x86_64; default none keeps the tarball path independent"
         type: string
@@ -1558,6 +1562,7 @@ jobs:
       craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
       architectures: '["x86_64","aarch64"]'
       skip-tests: true
+      host-build: ${{ inputs.freebsd-host-build }}
       egress-policy: ${{ inputs.egress-policy }}
       allowed-endpoints: ${{ inputs.allowed-endpoints }}
 

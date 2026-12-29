@@ -373,17 +373,18 @@ fi
         self.assertIn("arch", matrix)
         expression = matrix["arch"].removeprefix("${{").removesuffix("}}").strip()
         expression = expression.replace("&&", "and").replace("||", "or").replace("inputs.host-build", "inputs.host_build")
+        expression = expression.replace("inputs.nightly-app", "inputs.nightly_app")
         for event in ("pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch"):
             for override in ("", '["aarch64"]', '["x86_64","aarch64"]'):
-                for host_build in (False, True):
-                    with self.subTest(event=event, override=override, host_build=host_build):
+                for host_build, nightly in ((False, ""), (True, ""), (False, "app"), (True, "app")):
+                    with self.subTest(event=event, override=override, host_build=host_build, nightly=nightly):
                         result = eval(expression, {"__builtins__": {}}, {
-                            "fromJSON": json.loads, "inputs": SimpleNamespace(architectures=override, host_build=host_build),
-                            "github": SimpleNamespace(event_name=event),
+                            "fromJSON": json.loads, "github": SimpleNamespace(event_name=event),
+                            "inputs": SimpleNamespace(architectures=override, host_build=host_build, nightly_app=nightly),
                         })
                         expected = json.loads(override) if override else (["x86_64"] if event.startswith("pull_request") else ["x86_64", "aarch64"])
-                        # With host-build, only the x86_64 tests and package need the guest.
-                        self.assertEqual(result, ["x86_64"] if host_build else expected)
+                        # With host-build, only the x86_64 tests and package need the guest. A nightly has a package for each.
+                        self.assertEqual(result, ["x86_64"] if host_build and not nightly else expected)
 
     def test_packaging_works_for_x86_64(self):
         result = self.run_vm(package="multiple")
