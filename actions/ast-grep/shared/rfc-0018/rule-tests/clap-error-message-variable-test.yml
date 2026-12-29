@@ -40,7 +40,29 @@ valid:
         let message = format!("missing field");
         diagnostics.error(span, message);
     }
+  - |
+    fn inner_block(cmd: &mut Command, e: UsageError) -> clap::Error {
+        let message = format!("debug");
+        {
+            let message = e;
+            cmd.error(ErrorKind::ValueValidation, message)
+        }
+    }
+  - |
+    fn inner_if(cmd: &mut Command, e: UsageError, ok: bool) -> Option<clap::Error> {
+        let message = format!("bad value");
+        if ok {
+            let message = e;
+            Some(cmd.error(ErrorKind::ValueValidation, message))
+        } else { None }
+    }
 invalid:
+  - |
+    use clap::Error;
+    fn typed(flag: &str) -> Error {
+        let message: String = flag.into();
+        Error::raw(clap::error::ErrorKind::InvalidValue, message)
+    }
   - |
     fn nested(cmd: &mut Command, ok: bool) -> Option<clap::Error> {
         let message = format!("bad value");

@@ -28,23 +28,30 @@ rule:
             - pattern:
                 context: type T = $R<$OK, std::string::String>;
                 selector: generic_type
-        # Only where the import is visible: a direct item of the file, a block or a module body around the type.
+        # Only where the import is visible: a direct item of the file root, a block or a module body
+        # around the type. A child `mod` does not see its parent's imports, so the file-root import
+        # stops at the first `mod` around the type, and a block is searched up to the enclosing `mod`.
         - any:
-            - inside:
-                kind: source_file
-                stopBy: end
-                has:
-                  pattern: use std::result::Result as $R;
+            - all:
+                - inside:
+                    kind: source_file
+                    stopBy: end
+                    has:
+                      pattern: use std::result::Result as $R;
+                - not:
+                    inside: { kind: mod_item, stopBy: end }
             - inside:
                 kind: block
-                stopBy: end
+                stopBy: { kind: mod_item }
                 has:
                   pattern: use std::result::Result as $R;
             - inside:
-                kind: declaration_list
-                stopBy: end
+                kind: mod_item
+                stopBy: { kind: mod_item }
                 has:
-                  pattern: use std::result::Result as $R;
+                  kind: declaration_list
+                  has:
+                    pattern: use std::result::Result as $R;
     - pattern: Err(format!($$$))
     - pattern: Err($S.to_string())
     - pattern: Err(String::from($$$))

@@ -52,12 +52,78 @@ valid:
     mod local { pub mod std { pub mod env { pub fn args() {} } } }
     use crate::local::std::env::args;
     fn main() { args(); }
+  - |
+    mod env {
+        pub fn args() -> Vec<String> { Vec::new() }
+    }
+    fn main() { let a = env::args(); }
+  - |
+    mod env {
+        pub fn args() -> std::env::ArgsOs { std::env::args_os() }
+    }
+    fn main() { let a = env::args(); }
+  - |
+    use std::env;
+    mod child {
+        pub mod env { pub fn args() -> Vec<String> { Vec::new() } }
+        pub fn main() { let _ = env::args(); }
+    }
+  - |
+    use std::env::args;
+    mod child {
+        pub fn args() -> Vec<String> { Vec::new() }
+        pub fn main() { let _ = args(); }
+    }
+  - |
+    use std::env::args as cli;
+    mod child {
+        fn cli() -> Vec<String> { Vec::new() }
+        fn main() { let _ = cli(); }
+    }
 invalid:
   - |
     use std::env::{/* CLI */ args};
     fn main() { let _ = args(); }
   - "let args: Vec<String> = std::env::args().collect();"
-  - for a in env::args().skip(1) {}
+  - |
+    use std::env;
+    fn main() { for a in env::args().skip(1) {} }
+  - |
+    use std::env;
+    fn main() { let a: Vec<String> = env::args().collect(); }
+  - |
+    fn main() {
+        use std::env;
+        let _ = env::args();
+    }
+  - |
+    use std::{env};
+    fn main() { let _ = env::args(); }
+  - |
+    use std::env::{self, var};
+    fn main() { let _ = env::args(); }
+  - |
+    use ::std::env;
+    fn main() { let _ = env::args(); }
+  - |
+    mod m {
+        use std::env;
+        pub fn f() { let _ = env::args(); }
+    }
+  - |
+    use std::env::args;
+    struct S;
+    impl S { fn f(&self) { let _ = args(); } }
+  - |
+    mod m {
+        use std::env::args;
+        pub fn f() { let _ = args(); }
+    }
+  - |
+    mod m {
+        use std::env::args as cli;
+        pub fn f() { let _ = cli(); }
+    }
   - |
     use std::env::args;
     fn main() { let a: Vec<String> = args().collect(); }

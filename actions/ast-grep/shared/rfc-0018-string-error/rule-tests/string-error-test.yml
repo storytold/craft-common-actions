@@ -17,6 +17,12 @@ valid:
         type Outcome<T, E> = (T, E);
         fn good() -> Outcome<(), String> { todo!() }
     }
+  - |
+    use std::result::Result as Outcome;
+    mod child {
+        type Outcome<T, E> = (T, E);
+        fn good() -> Outcome<(), String> { todo!() }
+    }
 invalid:
   - |
     mod a {

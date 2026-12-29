@@ -7,16 +7,37 @@ note: |
   `cmd.error(ErrorKind::ArgumentConflict, UsageError::BridgeRoots)`. A string literal, format!,
   .to_string() or a SCREAMING_CASE const keeps the message apart from the error's type.
 rule:
-  any:
-    # The kind argument must be an ErrorKind variant: an unrelated two-argument
-    # error method (diagnostics.error(span, "missing field")) is not clap.
-    - pattern: $CMD.error(ErrorKind::$KIND, $MSG)
-    - pattern: $CMD.error(clap::ErrorKind::$KIND, $MSG)
-    - pattern: $CMD.error(clap::error::ErrorKind::$KIND, $MSG)
-    - pattern: Error::raw(ErrorKind::$KIND, $MSG)
-    - pattern: clap::Error::raw(ErrorKind::$KIND, $MSG)
-    - pattern: clap::Error::raw(clap::ErrorKind::$KIND, $MSG)
-    - pattern: clap::Error::raw(clap::error::ErrorKind::$KIND, $MSG)
+  all:
+    - any:
+        # The kind argument must be an ErrorKind variant: an unrelated two-argument
+        # error method (diagnostics.error(span, "missing field")) is not clap.
+        - pattern: $CMD.error(ErrorKind::$KIND, $MSG)
+        - pattern: $CMD.error(clap::ErrorKind::$KIND, $MSG)
+        - pattern: $CMD.error(clap::error::ErrorKind::$KIND, $MSG)
+        - pattern: Error::raw(ErrorKind::$KIND, $MSG)
+        - pattern: Error::raw(clap::ErrorKind::$KIND, $MSG)
+        - pattern: Error::raw(clap::error::ErrorKind::$KIND, $MSG)
+        - pattern: clap::Error::raw(ErrorKind::$KIND, $MSG)
+        - pattern: clap::Error::raw(clap::ErrorKind::$KIND, $MSG)
+        - pattern: clap::Error::raw(clap::error::ErrorKind::$KIND, $MSG)
+    # A SCREAMING_CASE name is taken as a string constant unless this file declares it (as a const
+    # or a static) with a non-string type: a typed error constant. A constant declared in another
+    # file is not seen here, so it is still taken as a string.
+    - not:
+        inside:
+          kind: source_file
+          stopBy: end
+          has:
+            stopBy: end
+            any:
+              - kind: const_item
+              - kind: static_item
+            all:
+              - has: { field: name, pattern: $MSG }
+              - not:
+                  has:
+                    field: type
+                    regex: '^(&\s*(''static\s+)?str|(std::string::)?String)$'
 constraints:
   MSG:
     any:
