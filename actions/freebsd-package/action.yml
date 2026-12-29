@@ -17,7 +17,7 @@ inputs:
     description: Prepared build date
     default: ""
   nightly-compile:
-    description: With nightly-app, only compile the program on this Linux runner, after actions/freebsd-host-build, and write it to .craft-nightly/output/, with a tar archive of its font folder when the app has one (true or false)
+    description: With nightly-app, only compile the program on this Linux runner, after actions/freebsd-host-build, and write it to .craft-nightly/output/, with a tar archive of its font folder, font licenses and their SHA-256 list when the app has one (true or false)
     default: "false"
   nightly-program:
     description: Folder outside the checkout with the files that nightly-compile wrote in another job for the same version and architecture; the guest packages it instead of compiling one
@@ -61,7 +61,7 @@ runs:
           printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' IDENTITY='%s' SOURCE_COMMIT='%s'\n" \
             "$APP" "$ARCH" "$VERSION" "$display" "$identity" "$GITHUB_SHA" >> .craft-nightly/env
           cp "$GITHUB_ACTION_PATH/nightly-compile.sh" .craft-nightly/compile.sh
-          cp "$GITHUB_ACTION_PATH/font_folder_id.py" .craft-nightly/
+          cp "$GITHUB_ACTION_PATH/font_folder.py" .craft-nightly/
           # The name keeps the program of another version or architecture out of the package.
           program="$APP-$VERSION-freebsd-$ARCH"
           if [[ "$COMPILE" == true ]]; then
@@ -93,8 +93,9 @@ runs:
         if [[ "$PACKAGE_CHECK" == true && -z "$APP" ]]; then mode=check; fi
         ssh freebsd "cd '$GITHUB_WORKSPACE' && python3 - '$ARCH' '$GITHUB_REPOSITORY' /var/tmp/craft-cross '$mode'" < "$GITHUB_ACTION_PATH/package.py"
         if [[ -n "$APP" ]]; then
-          mkdir .craft-nightly/output
           stem="$APP-$VERSION-freebsd-$ARCH"
+          ssh freebsd "cd '$GITHUB_WORKSPACE' && python3 -I -B .craft-nightly/font_folder.py packages '$APP' .craft-nightly/font-folder-id .craft-nightly/fonts/files.sha256 'dist/release/$stem.tar.gz' 'dist/release/$stem.pkg'"
+          mkdir .craft-nightly/output
           for ext in tar.gz pkg; do
             scp -q "freebsd:$GITHUB_WORKSPACE/dist/release/$stem.$ext" .craft-nightly/output/
           done

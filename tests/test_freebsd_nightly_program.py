@@ -29,6 +29,40 @@ printf '#!/bin/sh\\necho "PhotoCraft %s (nightly-v1)"\\n# %s\\n' "$PHOTOCRAFT_VE
 printf 'exit\\n\\0photocraft-font-folder-id:%s:photocraft-packaged\\0' "$PROGRAM_ID" >> "$out/photocraft"
 """
 FOLDER_ID = "0123456789abcdef"
+# Stands in for package.py: a pkg(8) package is a tar archive with absolute paths.
+PACK = """import pathlib, subprocess, tarfile
+def absolute(member):
+    member.name = "/" + member.name
+    return member
+archive, = pathlib.Path("dist/release").glob("*.tar.gz")
+prefix = pathlib.Path("package/usr/local")
+prefix.mkdir(parents=True)
+subprocess.run(["tar", "-C", prefix, "-xf", archive], check=True)
+subprocess.run(["damage", "pkg", prefix], check=True)
+with tarfile.open(str(archive).replace(".tar.gz", ".pkg"), "w") as package:
+    package.add("package/usr", "usr", filter=absolute)
+"""
+# damage <place> <folder> runs $DAMAGE in the font folder below <folder> when $DAMAGE_AT names the place.
+DAMAGE = """#!/bin/sh
+set -eu
+[ "$1" = "${DAMAGE_AT:-}" ] || exit 0
+cd "$2/libexec/photocraft-nightly/fonts"
+font='bundled/Face [wght].ttf'
+license=../../../share/doc/photocraft-nightly/OFL-inter.txt
+eval "$DAMAGE"
+"""
+DAMAGES = {
+    "missing font": ('rm "$font"', "missing libexec/photocraft-nightly/fonts/bundled/Face [wght].ttf"),
+    "empty font": (': > "$font"', "changed libexec/photocraft-nightly/fonts/bundled/Face [wght].ttf"),
+    "truncated font": ('printf fo > "$font"', "changed libexec/photocraft-nightly/fonts/bundled/Face [wght].ttf"),
+    "changed font": ('echo tnof > "$font"', "changed libexec/photocraft-nightly/fonts/bundled/Face [wght].ttf"),
+    "extra font": ("echo font > bundled/Other.ttf", "unexpected libexec/photocraft-nightly/fonts/bundled/Other.ttf"),
+    "linked font": ('ln -sf ../id.txt "$font"', "Face [wght].ttf is not a regular file"),
+    "missing license": ('rm "$license"', "missing share/doc/photocraft-nightly/OFL-inter.txt"),
+    "changed license": ('echo other > "$license"', "changed share/doc/photocraft-nightly/OFL-inter.txt"),
+    "extra license": ('cp "$license" "${license%inter.txt}other.txt"', "unexpected share/doc/photocraft-nightly/OFL-other.txt"),
+    "other file": ("echo > ../../../share/doc/photocraft-nightly/README.md", "unexpected share/doc/photocraft-nightly/README.md"),
+}
 
 
 class NightlyProgramTests(unittest.TestCase):
@@ -39,11 +73,13 @@ class NightlyProgramTests(unittest.TestCase):
         self.log = self.root / "cargo.log"
         self.tools = self.root / "tools"
         self.tools.mkdir()
+        (self.root / "pack.py").write_text(PACK)
         # The fake guest shares the runner's files, so its copy commands have nothing to move, except
         # for the assets that the action takes back.
-        for name, text in (("cargo", CARGO), ("rustc", "#!/bin/sh\necho host: test-host\n"), ("git", '#!/bin/sh\n[ "$1" != rev-parse ] || echo "$HEAD"\n'),
-                           ("ssh", '#!/bin/sh\ncase "$2" in *python3*) cat >/dev/null ;; *) SYSTEM=guest; export SYSTEM; exec sh -c "$2" ;; esac\n'),
-                           ("scp", '#!/bin/sh\n[ "$1" = -rq ] || case "$2" in *.pkg) : > "$3/app.pkg" ;; *) cp "${2#*:}" "$3" ;; esac\n')):
+        for name, text in (("cargo", CARGO), ("damage", DAMAGE),("rustc", "#!/bin/sh\necho host: test-host\n"), ("git", '#!/bin/sh\n[ "$1" != rev-parse ] || echo "$HEAD"\n'),
+                           ("ssh", f'#!/bin/sh\ncase "$2" in *"python3 - "*) cat >/dev/null; exec python3 {self.root}/pack.py ;; '
+                                   '*) SYSTEM=guest; export SYSTEM; exec sh -c "$2" ;; esac\n'),
+                           ("scp", '#!/bin/sh\n[ "$1" = -rq ] || cp "${2#*:}" "$3"\n')):
             (self.tools / name).write_text(text)
             (self.tools / name).chmod(0o755)
 
@@ -66,6 +102,12 @@ class NightlyProgramTests(unittest.TestCase):
         run = RUN.replace('cp "$GITHUB_ACTION_PATH/nightly-desktop.sh" .craft-nightly/desktop.sh',
                           "echo 'mkdir -p \"$2/share\"' > .craft-nightly/desktop.sh")
         nightly = (ACTION / "nightly.sh").read_text().replace("/var/tmp/", f"{self.root}/")
+        # The folder can be damaged after the guest compiled it and after it is staged.
+        for line, place, folder, after in (("  sh .craft-nightly/compile.sh -j 2\n", "guest", ".craft-nightly/fonts/files", True),
+                                           ('tar -C "$prefix" -czf', "stage", '"$prefix"', False)):
+            self.assertEqual(nightly.count(line), 1)
+            damage = f"damage {place} {folder}\n"
+            nightly = nightly.replace(line, line + damage if after else damage + line)
         (self.root / "nightly.sh").write_text(nightly)
         run = run.replace('"$GITHUB_ACTION_PATH/nightly.sh"', f"'{self.root}/nightly.sh'")
         return subprocess.run(["bash", "-c", run], cwd=app, env=env, capture_output=True, text=True, check=False), app
@@ -146,6 +188,65 @@ class NightlyProgramTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(" run --locked -p xtask --target test-host -j 2 -- font-folder ", self.log.read_text())
                 self.assert_font_folder(app, arch)
+
+    def refused(self, result, app, message):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertFalse((app / ".craft-nightly/output").exists(), "the action took the package back")
+
+    def test_refuses_a_damaged_font_folder_with_the_id_of_a_program_compiled_on_linux(self):
+        for arch in ("x86_64", "aarch64"):
+            self.cross(arch)
+            result, app = self.action(arch, PROGRAM_ID=FOLDER_ID, COMPILE="true", CARGO_BUILD_TARGET=f"{arch}-unknown-freebsd")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = app / ".craft-nightly/output"
+            archive = output / f"photocraft-{VERSION}-freebsd-{arch}-fonts.tar"
+            original = archive.read_bytes()
+            no_list = ("rm ../../../../files.sha256", "the build wrote no list of its font files")
+            for name, (command, message) in {**DAMAGES, "no list": no_list}.items():
+                with self.subTest(name, arch=arch):
+                    archive.write_bytes(original)
+                    folder = Path(tempfile.mkdtemp(dir=self.root))
+                    subprocess.run(["tar", "-C", folder, "-xf", archive], check=True)
+                    subprocess.run([self.tools / "damage", "handoff", folder / "files"], check=True,
+                                   env={**os.environ, "DAMAGE_AT": "handoff", "DAMAGE": command})
+                    subprocess.run(["tar", "-C", folder, "-cf", archive, *sorted(path.name for path in folder.iterdir())], check=True)
+                    result, app = self.action(arch, PROGRAM=str(output))
+                    self.refused(result, app, message)
+                    self.assertEqual(list((app / "dist/release").iterdir()), [], "the guest packaged the program")
+
+    def test_refuses_a_damaged_font_folder_with_the_id_of_a_program_compiled_in_the_guest(self):
+        for arch in ("x86_64", "aarch64"):
+            self.cross(arch)
+            for name, (command, message) in DAMAGES.items():
+                with self.subTest(name, arch=arch):
+                    result, app = self.action(arch, PROGRAM_ID=FOLDER_ID, DAMAGE_AT="guest", DAMAGE=command)
+                    self.refused(result, app, message)
+                    self.assertEqual(list((app / "dist/release").iterdir()), [], "the guest packaged the program")
+
+    def test_refuses_a_finished_package_whose_font_files_differ(self):
+        damages = {name: DAMAGES[name] for name in ("missing font", "changed font", "extra font", "missing license")}
+        damages["other program"] = (f"printf 'photocraft-font-folder-id:{'f' * 16}' > ../gui", f"the program reads font folder {'f' * 16}, not {FOLDER_ID}")
+        damages["linked folder"] = ("mv ../fonts ../moved && ln -s moved ../fonts", "libexec/photocraft-nightly/fonts is not a regular file")
+        damages["program without a folder"] = ("echo embedded > ../gui", f"the program reads font folder none, not {FOLDER_ID}")
+        for arch in ("x86_64", "aarch64"):
+            self.cross(arch)
+            for place, extension in (("stage", "tar.gz"), ("pkg", "pkg")):
+                for name, (command, message) in damages.items():
+                    with self.subTest(name, arch=arch, package=extension):
+                        result, app = self.action(arch, PROGRAM_ID=FOLDER_ID, DAMAGE_AT=place, DAMAGE=command)
+                        self.refused(result, app, message)
+                        self.assertIn(f"::error::photocraft-{VERSION}-freebsd-{arch}.{extension}: ", result.stderr)
+
+    def test_a_compile_that_writes_no_fonts_or_an_empty_one_is_not_handed_over(self):
+        for name, old, new, message in (
+                ("empty font", 'echo font > "$4/bundled/Face [wght].ttf"', ': > "$4/bundled/Face [wght].ttf"', "empty font files: "),
+                ("no font", 'echo font > "$4/bundled/Face [wght].ttf"', ":", "the font folder holds no fonts")):
+            with self.subTest(name):
+                self.assertIn(old, CARGO)
+                (self.tools / "cargo").write_text(CARGO.replace(old, new))
+                result, app = self.action(PROGRAM_ID=FOLDER_ID, COMPILE="true", CARGO_BUILD_TARGET="x86_64-unknown-freebsd")
+                self.refused(result, app, message)
 
     def test_refuses_a_program_built_for_another_font_folder(self):
         self.cross("x86_64")
