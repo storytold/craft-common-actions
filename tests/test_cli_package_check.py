@@ -36,6 +36,11 @@ def run(argv, listing):
 
 
 class MissingFiles(unittest.TestCase):
+    def test_a_trailing_space_is_part_of_the_name(self):
+        paths = [p + ' ' if p.endswith('app-cli.1.gz') else p for p in FULL]
+        self.assertEqual(CHECK.missing_files(paths, 'app-cli', []),
+                         ['man page man/man1/app-cli.1'])
+
     def test_a_complete_package_has_nothing_missing(self):
         self.assertEqual(CHECK.missing_files(FULL, 'app-cli', ['convert', 'info']), [])
 
@@ -142,7 +147,7 @@ def fake_rpm(directory, listing):
 
 
 def rpm_listing(paths):
-    return [f'-rw-r--r-- /{p}' for p in paths]
+    return [f'-rw-r--r-- 0 /{p}' for p in paths]
 
 
 class DebPackage(unittest.TestCase):
@@ -183,7 +188,16 @@ class RpmPackage(unittest.TestCase):
 
     def test_a_directory_named_like_a_man_page_does_not_count(self):
         listing = [p for p in rpm_listing(FULL) if 'app-cli.1' not in p]
-        listing.append('drwxr-xr-x /usr/share/man/man1/app-cli.1.gz')
+        listing.append('drwxr-xr-x 0 /usr/share/man/man1/app-cli.1.gz')
+        package, shim = fake_rpm(self.dir.name, listing)
+        result = run_action(package, '', path_prefix=shim)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('man page man/man1/app-cli.1', result.stderr)
+
+
+    def test_a_ghost_man_page_does_not_count(self):
+        listing = [p for p in rpm_listing(FULL) if 'app-cli.1' not in p]
+        listing.append('-rw-r--r-- 64 /usr/share/man/man1/app-cli.1.gz')
         package, shim = fake_rpm(self.dir.name, listing)
         result = run_action(package, '', path_prefix=shim)
         self.assertEqual(result.returncode, 1)

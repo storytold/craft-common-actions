@@ -31,7 +31,7 @@ def required_patterns(cli, subcommands):
 def missing_files(paths, cli, subcommands):
     """The descriptions of the required files that no installed path matches."""
     return [text for text, pattern in required_patterns(cli, subcommands)
-            if not any(re.search(pattern, p.strip()) for p in paths)]
+            if not any(re.search(pattern, p.rstrip('\r')) for p in paths)]  # trailing spaces are part of a name
 
 
 def main(argv=None, stdin=None):

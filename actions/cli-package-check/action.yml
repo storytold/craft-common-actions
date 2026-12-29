@@ -53,8 +53,9 @@ runs:
         done
         case "$PACKAGE" in
           *.deb) list=$(dpkg-deb --fsys-tarfile "$PACKAGE" | tar -tf -) ;;
-          # Directories are left out, so a directory named like a man page does not count as one.
-          *.rpm) list=$(rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$PACKAGE" | awk '$1 !~ /^d/ {sub(/^[^ ]+ /, ""); print}') ;;
+          # Directories and %ghost entries (declared but not in the payload, file flag 64) are
+          # left out, so neither counts as an installed file.
+          *.rpm) list=$(rpm -qp --qf '[%{FILEMODES:perms} %{FILEFLAGS} %{FILENAMES}\n]' "$PACKAGE" | awk '$1 !~ /^d/ && int($2 / 64) % 2 == 0 {sub(/^[^ ]+ [^ ]+ /, ""); print}') ;;
           *)     list=$(tar -tf "$PACKAGE") ;;
         esac
         "${args[@]}" <<< "$list"
