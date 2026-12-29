@@ -375,7 +375,7 @@ def nested_workspaces(root, files):
         try:
             if "workspace" in load(directory / "Cargo.toml"):
                 yield directory
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
 
 
