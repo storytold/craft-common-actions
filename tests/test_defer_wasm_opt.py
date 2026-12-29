@@ -219,6 +219,26 @@ class DeferWasmOptTests(unittest.TestCase):
                 self.assertFalse((self.tool.parent / 'args.txt').exists())
                 shutil.move(self.root / 'dist', self.out / 'dist')
 
+    def test_web_optimize_refuses_a_recorded_path_outside_the_site(self):
+        self.trunk_toml()
+        self.prepare()
+        self.assertEqual(self.build()[0].returncode, 0)
+        self.assertEqual(self.finish()['deferred'], 'true')
+        calls = self.out / 'calls.jsonl'
+        record = json.loads(calls.read_text().splitlines()[0])
+        # The same bytes outside dist/, reached by `..`, by a link in dist/ and by an absolute path.
+        outside = self.root / 'outside.wasm'
+        outside.write_bytes((self.out / record['site_path']).read_bytes())
+        (self.out / 'dist/linked.wasm').symlink_to(outside)
+        for site_path in ('dist/../outside.wasm', 'dist/linked.wasm', str(outside)):
+            with self.subTest(site_path=site_path):
+                calls.write_text(json.dumps(dict(record, site_path=site_path)) + '\n')
+                result = self.run_script('replay', '--root', str(self.root), '--out', str(self.out), '--wasm-opt', str(self.tool_wrapper))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('is not the file the web job recorded', result.stderr)
+                self.assertFalse((self.tool.parent / 'args.txt').exists())
+                shutil.move(self.root / 'dist', self.out / 'dist')
+
     def test_a_build_that_fails_with_the_stand_in_runs_again_with_wasm_opt_in_the_job(self):
         self.trunk_toml()
         self.prepare()
