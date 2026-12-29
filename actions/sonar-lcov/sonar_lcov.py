@@ -223,19 +223,25 @@ def main(argv):
         print('usage: sonar_lcov.py <lcov file>', file=sys.stderr)
         return 2
     path = argv[1]
+    # The report is the workspace's own: a path that leads out of the working directory is refused.
+    base = os.path.realpath(os.getcwd())
+    real = os.path.realpath(path)
+    if not real.startswith(os.path.join(base, '')):
+        print(f'::error::{path}: not in the working directory {base}', file=sys.stderr)
+        return 1
     try:
-        with open(path, encoding='utf-8', newline='') as source:
+        with open(real, encoding='utf-8', newline='') as source:
             text = source.read()
         result, merged, clamped = rewrite(text)
     except (OSError, UnicodeDecodeError, LcovError) as error:
         print(f'::error::{path}: {error}', file=sys.stderr)
         return 1
     if result != text:
-        fd, temporary = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix='.lcov-', suffix='.tmp')
+        fd, temporary = tempfile.mkstemp(dir=os.path.dirname(real), prefix='.lcov-', suffix='.tmp')
         try:
             with os.fdopen(fd, 'w', encoding='utf-8', newline='') as target:
                 target.write(result)
-            os.replace(temporary, path)
+            os.replace(temporary, real)
         except OSError as error:
             os.unlink(temporary)
             print(f'::error::{path}: {error}', file=sys.stderr)

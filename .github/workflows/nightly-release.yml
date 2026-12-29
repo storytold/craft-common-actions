@@ -77,7 +77,9 @@ jobs:
   validate:
     if: github.repository == format('storytold/{0}', inputs.app-name) && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/release' || github.ref == 'refs/heads/nightly-signer') && github.ref_type == 'branch'
     runs-on: windows-latest
-    timeout-minutes: 20
+    # Admission may wait up to 10 minutes for a late Sonar analysis of C (scripts/nightly_candidate.py),
+    # then still collect, download, check and revalidate.
+    timeout-minutes: 35
     permissions:
       contents: read
       actions: read
@@ -825,7 +827,7 @@ jobs:
     runs-on: windows-latest
     # Every step has its own bound and the job budget exceeds their sum, so a slow
     # step fails as a step: the tolerant ownership upload can never time the job out.
-    timeout-minutes: 110
+    timeout-minutes: 140
     # Fresh Windows verifier, but NO release environment or platform secrets.
     permissions:
       contents: write
@@ -918,7 +920,8 @@ jobs:
         with:
           subject-path: ${{ steps.final.outputs.subject-path }}
       - name: Publish the signed nightly and preserve ownership
-        timeout-minutes: 15
+        # Room for publish_nightly's upload recovery: a 10-minute reply wait and retries on top of ~10 min.
+        timeout-minutes: 45
         id: publish
         shell: pwsh
         env:

@@ -208,7 +208,18 @@ def last_release(repo: str) -> tuple[str, str]:
     if not rows:
         raise SystemExit(f"{repo} has no published release: pass --version and --title")
     tag, name = rows[0]["tagName"], rows[0]["name"] or ""
-    return tag, re.sub(r"\s+v?\d+\.\d+\.\d+\S*$", "", name) or repo.split("/")[-1]
+    return tag, without_version(name) or repo.split("/")[-1]
+
+
+def without_version(title: str) -> str:
+    """The title without a last word that starts with a version (`v1.2.3`, `1.2.3-rc.1`) and the space before it."""
+    body = title.removesuffix("\n")
+    words = body.split()
+    last = words[-1] if words else ""
+    head = body[:len(body) - len(last)]
+    if last and body.endswith(last) and head[-1:].isspace() and re.match(r"v?\d+\.\d+\.\d", last):
+        return head.rstrip() + title[len(body):]
+    return title
 
 
 def green_main(repo: str, workflow: str) -> str:

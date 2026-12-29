@@ -21,6 +21,18 @@ inputs:
       Rust target triple of a cross build (e.g. aarch64-unknown-freebsd), whose output Cargo
       writes to target/<triple>/<profile> rather than target/<profile>. Empty for a native build.
     default: ""
+  package-fallback:
+    description: >-
+      true to restore an entry saved before the guest's packages were updated (restore phase).
+      false keeps the installed package versions in every restore key.
+    default: "false"
+  target-packages:
+    description: >-
+      Absolute guest path (letters, digits, /, _, . and -) of the directory that holds the package
+      archives a cross build links against (restore phase), used with target and
+      package-fallback true; archives named rust-*
+      are left out. Without it, a cross build reruns linking build scripts after every restore.
+    default: ""
 outputs:
   key:
     description: Primary cache key for the subsequent save invocation
@@ -31,6 +43,14 @@ outputs:
 runs:
   using: composite
   steps:
+    # The package and save phases copy a compiled profile from the host only when this job's
+    # restore finished (including the package-update invalidation) or this job exported that
+    # profile from the guest. The record lives outside the cached directory, so no cache entry
+    # carries it, and the restore deletes it before it starts.
+    - name: Forget the profiles an earlier restore verified
+      if: inputs.phase == 'restore'
+      shell: bash
+      run: rm -rf "$HOME/.cache/craft-freebsd-cargo-verified"
     - name: Identify the guest toolchain and build configuration
       if: inputs.phase == 'restore'
       id: identity
@@ -40,10 +60,14 @@ runs:
         CACHE_SOURCE_HASH: ${{ inputs.source-hash }}
         CACHE_PROFILE: ${{ inputs.profile }}
         CACHE_TARGET: ${{ inputs.target }}
+        CACHE_PACKAGE_FALLBACK: ${{ inputs.package-fallback }}
+        CACHE_TARGET_PACKAGES: ${{ inputs.target-packages }}
       run: |
         set -euo pipefail
         # Read the actual guest, including native-library versions. Host Rust and
         # runner.os do not describe the compiler/ABI used for these artifacts.
+        # The toolchain and the package list are read separately, and with
+        # package-fallback false they hash to the same keys as one combined read.
         guest=$(ssh freebsd 'sh -eu' <<'GUEST'
         [ ! -f "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
         # Honor the application's rust-toolchain override, just as the build does.
@@ -51,9 +75,33 @@ runs:
         rustc -vV
         freebsd-version -ku
         uname -m
+        GUEST
+        )
+        packages=$(ssh freebsd 'sh -eu' <<'GUEST'
         pkg info -qa | sort
         GUEST
         )
+        # A cross build links against the target's packages, which the caller fetches into the
+        # target-packages directory (one file per package, named by version) apart from the
+        # guest's own. With package-fallback true they are part of the package identity. Without
+        # target-packages, every restore of a cross build runs the invalidation step below.
+        sysroot=
+        if [ "$CACHE_PACKAGE_FALLBACK" = true ] && [ -n "$CACHE_TARGET" ] && [ -n "$CACHE_TARGET_PACKAGES" ]; then
+          case "$CACHE_TARGET_PACKAGES" in
+            /*[!A-Za-z0-9/_.-]*) echo 'target-packages may hold only letters, digits, /, _, . and -' >&2; exit 1 ;;
+            /*) ;;
+            *) echo 'target-packages must be an absolute guest path' >&2; exit 1 ;;
+          esac
+          # The archives freebsd.yml extracts: every *.pkg entry that exists, except rust-*, each
+          # with the SHA-256 of its content. The guest script expands $p, $d and $t itself.
+          # shellcheck disable=SC2016
+          sysroot=$(printf 't=$(mktemp)\nfor p in "%s"/*.pkg; do [ -e "$p" ] || continue; case "${p##*/}" in rust-*) continue ;; esac; d=$(sha256 -q "$p"); echo "${p##*/} $d" >> "$t"; done\nsort "$t"\nrm -f "$t"\n' \
+            "$CACHE_TARGET_PACKAGES" | ssh freebsd 'sh -eu')
+          if [ -z "$sysroot" ]; then
+            echo "no target packages in $CACHE_TARGET_PACKAGES" >&2
+            exit 1
+          fi
+        fi
         # Which artifacts may be reused depends on the guest toolchain, the
         # build configuration and the profile. Which revision produced them
         # only pins an exact match. Keying every entry on the source hash too
@@ -67,11 +115,41 @@ runs:
         if [ -n "$CACHE_TARGET" ]; then
           profile_identity="$CACHE_PROFILE|target=$CACHE_TARGET"
         fi
-        compatible=$(printf '%s\n' "$guest" "$CACHE_CONFIGURATION" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
-        fingerprint=$(printf '%s\n' "$compatible" "$CACHE_SOURCE_HASH" | sha256sum | cut -d ' ' -f 1)
-        fallback_prefix="freebsd-cargo-v3-$compatible-"
-        prefix="$fallback_prefix$fingerprint-"
+        # The prefix of entries keyed on the installed packages, as package-fallback false keys
+        # them and as every entry was keyed before package-fallback existed.
+        legacy=$(printf '%s\n' "$guest" "$packages" "$CACHE_CONFIGURATION" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
+        legacy_prefix="freebsd-cargo-v3-$legacy-"
+        case "$CACHE_PACKAGE_FALLBACK" in
+          true)
+            # The guest installs its packages from the FreeBSD package repository at the start
+            # of every job, and the repository updates some of them (hwdata, libgcrypt, pango,
+            # mesa-libs) almost every day. With the package list in the fallback prefix, no
+            # scheduled VectorCraft run from 2026-12-13 to 2026-12-18 found the previous
+            # day's entry, and each one compiled every dependency. Here the restore tries the
+            # exact revision, then an entry for the same packages (in this layout, then in the
+            # package-keyed one), then an entry from before a package update.
+            compatible=$(printf '%s\n' "$guest" "$CACHE_CONFIGURATION" "$profile_identity" | sha256sum | cut -d ' ' -f 1)
+            # A native build hashes the guest's packages alone.
+            installed_packages=$packages
+            if [ -n "$CACHE_TARGET" ]; then
+              installed_packages=$(printf '%s\n%s' "$packages" "$sysroot")
+            fi
+            installed=$(printf '%s\n' "$compatible" "$installed_packages" | sha256sum | cut -d ' ' -f 1)
+            fingerprint=$(printf '%s\n' "$installed" "$CACHE_SOURCE_HASH" | sha256sum | cut -d ' ' -f 1)
+            fallback_prefix="freebsd-cargo-v3-$compatible-"
+            package_prefix="$fallback_prefix$installed-"
+            ;;
+          false)
+            fingerprint=$(printf '%s\n' "$legacy" "$CACHE_SOURCE_HASH" | sha256sum | cut -d ' ' -f 1)
+            fallback_prefix=$legacy_prefix
+            package_prefix=$legacy_prefix
+            ;;
+          *) echo 'package-fallback must be true or false' >&2; exit 1 ;;
+        esac
+        prefix="$package_prefix$fingerprint-"
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "package-prefix=$package_prefix" >> "$GITHUB_OUTPUT"
+        echo "legacy-prefix=$legacy_prefix" >> "$GITHUB_OUTPUT"
         echo "fallback-prefix=$fallback_prefix" >> "$GITHUB_OUTPUT"
         # The day in the key lets the save step keep one entry per compatible build and
         # day, rather than one per commit: each entry is 1-7 GB, and a save per push to main
@@ -86,7 +164,50 @@ runs:
         key: ${{ steps.identity.outputs.key }}
         restore-keys: |
           ${{ steps.identity.outputs.prefix }}
+          ${{ steps.identity.outputs.package-prefix }}
+          ${{ steps.identity.outputs.legacy-prefix }}
           ${{ steps.identity.outputs.fallback-prefix }}
+    # An entry restored through the fallback prefix was saved before the FreeBSD package
+    # repository updated a package. Cargo does not track system libraries, so before any profile
+    # reaches the guest the step deletes, in every restored profile, the output and fingerprint
+    # of each build script run that links anything (rustc-link-lib, rustc-link-search,
+    # rustc-link-arg and its -bin, -bins, -tests, -examples, -benches and -cdylib forms (and
+    # rustc-cdylib-link-arg, the older name of -cdylib), or
+    # rustc-flags, which covers C code it compiled against package headers), names a path
+    # under usr/local, where packages install (in the cross sysroot too), or asked pkg-config
+    # about a package (the pkg-config crate prints rerun-if-env-changed=PKG_CONFIG... for each
+    # probe, including one that only sets cfg flags). Cargo then runs those build scripts again
+    # and rebuilds the crates that depend on them. Build scripts that only generate Rust code or
+    # set cfg flags without such a probe keep their output, and the registry, git sources and
+    # every other dependency stay restored. A build script that reads a package and prints none
+    # of these lines keeps output from before the update. A cross build's entry from the
+    # package-keyed layout does not record the target's packages, so it is treated the same way,
+    # and so is every entry of a cross build that does not pass target-packages.
+    - name: Run linking build scripts again after a package update
+      if: >-
+        inputs.phase == 'restore' && inputs.package-fallback == 'true'
+        && steps.restore.outputs.cache-matched-key != ''
+        && !((inputs.target == '' || inputs.target-packages != '')
+             && startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.package-prefix))
+        && !(inputs.target == '' && startsWith(steps.restore.outputs.cache-matched-key, steps.identity.outputs.legacy-prefix))
+      shell: bash
+      run: |
+        set -euo pipefail
+        cache="$HOME/.cache/craft-freebsd-cargo"
+        removed=0
+        # Cargo names a build script run's output folder <profile>/build/<package>-<hash> and its
+        # fingerprint folder <profile>/.fingerprint/<package>-<hash>, with the same name. A
+        # profile is target/<profile> or, for a cross build, target/<triple>/<profile>.
+        for output in "$cache"/target/*/build/*/output "$cache"/target/*/*/build/*/output; do
+          [ -f "$output" ] || continue
+          if grep -Eq '^cargo::?rustc-(link-lib|link-search|link-arg(-[a-z]+)?|cdylib-link-arg|flags)=|^cargo::?rerun-if-env-changed=PKG_CONFIG|/usr/local/' "$output"; then
+            unit_dir=$(dirname "$output")
+            profile=$(dirname "$(dirname "$unit_dir")")
+            rm -rf "$unit_dir" "$profile/.fingerprint/$(basename "$unit_dir")"
+            removed=$((removed + 1))
+          fi
+        done
+        echo "build script runs to repeat after a package update: $removed"
     # Skip the export and the save when today already has an entry for this exact
     # dependency fingerprint: the next run restores that one by prefix, and Cargo
     # rebuilds only the workspace crates that changed since. A key from before the day
@@ -114,6 +235,7 @@ runs:
         CACHE_PHASE: ${{ inputs.phase }}
         CACHE_PROFILE: ${{ inputs.profile }}
         CACHE_TARGET: ${{ inputs.target }}
+        CACHE_MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
         # PRs may restore their base branch's cache, but never write it.
         CACHE_CAN_SAVE: ${{ github.event_name != 'pull_request' && github.event_name != 'pull_request_target' }}
       run: |
@@ -121,6 +243,28 @@ runs:
         # The VM shell rsyncs all of ~/work, including RUNNER_TEMP. Keep the
         # host archive outside that tree to avoid a second copy inside the VM.
         cache="$HOME/.cache/craft-freebsd-cargo"
+        # target_<profile> names a profile that a finished restore or this job's own export left
+        # complete on the host.
+        verified="$HOME/.cache/craft-freebsd-cargo-verified"
+        marker() {
+          printf '%s' "$verified/$(printf '%s' "$1" | tr / _)"
+        }
+        mark_verified() {
+          mkdir -p "$verified"
+          : > "$(marker "$1")"
+        }
+        # A host profile may reach the guest or a saved entry only after a finished restore or
+        # this job's own export. A restore that failed or timed out, before or during the
+        # package-update invalidation, leaves neither. An export clears the profile's marker
+        # before it writes, so an export that was killed part way leaves none either.
+        profile_verified() {
+          [ -e "$(marker "$1")" ]
+        }
+        drop_unverified() {
+          if ! profile_verified "$1"; then
+            rm -rf "${cache:?}/$1"
+          fi
+        }
         case "$CACHE_PROFILE" in debug|release) ;; *) echo 'invalid cache profile' >&2; exit 1 ;; esac
         case "$CACHE_TARGET" in *[!a-z0-9_-]*) echo 'invalid cache target' >&2; exit 1 ;; esac
         ssh_args='ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=60 -o ConnectTimeout=120'
@@ -138,12 +282,20 @@ runs:
           # Expand the emptiness probe in the guest, not on the host.
           # shellcheck disable=SC2016
           has_data=$(printf 'if [ -d "%s" ] && [ -n "$(ls -A "%s")" ]; then echo true; else echo false; fi\n' "$2" "$2" | ssh freebsd 'sh -eu')
-          case "$has_data" in true) ;; false) return 0 ;; *) return 1 ;; esac
+          case "$has_data" in
+            true) ;;
+            false)
+              case "$1" in target/*) drop_unverified "$1" ;; esac
+              return 0
+              ;;
+            *) return 1 ;;
+          esac
           # Update the restored host copy in place: rsync then skips every file whose size
           # and mtime, to the nanosecond, match the guest, and copies only what the build
           # changed. Cargo gives every file it compiles a new mtime, and registry and git
           # sources sit under paths named by version and revision. --delete and
           # --delete-excluded leave the host copy equal to a fresh export.
+          case "$1" in target/*) rm -f "$(marker "$1")" ;; esac
           mkdir -p "$cache/$1"
           local filters=() status=0
           # Dependency source directories named incremental must survive intact.
@@ -158,6 +310,7 @@ runs:
               -e "$ssh_args" --rsync-path="$remote_rsync" "freebsd:$2/" "$cache/$1/" || status=$?
           fi
           if [ "$status" = 0 ]; then
+            case "$1" in target/*) mark_verified "$1" ;; esac
             du -sh "$cache/$1" || true
             return 0
           fi
@@ -223,6 +376,12 @@ runs:
         mkdir -p "$cache"
         case "$CACHE_PHASE" in
           restore)
+            # actions/cache reports no match when its download or extraction failed, and it can
+            # leave part of an entry behind. Start that job from an empty host copy.
+            if [ -z "$CACHE_MATCHED_KEY" ]; then
+              rm -rf "$cache"
+              mkdir -p "$cache"
+            fi
             ssh freebsd 'mkdir -p /var/tmp/craft-cargo/registry /var/tmp/craft-cargo/git /var/tmp/craft-target/debug /var/tmp/craft-target/release'
             push registry /var/tmp/craft-cargo/registry
             push git /var/tmp/craft-cargo/git
@@ -235,6 +394,9 @@ runs:
               ssh freebsd "mkdir -p /var/tmp/craft-target/$CACHE_TARGET/$CACHE_PROFILE"
               push "target/$CACHE_TARGET/$CACHE_PROFILE" "/var/tmp/craft-target/$CACHE_TARGET/$CACHE_PROFILE"
             fi
+            for profile in debug release ${CACHE_TARGET:+"$CACHE_TARGET/debug" "$CACHE_TARGET/release"}; do
+              mark_verified "target/$profile"
+            done
             ;;
           package)
             if [ "$CACHE_CAN_SAVE" = true ]; then
@@ -242,6 +404,8 @@ runs:
               pull target/debug /var/tmp/craft-target/debug
             fi
             ssh freebsd 'rm -rf /var/tmp/craft-target/debug; mkdir -p /var/tmp/craft-target/release'
+            # Without a finished restore the guest's release profile starts empty.
+            drop_unverified target/release
             push target/release /var/tmp/craft-target/release
             ;;
           save)
@@ -257,6 +421,8 @@ runs:
               # shellcheck disable=SC2029
               if ssh freebsd "test -d /var/tmp/craft-target/$profile"; then
                 pull "target/$profile" "/var/tmp/craft-target/$profile"
+              else
+                drop_unverified "target/$profile"
               fi
             done
             ;;

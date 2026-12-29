@@ -27,6 +27,8 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
+  HTTP_TIMEOUT: 60
 
 jobs:
   diagnose:
@@ -55,6 +57,15 @@ jobs:
           Get-MpComputerStatus | Select-Object AMRunningMode, RealTimeProtectionEnabled, AntivirusSignatureVersion | Format-List
           Get-MpPreference | Select-Object DisableRealtimeMonitoring, ExclusionPath, ExclusionProcess | Format-List
           fsutil fsinfo volumeinfo D:
+
+      # Before the launch benchmark, so that it times the rustc the build uses.
+      - name: Install Rust
+        shell: bash
+        run: |
+          if [ -f rust-toolchain.toml ]; then channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml); fi
+          rustup toolchain install "${channel:-stable}" --profile minimal --no-self-update
+          rustup default "${channel:-stable}"
+          rustc --version
 
       # Process start-up cost: rustc is launched once per unit, so a 1.5x ratio here against a Linux
       # run of the same loop means the gap is per-process cost and only fewer processes help.
@@ -87,14 +98,6 @@ jobs:
         if: matrix.variant == 'baseline' || matrix.variant == 'defender-exclusions'
         shell: pwsh
         run: '"CARGO_TARGET_DIR=D:\t" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'
-
-      - name: Install Rust
-        shell: bash
-        run: |
-          if [ -f rust-toolchain.toml ]; then channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml); fi
-          rustup toolchain install "${channel:-stable}" --profile minimal --no-self-update
-          rustup default "${channel:-stable}"
-          rustc --version
 
       - name: Build
         shell: bash

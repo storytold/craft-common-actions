@@ -111,6 +111,9 @@ class UnreachedRsTests(unittest.TestCase):
     def test_diff_mode_with_an_unfetchable_base_passes(self):
         self.assertEqual(run(self.root, "--mode", "diff", "--base", "1" * 40), (0, []))
 
+    def test_a_base_that_looks_like_an_option_is_refused(self):
+        self.assertEqual(run(self.root, "--mode", "diff", "--base=--upload-pack=touch x"), (2, []))
+
 
     def strict(self, files, manifest=""):
         self.tmp.cleanup()

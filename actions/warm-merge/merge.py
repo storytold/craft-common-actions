@@ -322,10 +322,10 @@ def unpack(archive, target, kept, skip=frozenset()):
                         name = links[key]
                         continue
                     # One restored link at a time, so the archive is checked again after each hop.
-                    for count in range(1, len(parts) + 1):
-                        if not (target.joinpath(*parts[:count])).is_symlink():
+                    for depth in range(1, len(parts) + 1):
+                        if not (target.joinpath(*parts[:depth])).is_symlink():
                             continue
-                        pointee = os.readlink(target.joinpath(*parts[:count]))
+                        pointee = os.readlink(target.joinpath(*parts[:depth]))
                         if pointee.startswith('\\\\?\\'):
                             pointee = pointee[4:]
                         if os.path.isabs(pointee):
@@ -336,8 +336,8 @@ def unpack(archive, target, kept, skip=frozenset()):
                                 return
                             pointee = os.path.relpath(pointee, root)
                         else:
-                            pointee = os.path.join(*parts[:count - 1], pointee) if count > 1 else pointee
-                        name = os.path.normpath(os.path.join(pointee, *parts[count:]))
+                            pointee = os.path.join(*parts[:depth - 1], pointee) if depth > 1 else pointee
+                        name = os.path.normpath(os.path.join(pointee, *parts[depth:]))
                         if os.path.isabs(name) or name.split(os.sep)[0] == '..':
                             return
                         break

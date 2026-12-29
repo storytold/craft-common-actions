@@ -361,16 +361,18 @@ fi
         matrix = DATA["jobs"]["freebsd"].get("strategy", {}).get("matrix", {})
         self.assertIn("arch", matrix)
         expression = matrix["arch"].removeprefix("${{").removesuffix("}}").strip()
-        expression = expression.replace("&&", "and").replace("||", "or")
+        expression = expression.replace("&&", "and").replace("||", "or").replace("inputs.host-build", "inputs.host_build")
         for event in ("pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch"):
             for override in ("", '["aarch64"]', '["x86_64","aarch64"]'):
-                with self.subTest(event=event, override=override):
-                    result = eval(expression, {"__builtins__": {}}, {
-                        "fromJSON": json.loads, "inputs": SimpleNamespace(architectures=override),
-                        "github": SimpleNamespace(event_name=event),
-                    })
-                    expected = json.loads(override) if override else (["x86_64"] if event.startswith("pull_request") else ["x86_64", "aarch64"])
-                    self.assertEqual(result, expected)
+                for host_build in (False, True):
+                    with self.subTest(event=event, override=override, host_build=host_build):
+                        result = eval(expression, {"__builtins__": {}}, {
+                            "fromJSON": json.loads, "inputs": SimpleNamespace(architectures=override, host_build=host_build),
+                            "github": SimpleNamespace(event_name=event),
+                        })
+                        expected = json.loads(override) if override else (["x86_64"] if event.startswith("pull_request") else ["x86_64", "aarch64"])
+                        # With host-build, only the x86_64 tests and package need the guest.
+                        self.assertEqual(result, ["x86_64"] if host_build else expected)
 
     def test_packaging_works_for_x86_64(self):
         result = self.run_vm(package="multiple")
@@ -379,10 +381,12 @@ fi
 
     def test_packaging_is_skipped_for_cross_compiled_aarch64(self):
         # package.sh builds for the guest's own architecture, which is always x86_64.
-        for name in ("Checkpoint tests and restore the release profile", "Build and validate the FreeBSD package"):
+        # With host-build the guest restores no Cargo cache, so there is nothing to checkpoint.
+        for name, host_build in (("Checkpoint tests and restore the release profile", " && !inputs.host-build"),
+                                 ("Build and validate the FreeBSD package", "")):
             with self.subTest(step=name):
                 step = next(step for step in STEPS if step.get("name") == name)
-                self.assertEqual(step["if"], "inputs.run-package-check && matrix.arch != 'aarch64'")
+                self.assertEqual(step["if"], "inputs.run-package-check && matrix.arch != 'aarch64'" + host_build)
 
     def test_vm_is_always_x86_64(self):
         # An emulated aarch64 guest compiles about 23 times slower than the KVM-accelerated x86_64 one (#33).

@@ -1,0 +1,40 @@
+id-arena 2.3.0 (MIT/Apache-2.0, https://github.com/fitzgen/id-arena), changed to store an index in
+32 bits, so that an id takes 8 bytes instead of 16. A wasm module holds at most 2^32 of any item.
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -187,7 +187,7 @@ pub trait ArenaBehavior {
+
+ /// An identifier for an object allocated within an arena.
+ pub struct Id<T> {
+-    idx: usize,
++    idx: u32,
+     arena_id: u32,
+     _ty: PhantomData<fn() -> T>,
+ }
+@@ -242,7 +242,7 @@ impl<T> Id<T> {
+     /// Get the index within the arena that this id refers to.
+     #[inline]
+     pub fn index(&self) -> usize {
+-        self.idx
++        self.idx as usize
+     }
+ }
+
+@@ -258,7 +258,7 @@ impl<T> ArenaBehavior for DefaultArenaBehavior<T> {
+     #[inline]
+     fn new_id(arena_id: u32, idx: usize) -> Self::Id {
+         Id {
+-            idx,
++            idx: u32::try_from(idx).expect("an arena holds at most 2^32 items"),
+             arena_id,
+             _ty: PhantomData,
+         }
+@@ -266,7 +266,7 @@ impl<T> ArenaBehavior for DefaultArenaBehavior<T> {
+
+     #[inline]
+     fn index(id: Self::Id) -> usize {
+-        id.idx
++        id.idx as usize
+     }
+
+     #[inline]

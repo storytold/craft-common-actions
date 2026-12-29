@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Decides when a push's main CI run does its work: now, after waiting, or not at all (superseded).
 
-One run per workflow does real work at a time. When it ends, the run for the newest tip of the default
-branch starts, at least INTERVAL_MINUTES after the previous start. A newer push's turn job cancels an
-older waiting one through the job's concurrency group; this script ends, as superseded, the older runs
-that group does not reach (a turn job that starts after the newer run's turn has ended).
+One run per workflow does real work at a time. When it ends, the run whose turn job holds the
+concurrency group starts, at least INTERVAL_MINUTES after the previous start. A turn job that has
+started is never cancelled; a newer push only replaces an older turn job that is still queued. This
+script ends, as superseded, only an older run whose turn job starts after a newer run's work started.
 
 A run's state is read from its jobs: a `main CI turn` job still running means the run is waiting
 (so waiting runs never block each other), and one whose `Start main CI` step ran means the run's
@@ -28,6 +28,9 @@ TURN_JOB = 'main CI turn'
 START_STEP = 'Start main CI'
 GATE_JOB = 'gate'
 WARM_JOB = 'cache warm'
+# Jobs whose start or result shows a run's CI work began; preliminary jobs (cache clears, leg
+# selection, cache warm) do not.
+WORK_JOBS = ('build', 'lint', 'test', GATE_JOB)
 # GitHub can leave a run `in_progress` after its last job ended (one job that concluded `cancelled` is enough). Once
 # every listed job has been complete for this many minutes, the run no longer holds the turn.
 STALE_MINUTES = 15
@@ -75,6 +78,10 @@ def is_gate_job(name):
     return own_name(name).startswith(GATE_JOB + ' (')
 
 
+def is_work_job(name):
+    return own_name(name).split(' ', 1)[0] in WORK_JOBS
+
+
 def is_warm_job(name):
     return own_name(name).startswith(WARM_JOB + ' ')
 
@@ -97,11 +104,13 @@ def stale(jobs, now):
 
 
 def tested_without_turn(jobs):
-    """True when the run has no turn job and one of its jobs ended with a result other than
-    `cancelled` or `skipped`: the run tested its commit, although no turn job records when."""
+    """True when the run has no turn job and one of its build, lint, test or gate jobs ended with a
+    result other than `cancelled` or `skipped`: the run tested its commit, although no turn job
+    records when. A finished preliminary job is not evidence."""
     if any(is_turn_job(j.get('name', '')) and j.get('conclusion') != 'skipped' for j in jobs):
         return False
-    return any(j.get('status') == 'completed' and j.get('conclusion') not in (None, 'cancelled', 'skipped') for j in jobs)
+    return any(j.get('status') == 'completed' and j.get('conclusion') not in (None, 'cancelled', 'skipped')
+               and is_work_job(j.get('name', '')) for j in jobs)
 
 
 def classify(run, jobs, now=None):
@@ -133,24 +142,28 @@ def classify(run, jobs, now=None):
         return 'waiting', None
     if turns:
         return 'ended', None
-    # No turn job: a run from before the turn existed, or with a turn of interval 0, is working; a
-    # run with no jobs yet has not reached its turn.
-    return ('running' if jobs else 'idle'), None
+    # No turn job: a run from before the turn existed, or with a turn of interval 0, is working once a
+    # build, lint, test or gate job has started. A run with no jobs yet, only queued ones, or only
+    # preliminary ones has not reached its turn (the jobs API can list those before the turn job).
+    return ('running' if any(is_work_job(j.get('name', '')) and j.get('status') not in ('queued', 'waiting', 'pending', 'requested')
+                             for j in jobs) else 'idle'), None
 
 
 def decide(own, tip, runs, jobs_of, now, interval, rerun, branch):
     """('run' | 'wait' | 'superseded', reason). `own` is this run (id, head_sha), `runs` the
     workflow's push runs on the default branch, newest first, `jobs_of(run)` a run's latest jobs.
     A re-run (`rerun`) tests its commit even if it is no longer the tip, and keeps no interval. A run
-    whose commit is no longer the tip still tests it when no newer run will test anything: the tip
-    did not start this workflow (a paths filter), or its turn was cancelled."""
+    whose commit is no longer the tip is superseded only by a newer run whose work has started; a
+    newer run that is still queued or waiting for its turn never ends it."""
     others = [r for r in runs if r['id'] != own['id']]
     behind = ''
     if not rerun and tip != own['head_sha']:
         for run in sorted((r for r in others if r['id'] > own['id']), key=lambda r: -r['id']):
             jobs = jobs_of(run)
-            state, start = classify(run, jobs, now)
-            if state in ('running', 'waiting', 'idle') or start or tested_without_turn(jobs):
+            _, start = classify(run, jobs, now)
+            # Only evidence that the newer run's work started ends this one: its turn ran `Start main CI`,
+            # or (no turn job) one of its jobs has a result. Queued or preliminary jobs never do.
+            if start or tested_without_turn(jobs):
                 return 'superseded', (f'{short(own["head_sha"])} is no longer the tip of {branch} (the tip is '
                                       f'{short(tip)}), and run {run["id"]} tests a newer commit')
         behind = f'; the tip {short(tip)} has no run of this workflow that will test it, so this run tests {short(own["head_sha"])}'
