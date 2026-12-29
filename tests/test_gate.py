@@ -483,6 +483,50 @@ class GateWorkflowTests(unittest.TestCase):
                     self.assertEqual(bool(actual), bool(name) and part == 'test')
 
 
+class LockfileInvariantTests(unittest.TestCase):
+    """The lockfile checks compare with HEAD, so a staged change to Cargo.lock fails them too."""
+    PR_LINT = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(), Loader=yaml.BaseLoader)
+
+    def check_run(self, steps, name):
+        return next(s['run'] for s in steps if s.get('name') == name)
+
+    def test_the_plain_lockfile_checks_compare_with_head(self):
+        for job in ('build', 'gate'):
+            with self.subTest(job=job):
+                steps = [s for s in JOBS[job]['steps'] if s.get('name') == 'Lockfile unchanged']
+                self.assertTrue(steps)
+                for s in steps:
+                    self.assertEqual(s['run'], 'git diff --exit-code HEAD -- Cargo.lock')
+        runs = [s['run'] for j in self.PR_LINT['jobs'].values() for s in j['steps'] if s.get('name') == 'Lockfile unchanged']
+        self.assertEqual(runs, ['git diff --exit-code HEAD -- Cargo.lock'])
+
+    def test_the_build_checks_the_lockfile_after_the_after_archive_command(self):
+        names = [s.get('name') for s in JOBS['build']['steps']]
+        after = names.index('Lockfile unchanged after the after-archive command')
+        self.assertGreater(after, names.index('After the archive'))
+        self.assertEqual(JOBS['build']['steps'][after]['run'], 'git diff --exit-code HEAD -- Cargo.lock')
+
+    def test_a_staged_lockfile_change_fails_the_check(self):
+        command = 'git diff --exit-code HEAD -- Cargo.lock'
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                               cwd=directory, check=True, capture_output=True)
+            lock = Path(directory, 'Cargo.lock')
+            lock.write_text('version = 4\n')
+            git('init', '-q')
+            git('add', 'Cargo.lock')
+            git('commit', '-q', '-m', 'lock')
+            def check(text):
+                return subprocess.run(['bash', '-c', text], cwd=directory, capture_output=True).returncode
+            self.assertEqual(check(command), 0)
+            lock.write_text('version = 4\n# changed\n')
+            git('add', 'Cargo.lock')
+            self.assertNotEqual(check(command), 0)
+            # The old, unstaged-only check passed this same state.
+            self.assertEqual(check('git diff --exit-code -- Cargo.lock'), 0)
+
+
 class GateCommandTests(unittest.TestCase):
     STEP = RUN_STEP
 
