@@ -155,6 +155,14 @@ class AccessibilityBlockTests(unittest.TestCase):
         self.assertTrue(written.endswith(example[1:]))
         self.assertEqual(self.check(), ([], []))
 
+    def test_write_refuses_a_symlinked_accessibility_file(self):
+        outside = self.app.parent / "outside.md"
+        outside.write_text("keep me\n", encoding="utf-8")
+        self.target.symlink_to(outside)
+        with self.assertRaises(RuntimeError):
+            self.write()
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep me\n")
+
     def test_a_repository_without_the_file_has_nothing_to_check(self):
         self.assertEqual(block.main(["check", "--directory", str(self.app), "--source", str(self.source)]), 0)
 

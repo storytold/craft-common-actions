@@ -136,6 +136,8 @@ def write_block(directory: str, source: str, revision: str | None) -> str:
     if content is None:
         raise RuntimeError(f"accessibility: could not read {SOURCE} at {sha}")
     path = target_file(directory)
+    if path.is_symlink():
+        raise RuntimeError("accessibility: ACCESSIBILITY.md is a symbolic link; refusing to write through it")
     current = ""
     if path.is_file():
         with path.open(encoding="utf-8", newline="") as handle:
