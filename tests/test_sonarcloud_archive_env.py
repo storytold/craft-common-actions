@@ -113,7 +113,7 @@ class SonarCloudArchiveEnvTests(unittest.TestCase):
     def test_reserved_prefix_names_are_rejected_before_cargo_runs(self):
         for value in ["__craft_archive_pairs=x", "__craft_archive_line=x", "__craft_archive_anything=x",
                       "GITHUB_OUTPUT=/tmp/x", "RUNNER_TEMP=/tmp/x", "PATH=/tmp", "nextest_config=/tmp/x",
-                      "test_status=0", "SAMPLED_RUST_TESTS=true"]:
+                      "test_status=0", "SAMPLED_RUST_TESTS=true", "CARGO_BUILD_JOBS=64"]:
             for step in (self.build_step, self.single_step):
                 with self.subTest(step=step["name"], value=value):
                     result, seen, argv = _run_build_step(step, value)
