@@ -157,5 +157,33 @@ Path('args.json').write_text(json.dumps(sys.argv[1:]))
         self.assertEqual(upload['with']['if-no-files-found'], 'error')
 
 
+class PlatformSwitchTests(unittest.TestCase):
+    """`has-macos`, `has-linux` and `has-flatpak` skip a platform, and a skipped platform does not
+    block the draft release. The Windows-only caller in #256 has no packaging scripts for the three."""
+
+    def test_each_platform_has_an_opt_out_that_defaults_to_on(self):
+        declared = DATA['on']['workflow_call']['inputs']
+        for name in ('has-macos', 'has-linux', 'has-flatpak'):
+            self.assertIn(name, declared)
+            self.assertEqual(declared[name]['type'], 'boolean')
+            self.assertEqual(declared[name]['default'], 'true')
+
+    def test_the_jobs_read_their_own_switch(self):
+        jobs = DATA['jobs']
+        self.assertIn('inputs.has-macos', jobs['macos']['if'])
+        self.assertIn('inputs.has-linux', jobs['linux']['if'])
+        self.assertIn('inputs.has-linux', jobs['flatpak']['if'])
+        self.assertIn('inputs.has-flatpak', jobs['flatpak']['if'])
+
+    def test_a_switched_off_platform_does_not_block_the_draft(self):
+        # The draft job keeps running when a platform job was skipped: `!cancelled()` replaces the
+        # implicit `success()` that would skip it, and a skipped macOS job satisfies the regression
+        # evidence gate only when macOS is switched off.
+        draft = DATA['jobs']['release']['if']
+        self.assertIn('!cancelled()', draft)
+        self.assertIn("!contains(needs.*.result, 'failure')", draft)
+        self.assertIn('!inputs.has-macos', draft)
+
+
 if __name__ == '__main__':
     unittest.main()
