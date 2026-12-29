@@ -509,7 +509,11 @@ for every app with the Linux OpenPGP signing target. The existing OpenPGP
 signer verifies same-run provenance and signs both the FreeBSD tarball and the
 native package for amd64 and arm64. Each download has a detached `.asc`
 signature and a checksum in the release. The native nightly installs the
-`<app>-nightly` command and uses the app's nightly profile.
+`<app>-nightly` command and uses the app's nightly profile. Like the Linux
+nightly packages, it also installs the app's desktop entry, AppStream metainfo and
+`assets/app-icon/<app>-nightly.png` (from `packaging/linux/ai.storyteller.<app>.desktop`
+and `.metainfo.xml.in`), named `<App> Nightly` under the id the nightly window
+reports, and without MIME types, so a nightly takes no file associations.
 
 The optional `architectures` input overrides the check matrix with a JSON array,
 for example `'["aarch64"]'` for a dedicated ARM check or
