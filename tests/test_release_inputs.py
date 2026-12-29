@@ -67,7 +67,7 @@ Path('args.json').write_text(json.dumps(sys.argv[1:]))
                 configured = {key: value for key, value in configured.items() if key in forwarded}
             env.update({key: resolve_inputs(value.replace(EXPRESSION, app_name), {'codegen-units': codegen_units})
                         for key, value in configured.items()})
-            env.update(VERSION='1.2.3', INPUT_VERSION='')
+            env.update(VERSION='1.2.3', INPUT_VERSION='', HOST_BUILD='false')
             # Model GitHub expression replacement in source as well as env so a
             # regression to interpolation executes the payload in this fixture.
             script = step['run'].replace(EXPRESSION, app_name)
@@ -126,6 +126,35 @@ Path('args.json').write_text(json.dumps(sys.argv[1:]))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(args, ['-tzf', 'dist/release/pdfcraft-server-1.2.3-linux-x86_64.tar.gz'])
         self.assertFalse(injected)
+
+
+    def test_server_version_override_failure_fails_the_job(self):
+        # The fallback runs when the first command fails; when both fail, the step must fail too.
+        result, args, _ = self.run_step('server', 'Apply version override', 'pdfcraft')
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(args, ['run', '--locked', '-q', '-p', 'xtask', '--', 'version', 'set', '1.2.3'])
+
+    def test_server_archive_check_fails_on_a_missing_or_bad_archive(self):
+        step = next(s for s in DATA['jobs']['server']['steps'] if s.get('name') == 'Check the archive')
+        script = step['run'].replace('${{ matrix.arch }}', 'x86_64')
+        for case in ('missing', 'bad'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if case == 'bad':
+                    (root / 'dist/release').mkdir(parents=True)
+                    (root / 'dist/release/pdfcraft-server-1.2.3-linux-x86_64.tar.gz').write_text('not a tarball')
+                result = subprocess.run(['bash', '-eu', '-c', script], cwd=root,
+                                        env=dict(os.environ, APP_NAME='pdfcraft', VERSION='1.2.3'),
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_server_uploads_exactly_its_archive(self):
+        job = DATA['jobs']['server']
+        upload = next(s for s in job['steps'] if s.get('uses', '').startswith('actions/upload-artifact@'))
+        self.assertEqual(upload['with']['path'],
+                         'dist/release/${{ inputs.app-name }}-server-${{ needs.version.outputs.version }}'
+                         '-linux-${{ matrix.arch }}.tar.gz')
+        self.assertEqual(upload['with']['if-no-files-found'], 'error')
 
 
 if __name__ == '__main__':
