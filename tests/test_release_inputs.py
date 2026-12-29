@@ -67,7 +67,7 @@ Path('args.json').write_text(json.dumps(sys.argv[1:]))
                 configured = {key: value for key, value in configured.items() if key in forwarded}
             env.update({key: resolve_inputs(value.replace(EXPRESSION, app_name), {'codegen-units': codegen_units})
                         for key, value in configured.items()})
-            env.update(VERSION='1.2.3', INPUT_VERSION='')
+            env.update(VERSION='1.2.3', INPUT_VERSION='', HOST_BUILD='false')
             # Model GitHub expression replacement in source as well as env so a
             # regression to interpolation executes the payload in this fixture.
             script = step['run'].replace(EXPRESSION, app_name)

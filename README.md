@@ -37,7 +37,7 @@ FreeBSD Cargo cache keeps a separate entry for each value. A value that is not a
 - **Windows** (x64, ARM64 MSI installer with WiX v5, CLI, Azure Trusted Signing). After packaging, `actions/msi-lint` fails the build, and so the draft, when an MSI custom action can start PowerShell or another script host.
 - **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm)
 - **Flatpak** (x86_64, aarch64 bundle generation)
-- **FreeBSD** (FreeBSD 15.1-STABLE VM build & packaging for x86_64 and aarch64; aarch64 is cross-compiled in the same x86_64 VM and set by default through `freebsd-architectures`, see #39)
+- **FreeBSD** (FreeBSD 15.1-STABLE VM build & packaging for x86_64 and aarch64; aarch64 is cross-compiled in the same x86_64 VM and set by default through `freebsd-architectures`, see #39; `freebsd-host-build: true` compiles on a Linux runner and packages in the VM, see [`freebsd.yml`](#4-freebsdyml))
 - **Arch Linux** (x86_64, aarch64 `.pkg.tar.zst` built via `makepkg` from release tarball, named by bundle id; set `has-arch: false` to skip)
 - **WebAssembly** (wasm32-unknown-unknown with Trunk). The `web` job compiles the app and uploads
   `dist/` with the unoptimized wasm; the `web-optimize` job runs Trunk's `wasm-opt` calls with the
@@ -465,6 +465,23 @@ because the native package takes its name and version from it; a name without
 `-<digits>.<digit>` after the app name, such as `v1.2.3`, fails the release job. The release job fails if an archive does not match its matrix
 architecture. Apps without a `package.sh` use the built-in packager, which already
 handles the cross target.
+
+`freebsd-host-build: true` (default `false`) in `release.yml` compiles the programs on a Linux
+runner. A `FreeBSD compile (<arch>)` job for each architecture runs `cargo build --release --locked`
+for the packages `<app-name>` and `<app-name>-cli` with clang and lld against a FreeBSD sysroot
+(`actions/freebsd-host-build`). The `FreeBSD <arch>` job then copies the programs into the VM and
+packages them there with `packaging/freebsd/package.sh --skip-build`. Artifact and package names do
+not change. On `x86_64` it first checks in the VM that both programs find their libraries and that
+`<app-name>-cli --version` runs; the `aarch64` programs are not started. The input requires:
+
+- Cargo packages named after `app-name` and `app-name-cli`, each with a program of the same name;
+- a `packaging/freebsd/package.sh` that accepts `--skip-build` and then leaves the programs in the
+  target folder unchanged; the job fails if it changes them. The compile job does not read Cargo
+  features or compiler flags from that script.
+
+The VM still installs the Rust toolchain, and the arm64 sysroot for `aarch64`: `package.sh` can run
+`xtask`, and the native package takes its dependencies from the sysroot's packages. No Cargo cache
+is restored or saved for these jobs. A failed compile job prevents the draft.
 
 FreeBSD 15.1 releases include a native `.pkg` beside each architecture’s `.tar.gz`.
 Both contain the same application build. The native package installs under
@@ -1888,6 +1905,7 @@ using `uses` cannot set `timeout-minutes`.
 | Release web build (cargo and wasm-bindgen) | 120 |
 | Release web-optimize (wasm-opt and packaging) | 45 |
 | Release FreeBSD | 300 |
+| Release FreeBSD compile on Linux (`freebsd-host-build`), per architecture | 180 |
 | Standalone FreeBSD build, test and optional package | 360 |
 | Standalone FreeBSD build on Linux (`host-build`), per architecture | 240 |
 | Windows ARM64 package / install | 180 / 30 |
