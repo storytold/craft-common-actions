@@ -206,7 +206,8 @@ class GreenMain(unittest.TestCase):
             (("run", "view", "2"), {"jobs": jobs[2]}),
             (("run", "view", "1"), {"jobs": jobs[1]}),
         ])
-        with mock.patch.object(cut_release, "gh_json", fake), mock.patch.object(cut_release, "say"):
+        with mock.patch.object(cut_release, "gh_json", fake), mock.patch.object(cut_release, "say"), \
+                mock.patch.object(cut_release.time, "sleep"):
             self.assertEqual(cut_release.green_main("storytold/demo", "CI"), "a" * 40)
 
     def test_no_run_with_work_is_an_error(self):
@@ -214,7 +215,8 @@ class GreenMain(unittest.TestCase):
             (("run", "list"), [{"databaseId": 1, "headSha": "a" * 40}]),
             (("run", "view"), {"jobs": SUPERSEDED}),
         ])
-        with mock.patch.object(cut_release, "gh_json", fake), mock.patch.object(cut_release, "say"):
+        with mock.patch.object(cut_release, "gh_json", fake), mock.patch.object(cut_release, "say"), \
+                mock.patch.object(cut_release.time, "sleep"):
             with self.assertRaises(SystemExit):
                 cut_release.green_main("storytold/demo", "CI")
 
@@ -245,11 +247,11 @@ class Publish(unittest.TestCase):
     def draft(self, names, target=None):
         return {"isDraft": True, "targetCommitish": target or self.SHA, "assets": [{"name": n} for n in names]}
 
-    def publish(self, reads, event="push", published=None):
+    def publish(self, reads, event="push", published=None, runs=None):
         """Runs wait_and_publish against fake gh. `published` is the previous release's asset names
         (None: there is no previous release); the previous release is resolved the way main() does."""
         table = [
-            (("run", "list"), [{"databaseId": 9, "headSha": self.SHA, "event": event}]),
+            (("run", "list"), runs if runs is not None else [{"databaseId": 9, "headSha": self.SHA, "event": event}]),
             (("run", "view"), {"status": "completed", "conclusion": "success", "jobs": [job("release / linux", "success")]}),
             (("release", "view", self.TAG), lambda: next(reads)),
             (("release", "list"), [] if published is None else [{"tagName": "v0.20.0", "name": "Demo v0.20.0"}]),
@@ -258,7 +260,8 @@ class Publish(unittest.TestCase):
         edits = []
         with mock.patch.object(cut_release, "gh_json", gh_fake(table)), \
                 mock.patch.object(cut_release, "sh", lambda *cmd, **kw: edits.append(cmd)), \
-                mock.patch.object(cut_release, "say"):
+                mock.patch.object(cut_release, "say"), \
+                mock.patch.object(cut_release.time, "sleep"):
             previous, _ = cut_release.previous_release("storytold/demo", "0.21.0", "Demo")
             cut_release.wait_and_publish("storytold/demo", self.SHA, self.TAG, previous)
         return edits
@@ -270,6 +273,12 @@ class Publish(unittest.TestCase):
     def test_a_release_run_that_was_not_a_push_is_refused(self):
         with self.assertRaises(SystemExit):
             self.publish(iter([self.draft(["a.zip"])]), event="workflow_dispatch")
+
+    def test_a_newer_dispatched_run_does_not_shadow_the_push_run(self):
+        runs = [{"databaseId": 10, "headSha": self.SHA, "event": "workflow_dispatch"},
+                {"databaseId": 9, "headSha": self.SHA, "event": "push"}]
+        edits = self.publish(iter([self.draft(["a.zip"]), self.draft(["a.zip"])]), runs=runs)
+        self.assertEqual(edits, [self.PUBLISH])
 
     def test_a_draft_that_changes_before_publishing_is_refused(self):
         with self.assertRaises(SystemExit):

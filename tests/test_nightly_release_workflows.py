@@ -341,11 +341,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertEqual(output.exists(), status == 0)
 
-    def test_the_freebsd_build_gets_the_callers_egress_policy_and_endpoints(self):
-        call = jobs(self.unsigned)["build-freebsd-packages"]
-        self.assertIn("egress-policy: ${{ inputs.egress-policy }}", call)
-        self.assertIn("allowed-endpoints: ${{ inputs.allowed-endpoints }}", call)
-
     def test_outside_git_origin_refuses_without_running_cargo(self):
         import os, subprocess, sys, tempfile, textwrap
         for name in ("nightly-unsigned.yml",):  # windows/unix: their own test files

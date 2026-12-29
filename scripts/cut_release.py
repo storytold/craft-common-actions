@@ -292,15 +292,14 @@ def wait_and_publish(repo: str, sha: str, tag: str, previous: str = "", allow_fe
     for _ in range(40):
         rows = gh_json("run", "list", "-R", repo, "--workflow", "release.yml", "--branch", "release",
                        "--json", "databaseId,headSha,event", "--limit", "20")
-        match = next((r for r in rows if r["headSha"] == sha), None)
+        # A dispatched test build at the same commit must not shadow the push run that cut the draft.
+        match = next((r for r in rows if r["headSha"] == sha and r["event"] == "push"), None)
         if match:
             rid = match["databaseId"]
             break
         time.sleep(15)
     if not rid:
         raise SystemExit(f"no release.yml run started for {sha}")
-    if match["event"] != "push":
-        raise SystemExit(f"release.yml run {rid} for {sha} was a {match['event']}, not the push that cut {tag}: not publishing")
     say(f"release.yml https://github.com/{repo}/actions/runs/{rid}")
     while gh_json("run", "view", str(rid), "-R", repo, "--json", "status")["status"] != "completed":
         time.sleep(120)
