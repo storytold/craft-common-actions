@@ -1516,8 +1516,12 @@ example; the caller keeps its triggers, concurrency and the `if` that decides wh
 - `nightly-check.yml`: an app's Nightly packaging suites without a feed run: its Python suite,
   `bash -n` and shellcheck of its nightly shell scripts, and its PowerShell suites on Windows.
 - `nightly-macos.yml`: builds the unsigned macOS Nightly (`packaging/macos/nightly.sh`) for
-  aarch64 and x86_64, checks it with `packaging/macos/nightly-verify.sh --expect unsigned` and keeps
-  the zip for seven days.
+  aarch64 and x86_64 on Apple silicon runners, checks each zip with
+  `packaging/macos/nightly-verify.sh --expect unsigned` on a Mac of its own architecture and keeps it
+  for seven days (`<app-name>-nightly-macos-<arch>-unsigned`). `nightly.sh --arch x86_64` runs under
+  Rosetta. Two more artifacts stay for seven days: the x86_64 zip before its check
+  (`<app-name>-nightly-macos-x86_64-unchecked-<attempt>`), and, when cargo wrote one, its report of
+  the time each crate took (`<app-name>-nightly-macos-<arch>-timings-<attempt>`).
 - `cache-prune.yml`: `actions/cache-prune` after each main CI attempt; with `refill-workflow`, it
   also starts that workflow on main when main has lost its cache entry (`refill-key-pattern`).
 - `cold-cache-clear.yml`: beside a nightly cold gate.yml run, deletes the old rolling crates entry
