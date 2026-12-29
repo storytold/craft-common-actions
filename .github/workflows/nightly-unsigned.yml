@@ -115,6 +115,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      run-attempt: ${{ github.run_attempt }}
     env:
       # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
       CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
@@ -187,6 +189,7 @@ jobs:
     outputs:
       platforms: ${{ steps.select.outputs.platforms }}
       linux-package-formats: ${{ steps.select-packages.outputs.formats }}
+      run-attempt: ${{ github.run_attempt }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -755,6 +758,19 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       build-date: ${{ steps.plan.outputs.build-date }}
     steps:
+      # Artifact names end in the attempt number and the signer reads one attempt. "Re-run failed jobs"
+      # keeps the outputs of the jobs that succeeded. Every build job needs git-sources and
+      # select-platforms, so all of them run again when either of those two does.
+      - &refuse-partial-linux-rerun
+        name: Refuse a rerun of only some build jobs
+        env:
+          SOURCES_ATTEMPT: ${{ needs.git-sources.outputs.run-attempt }}
+          PLATFORMS_ATTEMPT: ${{ needs.select-platforms.outputs.run-attempt }}
+        run: |
+          if [[ "$GITHUB_RUN_ATTEMPT" != "$SOURCES_ATTEMPT" && "$GITHUB_RUN_ATTEMPT" != "$PLATFORMS_ATTEMPT" ]]; then
+            echo "::error::attempt $GITHUB_RUN_ATTEMPT reruns only some build jobs, and the artifacts of one nightly must all come from one attempt; use \"Re-run all jobs\""
+            exit 1
+          fi
       - *build-macos-select-python-for-nightly-helpers
       - *build-macos-harden-runner
       - *build-macos-checkout
@@ -789,6 +805,7 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
     steps:
+      - *refuse-partial-linux-rerun
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -923,7 +940,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   attest-linux:
-    needs: build-linux
+    needs: [git-sources, select-platforms, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -934,6 +951,7 @@ jobs:
     outputs:
       unsigned-sha256: ${{ steps.subject.outputs.unsigned-sha256 }}
     steps:
+      - *refuse-partial-linux-rerun
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -997,6 +1015,7 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
     steps:
+      - *refuse-partial-linux-rerun
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1229,7 +1248,7 @@ jobs:
 
   build-linux-flatpak:
     name: Linux Flatpak ${{ matrix.arch }}
-    needs: [admit-app, select-platforms, build-linux-packages, build-linux-arch-intel]
+    needs: [admit-app, git-sources, select-platforms, build-linux-packages, build-linux-arch-intel]
     # The Arch job is skipped when the caller lists no arch format, so each result is checked here.
     if: >-
       !cancelled() && needs.build-linux-packages.result == 'success' &&
@@ -1249,6 +1268,7 @@ jobs:
           - { arch: x86_64, runner: ubuntu-24.04 }
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     steps:
+      - *refuse-partial-linux-rerun
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1422,7 +1442,7 @@ jobs:
 
   build-linux-arch-arm:
     name: Arch Linux aarch64
-    needs: [admit-app, select-platforms, build-linux-packages]
+    needs: [admit-app, git-sources, select-platforms, build-linux-packages]
     if: contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch') && needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -1430,6 +1450,7 @@ jobs:
       contents: read
       actions: read
     steps:
+      - *refuse-partial-linux-rerun
       - &build-linux-arch-harden-runner
         name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -1505,7 +1526,7 @@ jobs:
 
   build-linux-arch-intel:
     name: Arch Linux x86_64
-    needs: [admit-app, select-platforms, nightly-identity, build-linux-packages]
+    needs: [admit-app, git-sources, select-platforms, build-linux-packages]
     if: contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') && contains(fromJSON(needs.select-platforms.outputs.linux-package-formats), 'arch') && needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -1513,9 +1534,9 @@ jobs:
       contents: read
       actions: read
     env:
-      VERSION: ${{ needs.nightly-identity.outputs.version }}
       APP_NAME: ${{ inputs.app-name }}
     steps:
+      - *refuse-partial-linux-rerun
       - *build-linux-arch-harden-runner
       - *build-macos-checkout
       - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
@@ -1538,14 +1559,30 @@ jobs:
         run: |
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           python3 -I -B .nightly-tools/scripts/nightly_app.py names --app-name "$APP_NAME" >> "$GITHUB_OUTPUT"
+      - name: Find x86_64 tarball and read the version in its name
+        id: tarball
+        run: |
+          shopt -s nullglob
+          tarballs=()
+          for f in dist/arch-nightly/"$APP_NAME"-*-linux-x86_64.tar.gz; do
+            case "${f##*/}" in *-cli-*|*-server-*) ;; *) tarballs+=("$f") ;; esac
+          done
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::expected one x86_64 tarball in dist/arch-nightly, found ${#tarballs[@]}: ${tarballs[*]}"
+            exit 1
+          fi
+          version="${tarballs[0]##*/"$APP_NAME"-}"
+          echo "path=${tarballs[0]}" >> "$GITHUB_OUTPUT"
+          echo "version=${version%-linux-x86_64.tar.gz}" >> "$GITHUB_OUTPUT"
       - name: Build x86_64 Arch package with reviewed tooling revision
         env:
+          TARBALL: ${{ steps.tarball.outputs.path }}
+          VERSION: ${{ steps.tarball.outputs.version }}
           TARGET_ARCH: x86_64
           GITHUB_ACTION_PATH: ${{ github.workspace }}/.nightly-tools/actions/arch-package
         run: |
           set -euo pipefail
-          TARBALL="dist/arch-nightly/${APP_NAME}-${VERSION}-linux-x86_64.tar.gz" \
-            bash .nightly-tools/actions/arch-package/run.sh
+          bash .nightly-tools/actions/arch-package/run.sh
           package="dist/release/${APP_NAME}-${VERSION}-linux-x86_64.pkg.tar.zst"
           # A separate assignment keeps pipefail: a read or decompression error after partial output refuses.
           value="$(tar --zstd -xOf "$package" .PKGINFO | sed -n 's/^pkgname = //p')" || { echo "::error::could not read .PKGINFO of $package"; exit 1; }
@@ -1553,6 +1590,7 @@ jobs:
             --kind arch --value "$value" || { echo "::error::$package has the wrong pkgname"; exit 1; }
       - name: Smoke-test side-by-side install of the nightly and stable Arch packages
         env:
+          VERSION: ${{ steps.tarball.outputs.version }}
           GITHUB_ACTION_PATH: ${{ github.workspace }}/.nightly-tools/actions/arch-package
           APP: ${{ steps.names.outputs.app }}
           ARCH_PKG: ${{ steps.names.outputs.arch }}
@@ -1597,6 +1635,8 @@ jobs:
           retention-days: 1
       # Other callers: this job uploads the final x86_64 artifact, without the tarball.
       - name: Remove duplicate unsigned tarballs after packaging
+        env:
+          VERSION: ${{ steps.tarball.outputs.version }}
         run: rm -f dist/release/*-"${VERSION}"-linux-x86_64.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: >-
@@ -1611,12 +1651,13 @@ jobs:
   build-web:
     if: inputs.web-packages
     name: WebAssembly nightly ZIP
-    needs: nightly-identity
+    needs: [git-sources, select-platforms, nightly-identity]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
       contents: read
     steps:
+      - *refuse-partial-linux-rerun
       - *build-macos-harden-runner
       - *build-macos-checkout
       - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
@@ -1673,7 +1714,7 @@ jobs:
       allowed-endpoints: ${{ inputs.allowed-endpoints }}
 
   attest-linux-packages:
-    needs: [admit-app, select-platforms, build-linux, build-linux-packages, build-linux-flatpak, build-linux-arch-arm, build-linux-arch-intel, build-freebsd-packages, build-web]
+    needs: [admit-app, git-sources, select-platforms, build-linux, build-linux-packages, build-linux-flatpak, build-linux-arch-arm, build-linux-arch-intel, build-freebsd-packages, build-web]
     if: >-
       !cancelled() && contains(fromJSON(needs.select-platforms.outputs.platforms), 'linux-x86_64') &&
       needs.build-linux.result == 'success' &&
@@ -1691,6 +1732,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # A partial rerun of build-freebsd-packages is refused here: a job that calls a reusable
+      # workflow has no steps of its own.
+      - *refuse-partial-linux-rerun
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:

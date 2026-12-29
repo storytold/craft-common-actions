@@ -428,7 +428,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('name: nightly-unsigned-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}', build)
         self.assertLess(build.index('unpack-private'), build.index('main-seal'))
         attest = job_block(self.unsigned, 'attest-linux')
-        self.assertIn('needs: build-linux', attest)
+        self.assertIn('needs: [git-sources, select-platforms, build-linux]', attest)
         self.assertNotIn('ref: ${{ github.sha }}', attest)  # No application checkout beside OIDC.
         self.assertIn('id-token: write', attest); self.assertIn('main-subject --platform linux-x86_64', attest)
         self.assertIn('EXPECTED_COMPILER_SHA256: ${{ needs.build-linux.outputs.unsigned-sha256 }}', attest)
