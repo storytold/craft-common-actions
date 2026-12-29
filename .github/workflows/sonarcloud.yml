@@ -114,8 +114,9 @@ on:
           Newline-separated NAME=value environment variables for the instrumented coverage build
           (the sharded test archive, or the single-job cargo llvm-cov build), e.g.
           VECTORCRAFT_EMBED_FONTS=1 to compile fonts into the test binaries. Each name must be a
-          shell identifier; a malformed line fails the build. Empty sets none. Test shards do not
-          receive these variables.
+          shell identifier outside the reserved names the workflow itself uses; a malformed line
+          or a reserved name fails the build. Empty sets none. Test shards do not receive these
+          variables; the single-job build also runs its tests with them set.
         type: string
         required: false
         default: ""
@@ -400,7 +401,10 @@ jobs:
           # reach every cargo and rustc process; blank lines are skipped. Lines are collected first and
           # exported only after the working variables below exist. Those variables use the reserved
           # __craft_archive_ prefix, and names with that prefix are rejected, so no accepted NAME can
-          # collide with a working variable and lose or change its value during export.
+          # collide with a working variable and lose or change its value during export. Names the
+          # runner or this step itself relies on after export (GITHUB_*, RUNNER_*, PATH and the
+          # step's own variables) are likewise rejected, so an accepted line cannot redirect the
+          # step's bookkeeping or be silently overwritten by a later assignment.
           unset __craft_archive_pairs __craft_archive_line
           __craft_archive_pairs=()
           while IFS= read -r __craft_archive_line; do
@@ -409,10 +413,11 @@ jobs:
               echo "::error::archive-build-env lines must be NAME=value, got '$__craft_archive_line'"
               exit 1
             fi
-            if [[ "${BASH_REMATCH[1]}" == __craft_archive_* ]]; then
-              echo "::error::archive-build-env names must not use the reserved __craft_archive_ prefix, got '${BASH_REMATCH[1]}'"
-              exit 1
-            fi
+            case "${BASH_REMATCH[1]}" in
+              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|              ARCHIVE_BUILD_ENV|CARGO_FEATURES|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|              RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|nextest_config|test_status)
+                echo "::error::archive-build-env name '${BASH_REMATCH[1]}' is reserved for the workflow's own bookkeeping"
+                exit 1 ;;
+            esac
             __craft_archive_pairs+=("$__craft_archive_line")
           done <<< "$ARCHIVE_BUILD_ENV"
           # Feature flags live in positional parameters, which no NAME=value line can set.
@@ -952,7 +957,10 @@ jobs:
           # reach every cargo and rustc process; blank lines are skipped. Lines are collected first and
           # exported only after the working variables below exist. Those variables use the reserved
           # __craft_archive_ prefix, and names with that prefix are rejected, so no accepted NAME can
-          # collide with a working variable and lose or change its value during export.
+          # collide with a working variable and lose or change its value during export. Names the
+          # runner or this step itself relies on after export (GITHUB_*, RUNNER_*, PATH and the
+          # step's own variables) are likewise rejected, so an accepted line cannot redirect the
+          # step's bookkeeping or be silently overwritten by a later assignment.
           unset __craft_archive_pairs __craft_archive_line
           __craft_archive_pairs=()
           while IFS= read -r __craft_archive_line; do
@@ -961,10 +969,11 @@ jobs:
               echo "::error::archive-build-env lines must be NAME=value, got '$__craft_archive_line'"
               exit 1
             fi
-            if [[ "${BASH_REMATCH[1]}" == __craft_archive_* ]]; then
-              echo "::error::archive-build-env names must not use the reserved __craft_archive_ prefix, got '${BASH_REMATCH[1]}'"
-              exit 1
-            fi
+            case "${BASH_REMATCH[1]}" in
+              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|              ARCHIVE_BUILD_ENV|CARGO_FEATURES|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|              RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|nextest_config|test_status)
+                echo "::error::archive-build-env name '${BASH_REMATCH[1]}' is reserved for the workflow's own bookkeeping"
+                exit 1 ;;
+            esac
             __craft_archive_pairs+=("$__craft_archive_line")
           done <<< "$ARCHIVE_BUILD_ENV"
           # Feature flags live in positional parameters, which no NAME=value line can set.

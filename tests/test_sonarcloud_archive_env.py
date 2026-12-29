@@ -14,11 +14,11 @@ DATA = yaml.load((ROOT / ".github/workflows/sonarcloud.yml").read_text(), Loader
 # environment must not supply them, or the outcome depends on the machine running the tests.
 OBSERVED = ("VECTORCRAFT_EMBED_FONTS", "EMBED", "features", "pair", "archive_pairs", "archive_line")
 FAKE_CARGO = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$CARGO_ARGS"
 if [ "$1" = metadata ]; then echo '{"target_directory":"/nonexistent/target"}'; exit 0; fi
 if [ "$1" = llvm-cov ] && [ "$2" = show-env ]; then exit 0; fi
 if [ "$1" = nextest ] && [ "$2" = list ]; then echo '{"rust-build-meta":{"build-script-out-dirs":{}}}'; exit 0; fi
 printf '%s %s %s %s %s %s\\n' "${VECTORCRAFT_EMBED_FONTS-unset}" "${EMBED-unset}" "${features-unset}" "${pair-unset}" "${archive_pairs-unset}" "${archive_line-unset}" >> "$CARGO_CALLS"
-printf '%s\\n' "$*" >> "$CARGO_ARGS"
 exit 0
 """
 
@@ -87,7 +87,7 @@ class SonarCloudArchiveEnvTests(unittest.TestCase):
         value = "features=enabled\npair=enabled\narchive_pairs=enabled\narchive_line=enabled\nEMBED=last\n"
         for step in (self.build_step, self.single_step):
             with self.subTest(step=step["name"]):
-                result, seen, _ = _run_build_step(step, value)
+                result, seen, argv = _run_build_step(step, value)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(seen)
                 for line in seen:
@@ -104,19 +104,23 @@ class SonarCloudArchiveEnvTests(unittest.TestCase):
         for value in ["NO_EQUALS_SIGN", "1BAD=2", "BAD-NAME=2", "=value"]:
             for step in (self.build_step, self.single_step):
                 with self.subTest(step=step["name"], value=value):
-                    result, seen, _ = _run_build_step(step, value)
+                    result, seen, argv = _run_build_step(step, value)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("::error::archive-build-env lines must be NAME=value", result.stdout)
                     self.assertEqual(seen, [])
+                    self.assertEqual(argv, [])
 
     def test_reserved_prefix_names_are_rejected_before_cargo_runs(self):
-        for value in ["__craft_archive_pairs=x", "__craft_archive_line=x", "__craft_archive_anything=x"]:
+        for value in ["__craft_archive_pairs=x", "__craft_archive_line=x", "__craft_archive_anything=x",
+                      "GITHUB_OUTPUT=/tmp/x", "RUNNER_TEMP=/tmp/x", "PATH=/tmp", "nextest_config=/tmp/x",
+                      "test_status=0", "SAMPLED_RUST_TESTS=true"]:
             for step in (self.build_step, self.single_step):
                 with self.subTest(step=step["name"], value=value):
-                    result, seen, _ = _run_build_step(step, value)
+                    result, seen, argv = _run_build_step(step, value)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("reserved __craft_archive_ prefix", result.stdout)
+                    self.assertIn("is reserved for the workflow's own bookkeeping", result.stdout)
                     self.assertEqual(seen, [])
+                    self.assertEqual(argv, [])
 
     def test_empty_input_changes_nothing(self):
         result, seen, _ = _run_build_step(self.build_step, "")
