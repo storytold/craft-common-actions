@@ -388,7 +388,7 @@ def unreached(root, extra=()):
     for directory in nested_workspaces(root, [f for f in extra if f.resolve() not in reached]):
         try:
             scan_workspace(directory, root, extra, reached, seen)
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, NotImplementedError):
             continue  # A fixture's manifests can be broken on purpose.
     for f in extra:
         if f.is_file():
