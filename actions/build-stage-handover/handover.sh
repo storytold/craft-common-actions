@@ -18,7 +18,7 @@ import sys
 metadata = json.load(sys.stdin)
 for key in ("target_directory", "build_directory"):
     folder = metadata.get(key)
-    if folder and (Path(folder) / ".rustc_info.json").exists():
+    if folder and Path(folder).is_dir() and any(Path(folder).iterdir()):
         sys.exit(f"::error::{folder} already holds a build")
 '
   # -h sets the time of the symbolic link itself.

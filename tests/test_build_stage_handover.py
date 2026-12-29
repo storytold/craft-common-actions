@@ -108,7 +108,9 @@ class BuildStageHandoverTests(unittest.TestCase):
         source = self.root / "src/lib.rs"
         write(source, "")
         self.run_command("cargo", "generate-lockfile")
-        write(self.root / "build-output/.rustc_info.json", "{}")
+        self.env["CARGO_CACHE_RUSTC_INFO"] = "0"
+        self.run_command("cargo", "build", "--locked")
+        self.assertFalse((self.root / "build-output/.rustc_info.json").exists())
         before = source.stat().st_mtime_ns
         refused = self.handover("prepare", check=False)
         self.assertNotEqual(refused.returncode, 0)
