@@ -935,10 +935,10 @@ jobs:
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
       - name: Start socket-only test MySQL
-        if: steps.token.outputs.available == 'true' && inputs.shards <= 1 && inputs.mysql-test-url-env != ''
+        if: steps.token.outputs.available == 'true' && inputs.mysql-test-url-env != '' && (inputs.shards <= 1 || inputs.python-coverage-source != '' || inputs.python-coverage-script != '' || inputs.node-coverage-script != '')
         uses: storytold/craft-common-actions/actions/mysql-test-fixture@main
       - name: Export socket-only test MySQL URL
-        if: steps.token.outputs.available == 'true' && inputs.shards <= 1 && inputs.mysql-test-url-env != ''
+        if: steps.token.outputs.available == 'true' && inputs.mysql-test-url-env != '' && (inputs.shards <= 1 || inputs.python-coverage-source != '' || inputs.python-coverage-script != '' || inputs.node-coverage-script != '')
         shell: bash
         env:
           MYSQL_TEST_URL_ENV: ${{ inputs.mysql-test-url-env }}

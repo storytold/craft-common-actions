@@ -411,6 +411,14 @@ class SonarCloudTests(unittest.TestCase):
             self.assertLess(steps.index(export), steps.index(runner))
             self.assertIn("inputs.mysql-test-url-env != ''", start['if'])
             self.assertIn("inputs.mysql-test-url-env != ''", export['if'])
+            self.assertEqual(start['if'], export['if'])
+            if job == 'sonarcloud':
+                # Python and Node coverage run in this job at any shard count, so the
+                # fixture must start for them too, not only for unsharded Rust.
+                for enabled in ('inputs.shards <= 1', "inputs.python-coverage-source != ''",
+                                "inputs.python-coverage-script != ''",
+                                "inputs.node-coverage-script != ''"):
+                    self.assertIn(enabled, start['if'])
             self.assertIn('socket=/tmp/mysql.sock', export['run'])
             self.assertIn('>> "$GITHUB_ENV"', export['run'])
             # The variable name reaches GITHUB_ENV, so anything that is not a plain
