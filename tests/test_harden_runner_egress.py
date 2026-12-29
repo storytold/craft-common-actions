@@ -25,6 +25,7 @@ AUDIT = {
     ("freebsd-download-diagnostic.yml", "download"): FEW_RUNS,
     ("freebsd-toolchain-diagnostic.yml", "setup"): FEW_RUNS,
     ("gate.yml", "result"): NO_RUNS,
+    ("lockfile.yml", "lockfile"): NO_RUNS,
     ("main-ci-turn.yml", "turn"): NO_RUNS,
     ("nightly-diagnostics.yml", "metadata"): NEW_JOB,
     ("nightly-notify-website.yml", "notify-website"): NO_RUNS,

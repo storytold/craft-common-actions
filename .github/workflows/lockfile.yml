@@ -21,6 +21,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   lockfile:
     name: Lockfile is in sync
