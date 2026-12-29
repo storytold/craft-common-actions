@@ -121,6 +121,34 @@ class UnreachedRsTests(unittest.TestCase):
         git(self.root, "commit", "-qm", "vendor the patch")
         self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^"), (1, ["vendor/patched/src/orphan.rs"]))
 
+    def test_diff_mode_accepts_an_explicit_target_of_a_nested_workspace(self):
+        # A cargo-fuzz directory carries its own manifest and [workspace] and lists each target with
+        # [[bin]]. Its files are not candidates, but a change to one is checked, so its targets count.
+        write(self.root, {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/a"]\nexclude = ["crates/a/fuzz"]\n',
+            "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.1.0"\n',
+            "crates/a/src/lib.rs": "",
+            "crates/a/fuzz/Cargo.toml": '[package]\nname = "a-fuzz"\nversion = "0.1.0"\n\n[workspace]\n\n'
+                                        '[[bin]]\nname = "decode_avif"\npath = "fuzz_targets/decode_avif.rs"\n'
+                                        'test = false\ndoc = false\n',
+            "crates/a/fuzz/fuzz_targets/decode_avif.rs": "fn main() {}\n",
+        })
+        git(self.root, "init", "-q")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "base")
+        base = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+        write(self.root, {"crates/a/fuzz/fuzz_targets/decode_avif.rs": "fn main() { }\n"})
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "fuzz target")
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", base), (0, []))
+        # A changed file in the same nested workspace that no target lists is still reported.
+        write(self.root, {"crates/a/fuzz/fuzz_targets/orphan.rs": ""})
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "fuzz orphan")
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", base),
+                         (1, ["crates/a/fuzz/fuzz_targets/orphan.rs"]))
+
     def test_diff_mode_without_base_passes(self):
         self.assertEqual(run(self.root, "--mode", "diff"), (0, []))
 
