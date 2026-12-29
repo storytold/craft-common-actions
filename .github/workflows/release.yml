@@ -130,6 +130,11 @@ on:
         type: string
         required: false
         default: '["x86_64","aarch64"]'
+      freebsd-host-build:
+        description: "Compile the FreeBSD programs on a Linux runner and only package them in the VM; requires packaging/freebsd/package.sh --skip-build and app/app-cli Cargo packages that need no extra Cargo features"
+        type: boolean
+        required: false
+        default: false
       has-server:
         description: "Whether to build and release the headless Linux server"
         type: boolean
@@ -1324,10 +1329,154 @@ jobs:
           path: dist/release/*.pkg.tar.zst
           if-no-files-found: error
 
+  # With freebsd-host-build, a Linux runner compiles the programs and the freebsd job packages them.
+  freebsd-build:
+    name: FreeBSD compile (${{ matrix.arch }})
+    if: ${{ inputs.photocraft-024-draft-id == '' && inputs.has-freebsd && inputs.freebsd-host-build }}
+    needs: [version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.freebsd-architectures) }}
+    env:
+      APP_NAME: ${{ inputs.app-name }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_DATE: ${{ needs.version.outputs.date }}
+      BUILD_SHA: ${{ github.sha }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.freebsd.org:443
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            download.freebsd.org:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            pkg.freebsd.org:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load refreshed contributor credits
+        if: inputs.contributors-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.contributors-artifact }}
+          path: contributors
+      - name: Export the app's build variables
+        id: app-env
+        uses: storytold/craft-common-actions/actions/export-app-build-env@main
+        with:
+          app-name: ${{ inputs.app-name }}
+          version: ${{ needs.version.outputs.version }}
+          date: ${{ needs.version.outputs.date }}
+      - name: Check the FreeBSD host build inputs
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            x86_64 | aarch64) ;;
+            *)
+              echo "::error::unsupported FreeBSD architecture '$ARCH' in freebsd-architectures; use x86_64 or aarch64"
+              exit 1
+              ;;
+          esac
+          if ! grep -qs -e --skip-build packaging/freebsd/package.sh; then
+            echo "::error::freebsd-host-build needs a packaging/freebsd/package.sh that accepts --skip-build"
+            exit 1
+          fi
+      - name: Check out craft-fonts
+        if: inputs.craft-fonts-ref != ''
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ inputs.craft-fonts-ref }}
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - name: Configure apt mirrors
+        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
+      - name: Reclaim unused hosted toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / "$GITHUB_WORKSPACE"
+      - name: Add compressed swap
+        uses: $/actions/add-swap
+      - name: Set up the FreeBSD cross toolchain
+        timeout-minutes: 30
+        uses: $/actions/freebsd-host-build
+        with:
+          arch: ${{ matrix.arch }}
+          release: ${{ inputs.freebsd-release }}
+          # The libraries the VM's prepare step installs, and xorgproto for GTK's .pc files.
+          packages: libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib xorgproto
+      - name: Apply version override
+        if: inputs.version != ''
+        shell: bash
+        # The step above set CARGO_BUILD_TARGET, and xtask has to run on this machine.
+        run: |
+          env -u CARGO_BUILD_TARGET cargo xtask version set "$VERSION" ||
+            env -u CARGO_BUILD_TARGET cargo run --locked -q -p xtask -- version set "$VERSION"
+      - name: Build the FreeBSD programs
+        shell: bash
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          # The same 16 codegen units as the build in the VM when the input is empty.
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+          # The upload reads this folder, also when the app's Cargo configuration names another one.
+          cargo build --release --locked --target "$CARGO_BUILD_TARGET" --target-dir target -p "$APP_NAME" -p "$APP_NAME-cli"
+          # The upload fails only when both programs are missing.
+          ls -l "target/$CARGO_BUILD_TARGET/release/$APP_NAME" "target/$CARGO_BUILD_TARGET/release/$APP_NAME-cli"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freebsd-binaries-${{ matrix.arch }}
+          path: |
+            target/${{ matrix.arch }}-unknown-freebsd/release/${{ inputs.app-name }}
+            target/${{ matrix.arch }}-unknown-freebsd/release/${{ inputs.app-name }}-cli
+          if-no-files-found: error
+          # A second attempt of this job replaces the programs of the first.
+          overwrite: true
+
   freebsd:
     name: FreeBSD ${{ matrix.arch }}
-    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-freebsd) }}
-    needs: [version]
+    # A skipped freebsd-build is the build in the VM; a failed or canceled one stops this job.
+    if: ${{ !cancelled() && inputs.photocraft-024-draft-id == '' && inputs.has-freebsd && needs.version.result == 'success' && needs.freebsd-build.result == (inputs.freebsd-host-build && 'success' || 'skipped') }}
+    needs: [version, freebsd-build]
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
@@ -1353,6 +1502,7 @@ jobs:
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
       INPUT_VERSION: ${{ inputs.version }}
+      HOST_BUILD: ${{ inputs.freebsd-host-build }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.24.0
@@ -1461,6 +1611,13 @@ jobs:
           sudo swapon /craft-vm-swap
           swapon --show
           free -b
+      # Downloaded before the VM starts, and outside ~/work, which every guest step copies to the VM.
+      - name: Download the programs compiled on Linux
+        if: inputs.freebsd-host-build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: freebsd-binaries-${{ matrix.arch }}
+          path: ~/craft-freebsd-binaries
       # The VM action runs every ssh command with UserKnownHostsFile=/dev/null, so ssh prints
       # "Permanently added '[127.0.0.1]:10022'" on each connection. The action appends its own
       # entries to ~/.ssh/config after this one, and ssh keeps the first value it reads.
@@ -1485,7 +1642,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "HTTP_TIMEOUT APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_PROFILE_RELEASE_CODEGEN_UNITS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION ARCH ${{ steps.app-env.outputs.names }}"
+          envs: "HTTP_TIMEOUT APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_PROFILE_RELEASE_CODEGEN_UNITS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION HOST_BUILD ARCH ${{ steps.app-env.outputs.names }}"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR
@@ -1639,8 +1796,42 @@ jobs:
           # Compile and link a program against the installed standard library.
           printf 'fn main() {}\n' > "$X/std-check.rs"
           rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
+      # The paths are the ones package.sh reads a native and a cross build from.
+      - name: Copy the programs compiled on Linux to the guest
+        if: inputs.freebsd-host-build
+        timeout-minutes: 15
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          release=/var/tmp/craft-target/release
+          if [ "$ARCH" = aarch64 ]; then release=/var/tmp/craft-target/aarch64-unknown-freebsd/release; fi
+          # An artifact does not keep the executable bit.
+          chmod 755 ~/craft-freebsd-binaries/*
+          # shellcheck disable=SC2029
+          tar -C ~/craft-freebsd-binaries -cf - . |
+            ssh freebsd "mkdir -p $release && tar -xf - -C $release"
+          rm -rf ~/craft-freebsd-binaries
+      - name: Start the programs compiled on Linux
+        if: inputs.freebsd-host-build && matrix.arch == 'x86_64'
+        timeout-minutes: 5
+        shell: freebsd {0}
+        run: |
+          set -eu
+          for program in "$APP_NAME" "$APP_NAME-cli"; do
+            if ! libraries=$(ldd "/var/tmp/craft-target/release/$program") ||
+              printf '%s\n' "$libraries" | grep -q 'not found'; then
+              printf '%s\n' "$libraries"
+              echo "error: $program does not find its libraries on FreeBSD" >&2
+              exit 1
+            fi
+          done
+          "/var/tmp/craft-target/release/$APP_NAME-cli" --version
       - name: Restore FreeBSD release Cargo cache
         id: cargo-cache
+        # The programs compiled on Linux need no Cargo cache; without a restore, none is saved.
+        if: ${{ !inputs.freebsd-host-build }}
         continue-on-error: true
         timeout-minutes: 10
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
@@ -1684,7 +1875,15 @@ jobs:
           rel="${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
           export CRAFT_FONTS_DIR="$PWD/craft-fonts" CRAFT_FONTS_REQUIRED=1
           if [ -f craft-i18n.rev ]; then export CRAFT_I18N_DIR="$PWD/craft-i18n" CRAFT_I18N_REQUIRED=1; fi
-          if [ -f packaging/freebsd/package.sh ]; then
+          if [ "$HOST_BUILD" = true ]; then
+            # A script that compiles or links again would package other programs than the checked ones.
+            compiled=$(cksum "$CARGO_TARGET_DIR/$rel/$APP_NAME" "$CARGO_TARGET_DIR/$rel/$APP_NAME-cli")
+            bash packaging/freebsd/package.sh --skip-build
+            if [ "$(cksum "$CARGO_TARGET_DIR/$rel/$APP_NAME" "$CARGO_TARGET_DIR/$rel/$APP_NAME-cli")" != "$compiled" ]; then
+              echo "error: packaging/freebsd/package.sh --skip-build changed the programs compiled on Linux" >&2
+              exit 1
+            fi
+          elif [ -f packaging/freebsd/package.sh ]; then
             bash packaging/freebsd/package.sh
           else
             set -- -p "$APP_NAME"
@@ -2219,7 +2418,7 @@ jobs:
           save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
         if: inputs.version != ''
-        run: cargo xtask version set "$VERSION" || cargo run --locked -q -p xtask -- version set "$VERSION" || true
+        run: cargo xtask version set "$VERSION" || cargo run --locked -q -p xtask -- version set "$VERSION"
       - name: Build and package (tar.gz)
         run: packaging/server/package.sh
       - name: Check the archive
@@ -2227,18 +2426,18 @@ jobs:
         env:
           APP_NAME: ${{ inputs.app-name }}
         run: |
-          tar -tzf "dist/release/$APP_NAME-server-$VERSION-linux-${{ matrix.arch }}.tar.gz" || true
+          tar -tzf "dist/release/$APP_NAME-server-$VERSION-linux-${{ matrix.arch }}.tar.gz"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-server-linux-${{ matrix.arch }}
-          path: dist/release/*.tar.gz
+          path: dist/release/${{ inputs.app-name }}-server-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   release:
     timeout-minutes: 10
     name: Draft GitHub Release
     if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}
-    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, web-optimize, server]
+    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd-build, freebsd, web, web-optimize, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     permissions:

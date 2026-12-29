@@ -82,7 +82,7 @@ on:
         required: false
         default: ""
       host-build:
-        description: "Compile the workspace and its tests for FreeBSD on the Linux runner and only run the x86_64 tests in the VM, instead of compiling in the VM. Needs test-runner nextest; not available with custom-test-command, nightly-app or doc tests"
+        description: "Compile the workspace and its tests for FreeBSD on the Linux runner and only run the x86_64 tests in the VM, instead of compiling in the VM. Needs test-runner nextest; not available with custom-test-command or doc tests. With nightly-app, which then needs skip-tests, it compiles only the nightly program and the VM packages it for each architecture"
         type: boolean
         required: false
         default: false
@@ -120,7 +120,8 @@ env:
 jobs:
   # With host-build, the Linux runner compiles the workspace for both architectures, and the
   # `freebsd` job runs the x86_64 tests from the archive this job uploads. The runner's compilers
-  # get all of its memory, which the 20 GB guest shares with the host's swap file.
+  # get all of its memory, which the 20 GB guest shares with the host's swap file. For a nightly
+  # this job compiles only the app's program, and the `freebsd` job packages it.
   host-build:
     name: FreeBSD 15 ${{ matrix.arch }} (build on Linux)
     if: inputs.host-build
@@ -186,6 +187,7 @@ jobs:
           TEST_RUNNER: ${{ inputs.test-runner }}
           CUSTOM_TESTS: ${{ inputs.custom-test-command != '' }}
           NIGHTLY_APP: ${{ inputs.nightly-app }}
+          SKIP_TESTS: ${{ inputs.skip-tests }}
         run: |
           case "$ARCH" in
             x86_64|aarch64) ;;
@@ -195,8 +197,12 @@ jobs:
             1|2|3|4) ;;
             *) echo "::error::build-jobs must be an integer from 1 to 4"; exit 1 ;;
           esac
-          if [ "$TEST_RUNNER" != nextest ] || [ "$CUSTOM_TESTS" = true ] || [ -n "$NIGHTLY_APP" ]; then
-            echo "::error::host-build needs test-runner nextest, without custom-test-command or nightly-app"
+          if [ "$TEST_RUNNER" != nextest ] || [ "$CUSTOM_TESTS" = true ]; then
+            echo "::error::host-build needs test-runner nextest, without custom-test-command"
+            exit 1
+          fi
+          if [ -n "$NIGHTLY_APP" ] && [ "$SKIP_TESTS" != true ]; then
+            echo "::error::host-build with nightly-app needs skip-tests"
             exit 1
           fi
       - uses: actions/checkout@v7.0.1
@@ -246,7 +252,28 @@ jobs:
             echo "CRAFT_I18N_DIR=$PWD/craft-i18n" >> "$GITHUB_ENV"
             echo "CRAFT_I18N_REQUIRED=1" >> "$GITHUB_ENV"
           fi
+      - name: Compile the nightly program
+        if: inputs.nightly-app != ''
+        timeout-minutes: 180
+        uses: $/actions/freebsd-package
+        with:
+          arch: ${{ matrix.arch }}
+          nightly-app: ${{ inputs.nightly-app }}
+          nightly-date: ${{ inputs.nightly-date }}
+          nightly-version: ${{ inputs.nightly-version }}
+          nightly-compile: true
+      - name: Upload the nightly program
+        if: inputs.nightly-app != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freebsd-nightly-program-${{ matrix.arch }}
+          path: .craft-nightly/output/
+          retention-days: 3
+          if-no-files-found: error
+          # A second attempt of this job replaces the program of the first.
+          overwrite: true
       - name: Build the workspace and its tests
+        if: inputs.nightly-app == ''
         timeout-minutes: 180
         shell: bash
         run: |
@@ -426,11 +453,12 @@ jobs:
 
   # With host-build, this job runs the tests that `host-build` compiled and checks the package, both
   # for x86_64 only. It starts when the aarch64 build failed too; without the x86_64 archive it
-  # stops before the download.
+  # stops before the download. For a nightly it packages the program of each architecture, once
+  # `host-build` has compiled them all.
   freebsd:
-    name: FreeBSD 15 ${{ matrix.arch }} (${{ inputs.host-build && 'test' || 'build + test' }})
+    name: FreeBSD 15 ${{ matrix.arch }} (${{ inputs.host-build && (inputs.nightly-app != '' && 'package' || 'test') || 'build + test' }})
     needs: host-build
-    if: ${{ !cancelled() && (!inputs.host-build || ((!inputs.skip-tests || inputs.run-package-check) && (inputs.architectures == '' || contains(inputs.architectures, 'x86_64')))) }}
+    if: ${{ !cancelled() && (!inputs.host-build || (inputs.nightly-app != '' && needs.host-build.result == 'success') || (inputs.nightly-app == '' && (!inputs.skip-tests || inputs.run-package-check) && (inputs.architectures == '' || contains(inputs.architectures, 'x86_64')))) }}
     runs-on: ubuntu-latest
     # With run-package-check, the x86_64 leg builds and tests in up to 260 minutes and then
     # builds the release package in 53 to 81 more. GitHub stops a hosted job at 360 minutes.
@@ -438,7 +466,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.host-build && '["x86_64"]' || inputs.architectures != '' && inputs.architectures || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["x86_64"]' || '["x86_64","aarch64"]')) }}
+        arch: ${{ fromJSON(inputs.host-build && inputs.nightly-app == '' && '["x86_64"]' || inputs.architectures != '' && inputs.architectures || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["x86_64"]' || '["x86_64","aarch64"]')) }}
     env:
       CARGO_BUILD_EXTRA_ARGS: ${{ inputs.cargo-build-extra-args }}
       CARGO_TEST_EXTRA_ARGS: ${{ inputs.cargo-test-extra-args }}
@@ -529,6 +557,14 @@ jobs:
         with:
           name: ${{ needs.host-build.outputs.tests }}
           path: ~/craft-freebsd-tests
+      - name: Download the nightly program compiled on Linux
+        if: inputs.host-build && inputs.nightly-app != ''
+        timeout-minutes: 15
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: freebsd-nightly-program-${{ matrix.arch }}
+          path: /var/tmp/craft-freebsd-nightly
+          digest-mismatch: error
       # Validate environment data before starting the VM. Never interpolate it into shell source.
       - name: Validate build concurrency
         shell: bash
@@ -1435,6 +1471,7 @@ jobs:
           nightly-app: ${{ inputs.nightly-app }}
           nightly-date: ${{ inputs.nightly-date }}
           nightly-version: ${{ inputs.nightly-version }}
+          nightly-program: ${{ inputs.host-build && inputs.nightly-app != '' && '/var/tmp/craft-freebsd-nightly' || '' }}
       - name: Upload unsigned FreeBSD nightly assets
         if: inputs.nightly-app != ''
         uses: actions/upload-artifact@v7.0.2
