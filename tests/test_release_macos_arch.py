@@ -248,7 +248,8 @@ class MacosArchitecturesTests(unittest.TestCase):
         self.assertEqual(
             draft['if'],
             "${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && "
-            "!contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}",
+            "!contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || "
+            "!inputs.has-macos || needs.macos.result == 'success') }}",
         )
         self.assertEqual(MACOS['outputs']['approved-regression-candidate'], '${{ steps.macos-regression.outputs.approved-candidate }}')
         draft_action = next(s for s in draft['steps'] if s.get('uses') == '$/actions/draft-release')
