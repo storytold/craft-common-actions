@@ -851,15 +851,16 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
         inputs.update({"skip-tests": True, "custom-test-command": "cargo test\necho 'done'"})
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
-            for policy, hosts in [("audit", ""), ("block", "example.org:443\nexample.net:443")]:
-                inputs.update({"egress-policy": policy, "allowed-endpoints": hosts})
+            for policy, hosts, git_cli in [("audit", "", False), ("block", "example.org:443\nexample.net:443", True)]:
+                inputs.update({"egress-policy": policy, "allowed-endpoints": hosts, "cargo-git-fetch-with-cli": git_cli})
                 output.write_text("")
                 subprocess.run(["bash", "-eo", "pipefail", "-c", prepare["run"]], check=True,
                                env=dict(os.environ, BUILD_INPUTS=json.dumps(inputs), GITHUB_OUTPUT=str(output)))
                 lines = output.read_text().splitlines()
                 self.assertEqual(lines[0], "configuration<<EOF")
                 self.assertEqual(lines[-1], "EOF")
-                expected = {k: v for k, v in inputs.items() if k not in ("egress-policy", "allowed-endpoints")}
+                expected = {k: v for k, v in inputs.items()
+                            if k not in ("egress-policy", "allowed-endpoints", "cargo-git-fetch-with-cli")}
                 self.assertEqual("\n".join(lines[1:-1]), json.dumps(expected, indent=2))
         cache = [step for step in steps if "/freebsd-cargo-cache@" in step.get("uses", "")]
         self.assertEqual(len(cache), 3)

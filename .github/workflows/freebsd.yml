@@ -86,6 +86,11 @@ on:
         type: boolean
         required: false
         default: false
+      cargo-git-fetch-with-cli:
+        description: "Fetch git dependencies with the git command instead of cargo's own transport, for a repository that needs git's credentials or configuration. Sets CARGO_NET_GIT_FETCH_WITH_CLI"
+        type: boolean
+        required: false
+        default: false
       egress-policy:
         description: "Harden-Runner egress policy for this workflow's Linux jobs that build the caller's code. `audit` (default) only reports outbound connections. `block` lets them reach only the shared allow list in this workflow plus `allowed-endpoints`. Windows and macOS legs always audit"
         type: string
@@ -106,6 +111,9 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
   # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
   HTTP_TIMEOUT: 60
 
@@ -136,7 +144,7 @@ jobs:
       # Build script output stays there too when the caller configures a separate build directory.
       CARGO_BUILD_BUILD_DIR: /var/tmp/craft-tests/target
       # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
-      CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
+      CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -442,6 +450,8 @@ jobs:
       CARGO_TARGET_DIR: /var/tmp/craft-target
       CARGO_INCREMENTAL: 0
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
+      # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+      CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -609,7 +619,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ inputs.nightly-app != '' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "HTTP_TIMEOUT CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
+          envs: "HTTP_TIMEOUT GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME CARGO_NET_GIT_FETCH_WITH_CLI CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR
@@ -764,7 +774,7 @@ jobs:
           printf 'fn main() {}\n' > "$X/std-check.rs"
           rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
       # Keep the previous JSON layout and input order for compatible cache entries.
-      - name: Exclude network policy from the FreeBSD build configuration
+      - name: Exclude network settings from the FreeBSD build configuration
         id: cache-config
         shell: bash
         env:
@@ -772,7 +782,7 @@ jobs:
         run: |
           {
             echo 'configuration<<EOF'
-            jq 'del(."egress-policy", ."allowed-endpoints")' <<< "$BUILD_INPUTS"
+            jq 'del(."egress-policy", ."allowed-endpoints", ."cargo-git-fetch-with-cli")' <<< "$BUILD_INPUTS"
             echo EOF
           } >> "$GITHUB_OUTPUT"
       # The restore copies the debug profile's dependency artifacts into the guest. A restore that

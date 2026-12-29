@@ -1844,12 +1844,25 @@ SonarCloud, release, nightly, FreeBSD and Windows workflows set `HTTP_TIMEOUT: 6
 jobs and keep cargo's default number of retries.
 
 From Rust 1.101 cargo fetches git dependencies with the `git` command by default and passes it no
-timeout. The gate commands and the `check-git-sources` action set
+timeout. The gate commands, the caller's `setup-command` and the `check-git-sources` action set
 `CARGO_NET_GIT_FETCH_WITH_CLI=false`, which keeps cargo's own transport, unless the caller's `env`
-sets another value. `freebsd.yml`'s `host-build` jobs and the git dependency checks of the release
-and nightly workflows always set it. The variable takes precedence over
-`net.git-fetch-with-cli` in a Cargo config file, so a repository that needs the `git` command sets
-`CARGO_NET_GIT_FETCH_WITH_CLI=true` in `env`.
+sets another value. `sonarcloud.yml`, `freebsd.yml` and `windows-arm64.yml` set it from their input
+`cargo-git-fetch-with-cli` (a boolean, default `false`), because a reusable workflow does not get the
+`env` of the workflow that calls it. `windows-diagnose.yml` and the git dependency checks of the
+release and nightly workflows always set it to `false`. The variable takes precedence over
+`net.git-fetch-with-cli` in a Cargo config file, so a repository that needs the `git` command, for
+its credentials or configuration, sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` in `gate.yml`'s `env`
+input and passes `cargo-git-fetch-with-cli: true` to those three workflows. `HTTP_TIMEOUT` does not
+end a stalled fetch of the `git` command. Over HTTPS the limit in the next paragraph does; a fetch
+over SSH has no limit.
+
+The `git` command, which `actions/checkout` runs too, has no limit of its own for a stalled
+transfer. The reusable workflows with a checkout, except the release, nightly and Flatpak image
+ones, set `GIT_HTTP_LOW_SPEED_LIMIT: 10000` and `GIT_HTTP_LOW_SPEED_TIME: 60`: git gives up on a
+transfer that stays under 10,000 bytes per second for 60 seconds, and `actions/checkout` tries a
+failed fetch again, three times in all. The limit starts once the connection is set up; a server
+that never finishes the TLS handshake ends the attempt after curl's own 300 seconds. A caller's own
+jobs, outside these workflows, need the two variables in their `env`.
 
 SonarCloud callers whose instrumented workspace tests exceed the 150-minute
 default can pass a larger `timeout-minutes` under the calling job's `with`. This
