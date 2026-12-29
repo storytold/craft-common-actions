@@ -35,6 +35,16 @@ on:
         description: "Trunk version used by this caller's web packager"
         type: string
         default: "0.21.14"
+      egress-policy:
+        description: "Harden-Runner egress policy for this workflow's Linux jobs that build the caller's code. `audit` (default) only reports outbound connections. `block` lets them reach only the shared allow list in this workflow plus `allowed-endpoints`. Windows and macOS legs always audit"
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra `host:port` entries, separated by spaces or newlines, that the Linux build jobs may reach under `egress-policy: block`, on top of the shared list. Wildcards only as a leading `*.`"
+        type: string
+        required: false
+        default: ""
     outputs:
       unsigned-artifact-id:
         value: ${{ jobs.build.outputs.artifact-id }}
@@ -53,6 +63,8 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
+  HTTP_TIMEOUT: 60
 jobs:
   admit-app:
     # The allowlist: only a reviewed nightly-apps.json row with targets, for its own repository,
@@ -65,9 +77,13 @@ jobs:
       ok: ${{ steps.admit.outputs.ok }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Bind immutable defining workflow before any shared code
         env:
           DEFINING_REPOSITORY: ${{ job.workflow_repository }}
@@ -99,15 +115,33 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    env:
+      # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            crates.io:443
+            index.crates.io:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - name: Install Rust
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
       - name: Git dependencies come from storytold
         run: |
           set -euo pipefail
@@ -154,6 +188,10 @@ jobs:
       platforms: ${{ steps.select.outputs.platforms }}
       linux-package-formats: ${{ steps.select-packages.outputs.formats }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Require a JSON array of distinct supported platform IDs
         id: select
         env:
@@ -207,6 +245,10 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       unsigned-sha256: ${{ steps.seal.outputs.unsigned-sha256 }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -317,6 +359,10 @@ jobs:
     outputs:
       unsigned-sha256: ${{ steps.subject.outputs.unsigned-sha256 }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - name: Bind defining workflow without loading application code
         env:
@@ -380,9 +426,20 @@ jobs:
           python-version: '3.13'
       - &build-macos-harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            crates.io:443
+            index.crates.io:443
+            release-assets.githubusercontent.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - &build-macos-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -503,6 +560,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - &attest-macos-bind-defining-workflow-without-loading-application-code
         name: Bind defining workflow without loading application code
@@ -646,6 +707,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - *attest-macos-bind-defining-workflow-without-loading-application-code
       - *attest-macos-checkout
@@ -696,9 +761,35 @@ jobs:
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -810,6 +901,10 @@ jobs:
     outputs:
       unsigned-sha256: ${{ steps.subject.outputs.unsigned-sha256 }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - name: Bind defining workflow without loading application code
         env:
@@ -874,9 +969,38 @@ jobs:
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            auth.docker.io:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            production.cloudfront.docker.com:443
+            registry-1.docker.io:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -1128,9 +1252,32 @@ jobs:
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            dl.flathub.org:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            raw.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -1275,9 +1422,17 @@ jobs:
       actions: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            auth.docker.io:443
+            production.cloudfront.docker.com:443
+            registry-1.docker.io:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -1362,6 +1517,7 @@ jobs:
       - uses: storytold/craft-common-actions/actions/install-trunk@main
         with:
           trunk-version: ${{ inputs.trunk-version }}
+      - uses: storytold/craft-common-actions/actions/install-wasm-bindgen@main
       - name: Package the browser app with the producer's nightly identity
         env:
           VERSION: ${{ needs.build-linux.outputs.version }}
@@ -1417,6 +1573,10 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
       - name: Bind defining workflow without loading application code
         env:

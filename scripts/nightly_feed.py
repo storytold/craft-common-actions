@@ -300,7 +300,8 @@ def stage_feed(feed, artifacts, output):
     for path in sorted(output.iterdir()):
         size, digest = digest_file(output, path.name)
         sums.append(f"{digest}  {path.name}\n")
-    with open(owned_path(output / "SHA256SUMS.txt"), "x", encoding="utf-8") as destination:
+    # Publication compares the raw checksum manifest, so every runner must write LF.
+    with open(owned_path(output / "SHA256SUMS.txt"), "x", encoding="utf-8", newline="\n") as destination:
         destination.writelines(sums)
 
 
@@ -494,7 +495,7 @@ def stage_feed_v2(registry, ident, version, feed, artifacts, output, *, extra_as
     for path in sorted(Path(output).iterdir()):
         if path.name != 'SHA256SUMS.txt':
             _, digest = digest_file(output, path.name); sums.append(f'{digest}  {path.name}\n')
-    with open(owned_path(output/'SHA256SUMS.txt'),'w',encoding='utf-8') as stream:
+    with open(owned_path(output/'SHA256SUMS.txt'),'w',encoding='utf-8',newline='\n') as stream:
         stream.writelines(sums)
 
 def prepare(registry, app, cargo, timestamp, environment):

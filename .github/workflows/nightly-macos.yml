@@ -1,0 +1,127 @@
+name: "Nightly macOS build"
+
+# Builds an app's unsigned native Nightly (packaging/macos/nightly.sh) on hosted macOS runners, one
+# per architecture, and checks the archive as the Launcher unpacks it, ending with the bundle's
+# version query (packaging/macos/nightly-verify.sh --expect unsigned). No secrets and no
+# environment: the real Nightly is signed and notarized by the release-ref signer
+# (nightly-release.yml), which calls packaging/macos/nightly-sign.sh. The caller keeps its own
+# triggers and decides when to build (the `full-ci` label, say):
+#
+#   jobs:
+#     build:
+#       if: >-
+#         github.event_name == 'workflow_dispatch' ||
+#         (contains(github.event.pull_request.labels.*.name, 'full-ci') &&
+#          (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+#       permissions: { contents: read }
+#       uses: storytold/craft-common-actions/.github/workflows/nightly-macos.yml@main
+#       with:
+#         app-name: vectorcraft
+#         craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: "The app's lower-case name: the archive is `<app-name>-<version>-macos-<arch>-nightly.zip`, and the build reads `<APP-NAME>_VERSION`, `_BUILD_SHA`, `_BUILD_DATE` and `_BUILD_CHANNEL`"
+        type: string
+        required: true
+      craft-fonts-ref:
+        description: "The craft-fonts commit, the release's pin, so the bundle's notices match a shipped build"
+        type: string
+        required: true
+      timeout-minutes:
+        description: "Time limit of each build"
+        type: number
+        required: false
+        default: 180
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Nightly .app (${{ matrix.arch }}, unsigned)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      NIGHTLY_ARCH: ${{ matrix.arch }}
+      APP_NAME: ${{ inputs.app-name }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      HTTP_TIMEOUT: 60
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ inputs.craft-fonts-ref }}
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: ${{ matrix.arch }}-apple-darwin
+      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      # A version of the prepared Nightly form for this commit; the real one comes from the feed's
+      # identity job. Only nightly.sh's input checks read it.
+      - name: Prepare a Nightly identity for this commit
+        id: identity
+        run: |
+          set -euo pipefail
+          if [[ ! "$APP_NAME" =~ ^[a-z][a-z0-9]*$ ]]; then
+            echo "::error::app-name must be lower-case letters and digits"
+            exit 1
+          fi
+          prefix=$(tr '[:lower:]' '[:upper:]' <<<"$APP_NAME")
+          base="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"].split("-")[0])')"
+          sha="$(git rev-parse HEAD)"
+          date="$(date -u +%Y-%m-%d)"
+          version="$base-nightly.${date//-/}.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.g${sha:0:12}"
+          {
+            echo "${prefix}_BUILD_SHA=$sha"
+            echo "${prefix}_BUILD_DATE=$date"
+            echo "${prefix}_VERSION=$version"
+          } >>"$GITHUB_ENV"
+          echo "zip=$APP_NAME-$version-macos-$NIGHTLY_ARCH-nightly.zip" >>"$GITHUB_OUTPUT"
+          echo "prefix=$prefix" >>"$GITHUB_OUTPUT"
+      - name: Build the unsigned Nightly bundle
+        env:
+          PREFIX: ${{ steps.identity.outputs.prefix }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/nightly-targets
+          DIST: ${{ runner.temp }}/nightly-dist
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+        run: |
+          set -euo pipefail
+          export "${PREFIX}_BUILD_CHANNEL=nightly-v1"
+          bash packaging/macos/nightly.sh --arch "$NIGHTLY_ARCH"
+      - name: Check the archive and the bundle's version
+        env:
+          ZIP: ${{ steps.identity.outputs.zip }}
+        run: bash packaging/macos/nightly-verify.sh --expect unsigned --input "$RUNNER_TEMP/nightly-dist/$ZIP"
+      # Keeps the verified unsigned zip briefly for keyless signer tests and hand testing. Unsigned only.
+      - name: Keep the unsigned archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.app-name }}-nightly-macos-${{ matrix.arch }}-unsigned
+          path: ${{ runner.temp }}/nightly-dist/${{ steps.identity.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

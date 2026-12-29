@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import zipfile
 import nightly_app as apps
 import nightly_artifacts as a
@@ -54,6 +55,50 @@ def command(argv, *, stdin=None, env=None, timeout=3900):
     n.require(len(result.stdout) <= n.MAX_JSON_BYTES and len(result.stderr) <= n.MAX_JSON_BYTES,
               'signing tool output exceeds bound')
     return result.stdout.decode('utf-8-sig').strip()
+
+
+# Stapler and Gatekeeper look the notarization ticket up in Apple's CloudKit service, which can lag or
+# drop the connection for minutes right after notarization. A failed lookup is retried within a shared
+# deadline; a verdict that is read is never retried, so every content check below stays strict.
+LOOKUP_ATTEMPTS = 6
+LOOKUP_WAIT = 30  # seconds before the 2nd attempt; each later wait is one step longer (30+60+...+150 s)
+LOOKUP_TIMEOUT = 120  # seconds per stapler or spctl attempt
+LOOKUP_BUDGET = 900  # shared seconds across stapler and spctl so both fit inside the 20-minute verify jobs
+
+
+def _lookup_timeout(deadline, last_error):
+    if deadline is None:
+        return LOOKUP_TIMEOUT
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise last_error if last_error is not None else subprocess.TimeoutExpired(['apple_lookup'], 0)
+    return min(LOOKUP_TIMEOUT, remaining)
+
+
+def apple_lookup(run, *, deadline=None):
+    """run(timeout) with retries on a failed or timed-out process, bounded by a shared deadline."""
+    last_error = None
+    for attempt in range(1, LOOKUP_ATTEMPTS + 1):
+        try:
+            return run(_lookup_timeout(deadline, last_error))
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            last_error = error
+            wait = LOOKUP_WAIT * attempt
+            if attempt == LOOKUP_ATTEMPTS or (deadline is not None and deadline - time.monotonic() - wait < 1):
+                raise
+            print(f'Apple ticket lookup failed (attempt {attempt}/{LOOKUP_ATTEMPTS}: {type(error).__name__}); '
+                  f'retrying in {wait} s', flush=True)
+            time.sleep(wait)
+
+
+def _spctl_assess(app, env, timeout):
+    # spctl reports its verdict on stderr and exits 3 on a completed policy denial (never retried);
+    # other nonzero exits or timeouts are lookup failures.
+    result = subprocess.run(['/usr/sbin/spctl', '--assess', '--type', 'execute', '-vv', str(app)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, env=env)
+    if result.returncode not in (0, 3):
+        result.check_returncode()
+    return result
 
 
 def verification_env(environment=None):
@@ -239,12 +284,15 @@ def mac_verify(archive, version, pending, environment, output, platform='macos-a
               re.search(r'^Timestamp=.+$', details, re.M) and
               hardened_runtime(details),
               'Mac requires nightly identifier, Developer ID, exact team, secure timestamp and hardened runtime')
-    command(['/usr/bin/xcrun', 'stapler', 'validate', app], env=clean)
-    # spctl reports its verdict on stderr; require Gatekeeper's notarized source, not just exit 0.
-    assessment = subprocess.run(['/usr/sbin/spctl', '--assess', '--type', 'execute', '-vv', str(app)],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=120, env=clean).stdout.decode()
+    deadline = time.monotonic() + LOOKUP_BUDGET
+    apple_lookup(lambda timeout: command(['/usr/bin/xcrun', 'stapler', 'validate', app], env=clean, timeout=timeout),
+                 deadline=deadline)
+    # Require Gatekeeper's notarized source from the reviewed team, not just exit 0.
+    result = apple_lookup(lambda timeout: _spctl_assess(app, clean, timeout), deadline=deadline)
+    assessment = result.stdout.decode() if result.returncode == 0 and len(result.stdout) <= n.MAX_JSON_BYTES else ''
     lines = assessment.splitlines()
-    n.require(len(assessment) <= n.MAX_JSON_BYTES and lines and lines[0].endswith(': accepted') and
+    n.require(result.returncode == 0 and len(result.stdout) <= n.MAX_JSON_BYTES and
+              lines and lines[0].endswith(': accepted') and
               'source=Notarized Developer ID' in lines and
               any(line.startswith('origin=Developer ID Application: ') and line.endswith('('+team+')') for line in lines),
               'Gatekeeper must accept the app as notarized Developer ID from the reviewed team')

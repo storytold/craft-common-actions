@@ -67,9 +67,28 @@ def write_json(path, value):
         stream.write(raw)
 
 
+SONAR_ATTEMPTS = 3
+SONAR_PAUSE = 10  # seconds before a failed Sonar read is tried again
+
+
+class SonarBusy(n.Unavailable):
+    """SonarCloud answered 5xx."""
+
+
 class SonarTransport:
     """Public read-only fixed-host transport; no token, redirect or settings API."""
-    def request(self, method, path, data=None):
+    def request(self, method, path, data=None, sleep=time.sleep):
+        # A read changes nothing, so a 5xx or transport failure is read again (stencilcraft
+        # 52272909018 refused on one 502); a 4xx or bad reply still refuses at once.
+        for attempt in range(1, SONAR_ATTEMPTS + 1):
+            try:
+                return self._read(method, path, data)
+            except (OSError, http.client.HTTPException, SonarBusy):
+                if attempt == SONAR_ATTEMPTS:
+                    raise
+                sleep(SONAR_PAUSE)
+
+    def _read(self, method, path, data):
         n.require(method == "GET" and data is None and isinstance(path, str) and
             path.startswith("/api/") and not any(x in path for x in "\r\n\0"), "invalid Sonar read")
         connection = http.client.HTTPSConnection("sonarcloud.io", timeout=30)
@@ -77,6 +96,8 @@ class SonarTransport:
             connection.request("GET", path, headers={"Accept": "application/json", "User-Agent": "craft-nightly/v3"})
             response = connection.getresponse()
             raw = response.read(n.MAX_JSON_BYTES+1)
+            if response.status >= 500:
+                raise SonarBusy("Sonar read failed: "+str(response.status))
             n.require(response.status == 200, "Sonar read failed: "+str(response.status))
             return loads(raw)
         finally:
@@ -393,7 +414,17 @@ def initial_admission(policy, environment, run_id, attempt, api, sonar, registry
     quality = {}
     def before_artifacts(producer):
         quality.update(c.admit_candidate(policy["candidate_policy"], producer, api, sonar, now=now))
-    request = r.validate_request(policy, environment, run_id, attempt, api, now=now, before_artifacts=before_artifacts)
+    def already_published(roles):
+        # Only an authenticated "this commit is the newest published nightly" ends the run here.
+        # Any other outcome carries on to the full admission below, which decides it as before.
+        try:
+            publication_state(api, registry, policy, roles)
+        except UpToDate:
+            raise
+        except (n.Unavailable, pub.APIError, http.client.HTTPException, OSError, ValueError, KeyError, TypeError):
+            return
+    request = r.validate_request(policy, environment, run_id, attempt, api, now=now,
+        before_artifacts=before_artifacts, already_published=already_published)
     n.require(bool(quality), "early candidate snapshot missing")
     return {"request": request, "quality": quality, "plan": publication_state(api, registry, policy, request)}
 

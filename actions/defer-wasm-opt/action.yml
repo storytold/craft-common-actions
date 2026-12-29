@@ -1,0 +1,80 @@
+name: "Defer wasm-opt"
+description: >-
+  Moves a Trunk web build's wasm-opt into a later job, for release.yml's web and web-optimize jobs.
+  `prepare` (after install-trunk) puts a wasm-opt stand-in in a folder and exports
+  DEFER_WASM_OPT_BUILD, a command that runs the app's packaging command with the stand-in on PATH.
+  The stand-in copies its input to its output and records the call. The command runs the packaging
+  command again with Trunk's own wasm-opt when it fails, or when a recorded call's file is not in
+  dist/ where Trunk put it with the bytes the stand-in copied (a post_build hook renamed or
+  rewrote it). `prepare` leaves wasm-opt where it is when the repository has no Trunk.toml, when its
+  Trunk.toml files name different wasm-opt versions, or when none names one and Trunk's default is
+  not known here. `finish` moves dist/ (without dist/release) into `path` for upload and sets
+  `deferred` when calls were recorded. `replay` downloads the Binaryen release Trunk would have
+  used, checks it against its published SHA-256, runs each recorded call on its file in dist/, and
+  updates the subresource integrity values in dist/ that hashed the file's earlier contents.
+  `check-names` fails unless dist/release holds the file names the web job's build packaged.
+
+inputs:
+  mode:
+    description: "prepare, finish, replay or check-names"
+    required: true
+  trunk-version:
+    description: "With prepare: the Trunk version install-trunk installed"
+    required: false
+    default: ""
+  enabled:
+    description: "With prepare: false runs wasm-opt in the build job as before"
+    required: false
+    default: "true"
+
+outputs:
+  deferred:
+    description: "From finish: true when the web-optimize job has wasm-opt calls to run"
+    value: ${{ steps.finish.outputs.deferred }}
+  path:
+    description: "From finish: the folder to upload, `$RUNNER_TEMP/defer-wasm-opt-site`; download it to the same path for replay and check-names"
+    value: ${{ steps.finish.outputs.path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Prepare the wasm-opt stand-in
+      if: inputs.mode == 'prepare'
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/defer_wasm_opt.py
+        STATE: ${{ runner.temp }}/defer-wasm-opt
+        TRUNK_VERSION: ${{ inputs.trunk-version }}
+        ENABLED: ${{ inputs.enabled }}
+      run: python3 "$SCRIPT" prepare --state "$STATE" --root "$GITHUB_WORKSPACE" --trunk-version "$TRUNK_VERSION" --enabled "$ENABLED"
+    - name: Hand dist/ to the web-optimize job
+      id: finish
+      if: inputs.mode == 'finish'
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/defer_wasm_opt.py
+        STATE: ${{ runner.temp }}/defer-wasm-opt
+        OUT: ${{ runner.temp }}/defer-wasm-opt-site
+      run: python3 "$SCRIPT" finish --state "$STATE" --root "$GITHUB_WORKSPACE" --out "$OUT"
+    - name: Run the recorded wasm-opt calls
+      if: inputs.mode == 'replay'
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/defer_wasm_opt.py
+        OUT: ${{ runner.temp }}/defer-wasm-opt-site
+      run: python3 "$SCRIPT" replay --root "$GITHUB_WORKSPACE" --out "$OUT"
+    - name: Check the packaged file names
+      if: inputs.mode == 'check-names'
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/defer_wasm_opt.py
+        OUT: ${{ runner.temp }}/defer-wasm-opt-site
+      run: python3 "$SCRIPT" check-names --root "$GITHUB_WORKSPACE" --out "$OUT"
+    - name: Unknown mode
+      if: ${{ !contains(fromJSON('["prepare","finish","replay","check-names"]'), inputs.mode) }}
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: |
+        echo "::error::defer-wasm-opt: unknown mode '$MODE'"
+        exit 1
