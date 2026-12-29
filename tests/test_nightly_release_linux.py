@@ -368,9 +368,8 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
     def test_linux_secret_reaches_only_the_single_protected_sign_step(self):
         self.assertEqual(self.release.count('secrets.LINUX_SIGNING_KEY'), 1)
         sign = job_block(self.release, 'sign-linux')
-        # The key arrives through workflow_call secrets the caller forwards; no job binds an
-        # environment, so no reviewer prompt sits between a dispatcher and a nightly.
-        self.assertNotIn('environment:', sign)
+        # The signer uses the stable release environment; the fresh verifier remains keyless.
+        self.assertIn('    environment: release\n', sign)
         declared = self.release.split('workflow_call', 1)[1].split('jobs:', 1)[0]
         self.assertIn('      LINUX_SIGNING_KEY:\n        required: false\n', declared)
         self.assertIn('runs-on: ubuntu-', sign)
@@ -452,11 +451,14 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
     def test_validator_downloads_every_supported_platform_artifact_exactly(self):
         validate = job_block(self.release, 'validate')
         downloads = [step for step in steps(validate) if 'actions/download-artifact@' in step]
-        platforms = ('linux-x86_64', 'macos-aarch64', 'windows-x86_64')
+        platforms = ('linux-x86_64', 'macos-aarch64', 'macos-x86_64', 'windows-x86_64')
         pkg_kinds = (
             'nightly-linux-packages-x86_64',
             'nightly-linux-packages-aarch64',
             'nightly-linux-arch-aarch64',
+            'nightly-freebsd-x86_64',
+            'nightly-freebsd-aarch64',
+            'nightly-web-wasm32',
         )
         self.assertEqual(len(downloads), len(platforms) + len(pkg_kinds))
         for platform in platforms:

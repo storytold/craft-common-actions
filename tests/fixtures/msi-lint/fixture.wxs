@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A made-up package for the MSI lint test (.github/workflows/test-msi-lint.yml). It is built
+     with -d Case=<case>, never installed. Each bad case starts a script host with harmless arguments
+     in one of the ways a custom action can. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="Craft MSI lint fixture" Manufacturer="Craft test fixture" Version="1.0.0"
+      UpgradeCode="5B7C7C0E-3A3E-4D0B-9F43-0B3C2A6E1D41">
+    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="CraftMsiLintFixture">
+        <Component Id="Payload">
+          <?if $(var.Case) = "file-reference" ?>
+          <File Id="Payload" Source="payload.txt" Name="tidy.cmd" />
+          <?else?>
+          <File Id="Payload" Source="payload.txt" />
+          <?endif?>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main">
+      <ComponentRef Id="Payload" />
+    </Feature>
+
+    <?if $(var.Case) = "clean" Or $(var.Case) = "file-reference" ?>
+    <!-- What every Craft app does: start the app after install through WiX's WixShellExec. In
+         file-reference the installed file is a script, named only through [#Payload]. -->
+    <Property Id="WixShellExecTarget" Value="[#Payload]" />
+    <CustomAction Id="LintLaunch" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintLaunch" After="InstallFinalize" /></InstallExecuteSequence>
+    <?if $(var.Case) = "clean" ?>
+    <!-- Ordinary text that only looks like a script host: a type-19 error message, a source map. -->
+    <Property Id="LintNote" Value="app.js.map" />
+    <!-- A prerequisite check that reads PowerShell's key but never runs what it finds. -->
+    <Property Id="LINTPSCHECK">
+      <RegistrySearch Id="LintPowerShellCheck" Root="HKLM" Key="SOFTWARE\Microsoft\PowerShell\1" Name="Install" Type="raw" />
+    </Property>
+    <CustomAction Id="LintError" Error="Close cmd.exe before continuing." />
+    <InstallExecuteSequence><Custom Action="LintError" Before="InstallFinalize" Condition="0" /></InstallExecuteSequence>
+    <?endif?>
+    <?elseif $(var.Case) = "script" ?>
+    <!-- Type 5: JScript from a Binary. -->
+    <CustomAction Id="LintScript" Script="jscript" ScriptSourceFile="noop.js" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintScript" Before="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "exe-from-binary" ?>
+    <!-- Type 2: the program is a Binary row with a harmless name; its stream is cmd.exe, copied
+         from the build machine (HostExe) and never committed. -->
+    <Binary Id="LintTool" SourceFile="$(var.HostExe)" />
+    <CustomAction Id="LintExe" BinaryRef="LintTool" ExeCommand="/c exit" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "exe-in-directory" ?>
+    <!-- Type 34: the program is named in the Target. -->
+    <CustomAction Id="LintExe" Directory="SystemFolder" Execute="immediate" Return="ignore"
+        ExeCommand="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -Help" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "exe-from-property" ?>
+    <!-- Type 50: the program comes from a property; the Target holds only the arguments. -->
+    <Property Id="LINTHOST" Value="[System64Folder]WindowsPowerShell\v1.0\powershell.exe" />
+    <CustomAction Id="LintExe" Property="LINTHOST" ExeCommand="-NoProfile -Help" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "cmd-after-folder" ?>
+    <!-- Type 34 with the host right after a folder property, no separator before its name. -->
+    <CustomAction Id="LintExe" Directory="SystemFolder" Execute="immediate" Return="ignore"
+        ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c exit" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "batch-file" ?>
+    <!-- A script file: starting it hands it to cmd.exe. -->
+    <CustomAction Id="LintExe" Directory="INSTALLFOLDER" Execute="immediate" Return="ignore"
+        ExeCommand="&quot;[INSTALLFOLDER]tidy.cmd&quot;" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "registry-search" ?>
+    <!-- Type 50 from a property a registry search fills at install time, so it has no Property row. -->
+    <Property Id="LINTPSEXE">
+      <RegistrySearch Id="LintPowerShell" Root="HKLM" Key="SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell" Name="Path" Type="raw" />
+    </Property>
+    <CustomAction Id="LintExe" Property="LINTPSEXE" ExeCommand="-NoProfile -Help" Return="ignore" />
+    <InstallExecuteSequence><Custom Action="LintExe" After="InstallFinalize" /></InstallExecuteSequence>
+    <?elseif $(var.Case) = "search-in-command" ?>
+    <!-- WiX's exec pattern: a type-51 command line names the property a registry search fills. -->
+    <Property Id="LINTPSEXE">
+      <RegistrySearch Id="LintPowerShell" Root="HKLM" Key="SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell" Name="Path" Type="raw" />
+    </Property>
+    <SetProperty Id="LintCommand" Value="&quot;[LINTPSEXE]&quot; -NoProfile -Help" Before="InstallFinalize" Sequence="execute" />
+    <?elseif $(var.Case) = "set-property" ?>
+    <!-- Type 51: a command line handed to another action, as WiX's exec actions take it. -->
+    <SetProperty Id="LintCommand" Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -Help"
+        Before="InstallFinalize" Sequence="execute" />
+    <?endif?>
+  </Package>
+</Wix>

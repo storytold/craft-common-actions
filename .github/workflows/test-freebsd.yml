@@ -7,24 +7,34 @@ on:
       - .github/workflows/**
       - actions/**
       - tests/**
+      - scripts/linux-postinst.sh
   push:
     branches: [main]
     paths:
       - .github/workflows/**
       - actions/**
       - tests/**
+      - scripts/linux-postinst.sh
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Package installation and the full workflow suite share this budget.
+    timeout-minutes: 15
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >

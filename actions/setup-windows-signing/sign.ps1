@@ -9,7 +9,9 @@
                                           AZURE_SIGNING_ENDPOINT (e.g. https://eus.codesigning.azure.net),
                                           AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE
   With neither, it prints a warning and leaves the files unsigned (exit code 0), so test builds
-  still produce installers.
+  still produce installers. A caller that builds unsigned output on purpose sets
+  CRAFT_ALLOW_UNSIGNED=1, and the script prints a notice instead of the warning. Any other
+  non-empty value is refused.
 
   The description and URL embedded in the signature come from -ProductName and -ProductUrl, or from
   CRAFT_SIGN_PRODUCT and CRAFT_SIGN_URL, which the setup-windows-signing action exports.
@@ -41,6 +43,10 @@ $TrustedSigningClient = @{
 
 function Write-Warn([string] $Message) {
   if ($env:GITHUB_ACTIONS) { Write-Output "::warning::$Message" } else { Write-Warning $Message }
+}
+
+function Write-Notice([string] $Message) {
+  if ($env:GITHUB_ACTIONS) { Write-Output "::notice::$Message" } else { Write-Output $Message }
 }
 
 function Find-SignTool {
@@ -75,6 +81,9 @@ function Invoke-SignTool([string[]] $Arguments) {
 
 if (-not $ProductName) { throw 'No product name: pass -ProductName or set CRAFT_SIGN_PRODUCT (see the setup-windows-signing action).' }
 if (-not $ProductUrl) { throw 'No product URL: pass -ProductUrl or set CRAFT_SIGN_URL (see the setup-windows-signing action).' }
+if ($env:CRAFT_ALLOW_UNSIGNED -and $env:CRAFT_ALLOW_UNSIGNED -ne '1') {
+  throw "CRAFT_ALLOW_UNSIGNED must be 1 or unset, not '$($env:CRAFT_ALLOW_UNSIGNED)'."
+}
 
 # -LiteralPath: a file name such as 'App [x64].msi' must not be read as a wildcard pattern.
 $Files = $Files | ForEach-Object { (Resolve-Path -LiteralPath $_).Path }
@@ -83,7 +92,8 @@ $azureVars = 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE
 $haveAzure = -not ($azureVars | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
 
 if (-not $haveCert -and -not $haveAzure) {
-  Write-Warn "Windows signing secrets not set (WINDOWS_CERTIFICATE or AZURE_*): leaving unsigned: $($Files -join ', ')"
+  $message = "Windows signing secrets not set (WINDOWS_CERTIFICATE or AZURE_*): leaving unsigned: $($Files -join ', ')"
+  if ($env:CRAFT_ALLOW_UNSIGNED -eq '1') { Write-Notice $message } else { Write-Warn $message }
   exit 0
 }
 

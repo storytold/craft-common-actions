@@ -34,6 +34,7 @@ class CoverageTestReportingTests(unittest.TestCase):
                 ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', script],
                 cwd=root, capture_output=True, text=True, encoding='utf-8',
                 env={**os.environ, 'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}',
+                     'NEXTEST_EXTRACT_DIR': str(root / 'nextest-archive'),
                      'GITHUB_STEP_SUMMARY': str(summary), 'SHARD': '2', 'TOTAL_SHARDS': '4'},
             )
             profile = root / 'profraw/test.profraw'

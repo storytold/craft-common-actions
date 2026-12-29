@@ -76,6 +76,11 @@ class RequestTests(unittest.TestCase):
         self.pkg_x86_item = {**copy.deepcopy(self.item), 'id': 306, 'name': 'nightly-linux-packages-x86_64-100-1', 'digest': 'sha256:'+'6'*64}
         self.pkg_arm_item = {**copy.deepcopy(self.item), 'id': 308, 'name': 'nightly-linux-packages-aarch64-100-1', 'digest': 'sha256:'+'8'*64}
         self.pkg_arch_item = {**copy.deepcopy(self.item), 'id': 310, 'name': 'nightly-linux-arch-aarch64-100-1', 'digest': 'sha256:'+'9'*64}
+        self.shared_package_items = [
+            {**self.item, 'id': 312 + index, 'name': f'nightly-freebsd-{arch}-100-1'}
+            for index, arch in enumerate(('x86_64', 'aarch64'))
+        ]
+        self.shared_package_items.append({**self.item, 'id': 314, 'name': 'nightly-web-wasm32-100-1'})
         rows = {'/actions/runs/100': producer, '/actions/runs/100/attempts/1': copy.deepcopy(producer),
             '/actions/runs/200': signer, '/actions/runs/200/attempts/1': copy.deepcopy(signer),
             '/actions/workflows/91': {'id': 91, 'path': producer['path'], 'state': 'active'},
@@ -89,6 +94,7 @@ class RequestTests(unittest.TestCase):
             '/actions/artifacts/308': copy.deepcopy(self.pkg_arm_item),
             '/actions/artifacts/310': copy.deepcopy(self.pkg_arch_item),
             'newest': {'workflow_runs': [copy.deepcopy(producer)]}}
+        rows.update({f"/actions/artifacts/{item['id']}": copy.deepcopy(item) for item in self.shared_package_items})
         self.api = API(rows)
         self.now = r.p.timestamp('2026-11-22T01:00:00Z')
 
@@ -171,6 +177,51 @@ class RequestTests(unittest.TestCase):
                 self.api.rows=saved
         self.api.rows['/actions/runs/100/attempts/1']['triggering_actor']={'login':'different'}
         with self.assertRaisesRegex(ValueError,'metadata changed'): self.invoke()
+
+    def test_first_signer_attempt_accepts_exact_api_creation_skew(self):
+        # Synthetic times reproduce GitHub's observed row shape: root creation equals start,
+        # and only the exact attempt's creation field is one second later.
+        self.modify_run(200, 'created_at', '2026-11-22T00:00:01Z')
+        self.api.rows['/actions/runs/200/attempts/1']['created_at'] = '2026-11-22T00:00:02Z'
+        request = self.invoke()
+        self.assertEqual(request['signer']['created_at'], request['signer']['run_started_at'])
+        r.request_contract(self.policy, request)
+
+    def test_signer_timestamp_exception_does_not_mask_attempt_or_identity_drift(self):
+        path = '/actions/runs/200/attempts/1'
+        self.modify_run(200, 'created_at', '2026-11-22T00:00:01Z')
+        self.api.rows[path]['created_at'] = '2026-11-22T00:00:02Z'
+        for key, value in [('created_at', '2026-11-22T00:00:03Z'),
+                           ('created_at', '2026-11-22T00:00:00Z'),
+                           ('created_at', 'not a timestamp'),
+                           ('run_started_at', '2026-11-22T00:00:02Z'),
+                           ('head_sha', 'e'*40), ('workflow_id', 93), ('run_attempt', 2)]:
+            with self.subTest(key=key, value=value):
+                saved = copy.deepcopy(self.api.rows[path])
+                self.api.rows[path][key] = value
+                try:
+                    with self.assertRaises(ValueError): self.invoke()
+                finally:
+                    self.api.rows[path] = saved
+        self.modify_run(200, 'created_at', '2026-11-22T00:00:02Z')
+        with self.assertRaisesRegex(ValueError, 'run timestamps differ'): self.invoke()
+
+    def test_timestamp_exception_applies_to_first_attempt_producer_but_not_rerun(self):
+        self.modify_run(100, 'created_at', '2026-11-22T00:00:01Z')
+        self.modify_run(100, 'run_started_at', '2026-11-22T00:00:01Z')
+        self.api.rows['/actions/runs/100/attempts/1']['created_at'] = '2026-11-22T00:00:02Z'
+        self.invoke()
+        self.api.rows['/actions/runs/100/attempts/1']['created_at'] = '2026-11-22T00:00:03Z'
+        with self.assertRaisesRegex(ValueError, 'run timestamps differ'): self.invoke()
+
+        self.policy['manual_actors'] = ['approved']
+        signer = self.api.rows['/actions/runs/200']
+        signer.update(run_attempt=2, triggering_actor={'login': 'approved'},
+                      created_at=signer['run_started_at'])
+        self.api.rows['/actions/runs/200/attempts/2'] = {
+            **signer, 'created_at': '2026-11-22T00:00:02Z'}
+        with self.assertRaisesRegex(ValueError, 'run timestamps differ'):
+            r.read_role(self.api, self.policy, 200, 2, signer=True)
 
     def test_manual_producer_and_all_reruns_use_current_not_original_actor(self):
         self.modify_run(100,'event','workflow_dispatch'); self.modify_run(100,'actor',{'login':'approved'})
@@ -554,6 +605,31 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(request['producer']['source_commit'],'a'*40)
         self.assertEqual(r.artifact_name(self.policy,request['producer']),self.item['name'])
 
+    def test_already_published_callback_sees_both_roles_before_quality_or_artifacts(self):
+        order=[]
+        def published(roles):
+            order.append('published')
+            self.assertEqual(sorted(roles),['producer','signer'])
+            self.assertEqual(roles['producer']['source_commit'],'a'*40)
+            self.assertEqual(roles['signer']['source_commit'],'d'*40)
+            self.assertFalse(any('/artifacts' in path for _,path in self.api.calls))
+            roles['producer']['source_commit']='9'*40  # Callback cannot alter authenticated identity.
+        request=r.validate_request(self.policy,self.env,100,1,self.api,now=self.now,
+            before_artifacts=lambda producer: order.append('quality'),already_published=published)
+        self.assertEqual(order,['published','quality'])
+        self.assertEqual(request['producer']['source_commit'],'a'*40)
+
+    def test_already_published_callback_ends_admission_before_any_artifact_read(self):
+        class Done(Exception): pass
+        def published(roles): raise Done()
+        def forbidden(producer): raise AssertionError('quality asked about an already published commit')
+        with self.assertRaises(Done):
+            r.validate_request(self.policy,self.env,100,1,self.api,now=self.now,before_artifacts=forbidden,already_published=published)
+        self.assertFalse(any('/artifacts' in path for _,path in self.api.calls))
+        self.api.calls.clear(); self.modify_run(100,'conclusion','failure')
+        with self.assertRaises(ValueError):  # Unauthenticated runs never reach the callback.
+            r.validate_request(self.policy,self.env,100,1,self.api,now=self.now,already_published=published)
+
     def test_failed_or_inadmissible_snapshot_never_reads_artifacts(self):
         def refuse(producer): raise ValueError('quality snapshot unavailable')
         with self.assertRaisesRegex(ValueError,'snapshot unavailable'):
@@ -682,6 +758,19 @@ class RequestTests(unittest.TestCase):
         legacy = copy.deepcopy(request); legacy['schema'] = 'craft-nightly-release-request/v1'
         with self.assertRaises(ValueError): r.request_contract(self.policy, legacy)
 
+    def test_shared_policy_requires_web_artifact_only_when_explicitly_enabled(self):
+        committed = copy.deepcopy(self.policy)
+        committed['platforms']['linux-x86_64']['package_formats'] = ['rpm', 'deb']
+        previous = copy.deepcopy(committed)
+        previous['platforms']['linux-x86_64']['package_formats'] = ['deb', 'rpm', 'freebsd']
+        self.assertEqual(r.recorded_nightly_policy(committed, r.digest(previous)), previous)
+        self.assertEqual(r.shared_nightly_policy(committed), previous)
+        self.assertNotIn('nightly-web-wasm32', r.required_linux_package_artifact_kinds(previous))
+        committed['platforms']['linux-x86_64']['package_formats'].append('web')
+        enabled = r.shared_nightly_policy(committed)
+        self.assertIn('nightly-web-wasm32', r.required_linux_package_artifact_kinds(enabled))
+        self.assertEqual(r.recorded_nightly_policy(committed, r.digest(enabled)), enabled)
+
     def test_linux_package_formats_policy_gates_package_artifacts_and_defaults_to_none(self):
         # Default v3 policy has no package_formats: Linux tarball publishes independently without package artifacts.
         self.assertEqual(r.policy_linux_package_formats(self.policy), ())
@@ -725,7 +814,9 @@ class RequestTests(unittest.TestCase):
                          ['nightly-linux-arch-aarch64', 'nightly-linux-packages-x86_64'])
         r.request_contract(arch_policy, arch_req)
 
-        # All 6 formats require all 3 package artifacts and refuse missing or substituted ones.
+        # Every configured format and architecture has a same-attempt authenticated artifact.
+        self.api.rows[key]['artifacts'].extend(self.shared_package_items)
+        self.api.rows[key]['total_count'] += len(self.shared_package_items)
         all_policy = copy.deepcopy(self.policy)
         all_policy['platforms']['linux-x86_64']['package_formats'] = list(r.SUPPORTED_LINUX_PACKAGE_FORMATS)
         all_req = r.validate_request(all_policy, self.env, '100', '1', self.api, now=self.now)
@@ -796,5 +887,51 @@ class RequestTests(unittest.TestCase):
         self.api.rows['/actions/runs/200']['head_branch'] = 'release'
         with self.assertRaisesRegex(ValueError, 'run branch/workflow differs'):
             self.invoke()
+
+    def test_main_tooling_revision_and_workflow_ref_admission_and_attestation(self):
+        main_ref = 'storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@main'
+        self.policy['producer_tooling_revision'] = 'main'
+        self.policy['signer_tooling_revision'] = 'main'
+        self.policy['producer_workflow_ref'] = main_ref
+        self.env['TOOLING_REVISION'] = 'main'
+        self.modify_run(100, 'referenced_workflows',
+            [{'path': main_ref, 'ref': 'refs/heads/main', 'sha': 'b'*40}])
+        request = self.invoke()
+        self.assertEqual(request['producer']['tooling_revision'], 'main')
+        self.assertEqual(request['signer']['tooling_revision'], 'main')
+        r.request_contract(self.policy, request)
+
+        # Missing refs/heads/main or invalid sha in referenced_workflows refuses.
+        for bad in ([{'path': main_ref, 'ref': 'refs/heads/feature', 'sha': 'b'*40}],
+                    [{'path': main_ref, 'sha': 'b'*40}],
+                    [{'path': main_ref, 'ref': 'refs/heads/main', 'sha': '0'*40}]):
+            with self.subTest(bad=bad):
+                saved = copy.deepcopy(self.api.rows)
+                self.modify_run(100, 'referenced_workflows', bad)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'provenance missing'):
+                        self.invoke()
+                finally:
+                    self.api.rows = saved
+
+        # Non-main branch ref or mismatched revision in policy refuses.
+        with self.assertRaisesRegex(ValueError, 'immutable nonzero commit required'):
+            r.validate_policy({**self.policy, 'producer_tooling_revision': 'feature'})
+        with self.assertRaisesRegex(ValueError, 'unpinned reusable producer'):
+            r.validate_policy({**self.policy, 'producer_workflow_ref': main_ref.replace('@main', '@' + 'b'*40)})
+
+        # Attestation verification expects @refs/heads/main in buildSignerURI/builder.id and a valid 40-char buildSignerDigest.
+        results = self.result()
+        main_builder = 'https://github.com/storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main'
+        results[0]['verificationResult']['signature']['certificate']['buildSignerURI'] = main_builder
+        results[0]['verificationResult']['signature']['certificate']['buildSignerDigest'] = 'b'*40
+        results[0]['verificationResult']['statement']['predicate']['runDetails']['builder']['id'] = main_builder
+        claims = r.verify_unsigned_attestation(self.policy, request, results, 'f'*64)
+        self.assertEqual(claims['builder'], main_builder)
+
+        bad_digest = copy.deepcopy(results)
+        bad_digest[0]['verificationResult']['signature']['certificate']['buildSignerDigest'] = 'main'
+        with self.assertRaisesRegex(ValueError, 'immutable nonzero commit required'):
+            r.verify_unsigned_attestation(self.policy, request, bad_digest, 'f'*64)
 
 if __name__ == '__main__': unittest.main()

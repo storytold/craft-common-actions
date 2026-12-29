@@ -17,6 +17,18 @@ PIN = 'cargo-nextest@0.9.150'
 NEXTEST_NAMES = ('cargo-nextest', 'nextest')
 GATE = '.github/workflows/gate.yml'
 SONAR = '.github/workflows/sonarcloud.yml'
+PR_LINT = '.github/workflows/pr-lint.yml'
+GATE_SETUP = 'actions/gate-setup/action.yml'
+INSTALL_ACTIONS = ('taiki-e/install-action@', 'step-security/taiki-e-install-action@')
+MIRROR_V2_87_32 = 'step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8'
+# The newest cargo-nextest release in `manifests/cargo-nextest.json` at each reviewed installer
+# commit. An installer whose manifest stops before the pin prints "version 0.9.150 for
+# 'x86_64_linux' is not supported" and falls back to cargo-binstall.
+NEWEST_NEXTEST = {
+    MIRROR_V2_87_32: '0.9.149',
+    'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83': '0.9.152',
+    'taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6': '0.9.152',
+}
 
 
 def workflow_documents():
@@ -58,6 +70,39 @@ def nextest_tool_values(documents):
                     yield filename, path, value, specs
 
 
+def is_install_action(step):
+    return isinstance(step, dict) and step.get('uses', '').startswith(INSTALL_ACTIONS)
+
+
+def version_tuple(version):
+    return tuple(int(part) for part in version.split('.'))
+
+
+def nextest_installer_steps(documents):
+    """Installer steps that receive a nextest pin: the shared gate setup, which installs the gate's
+    `tools` default, and every literal tool list that names nextest."""
+    for filename, document in documents.items():
+        for _, steps in step_lists(document):
+            for step in steps:
+                if not is_install_action(step):
+                    continue
+                tool = step.get('with', {}).get('tool', '')
+                specs = re.split(r'[,\s]+', tool.strip())
+                if (filename == GATE_SETUP and tool == '${{ inputs.tools }}') or any(is_nextest(s) for s in specs):
+                    yield filename, step
+
+
+def step_lists(value, path=()):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key == 'steps' and isinstance(child, list):
+                yield path + (key,), child
+            yield from step_lists(child, path + (key,))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from step_lists(child, path + (index,))
+
+
 def replace_value(document, path, value):
     for key in path[:-1]:
         document = document[key]
@@ -71,8 +116,8 @@ class NextestVersionTests(unittest.TestCase):
     def assert_fixed_installers(self, documents):
         # Discover every tool/default site, not just fixtures for the three known sites.
         found = list(nextest_tool_values(documents))
-        self.assertEqual(len(found), 3, 'expected gate default and both coverage installers')
-        self.assertEqual(sorted(filename for filename, _, _, _ in found), [GATE, SONAR, SONAR])
+        self.assertEqual(len(found), 4, 'expected gate and pr-lint defaults and both coverage installers')
+        self.assertEqual(sorted(filename for filename, _, _, _ in found), sorted([GATE, PR_LINT, SONAR, SONAR]))
         for filename, path, _, specs in found:
             # Either name installs the tool, so either name has to reach this assertion.
             nextest = [spec for spec in specs if is_nextest(spec)]
@@ -84,7 +129,7 @@ class NextestVersionTests(unittest.TestCase):
         self.assert_fixed_installers(self.documents)
 
     def test_discovers_the_documented_alias_at_every_site(self):
-        # Spelling every installer with the alias must still inventory the same three sites, so an
+        # Spelling every installer with the alias must still inventory the same four sites, so an
         # alias installer is examined rather than skipped.
         changed = deepcopy(self.documents)
         for filename, path, value, _ in nextest_tool_values(self.documents):
@@ -92,6 +137,7 @@ class NextestVersionTests(unittest.TestCase):
         found = list(nextest_tool_values(changed))
         self.assertEqual(sorted((filename, value) for filename, _, value, _ in found),
                          sorted([(GATE, 'nextest@0.9.150'),
+                                 (PR_LINT, 'nextest@0.9.150'),
                                  (SONAR, 'cargo-llvm-cov,nextest@0.9.150'),
                                  (SONAR, 'nextest@0.9.150')]))
 
@@ -104,8 +150,7 @@ class NextestVersionTests(unittest.TestCase):
                          if step.get('uses', '').startswith('storytold/craft-common-actions/actions/gate-setup@'))
             self.assertEqual(setup['with']['tools'], '${{ inputs.tools }}', job)
         action = yaml.safe_load((ROOT / 'actions/gate-setup/action.yml').read_text())
-        installers = [step for step in action['runs']['steps']
-                      if step.get('uses', '').startswith('step-security/taiki-e-install-action@')]
+        installers = [step for step in action['runs']['steps'] if is_install_action(step)]
         self.assertEqual(len(installers), 1)
         self.assertEqual(installers[0]['with']['tool'], '${{ inputs.tools }}')
         self.assertEqual(installers[0]['if'], "inputs.tools != ''")
@@ -115,9 +160,34 @@ class NextestVersionTests(unittest.TestCase):
         for job, expected in [('build', 'cargo-llvm-cov,' + PIN), ('coverage', PIN)]:
             with self.subTest(job=job):
                 installers = [step for step in jobs[job]['steps']
-                              if step.get('uses', '').startswith('step-security/taiki-e-install-action@')]
+                              if is_install_action(step) and 'nextest' in step.get('with', {}).get('tool', '')]
                 self.assertEqual(len(installers), 1)
                 self.assertEqual(installers[0]['with']['tool'], expected)
+
+    def assert_installers_know_the_pin(self, documents):
+        found = list(nextest_installer_steps(documents))
+        self.assertEqual(sorted(filename for filename, _ in found), [SONAR, SONAR, GATE_SETUP])
+        for filename, step in found:
+            ref = step['uses'].split()[0]
+            self.assertIn(ref, NEWEST_NEXTEST,
+                          f'{filename}: record the newest cargo-nextest in {ref} manifests/cargo-nextest.json')
+            self.assertGreaterEqual(version_tuple(NEWEST_NEXTEST[ref]), version_tuple(PIN.split('@', 1)[1]),
+                                    f'{filename}: {ref} does not list {PIN} and falls back to cargo-binstall')
+
+    def test_every_nextest_installer_lists_the_pinned_release(self):
+        self.assert_installers_know_the_pin(self.documents)
+
+    def test_rejects_an_installer_whose_manifest_stops_before_the_pin(self):
+        for filename, step in list(nextest_installer_steps(self.documents)):
+            for ref in (MIRROR_V2_87_32, 'taiki-e/install-action@' + '0' * 40):
+                with self.subTest(filename=filename, ref=ref):
+                    changed = deepcopy(self.documents)
+                    for _, changed_step in nextest_installer_steps(changed):
+                        if changed_step == step:
+                            changed_step['uses'] = ref
+                            break
+                    with self.assertRaises(AssertionError):
+                        self.assert_installers_know_the_pin(changed)
 
     def test_rejects_vulnerable_floating_prerelease_and_duplicate_pins_at_each_real_site(self):
         # The duplicates keep one fixed selector, so the site is still discovered and still
@@ -135,6 +205,12 @@ class NextestVersionTests(unittest.TestCase):
                     replace_value(changed[filename], path, value.replace(PIN, bad))
                     with self.assertRaises(AssertionError):
                         self.assert_fixed_installers(changed)
+
+    def test_freebsd_guest_installs_the_pinned_release(self):
+        # The FreeBSD guest downloads the release archive itself, outside install-action.
+        steps = self.documents['.github/workflows/freebsd.yml']['jobs']['freebsd']['steps']
+        install = next(step for step in steps if step.get('name') == 'Install cargo-nextest in the guest')
+        self.assertIn('version=' + PIN.split('@', 1)[1] + '\n', install['run'])
 
     def test_rejects_an_additional_vulnerable_installer(self):
         # One control per name: the alias installs the same tool, so an extra alias installer must

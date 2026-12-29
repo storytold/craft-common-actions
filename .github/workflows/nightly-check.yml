@@ -1,0 +1,132 @@
+name: "Nightly check"
+
+# An app's Nightly packaging pieces, checked without a feed run: its Python suite, the syntax and
+# shellcheck of its nightly shell scripts, and (on Windows) its packaging and signing PowerShell
+# suites. The caller keeps its own triggers (the nightly workflows and packaging paths):
+#
+#   jobs:
+#     nightly-check:
+#       permissions: { contents: read }
+#       uses: storytold/craft-common-actions/.github/workflows/nightly-check.yml@main
+#       with:
+#         shell-scripts: packaging/nightly-common.sh packaging/linux/nightly.sh
+on:
+  workflow_call:
+    inputs:
+      egress-policy:
+        description: "Harden-Runner policy for the Linux job running the caller's command. Set to block to restrict egress to the shared list and allowed-endpoints."
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra host:port entries for the caller's command in block mode, separated by spaces or newlines."
+        type: string
+        required: false
+        default: ""
+      python-command:
+        description: "The synthetic suites; empty: none"
+        type: string
+        required: false
+        default: python3 packaging/nightly-tests.py
+      shell-scripts:
+        description: "Shell scripts that `bash -n` parses, separated by spaces; empty: none"
+        type: string
+        required: false
+        default: ""
+      shellcheck-scripts:
+        description: "Shell scripts that `shellcheck -x -P packaging` checks, separated by spaces; empty: none"
+        type: string
+        required: false
+        default: ""
+      windows-suites:
+        description: "PowerShell scripts, one per line, each run with `-FixtureRoot $env:RUNNER_TEMP` on windows-latest; empty: no Windows job"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    name: Packaging suites and script syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # The caller's command may need hosts outside the shared list.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            ${{ inputs.allowed-endpoints }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the synthetic suites
+        if: inputs.python-command != ''
+        run: ${{ inputs.python-command }}
+      - name: Parse every nightly shell script
+        if: inputs.shell-scripts != ''
+        env:
+          SCRIPTS: ${{ inputs.shell-scripts }}
+        run: |
+          set -euo pipefail
+          for script in $SCRIPTS; do
+            bash -n "$script"
+          done
+      - name: Shellcheck
+        if: inputs.shellcheck-scripts != ''
+        env:
+          SCRIPTS: ${{ inputs.shellcheck-scripts }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          # Unquoted on purpose: one argument per script.
+          # shellcheck disable=SC2086
+          shellcheck -x -P packaging $SCRIPTS
+
+  windows:
+    name: Windows packaging and signing suites
+    if: inputs.windows-suites != ''
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Nightly PowerShell suites
+        shell: pwsh
+        env:
+          SUITES: ${{ inputs.windows-suites }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($suite in ($env:SUITES -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+            Write-Host "== $suite"
+            $global:LASTEXITCODE = 0
+            & $suite -FixtureRoot $env:RUNNER_TEMP
+            # As a pwsh step of its own: the suite fails on its last exit code too.
+            if ($LASTEXITCODE) { throw "$suite failed with exit code $LASTEXITCODE" }
+          }

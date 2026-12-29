@@ -27,7 +27,36 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                 subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True,
                                capture_output=True, env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
                                TAG_PREFIX=prefix, VERSION="0.42.0", APP_TITLE="Studio", PRERELEASE="false",
-                               GITHUB_SHA="a" * 40, GITHUB_STEP_SUMMARY=str(root / "summary")))
+                               GITHUB_SHA="a" * 40, GITHUB_STEP_SUMMARY=str(root / "summary"), RUNNER_TEMP=tmp))
                 calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
                 self.assertEqual(calls[0][:3], ["release", "view", prefix + "0.42.0"])
-                self.assertEqual(calls[1][:3], ["release", "create", prefix + "0.42.0"])
+                self.assertEqual(calls[1][:2], ["api", "repos//releases/generate-notes"])
+                self.assertEqual(calls[2][:3], ["release", "create", prefix + "0.42.0"])
+
+    def test_long_notes_are_cut_between_line_items(self):
+        action = yaml.load(
+            (Path(__file__).resolve().parents[1] / "actions/draft-release/action.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        step = next(s for s in action["runs"]["steps"] if s["name"] == "Create or update draft release")
+        items = "".join(f"* Change {i} by @someone in https://github.com/o/r/pull/{i}\n" for i in range(3000))
+        body = f"## What's Changed\n{items}\n## New Contributors\n{items}\n**Full Changelog**: https://github.com/o/r/compare/v1...v2\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "body").write_text(body)
+            gh = root / "gh"
+            gh.write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n'
+                          'if sys.argv[1:3] == ["release", "view"]: sys.exit(1)\n'
+                          'if sys.argv[1] == "api": print(Path("body").read_text(), end="")\n')
+            gh.chmod(0o755)
+            (root / "SHA256SUMS.txt").write_text("checksum  package.deb\n")
+            subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True, capture_output=True,
+                           env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", TAG_PREFIX="v", VERSION="2",
+                                    APP_TITLE="Studio", PRERELEASE="false", GITHUB_SHA="a" * 40,
+                                    GITHUB_STEP_SUMMARY=str(root / "summary"), RUNNER_TEMP=tmp))
+            notes = (root / "release-notes.md").read_text()
+        self.assertLessEqual(len(notes), 125000)
+        lines = notes.splitlines()
+        self.assertEqual(lines[-1], "**Full Changelog**: https://github.com/o/r/compare/v1...v2")
+        self.assertRegex(lines[-5], r"^\* Change \d+ by @someone in https://github.com/o/r/pull/\d+$")
+        self.assertIn(lines[-5] + "\n", body)

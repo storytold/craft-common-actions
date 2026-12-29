@@ -1,8 +1,14 @@
 """The ast-grep action and workflow: a pinned, checksummed tool and caller input that reaches the
 shell only through the environment."""
+import hashlib
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
+import zipfile
 
 import yaml
 
@@ -10,6 +16,25 @@ ROOT = Path(__file__).resolve().parents[1]
 ACTION = yaml.load((ROOT / 'actions/ast-grep/action.yml').read_text(), Loader=yaml.BaseLoader)
 WORKFLOW = yaml.load((ROOT / '.github/workflows/ast-grep.yml').read_text(), Loader=yaml.BaseLoader)
 SAME_REPO = re.compile(r'^\$/actions/[a-z0-9-]+$')
+
+# The real downloader sees a partial HTTP 618 transfer, then a local release ZIP.
+CURL_FIXTURE = r'''
+curl() {
+    local destination
+    while (($#)); do
+        if [[ $1 == -o || $1 == --output ]]; then destination=$2; shift; fi
+        shift
+    done
+    [[ -n ${destination:-} ]] || return 1
+    if [[ ! -e first-attempt ]]; then
+        touch first-attempt
+        printf 'partial' > "$destination"
+        printf '618'
+        return 22
+    fi
+    cp -- release.zip "$destination"
+}
+'''
 
 
 class AstGrepTests(unittest.TestCase):
@@ -37,6 +62,53 @@ class AstGrepTests(unittest.TestCase):
         step = next(s for s in WORKFLOW['jobs']['scan']['steps'] if s.get('uses') == '$/actions/ast-grep')
         self.assertEqual(set(step['with']), set(ACTION['inputs']))
         self.assertEqual(set(WORKFLOW['on']['workflow_call']['inputs']), set(ACTION['inputs']))
+
+    def install_after_http_618(self, workspace, *, valid_checksum):
+        archive = workspace / 'release.zip'
+        member = zipfile.ZipInfo('ast-grep')
+        member.create_system = 3  # Unix executable permissions in the release archive.
+        member.external_attr = 0o100755 << 16
+        with zipfile.ZipFile(archive, 'w') as release:
+            release.writestr(member, "#!/usr/bin/env bash\nprintf 'ast-grep fixture\\n'\n")
+        checksum_bytes = archive.read_bytes() if valid_checksum else b'different release archive'
+        path_file = workspace / 'github-path'
+        path_file.touch()
+        return subprocess.run(
+            [shutil.which('bash') or 'bash', '--noprofile', '--norc', '-s'],
+            cwd=workspace,
+            env={
+                **os.environ,
+                'GITHUB_ACTION_PATH': (ROOT / 'actions/ast-grep').as_posix(),
+                'GITHUB_PATH': path_file.name,
+                'RUNNER_TEMP': '.',
+                'VERSION': '0.0.0',
+                'SHA256': hashlib.sha256(checksum_bytes).hexdigest(),
+            },
+            input=(CURL_FIXTURE + ACTION['runs']['steps'][0]['run']).encode(),
+            capture_output=True,
+            timeout=15,
+        )
+
+    def test_install_recovers_after_http_618(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            result = self.install_after_http_618(workspace, valid_checksum=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((workspace / 'first-attempt').is_file())
+            self.assertIn(b'ast-grep fixture', result.stdout)
+            [bin_path] = (workspace / 'github-path').read_text().splitlines()
+            self.assertTrue((workspace / bin_path / 'ast-grep').is_file())
+
+    def test_install_rejects_checksum_mismatch_after_http_618(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            result = self.install_after_http_618(workspace, valid_checksum=False)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                (workspace / 'ast-grep.zip').read_bytes(), (workspace / 'release.zip').read_bytes(),
+            )
+            self.assertFalse((workspace / 'ast-grep-bin').exists())
+            self.assertEqual((workspace / 'github-path').read_text(), '')
 
     def test_scan_paths_follow_the_end_of_options_marker(self):
         # A path the action checked must reach ast-grep as a path, never as an option.

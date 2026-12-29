@@ -21,6 +21,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION = ROOT / "actions/packaging-lint/action.yml"
+DOWNLOAD = ROOT / "actions/verified-tool-download/download.sh"
 
 
 def install_script():
@@ -28,6 +29,16 @@ def install_script():
     action = yaml.load(ACTION.read_text(), Loader=yaml.BaseLoader)
     return next(step["run"] for step in action["runs"]["steps"]
                 if step.get("name") == "Install tools")
+
+
+def loopback_install_script(work):
+    """Keep the production curl flags except for the loopback HTTP protocol."""
+    helper = work / "download.sh"
+    helper.write_text(DOWNLOAD.read_text().replace("=https", "=http"), encoding="utf-8")
+    return install_script().replace(
+        '"$GITHUB_ACTION_PATH/../verified-tool-download/download.sh"',
+        '"$FIXTURE_DOWNLOAD"',
+    )
 
 
 class DownloadHandler(BaseHTTPRequestHandler):
@@ -92,16 +103,17 @@ class PackagingDownloadTests(unittest.TestCase):
                     sudo = bin_dir / "sudo"
                     sudo.write_text("#!/bin/sh\nexit 0\n")
                     sudo.chmod(0o755)
-                    script = install_script()
+                    script = loopback_install_script(work)
                     # The fixture is loopback HTTP, not a release download. Test HTTPS
                     # restrictions separately; preserve curl's actual retry/failure flags.
                     script = script.replace("https://github.com/rhysd/actionlint/releases/download",
                                             f"http://127.0.0.1:{server.server_port}")
-                    script = script.replace("'=https'", "'=http'").replace("=https", "=http")
                     result = subprocess.run(
                         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
                         env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                              "RUNNER_TEMP": str(work), "ACTIONLINT_VERSION": "0.0.1",
+                             "GITHUB_ACTION_PATH": str(ACTION.parent),
+                             "FIXTURE_DOWNLOAD": str(work / "download.sh"),
                              "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
                         text=True, capture_output=True, timeout=30,
                     )
@@ -164,16 +176,21 @@ class PackagingDownloadTests(unittest.TestCase):
 
     def test_refused_connection_is_retried(self):
         """A bound but non-listening loopback socket produces four refused attempts."""
-        command = next(line for line in install_script().splitlines()
-                       if line.strip().startswith("curl "))
-        command = command.replace("'=https'", "'=http'").replace("=https", "=http")
         with socket.socket() as closed_port, tempfile.TemporaryDirectory() as directory:
             # Reserve the port without listening, so another process cannot claim it.
             closed_port.bind(("127.0.0.1", 0))
             port = closed_port.getsockname()[1]
+            script = loopback_install_script(Path(directory))
+            source_helper = next(line for line in script.splitlines() if line.startswith("source "))
+            download = next(
+                line for line in script.splitlines()
+                if line.strip().startswith("download_tool_file ")
+            )
             result = subprocess.run(
-                ["bash", "-e", "-c", command],
+                ["bash", "-e", "-c", "\n".join([source_helper, download])],
                 env={**os.environ, "RUNNER_TEMP": directory,
+                     "ARCHIVE": str(Path(directory) / "archive.tar.gz"),
+                     "FIXTURE_DOWNLOAD": str(Path(directory) / "download.sh"),
                      "tar_url": f"http://127.0.0.1:{port}/archive.tar.gz",
                      "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
                 text=True, capture_output=True, timeout=30,
@@ -183,18 +200,78 @@ class PackagingDownloadTests(unittest.TestCase):
 
     def test_both_downloads_retain_https_and_finite_limits(self):
         """Both release requests retain HTTPS restrictions and bounded retries."""
-        downloads = [shlex.split(line) for line in install_script().splitlines()
-                     if line.strip().startswith("curl ")]
-        self.assertEqual(len(downloads), 2)
+        script = install_script()
+        curl = next(line for line in DOWNLOAD.read_text().splitlines()
+                    if line.strip().startswith("curl "))
+        retry = next(line for line in DOWNLOAD.read_text().splitlines()
+                     if line.startswith("tool_download_retry_options="))
+        args = shlex.split(curl) + shlex.split(retry.removeprefix("tool_download_retry_options=(")[:-1])
         expected = {"--proto": "=https", "--proto-redir": "=https", "--retry": "3",
                     "--retry-max-time": "120", "--connect-timeout": "15", "--max-time": "60"}
-        for args in downloads:
-            for option, value in expected.items():
-                with self.subTest(option=option, url=args[-1]):
-                    self.assertIn(option, args)
-                    self.assertEqual(args[args.index(option) + 1], value)
-            self.assertIn("-fsSL", args)
-            self.assertIn("--retry-connrefused", args)
+        for option, value in expected.items():
+            with self.subTest(option=option):
+                self.assertIn(option, args)
+                self.assertEqual(args[args.index(option) + 1], value)
+        self.assertIn("-fsSL", args)
+        self.assertIn("--retry-connrefused", args)
+        transfers = [line for line in script.splitlines()
+                     if line.strip().startswith("download_tool_file ")]
+        self.assertEqual(len(transfers), 2)
+        self.assertTrue(all('"${tool_download_retry_options[@]}"' in line for line in transfers))
+
+
+PACKAGING_ACTION = yaml.safe_load(ACTION.read_text())
+POWERSHELL = next(step for step in PACKAGING_ACTION["runs"]["steps"]
+                  if step.get("name") == "PowerShell")
+SCRIPT = POWERSHELL["run"]
+
+
+class PackagingLintTests(unittest.TestCase):
+    def run_windows_step(self, cwd):
+        # GitHub Actions runs pwsh with ErrorActionPreference=Stop. A bare listing
+        # of a missing directory otherwise only writes a non-terminating error and
+        # exits 0, so the test must reproduce the runner's preference.
+        script = "$ErrorActionPreference = 'Stop'\n" + SCRIPT
+        return subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_windows_step_checks_the_directory_before_listing_it(self):
+        guard = "if (Test-Path ./packaging/windows)"
+        listing = "Get-ChildItem packaging/windows/*.ps1"
+        self.assertIn(guard, SCRIPT)
+        self.assertLess(SCRIPT.index(guard), SCRIPT.index(listing))
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is not installed")
+    def test_windows_step_runs_without_a_windows_packaging_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_windows_step(tmp)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::notice::packaging/windows is absent", result.stdout)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is not installed")
+    def test_windows_step_accepts_a_valid_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            windows = Path(tmp) / "packaging" / "windows"
+            windows.mkdir(parents=True)
+            (windows / "good.ps1").write_text('Write-Output "ok"\n', encoding="utf-8")
+            result = self.run_windows_step(tmp)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ok good.ps1", result.stdout)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 is not installed")
+    def test_windows_step_still_checks_scripts_when_the_directory_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            windows = Path(tmp) / "packaging" / "windows"
+            windows.mkdir(parents=True)
+            (windows / "bad.ps1").write_text("if (", encoding="utf-8")
+            result = self.run_windows_step(tmp)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("::error file=bad.ps1::", result.stdout)
 
 
 if __name__ == "__main__":

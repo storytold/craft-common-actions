@@ -10,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SETUP = yaml.load((ROOT / 'actions/gate-setup/action.yml').read_text(), Loader=yaml.BaseLoader)
 STEPS = SETUP['runs']['steps']
 OWN = 'storytold/craft-common-actions/actions/'
-# The commit that added rust-cache's cache-workspace-crates and restore-mtimes.
-OWN_ACTION_REV = 'fc3e1afc1cb4916c9134e9754c70c80da7e1ffc6'
+# First-party actions in storytold/craft-common-actions are always referenced at @main.
+OWN_ACTION_REV = 'main'
 CACHE = f'{OWN}rust-cache@{OWN_ACTION_REV}'
 
 
@@ -20,7 +20,10 @@ class PinTests(unittest.TestCase):
         for s in STEPS:
             if 'uses' in s:
                 with self.subTest(uses=s['uses']):
-                    self.assertRegex(s['uses'], r'@[0-9a-f]{40}$')
+                    if s['uses'].startswith(OWN):
+                        self.assertTrue(s['uses'].endswith('@main'))
+                    else:
+                        self.assertRegex(s['uses'], r'@[0-9a-f]{40}$')
 
     def test_first_party_actions_share_one_reviewed_revision(self):
         names = set()
@@ -59,6 +62,16 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(restore['if'], "inputs.rust-cache == 'true' && inputs.cache-workspace-crates == 'true' "
                                         "&& inputs.cold-build != 'true'")
         self.assertGreater(STEPS.index(restore), next(i for i, s in enumerate(STEPS) if s.get('uses') == CACHE))
+
+
+class CallerEnvironmentTests(unittest.TestCase):
+    def test_dev_codegen_units_are_validated_and_exported(self):
+        caller_env = next(s for s in STEPS if s.get('name') == 'Caller environment')
+        self.assertIn("inputs.dev-codegen-units != ''", caller_env['if'])
+        self.assertEqual(caller_env['env']['DEV_CGU'], '${{ inputs.dev-codegen-units }}')
+        self.assertIn('CARGO_PROFILE_DEV_CODEGEN_UNITS=$DEV_CGU', caller_env['run'])
+        # Fail closed on a typo instead of exporting a value Cargo would reject.
+        self.assertIn('^[1-9][0-9]*$', caller_env['run'])
 
 
 if __name__ == '__main__':

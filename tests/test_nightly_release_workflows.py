@@ -3,6 +3,8 @@ from pathlib import Path
 import re
 import unittest
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -11,6 +13,17 @@ def workflow(name):
 
 
 def jobs(text):
+    # Assertions about an executable step also apply when a second CPU uses its YAML alias.
+    anchors = {}
+    for token in yaml.scan(text, Loader=yaml.BaseLoader):
+        if isinstance(token, yaml.tokens.AnchorToken):
+            pos = token.end_mark.index
+            end = re.search(r"(?m)^(?:      - |  [a-z-]+:$|\Z)", text[pos:])
+            raw = text[pos:pos + end.start()] if end else text[pos:]
+            anchors[token.value] = raw.lstrip().rstrip()
+    for key, raw in anchors.items():
+        text = re.sub(r"(?m)^      - [&]" + re.escape(key) + r"\n        ", "      - ", text)
+        text = text.replace("      - *" + key + "\n", "      - " + raw + "\n")
     body = text.split("\njobs:\n", 1)[1]
     matches = list(re.finditer(r"^  ([a-z][a-z-]*):\n", body, re.M))
     return {match[1]: body[match.start():matches[i+1].start() if i+1 < len(matches) else len(body)]
@@ -31,13 +44,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_main_build_and_attester_are_separate_and_credential_bound(self):
         graph = jobs(self.unsigned)
-        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-linux", "attest-linux", "build-linux-packages", "build-linux-arch-arm", "attest-linux-packages"})
+        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-macos-intel", "attest-macos-intel", "build-linux", "attest-linux", "build-linux-packages", "build-linux-flatpak", "build-linux-arch-arm", "build-freebsd-packages", "build-web", "attest-linux-packages"})
         self.assertEqual(graph["select-platforms"].count("secrets."), 0); self.assertIn("permissions: {}", graph["select-platforms"])
         self.assertIn("cargo metadata --locked", graph["git-sources"])
+        web = graph["build-web"]
+        self.assertIn("if: inputs.web-packages", web)
+        self.assertIn("trunk-version: ${{ inputs.trunk-version }}", web)
+        self.assertIn("contents: read", web)
+        for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", ": write"):
+            self.assertNotIn(forbidden, web)
+        self.assertIn("!inputs.web-packages || needs.build-web.result == 'success'", graph["attest-linux-packages"])
         self.assertIn("-Nightly -BuildOnly", graph["build"])
         self.assertIn("bash packaging/macos/nightly.sh --arch aarch64", graph["build-macos"])
         self.assertIn("default: '[\"windows-x86_64\"]'", self.unsigned)
-        for build, attest, platform in (("build", "attest", "windows-x86_64"), ("build-macos", "attest-macos", "macos-aarch64")):
+        for build, attest, platform in (("build", "attest", "windows-x86_64"), ("build-macos", "attest-macos", "macos-aarch64"), ("build-macos-intel", "attest-macos-intel", "macos-x86_64")):
             self.assertIn("needs: [admit-app, git-sources, select-platforms]", graph[build])
             self.assertIn("contains(fromJSON(needs.select-platforms.outputs.platforms), '"+platform+"')", graph[build])
             self.assertNotIn("fromJSON(inputs.platforms)", graph[build])
@@ -62,13 +82,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
         # One queue per admitted app: the reviewed app-name, never a run, ref or candidate input.
         self.assertIn("concurrency:\n  group: craft-release-ref-signer-${{ inputs.app-name }}\n  cancel-in-progress: false\n  queue: max", self.release)
         graph = jobs(self.release)
-        self.assertEqual(set(graph), {"validate", "sign-windows", "sign-macos", "verify-macos", "smoke-macos", "sign-linux", "verify-linux", "publish"})
-        for name, platform in (("sign-windows", "windows-x86_64"), ("sign-macos", "macos-aarch64")):
+        self.assertEqual(set(graph), {"validate", "sign-windows", "sign-macos", "verify-macos", "smoke-macos", "sign-macos-intel", "verify-macos-intel", "smoke-macos-intel", "sign-linux", "verify-linux", "publish"})
+        for name, platform in (("sign-windows", "windows-x86_64"), ("sign-macos", "macos-aarch64"), ("sign-macos-intel", "macos-x86_64")):
             self.assertIn("needs: validate", graph[name])
             self.assertIn("needs.validate.outputs.admitted == 'true' && contains(fromJSON(needs.validate.outputs.platforms), '"+platform+"')", graph[name])
             self.assertIn("--platform "+platform, graph[name])
-        self.assertEqual(graph["validate"].count("if: steps.admit.outputs.admitted == 'true'"), 8)  # 3 platform + 3 linux-package downloads, validate, upload
-        self.assertIn("needs: [validate, sign-windows, sign-macos, verify-macos, smoke-macos, sign-linux, verify-linux]", graph["publish"])
+        self.assertEqual(graph["validate"].count("if: steps.admit.outputs.admitted == 'true'"), 12)  # 4 platform + 6 package downloads, validate, upload
+        self.assertIn("needs: [validate, sign-windows, sign-macos, verify-macos, smoke-macos, sign-macos-intel, verify-macos-intel, smoke-macos-intel, sign-linux, verify-linux]", graph["publish"])
 
     def test_each_release_job_checks_the_real_official_release_dispatch(self):
         for block in jobs(self.release).values():
@@ -89,17 +109,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
                          "artifact-ids: ${{ steps.admit.outputs.artifact-id-macos-aarch64 }}", "path: .unsigned/windows-x86_64",
                          "path: .unsigned/macos-aarch64", "digest-mismatch: error"):
             self.assertIn(required, validator)
-        self.assertEqual(validator.count("merge-multiple: true"), 6)  # 3 platform + 3 linux-package downloads
+        self.assertEqual(validator.count("merge-multiple: true"), 10)  # 4 platform + 6 package downloads
 
     def test_only_signer_has_release_environment_and_only_leaf_step_exports_keys(self):
         graph = jobs(self.release)
-        for name in ("validate", "verify-macos", "smoke-macos", "publish"):
+        bound = {name: re.findall(r"(?m)^    environment: (.+)$", block)
+                 for name, block in graph.items() if re.search(r"(?m)^    environment:", block)}
+        self.assertEqual(bound, {name: ["release"] for name in ("sign-windows", "sign-macos", "sign-macos-intel", "sign-linux")})
+        for name in ("validate", "verify-macos", "smoke-macos", "verify-linux", "publish"):
             self.assertNotRegex(graph[name], r"(?m)^    environment:")
             self.assertNotRegex(graph[name], r"\$\{\{\s*secrets\.")
         for name, key, leaf_name, foreign in (("sign-windows", "secrets.WINDOWS_CERTIFICATE", "- name: Sign data only", "APPLE_"),
                                               ("sign-macos", "secrets.APPLE_CERTIFICATE", "- name: Sign, notarize and staple data only", "WINDOWS_")):
             signer = graph[name]
-            self.assertNotIn("environment:", signer)
+            self.assertIn("    environment: release\n", signer)
             self.assertNotIn("id-token:", signer)
             self.assertNotIn("contents: write", signer)
             self.assertNotIn(foreign, signer)
@@ -150,13 +173,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("if ($LASTEXITCODE -ne 0) { throw", block)
         self.assertNotRegex(self.release, r"(?m)^    continue-on-error:")
 
-    def test_no_key_ci_can_only_check_out_source_and_run_unit_tests(self):
+    def test_no_key_ci_only_audits_runner_checks_out_source_and_runs_unit_tests(self):
         self.assertEqual(set(jobs(self.safe)), {"offline"})
         for forbidden in ("environment:", "secrets.", "secrets: inherit", "id-token:", "contents: write", "attestations:", "GH_TOKEN", "release.yml@", "nightly-release.yml@", "nightly-unsigned.yml@", "nightly_release_entry.py", "gh workflow"):
             self.assertNotIn(forbidden, self.safe)
         uses = re.findall(r"uses:\s*(\S+)", self.safe)
-        self.assertEqual(len(uses), 1)
-        self.assertTrue(uses[0].startswith("actions/checkout@"))
+        self.assertEqual(len(uses), 2)
+        self.assertRegex(uses[0], r"^step-security/harden-runner@[0-9a-f]{40}$")
+        self.assertIn("egress-policy: audit", self.safe)
+        self.assertTrue(uses[1].startswith("actions/checkout@"))
         # The release-ref branch is merged; pull requests and manual dispatch remain.
         self.assertNotRegex(self.safe, r"(?m)^  push:")
         self.assertIn("python3 -m unittest discover", self.safe)
@@ -164,7 +189,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_all_external_actions_use_immutable_full_commit_pins(self):
         for text in (self.unsigned, self.release, self.safe):
             for value in re.findall(r"uses:\s*(\S+)", text):
-                self.assertRegex(value, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+                if value.startswith("$/"):
+                    self.assertEqual(value, "$/.github/workflows/freebsd.yml")  # same immutable defining commit
+                elif value.startswith("storytold/craft-common-actions/"):
+                    self.assertRegex(value, r"^storytold/craft-common-actions/[A-Za-z0-9_./-]+@main$")
+                else:
+                    self.assertRegex(value, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 
     def test_lockfile_git_origins_are_checked_before_cargo_metadata_can_fetch(self):
         # `cargo metadata --locked` still resolves and fetches git sources over the network.
@@ -178,7 +208,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_only_the_sign_step_of_the_signer_references_secrets(self):
         for name, step in (("sign-windows", "Sign data only through protected existing Windows adapter"),
-                           ("sign-macos", "Sign, notarize and staple data only through the protected app macOS adapter")):
+                           ("sign-macos", "Sign, notarize and staple data only through the protected app macOS adapter"),
+                           ("sign-macos-intel", "Sign, notarize and staple data only through the protected app macOS adapter")):
             signer = jobs(self.release)[name]
             steps = re.findall(r"(?ms)^      - (?:name: ([^\n]+)|uses: [^\n]+)\n(.*?)(?=^      - |\Z)", signer)
             self.assertGreater(len(steps), 3)
@@ -254,10 +285,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("nightly_oci.py push", jobs(oci)["push-oci"])
 
         unsigned_pkg = jobs(self.unsigned)["build-linux-packages"]
+        unsigned_flatpak = jobs(self.unsigned)["build-linux-flatpak"]
         self.assertNotIn("publish-linux-packages", self.unsigned.split("\njobs:\n", 1)[0])
         for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", "actions/cache"):
             self.assertNotIn(forbidden, unsigned_pkg)
+            self.assertNotIn(forbidden, unsigned_flatpak)
         self.assertIn("if: matrix.arch == 'x86_64'", unsigned_pkg)
+        self.assertNotIn("flatpak-builder", unsigned_pkg)
+        self.assertIn("ubuntu-22.04", unsigned_pkg)
+        self.assertIn("ubuntu-24.04", unsigned_flatpak)
+        self.assertIn("ubuntu-24.04-arm", unsigned_flatpak)
+        self.assertNotIn("ubuntu-22.04", unsigned_flatpak)
+        self.assertIn("flatpak-builder", unsigned_flatpak)
+        self.assertIn("step-security/harden-runner@", unsigned_flatpak)
+        self.assertIn("Bind immutable defining workflow", unsigned_flatpak)
         self.assertIn("ubuntu-24.04", jobs(self.unsigned)["build-linux-arch-arm"])
 
         step = next(s for s in data["jobs"]["notify-website"]["steps"] if s.get("name") == "Trigger website repo version bump")

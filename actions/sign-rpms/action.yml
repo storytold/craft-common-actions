@@ -45,6 +45,9 @@ runs:
         pubkey="${RUNNER_TEMP:-/tmp}/rpm-signing-key.asc"
         gpg --batch --armor --export "$SIGNING_FPR" >"$pubkey"
         rpm --import "$pubkey"
+        # rpm prints "Could not set GPG_TTY to stdin" when GPG_TTY is unset and stdin is not a
+        # terminal. The key has no passphrase, so gpg needs no terminal.
+        export GPG_TTY="${GPG_TTY-}"
 
         for pkg in "${rpms[@]}"; do
           rpm --addsign \

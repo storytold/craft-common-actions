@@ -74,7 +74,7 @@ class ThreePlatformRunTests(unittest.TestCase):
             b.write_json(directory/'unsigned.json', b.unsigned_manifest(self.bt.plan, self.bt.request['producer'], platform, digest))
         return root
 
-    def test_windows_linux_and_macos_run_end_to_end_and_round_trip_as_history(self):
+    def test_windows_linux_and_macos_publish_new_mutable_prerelease_and_round_trip_as_history(self):
         bt, policy = self.bt, self.bt.policy
         platforms = b.r.policy_platforms(policy)
         self.assertEqual(platforms, [LINUX, MAC, WINDOWS])
@@ -123,9 +123,13 @@ class ThreePlatformRunTests(unittest.TestCase):
         api = bt.publication_api()
         result = b.publish(policy, shared, combined, self.root/'packet', self.root/'ownership', api, lambda: True, bt.registry)
         self.assertEqual(result['id'], 7)
+        self.assertFalse(result['immutable'])
+        self.assertTrue(result['prerelease'])
+        self.assertFalse(result['draft'])
+        self.assertEqual(result['make_latest'], 'false')
         uploads = sorted(name for kind, name, _ in api.writes if kind == 'UPLOAD')
         self.assertIn(linux_asset+'.asc', uploads)
-        # The next night authenticates this release as history, including the Linux detached signature.
+        # The history verifier checks the visible release and its current digests even on a mutable repository.
         prior = b.previous_publication(api, bt.registry, policy, bt.request, [api.release])
         self.assertEqual(prior['identity'], bt.plan['identity'])
         api.assets[:] = [asset for asset in api.assets if asset['name'] != linux_asset+'.asc']
@@ -135,12 +139,16 @@ class ThreePlatformRunTests(unittest.TestCase):
     def test_linux_packages_run_end_to_end_through_verify_publish_and_history(self):
         import copy
         bt = self.bt
-        formats = ['appimage', 'flatpak', 'arch']
-        bt.fx.policy['platforms'][LINUX]['package_formats'] = formats
+        formats = ['appimage', 'flatpak', 'arch', 'freebsd', 'web']
+        bt.fx.policy['platforms'][LINUX]['package_formats'] = [fmt for fmt in formats if fmt != 'freebsd']
+        committed_policy = copy.deepcopy(bt.fx.policy)
+        bt.fx.policy = b.r.shared_nightly_policy(committed_policy)
         key = '/actions/runs/100/artifacts?per_page=20&page=1'
         bt.fx.api.rows[key] = {'total_count': 6, 'artifacts': [
             bt.fx.item, bt.fx.mac_item, bt.fx.linux_item,
             bt.fx.pkg_x86_item, bt.fx.pkg_arm_item, bt.fx.pkg_arch_item]}
+        bt.fx.api.rows[key]['artifacts'].extend(bt.fx.shared_package_items)
+        bt.fx.api.rows[key]['total_count'] += len(bt.fx.shared_package_items)
         bt.policy = bt.fx.policy
         bt.request = bt.fx.invoke()
         bt.state = {'request': bt.request, 'quality': bt.state['quality'], 'plan': bt.plan}
@@ -209,7 +217,16 @@ class ThreePlatformRunTests(unittest.TestCase):
         uploads = {name for kind, name, _ in api.writes if kind == 'UPLOAD'}
         expected_support = b.r.expected_signed_linux_support_names('photocraft', version, formats)
         self.assertTrue(expected_support <= uploads)
+        web_zip = f'photocraft-{version}-web-wasm32.zip'
+        self.assertTrue({web_zip, web_zip + '.asc'} <= uploads)
+        checksum_names = {line.split(maxsplit=1)[1] for line in (self.root/'packet-pkgs'/'SHA256SUMS.txt').read_text().splitlines()}
+        self.assertIn(web_zip, checksum_names)
+        self.assertIn(web_zip + '.asc', checksum_names)
 
+        raw = b.json.dumps(committed_policy).encode()
+        api.rows['/contents/.github/nightly-signing-policy.json?ref=' + bt.request['signer']['source_commit']] = {
+            'encoding': 'base64', 'size': len(raw), 'content': b.base64.b64encode(raw).decode(),
+        }
         prior = b.previous_publication(api, bt.registry, policy, bt.request, [api.release])
         self.assertEqual(prior['identity'], bt.plan['identity'])
         api.assets[:] = [asset for asset in api.assets if asset['name'] != missing_arm+'.sig']
@@ -260,6 +277,8 @@ class ThreePlatformRunTests(unittest.TestCase):
         bt.fx.api.rows[key] = {'total_count': 6, 'artifacts': [
             bt.fx.item, bt.fx.mac_item, bt.fx.linux_item,
             bt.fx.pkg_x86_item, bt.fx.pkg_arm_item, bt.fx.pkg_arch_item]}
+        bt.fx.api.rows[key]['artifacts'].extend(bt.fx.shared_package_items)
+        bt.fx.api.rows[key]['total_count'] += len(bt.fx.shared_package_items)
         new_request = b.r.validate_request(new_policy, bt.fx.env, '100', '1', bt.fx.api, now=bt.fx.now)
         with patch.object(b, 'prior_policy', return_value=old_policy):
             prior = b.previous_publication(api, bt.registry, new_policy, new_request, [api.release])

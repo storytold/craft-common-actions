@@ -35,6 +35,17 @@ MAX_READS = 640
 MAX_PAGES = 20
 PAGE_SIZE = 100
 MAX_ITEMS = MAX_PAGES * PAGE_SIZE
+# Whole re-reads of a paginated list whose total changed while it was read, and the pause between them.
+LIST_ATTEMPTS = 3
+LIST_WAIT = 5
+
+
+class _ListMoved(Exception):
+    """A paginated list's total changed between its pages."""
+# Resolved issue rows include messages and other heavy metadata. Keep each
+# request below the transport cap in normal use without reducing the scan's
+# row budget. Oversized responses and the global read bound still fail closed.
+RESOLVED_ISSUES_PAGE_SIZE = 25
 MAX_JSON = 2 * 1024 * 1024
 ISSUE_METRICS = {'BUG': 'bugs', 'VULNERABILITY': 'vulnerabilities', 'CODE_SMELL': 'code_smells'}
 ACCEPTED_METRICS = {'bugs': 'BUG', 'vulnerabilities': 'VULNERABILITY', 'code_smells': 'CODE_SMELL', 'security_rating': 'VULNERABILITY', 'new_security_rating': 'VULNERABILITY'}
@@ -46,6 +57,15 @@ RETRY_DELAY = 20     # seconds between them
 
 class Retry(n.Unavailable):
     """A new Sonar main analysis landed during collection: collect again, never a refusal by itself."""
+
+
+class NotAnalysed(n.InvalidNightly):
+    """Admission found no Sonar main analysis of C. SonarCloud can register a finished scan's analysis
+    minutes after the workflow ends, so admission waits for it (ANALYSIS_WAIT) before refusing."""
+
+
+ANALYSIS_WAIT = 10 * 60  # seconds admission waits for C's analysis to appear; the validate job allows 35 min
+ANALYSIS_POLL = 60       # seconds between looks
 # Revalidation's fixed reads, one page each, on the normal path where main's latest analysis L is a
 # later commit than C: the Sonar snapshot (C's analysis, gate, latest analysis, the C-in-L compare,
 # C's measures, unresolved and updated-since issue pages, Sonar check list and reread, then the
@@ -117,7 +137,8 @@ def contract(policy, producer):
         n.positive(producer.get(key), 'producer ' + key)
     legacy.timestamp(producer.get('created_at'))
     n.require(legacy.workflow_path(producer.get('workflow_path')), 'invalid producer workflow path')
-    sha(producer.get('tooling_revision'))
+    if producer.get('tooling_revision') != 'main':
+        sha(producer.get('tooling_revision'))
     workflows = policy['required_workflows']
     n.require(isinstance(workflows, list) and 0 < len(workflows) <= 32, 'bounded explicit required workflows missing')
     ids = set(); paths = set(); count = 0
@@ -197,6 +218,17 @@ class Reads:
         return result
 
     def rows(self, provider, path, key, identity='id'):
+        # A list can grow while it is read (a workflow the producer's completion triggered adds check
+        # runs to the same commit). A total that changes between pages restarts the whole read, with
+        # the same bounds; only a list that keeps moving is refused.
+        for attempt in range(1, LIST_ATTEMPTS + 1):
+            try:
+                return self._rows(provider, path, key, identity)
+            except _ListMoved:
+                n.require(attempt < LIST_ATTEMPTS, 'missing/changed/unbounded pagination total')
+                time.sleep(LIST_WAIT)
+
+    def _rows(self, provider, path, key, identity):
         result = []; seen = set(); total = None
         for page in range(1, MAX_PAGES + 1):
             suffix = ('&per_page=' if provider == 'github' else '&ps=') + str(PAGE_SIZE) + ('&page=' if provider == 'github' else '&p=') + str(page)
@@ -204,7 +236,9 @@ class Reads:
             rows = reply.get(key)
             paging = reply.get('paging', {})
             count = reply.get('total_count') if provider == 'github' else paging.get('total')
-            n.require(type(count) is int and 0 <= count <= MAX_ITEMS and (total is None or total == count), 'missing/changed/unbounded pagination total')
+            n.require(type(count) is int and 0 <= count <= MAX_ITEMS, 'missing/changed/unbounded pagination total')
+            if total is not None and total != count:
+                raise _ListMoved()
             if provider == 'sonar':
                 n.require(paging.get('pageIndex') == page and paging.get('pageSize') == PAGE_SIZE, 'Sonar pagination position differs')
             n.require(isinstance(rows, list) and len(rows) <= PAGE_SIZE and all(isinstance(r, dict) for r in rows), 'invalid bounded page')
@@ -256,9 +290,14 @@ def _run(reads, policy, producer, wanted):
     for row in rows:
         for key in ('id', 'run_attempt', 'run_number', 'workflow_id'): n.positive(row.get(key), 'quality run ' + key)
         n.require(row['workflow_id'] == wanted['workflow_id'] and legacy.run_workflow_path(row, 'main') == wanted['workflow_path'] and row.get('head_branch') == 'main' and row.get('head_sha') == producer['source_commit'] and row.get('event') in ('push', 'schedule', 'workflow_dispatch') and row.get('repository', {}).get('full_name') == policy['repository'] and row.get('head_repository', {}).get('full_name') == policy['repository'] and row['id'] != producer['run_id'], 'quality run identity/source differs')
-    newest = max(r['run_number'] for r in rows)
-    selected = [r for r in rows if r['run_number'] == newest]
+    # A push run carries the full job set. A scheduled or manual re-run of the same commit can run fewer jobs
+    # (photocraft's nightly CI re-run skips the Windows and web jobs), so it must not replace the push run as
+    # the evidence. It still revokes: a newer exact-C run that is not completed and successful refuses.
+    pool = [r for r in rows if r['event'] == 'push'] or rows
+    newest = max(r['run_number'] for r in pool)
+    selected = [r for r in pool if r['run_number'] == newest]
     n.require(len(selected) == 1, 'ambiguous newest exact-C run')
+    n.require(all(r.get('status') == 'completed' and r.get('conclusion') == 'success' for r in rows if r['run_number'] > newest), 'newer exact-C run not successful')
     run = reads.get('github', f"/actions/runs/{selected[0]['id']}")
     n.require(run == selected[0], 'quality run/attempt changed during selection')
     n.require(run.get('status') == 'completed' and run.get('conclusion') == 'success', 'newest required workflow not successful')
@@ -268,6 +307,31 @@ def _run(reads, policy, producer, wanted):
     return run
 
 
+
+def _require_unique_evidence_jobs(jobs, required):
+    """Refuse an inventory that cannot be matched by name for required evidence.
+
+    GitHub reports skipped, unexpanded matrix jobs under the same template name
+    (for example "gate / cache warm (${{ matrix.os }})"), and mutually exclusive
+    non-required helper jobs (such as "gate / cache replace") can have one executed
+    job and one skipped sibling sharing a name. Those are not evidence.
+    A required job name must appear only once, and any non-required job name may
+    have at most one non-skipped job.
+    """
+    names = [j.get('name') for j in jobs]
+    n.require(all(isinstance(name, str) for name in names), 'ambiguous job inventory')
+    by_name = {}
+    for job in jobs:
+        by_name.setdefault(job['name'], []).append(job)
+    for name, rows in by_name.items():
+        if len(rows) == 1:
+            continue
+        n.require(
+            name not in required and sum(j.get('conclusion') != 'skipped' for j in rows) <= 1,
+            'ambiguous job inventory',
+        )
+
+
 def _workflows(reads, policy, producer, now):
     facts = []
     for wanted in policy['required_workflows']:
@@ -275,8 +339,7 @@ def _workflows(reads, policy, producer, now):
         created = legacy.timestamp(run.get('created_at'))
         n.require(created <= reads.observed(), 'future quality run')
         jobs = reads.rows('github', f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?filter=all", 'jobs')
-        names = [j.get('name') for j in jobs]
-        n.require(all(isinstance(name, str) for name in names) and len(set(names)) == len(names), 'ambiguous job inventory')
+        _require_unique_evidence_jobs(jobs, {item['name'] for item in wanted['jobs']})
         used = set(); evidence = []
         for item in wanted['jobs']:
             matches = [job for job in jobs if job['name'] == item['name']]
@@ -426,10 +489,10 @@ def _closed_since(reads, s, analysis, collect=None):
     path = '/api/issues/search?' + urlencode({'organization': s['organization'], 'componentKeys': s['project'], 'branch': 'main', 'types': ','.join(s['issue_types']), 'resolved': 'true', 's': 'UPDATE_DATE', 'asc': 'false'})
     since = provider_time(analysis['date']); found = []; seen = set(); previous = None
     approved = {i['key']: i for i in s['debt']}
-    for page in range(1, MAX_PAGES + 1):
-        reply = reads.get('sonar', path + '&ps=' + str(PAGE_SIZE) + '&p=' + str(page))
+    for page in range(1, MAX_ITEMS // RESOLVED_ISSUES_PAGE_SIZE + 1):
+        reply = reads.get('sonar', path + '&ps=' + str(RESOLVED_ISSUES_PAGE_SIZE) + '&p=' + str(page))
         rows = reply.get('issues'); paging = reply.get('paging', {})
-        n.require(isinstance(rows, list) and len(rows) <= PAGE_SIZE and paging.get('pageIndex') == page and paging.get('pageSize') == PAGE_SIZE and type(paging.get('total')) is int, 'invalid Sonar resolved-issue page')
+        n.require(isinstance(rows, list) and len(rows) <= RESOLVED_ISSUES_PAGE_SIZE and paging.get('pageIndex') == page and paging.get('pageSize') == RESOLVED_ISSUES_PAGE_SIZE and type(paging.get('total')) is int, 'invalid Sonar resolved-issue page')
         for issue in rows:
             n.require(isinstance(issue, dict) and issue.get('project') == s['project'] and issue.get('organization') == s['organization'] and 'pullRequest' not in issue and issue.get('resolution'), 'unknown/unresolved item in resolved issue scope')
             updated = provider_time(issue.get('updateDate'))  # Every row says when, or the early stop is unsound.
@@ -441,9 +504,9 @@ def _closed_since(reads, s, analysis, collect=None):
             n.require(approved.get(item['key']) == item, 'issue open at candidate C is not reviewed debt (resolved after its analysis)')
             found.append(item)
             if collect is not None: collect.append(issue)
-        if len(rows) < PAGE_SIZE:
+        if len(rows) < RESOLVED_ISSUES_PAGE_SIZE:
             # Only a page that ends the declared rows may end the scan; a short page early would skip issues.
-            n.require((page - 1) * PAGE_SIZE + len(rows) == paging['total'], 'Sonar resolved-issue page is short of its declared total')
+            n.require((page - 1) * RESOLVED_ISSUES_PAGE_SIZE + len(rows) == paging['total'], 'Sonar resolved-issue page is short of its declared total')
             return sorted(found, key=lambda i: i['key'])
     raise n.Unavailable('Sonar resolved-issue bound reached before candidate C')
 
@@ -612,7 +675,18 @@ def _retrying(collect, now):
 
 
 def admit_candidate(policy, producer, github, sonar, *, now):
-    return _retrying(lambda when: _admit_once(policy, producer, github, sonar, now=when), now)
+    started = time.monotonic()
+    while True:
+        try:
+            return _retrying(lambda when: _admit_once(policy, producer, github, sonar, now=when),
+                             now + (time.monotonic() - started))
+        except NotAnalysed:
+            left = ANALYSIS_WAIT - (time.monotonic() - started)
+            if left <= 0:
+                raise
+            pause = min(ANALYSIS_POLL, left)  # the last look comes at the end of the wait, not a pause before it
+            print(f'No Sonar main analysis of candidate C yet; looking again in {pause:.0f} s', flush=True)
+            time.sleep(pause)
 
 
 def revalidate_candidate(policy, producer, receipt, github, sonar, *, now):
@@ -624,7 +698,7 @@ def _admit_once(policy, producer, github, sonar, *, now):
     s = contract(policy, producer)
     n.require(type(now) in (int, float) and now >= legacy.timestamp(producer['created_at']), 'invalid current admission time')
     reads = Reads(github, sonar, now)
-    snapshot = _snapshot(reads, s, producer, now)
+    snapshot = _snapshot(reads, s, producer, now, missing=NotAnalysed)
     ancestry = _ancestry(reads, producer['source_commit'], None)
     workflows = _workflows(reads, policy, producer, now)
     # Main may advance beyond C, but may not drop C during collection.

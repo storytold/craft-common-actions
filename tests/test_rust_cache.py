@@ -1,6 +1,10 @@
 """The shared dependency cache: one key for every job that builds the same workspace."""
 from pathlib import Path
+from unittest import mock
+import contextlib
+import errno
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -22,6 +26,8 @@ CACHES = [s for s in STEPS if 'rust-cache' in s.get('uses', '')]
 # The fixed-key entry (plain and aligned), and cache-workspace-crates' rolling entry: the newest
 # entry's restore (plain and aligned) and the run's own save (plain and on the runner's cargo home).
 PLAIN, ALIGNED, NEWEST, NEWEST_ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER = CACHES
+# The saving steps' save-if, which the runner evaluates again when the post step runs.
+APPROVED = "(inputs.save-mode != 'approved' || env.CRAFT_CACHE_SAVE_APPROVED == 'true')"
 
 
 def step(name):
@@ -39,6 +45,207 @@ def environment(directory, extra):
 
 
 class DefinitionTests(unittest.TestCase):
+    def restore_digest(self, target):
+        script = step('Record the dependency cache restore')['run'].split("<<'PYTHON'\n", 1)[1].split('\nPYTHON', 1)[0]
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {'CARGO_TARGET_DIR': str(target)}), contextlib.redirect_stdout(output):
+            exec(compile(script, '<restore-digest>', 'exec'), {})
+        return output.getvalue().strip()
+
+    def test_dependency_digest_treats_a_missing_target_as_empty(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp, 'target')
+            missing = self.restore_digest(target)
+            target.mkdir()
+            self.assertEqual(missing, self.restore_digest(target))
+
+    def test_dependency_digest_propagates_scan_errors(self):
+        scandir = os.scandir
+        for code in (errno.EACCES, errno.EIO, errno.ENOENT):
+            for nested in (False, True):
+                if code == errno.ENOENT and not nested:
+                    continue
+                with self.subTest(code=code, nested=nested), tempfile.TemporaryDirectory() as temp:
+                    target = Path(temp, 'target')
+                    child = target / 'debug'
+                    child.mkdir(parents=True)
+                    blocked = child if nested else target
+                    error = OSError(code, os.strerror(code), str(blocked))
+
+                    def scan(path):
+                        if Path(path) == blocked:
+                            raise error
+                        return scandir(path)
+
+                    with mock.patch('os.scandir', side_effect=scan), self.assertRaises(OSError) as raised:
+                        self.restore_digest(target)
+                    self.assertIs(raised.exception, error)
+
+    def test_dependency_digest_ignores_link_mtimes_but_records_link_targets(self):
+        digests, mtimes = [], []
+        with tempfile.TemporaryDirectory() as temp:
+            for name, timestamp in (('first', 1), ('second', 2)):
+                target = Path(temp, name)
+                target.mkdir()
+                link = target / 'link'
+                try:
+                    link.symlink_to('a')
+                    os.utime(link, ns=(timestamp * 10**9, timestamp * 10**9), follow_symlinks=False)
+                except (OSError, NotImplementedError) as error:
+                    self.skipTest(f'Symlink mtimes are unsupported: {error}')
+                mtimes.append(link.lstat().st_mtime_ns)
+                digests.append(self.restore_digest(target))
+            self.assertNotEqual(mtimes[0], mtimes[1])
+            self.assertEqual(digests[0], digests[1])
+            link.unlink()
+            link.symlink_to('z')
+            os.utime(link, ns=(2 * 10**9, 2 * 10**9), follow_symlinks=False)
+            self.assertNotEqual(digests[1], self.restore_digest(target))
+
+    def test_dependency_digest_records_hard_link_groups_without_inode_numbers(self):
+        digests = []
+        with tempfile.TemporaryDirectory() as temp:
+            for kind in ('copies', 'linked', 'recreated', 'external'):
+                target = Path(temp, kind)
+                target.mkdir()
+                first, second = target / 'a', target / 'z'
+                if kind == 'recreated':
+                    first, second = second, first
+                first.write_bytes(b'unit')
+                if kind == 'copies':
+                    second.write_bytes(b'unit')
+                else:
+                    os.link(first, second)
+                if kind == 'external':
+                    os.link(first, Path(temp, 'outside'))
+                for path in (first, second):
+                    os.chmod(path, 0o644)
+                    os.utime(path, ns=(7, 7))
+                digests.append(self.restore_digest(target))
+        self.assertNotEqual(digests[0], digests[1])
+        self.assertEqual(digests[1], digests[2])
+        self.assertEqual(digests[1], digests[3])
+
+    def test_dependency_cache_restore_identity_distinguishes_hits_and_misses(self):
+        record = step('Record the dependency cache restore')
+        self.assertIn("inputs.cache-workspace-crates != 'true'", record['if'])
+        self.assertEqual(record['env']['KEY'], '${{ steps.entry.outputs.key }}')
+        for cache in (PLAIN, ALIGNED):
+            self.assertIn(f"steps.{cache['id']}.outputs.cache-hit", record['env']['HIT'])
+        values = {}
+        for hit in ('true', 'false', ''):
+            with self.subTest(hit=hit), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                env = environment(temp, {'HIT': hit, 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env')})
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+                values[hit] = (root / 'env').read_text().strip()
+                self.assertIn('deps-true-' if hit == 'true' else 'deps-false-', values[hit])
+                self.assertFalse((root / '.ci-cache-meta').exists())
+        self.assertNotEqual(values['true'], values['false'])
+        self.assertEqual(values['false'], values[''])
+        fallbacks = []
+        cases = ((b'one', 7, 0o644, 'true'), (b'three', 7, 0o644, 'true'), (b'three', 7, 0o644, 'true'),
+                 (b'thrEE', 7, 0o644, 'true'), (b'three', 8, 0o644, 'true'), (b'three', 7, 0o755, 'true'),
+                 (b'three', 7, 0o644, ''))
+        for contents, mtime, mode, flag in cases:
+            with self.subTest(contents=contents, mtime=mtime, mode=mode, flag=flag), \
+                    tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'target/debug').mkdir(parents=True)
+                (root / 'target/debug/unit').write_bytes(contents)
+                os.chmod(root / 'target/debug/unit', mode)
+                os.utime(root / 'target/debug/unit', (mtime, mtime))
+                env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                         'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': flag})
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+                fallbacks.append((root / 'env').read_text().strip())
+        # Where the digest is on, fallback restores of different entries, and a fallback and a miss, differ.
+        self.assertNotEqual(fallbacks[0], fallbacks[1])
+        self.assertNotEqual(fallbacks[1], values['false'])
+        self.assertEqual(fallbacks[1], fallbacks[2])
+        self.assertNotEqual(fallbacks[1], fallbacks[3])
+        self.assertNotEqual(fallbacks[1], fallbacks[4])
+        if os.name != 'nt':
+            self.assertNotEqual(fallbacks[1], fallbacks[5])
+        # Without it, a fallback restore keeps the miss's identity.
+        self.assertEqual(fallbacks[6], values['false'])
+        extras = {}
+        for extra in ('empty-dir', 'fifo', 'dir-mode'):
+            if extra == 'dir-mode' and os.name == 'nt':
+                continue
+            if extra == 'fifo' and not hasattr(os, 'mkfifo'):
+                continue
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'target/debug').mkdir(parents=True)
+                (root / 'target/debug/unit').write_bytes(b'three')
+                os.chmod(root / 'target/debug/unit', 0o644)
+                os.utime(root / 'target/debug/unit', (7, 7))
+                if extra == 'empty-dir':
+                    (root / 'target/debug/out').mkdir()
+                elif extra == 'dir-mode':
+                    os.chmod(root / 'target/debug', 0o555)
+                else:
+                    os.mkfifo(root / 'target/debug/pipe')
+                env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                         'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': 'true'})
+                # A pipe is recorded without being opened, so the step does not wait for a writer.
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True,
+                               timeout=60)
+                extras[extra] = (root / 'env').read_text().strip()
+                os.chmod(root / 'target/debug', 0o755)
+                self.assertNotEqual(extras[extra], fallbacks[1])
+        # A miss leaves only the files git checked out, whose mtimes differ between legs.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'target').mkdir()
+            env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                     'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': 'true'})
+            subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+            empty = (root / 'env').read_text().strip()
+        checkouts = {}
+        cases = ('tracked-7', 'tracked-8', 'restored', 'edited') + (('linked',) if os.name != 'nt' else ())
+        if hasattr(os, 'link'):
+            cases += ('hard-linked',)
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / 'target').mkdir()
+                (root / 'target/.gitkeep').write_bytes(b'')
+                if case == 'linked':
+                    (root / 'target/link').symlink_to('.', target_is_directory=True)
+                git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false']
+                subprocess.run(git + ['init', '-q'], cwd=root, check=True)
+                subprocess.run(git + ['add', 'target'], cwd=root, check=True)
+                subprocess.run(git + ['commit', '-qm', 'keep'], cwd=root, check=True)
+                stamp = 8 if case == 'tracked-8' else 7
+                os.utime(root / 'target/.gitkeep', (stamp, stamp))
+                if case == 'restored':
+                    (root / 'target/debug').mkdir()
+                    (root / 'target/debug/unit').write_bytes(b'three')
+                elif case == 'edited':
+                    (root / 'target/.gitkeep').write_bytes(b'unit')
+                elif case == 'hard-linked':
+                    (root / 'outside').write_bytes(b'')
+                    (root / 'target/.gitkeep').unlink()
+                    os.link(root / 'outside', root / 'target/.gitkeep')
+                env = environment(temp, {'HIT': 'false', 'KEY': 'a' * 64 + '-gate', 'GITHUB_ENV': str(root / 'env'),
+                                         'CARGO_TARGET_DIR': '', 'CRAFT_CACHE_RESTORE_DIGEST': 'true'})
+                subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=root, env=env, check=True)
+                checkouts[case] = (root / 'env').read_text().strip()
+        self.assertEqual(checkouts['tracked-7'], empty)
+        self.assertEqual(checkouts['tracked-8'], empty)
+        if 'linked' in checkouts:
+            self.assertEqual(checkouts['linked'], empty)
+        self.assertNotEqual(checkouts['restored'], empty)
+        self.assertNotEqual(checkouts['edited'], empty)
+        if 'hard-linked' in checkouts:
+            self.assertNotEqual(checkouts['hard-linked'], empty)
+
+    def test_dependency_caches_keep_the_existing_cached_path_list(self):
+        for cache in (PLAIN, ALIGNED):
+            self.assertNotIn('cache-directories', cache['with'])
+
     def test_third_party_actions_are_pinned_to_a_commit(self):
         for s in STEPS:
             if 'uses' in s:
@@ -68,14 +275,14 @@ class DefinitionTests(unittest.TestCase):
         # must pass one canonical word rather than whatever the caller sent.
         self.assertEqual(INPUTS['save-if']['default'], 'false')
         for s in (PLAIN, ALIGNED):
-            self.assertEqual(s['with']['save-if'], '${{ steps.save.outputs.save }}')
+            self.assertEqual(s['with']['save-if'], '${{ ' + APPROVED + " && steps.save.outputs.save || 'false' }}")
         for s in (NEWEST, NEWEST_ALIGNED):
             self.assertEqual(s['with']['save-if'], 'false')
         for s in (RUN_ENTRY, RUN_ENTRY_RUNNER):
-            self.assertEqual(s['with']['save-if'], 'true')
+            self.assertEqual(s['with']['save-if'], '${{ ' + APPROVED + " && 'true' || 'false' }}")
             self.assertIn("steps.save.outputs.save == 'true'", s['if'])
         policy = step('Cache save policy')
-        self.assertEqual(policy['env'], {'SAVE': '${{ inputs.save-if }}'})
+        self.assertEqual(policy['env'], {'SAVE': '${{ inputs.save-if }}', 'SAVE_MODE': '${{ inputs.save-mode }}'})
         self.assertEqual(policy['shell'], 'bash')
         self.assertNotIn('${{', policy['run'])
 
@@ -98,17 +305,30 @@ class DefinitionTests(unittest.TestCase):
             self.assertEqual(s['with']['cache-on-failure'], '${{ inputs.cache-on-failure }}')
 
     def test_the_aligned_cache_steps_differ_only_in_cargo_home(self):
-        pairs = ((PLAIN, ALIGNED, "steps.cargo-home.outputs.mode == ''", "steps.cargo-home.outputs.mode != ''"),
-                 (NEWEST, NEWEST_ALIGNED, "steps.cargo-home.outputs.mode == ''", "steps.cargo-home.outputs.mode != ''"),
-                 (RUN_ENTRY, RUN_ENTRY_RUNNER, "steps.cargo-home.outputs.mode != 'runner'",
-                  "steps.cargo-home.outputs.mode == 'runner'"))
-        for plain, aligned, plain_mode, aligned_mode in pairs:
+        shared = "steps.shared.outputs.cargo-home"
+        pairs = ((PLAIN, ALIGNED, "steps.cargo-home.outputs.mode == ''", "steps.cargo-home.outputs.mode != ''",
+                  '${{ steps.cargo-home.outputs.cargo-home }}'),
+                 # The rolling entry's steps also take the cargo home from the shared cache paths.
+                 (NEWEST, NEWEST_ALIGNED, f"steps.cargo-home.outputs.mode == '' && {shared} == ''",
+                  f"(steps.cargo-home.outputs.mode != '' || {shared} != '')",
+                  '${{ steps.shared.outputs.cargo-home || steps.cargo-home.outputs.cargo-home }}'),
+                 (RUN_ENTRY, RUN_ENTRY_RUNNER, f"steps.cargo-home.outputs.mode != 'runner' && {shared} == ''",
+                  f"(steps.cargo-home.outputs.mode == 'runner' || {shared} != '')",
+                  '${{ steps.shared.outputs.cargo-home || steps.cargo-home.outputs.cargo-home }}'))
+        for plain, aligned, plain_mode, aligned_mode, cargo_home in pairs:
             with self.subTest(step=plain['name']):
                 self.assertIn(plain_mode, plain['if'])
+                self.assertIn(aligned_mode, aligned['if'])
                 self.assertEqual(plain['if'].replace(plain_mode, ''), aligned['if'].replace(aligned_mode, ''))
                 self.assertEqual(plain['with'], aligned['with'])
                 self.assertEqual(plain.get('env'), None)
-                self.assertEqual(aligned['env'], {'CARGO_HOME': '${{ steps.cargo-home.outputs.cargo-home }}'})
+                self.assertEqual(aligned['env'], {'CARGO_HOME': cargo_home})
+
+    def test_save_mode_is_post_or_approved(self):
+        # tests/test_gate.py evaluates the save-if expressions for both modes.
+        self.assertEqual(INPUTS['save-mode']['default'], 'post')
+        policy = step('Cache save policy')['run']
+        self.assertIn('post|approved) ;;', policy)
 
     def test_workspace_crates_switch_from_the_fixed_entry_to_the_rolling_one(self):
         self.assertEqual(INPUTS['cache-workspace-crates']['default'], 'false')
@@ -126,7 +346,9 @@ class DefinitionTests(unittest.TestCase):
         names = [s.get('name') for s in STEPS]
         self.assertLess(names.index(NEWEST_ALIGNED['name']), names.index('Run entry'))
         self.assertLess(names.index('Run entry'), names.index(RUN_ENTRY['name']))
-        self.assertEqual(step('Run entry')['if'] + " && steps.cargo-home.outputs.mode != 'runner'", RUN_ENTRY['if'])
+        self.assertEqual(step('Run entry')['if']
+                         + " && steps.cargo-home.outputs.mode != 'runner' && steps.shared.outputs.cargo-home == ''",
+                         RUN_ENTRY['if'])
         self.assertEqual(RUN_ENTRY['with']['cache-workspace-crates'], 'true')
         # The same paths, so the saved entries match the restore's cache version.
         for s in (NEWEST, NEWEST_ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER):
@@ -186,6 +408,10 @@ class RunEntryTests(unittest.TestCase):
                 env={**os.environ, 'PREFIX': 'p-gate-crates-Linux-x64', 'RESTORE': restore, 'RUN_ID': '900',
                      'RUN': '900-2', 'GITHUB_OUTPUT': str(output)})
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            record = step('Record the restored cache entry')
+            subprocess.run(['bash', '-euo', 'pipefail', '-c', record['run']], cwd=directory, check=True,
+                           env={**os.environ, 'SAVE': 'true', 'RUN_ID': '900', 'RUN': '900-2',
+                                'GITHUB_ENV': str(Path(directory, 'env'))})
             return output.read_text(), Path(directory, '.ci-cache-meta', 'entry').read_text()
 
     def test_a_child_is_named_after_the_run_that_saved_its_parent(self):
@@ -203,6 +429,35 @@ class RunEntryTests(unittest.TestCase):
         # Attempts start at 1. The `<digits>-<digits>-` shape is what callers' prune jobs parse.
         child = self.run_step({'commit': 'abc', 'entry': '812'})[0].split('=', 1)[1].strip()
         self.assertRegex(child + '-Linux-x64-d843ffbc-3e8a8849', r'-crates-[A-Za-z_]+-[a-z0-9]+-[0-9]+-0-')
+
+
+class RestoredRecordTests(unittest.TestCase):
+    """A restore-only leg exports the restored identity and leaves the checkout's metadata alone."""
+    STEP = step('Record the restored cache entry')
+
+    def run_step(self, save, meta):
+        with tempfile.TemporaryDirectory() as directory:
+            meta_dir = Path(directory, '.ci-cache-meta')
+            for name, text in meta.items():
+                meta_dir.mkdir(exist_ok=True)
+                Path(meta_dir, name).write_text(text)
+            subprocess.run(['bash', '-euo', 'pipefail', '-c', self.STEP['run']], cwd=directory, check=True,
+                           env={**os.environ, 'SAVE': save, 'RUN_ID': '900', 'RUN': '900-2',
+                                'GITHUB_ENV': str(Path(directory, 'env'))})
+            files = sorted(p.name for p in meta_dir.glob('*')) if meta_dir.exists() else None
+            contents = {p.name: p.read_text() for p in meta_dir.glob('*')} if meta_dir.exists() else None
+            return Path(directory, 'env').read_text(), files, contents
+
+    def test_a_restore_only_leg_on_a_cold_cache_creates_no_metadata(self):
+        self.assertEqual(self.run_step('false', {})[:2], ('CRAFT_CACHE_RESTORED_ENTRY=\n', None))
+
+    def test_a_restore_only_leg_exports_the_restored_identity_unchanged(self):
+        env, files, contents = self.run_step('false', {'entry': '812\n', 'identity': '812-1\n'})
+        self.assertEqual(env, 'CRAFT_CACHE_RESTORED_ENTRY=812-1\n')
+        self.assertEqual(contents, {'entry': '812\n', 'identity': '812-1\n'})
+
+    def test_a_saving_leg_records_this_run(self):
+        self.assertEqual(self.run_step('true', {})[2], {'entry': '900\n', 'identity': '900-2\n'})
 
 
 class UnitRecordTests(unittest.TestCase):
@@ -264,8 +519,12 @@ class TargetDirectoryTests(unittest.TestCase):
         self.assertEqual(self.resolve('build/out'), (0, 'workspaces=. -> build/out\n'))
 
     def test_every_cache_step_uses_it(self):
-        for s in CACHES:
+        for s in (PLAIN, ALIGNED):
             self.assertEqual(s['with']['workspaces'], '${{ steps.target.outputs.workspaces }}')
+        # The rolling entry reaches the same target through the shared cache paths when they apply.
+        for s in (NEWEST, NEWEST_ALIGNED, RUN_ENTRY, RUN_ENTRY_RUNNER):
+            self.assertEqual(s['with']['workspaces'],
+                             '${{ steps.shared.outputs.workspaces || steps.target.outputs.workspaces }}')
 
 
 class SavePolicyTests(unittest.TestCase):
@@ -273,11 +532,12 @@ class SavePolicyTests(unittest.TestCase):
     left as `true` when empty, so anything it does not recognize must arrive as `false`."""
     STEP = step('Cache save policy')
 
-    def run_step(self, directory, save):
+    def run_step(self, directory, save, mode='post'):
         output = Path(directory, 'output')
         if output.exists():
             output.unlink()
-        extra = {'GITHUB_OUTPUT': str(output)}
+        extra = {'GITHUB_OUTPUT': str(output), 'SAVE_MODE': mode,
+                 'GITHUB_ENV': str(Path(directory, 'env')), 'CRAFT_CACHE_SAVE_APPROVED': 'true'}
         env = environment(directory, extra)
         if save is not None:
             env['SAVE'] = save
@@ -301,6 +561,20 @@ class SavePolicyTests(unittest.TestCase):
 
     def test_an_unset_input_never_saves(self):
         self.assertEqual(self.resolve(None), (0, 'save=false\n', ''))
+
+    def test_approved_mode_clears_inherited_save_approval(self):
+        for mode in ('approved', 'post'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                self.assertEqual(self.run_step(directory, 'true', mode), (0, 'save=true\n', ''))
+                env = Path(directory, 'env')
+                self.assertEqual(env.read_text() if env.exists() else '',
+                                 'CRAFT_CACHE_SAVE_APPROVED=\n' if mode == 'approved' else '')
+
+    def test_an_empty_save_mode_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status, written, output = self.run_step(directory, 'true', '')
+            self.assertEqual((status, written), (1, ''))
+            self.assertIn('::error::save-mode must be post or approved', output)
 
     def test_true_and_false_remain_decisions(self):
         for save in ('true', 'TRUE', 'True', ' true ', '\ttrue\r\n'):
@@ -549,6 +823,186 @@ class AlignEnvironmentTests(unittest.TestCase):
         self.assertEqual(INPUTS['align-environment']['default'], 'false')
         self.assertEqual(self.run_step(None), (0, ''))
         self.assertEqual(self.outputs, {'mode': 'aligned', 'cargo-home': ''})
+
+
+class SharedCachePathsTests(unittest.TestCase):
+    """The rolling entry a cluster leg saves is the one a GitHub-hosted leg restores: GitHub matches
+    an entry only by the same path list, and Cargo keeps a dependency fresh only when its source
+    path (under CARGO_HOME) is spelled the same."""
+    STEP = step('Shared cache paths')
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.repository = f'craft-tests/{self.root.name}'
+        self.shared = Path('/tmp/craft-rust-cache', self.repository)
+        self.addCleanup(shutil.rmtree, self.shared, True)
+
+    def run_step(self, checkout, home, mode='', runner_home='', cargo_home=None, workspaces='. -> target',
+                 workspace='/home/runner/work/app/app'):
+        """The exit status and log; the outputs land in self.outputs, GITHUB_ENV lines in self.exported."""
+        checkout = self.root / checkout
+        checkout.mkdir(parents=True, exist_ok=True)
+        output, exported = self.root / 'output', self.root / 'env'
+        for path in (output, exported):
+            path.write_text('')
+        env = {**os.environ, 'HOME': str(home), 'MODE': mode, 'RUNNER_HOME': runner_home,
+               'WORKSPACES': workspaces, 'GITHUB_REPOSITORY': self.repository, 'GITHUB_WORKSPACE': workspace,
+               'GITHUB_OUTPUT': str(output), 'GITHUB_ENV': str(exported)}
+        env.pop('CARGO_HOME', None)
+        if cargo_home is not None:
+            env['CARGO_HOME'] = str(cargo_home)
+        result = subprocess.run(['bash', '--noprofile', '--norc', '-euo', 'pipefail', '-c', self.STEP['run']],
+                                cwd=checkout, capture_output=True, text=True, env=env)
+        self.outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.exported = exported.read_text().splitlines()
+        return result.returncode, result.stdout + result.stderr
+
+    def hosted(self, checkout='work/app/app'):
+        home = self.root / 'hosted-home'
+        (home / '.cargo').mkdir(parents=True, exist_ok=True)
+        return self.run_step(checkout, home), home
+
+    def cluster(self, checkout='_work/app/app'):
+        home, cache = self.root / 'cluster-home', self.root / 'cache/cargo'
+        home.mkdir(exist_ok=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        private = self.root / '_work/_temp/rust-cache-cargo-home'
+        return self.run_step(checkout, home, mode='runner', runner_home=str(private), cargo_home=cache), home, cache
+
+    def test_runs_for_the_rolling_entry_on_linux(self):
+        self.assertEqual(self.STEP['if'], "inputs.cache-workspace-crates == 'true' && runner.os == 'Linux'")
+        names = [s.get('name') for s in STEPS]
+        self.assertLess(names.index('Align the cache environment'), names.index(self.STEP['name']))
+        self.assertLess(names.index(self.STEP['name']), names.index(NEWEST['name']))
+
+    def test_a_cluster_leg_and_a_hosted_leg_name_the_same_paths(self):
+        (status, _), _ = self.hosted()
+        self.assertEqual(status, 0)
+        hosted = self.outputs
+        shutil.rmtree(self.shared)  # another machine
+        (status, _), _, _ = self.cluster()
+        self.assertEqual(status, 0)
+        self.assertEqual(self.outputs, hosted)
+        self.assertEqual(hosted, {'cargo-home': f'{self.shared}/cargo-home', 'workspaces': f'{self.shared}/ws -> target'})
+
+    def test_the_links_reach_the_checkout_and_the_cargo_home_rust_cache_would_use(self):
+        (_, _), home = self.hosted()
+        self.assertEqual((self.shared / 'ws').resolve(), (self.root / 'work/app/app').resolve())
+        self.assertEqual((self.shared / 'cargo-home').resolve(), (home / '.cargo').resolve())
+        shutil.rmtree(self.shared)
+        # On a runner-provided cargo home rust-cache still gets the job-private directory.
+        self.cluster()
+        self.assertEqual((self.shared / 'cargo-home').resolve(), (self.root / '_work/_temp/rust-cache-cargo-home').resolve())
+
+    def test_both_kinds_build_with_one_cargo_home_spelling(self):
+        # Cargo fingerprints a dependency by its source path under CARGO_HOME, so a dependency built
+        # on the cluster stays fresh on a hosted runner only when CARGO_HOME is spelled the same.
+        (status, _), home = self.hosted()
+        self.assertEqual((status, self.exported), (0, [f'CARGO_HOME={self.shared}/cargo']))
+        self.assertEqual((self.shared / 'cargo').resolve(), (home / '.cargo').resolve())
+        shutil.rmtree(self.shared)  # another machine
+        (status, _), _, cache = self.cluster()
+        self.assertEqual((status, self.exported), (0, [f'CARGO_HOME={self.shared}/cargo']))
+        self.assertEqual((self.shared / 'cargo').resolve(), cache.resolve())
+        # A second call in the same job keeps its own links.
+        (status, out), _, _ = self.cluster()
+        self.assertEqual((status, self.exported), (0, [f'CARGO_HOME={self.shared}/cargo']))
+        self.assertNotIn('::warning::', out)
+
+    def test_a_second_hosted_call_inherits_the_exported_cargo_home(self):
+        # The first call exports CARGO_HOME=<shared>/cargo; a second call in the job sees it.
+        (status, _), home = self.hosted()
+        self.assertEqual(status, 0)
+        status, out = self.run_step('work/app/app', home, cargo_home=f'{self.shared}/cargo')
+        self.assertEqual(status, 0)
+        self.assertNotIn('::warning::', out)
+        self.assertEqual(self.exported, [f'CARGO_HOME={self.shared}/cargo'])
+        for link in ('cargo', 'cargo-home'):
+            self.assertEqual((self.shared / link).resolve(), (home / '.cargo').resolve(), link)
+
+    def test_the_cluster_image_s_own_cargo_directory_does_not_matter(self):
+        # The cluster image has a /home/runner/.cargo of its own (main run 48306319544).
+        home = self.root / 'cluster-home'
+        (home / '.cargo').mkdir(parents=True)
+        (status, out), _, cache = self.cluster()
+        self.assertEqual(status, 0)
+        self.assertNotIn('::warning::', out)
+        self.assertEqual(self.exported, [f'CARGO_HOME={self.shared}/cargo'])
+        self.assertEqual((self.shared / 'cargo').resolve(), cache.resolve())
+        self.assertTrue((home / '.cargo').is_dir() and not (home / '.cargo').is_symlink())
+
+    def test_another_job_s_link_keeps_this_job_on_its_own_paths(self):
+        self.hosted(checkout='work/other/other')
+        (status, out), _ = self.hosted()
+        self.assertEqual(status, 0)
+        self.assertIn('::warning::', out)
+        self.assertEqual(self.outputs, {})
+        self.assertEqual((self.shared / 'ws').resolve(), (self.root / 'work/other/other').resolve())
+
+    def test_an_earlier_job_s_claim_is_replaced(self):
+        # A persistent runner keeps the links of a job whose checkout is gone.
+        self.hosted(checkout='work/gone/gone')
+        shutil.rmtree(self.root / 'work/gone')
+        (status, out), _ = self.hosted()
+        self.assertEqual(status, 0)
+        self.assertNotIn('::warning::', out)
+        self.assertEqual((self.shared / 'ws').resolve(), (self.root / 'work/app/app').resolve())
+
+    def test_a_job_that_loses_the_claim_keeps_its_own_paths(self):
+        # Jobs that start together: the claim holds one lock, so only one of them gets the links.
+        home = self.root / 'hosted-home'
+        (home / '.cargo').mkdir(parents=True)
+        jobs = []
+        for name in ('one', 'two', 'three', 'four'):
+            checkout = self.root / 'work' / name / name
+            checkout.mkdir(parents=True)
+            output = self.root / f'output-{name}'
+            output.write_text('')
+            env = {**os.environ, 'HOME': str(home), 'MODE': '', 'RUNNER_HOME': '', 'WORKSPACES': '. -> target',
+                   'GITHUB_REPOSITORY': self.repository, 'GITHUB_WORKSPACE': f'/home/runner/work/{name}/{name}',
+                   'GITHUB_OUTPUT': str(output),
+                   'GITHUB_ENV': str(self.root / 'env')}
+            env.pop('CARGO_HOME', None)
+            jobs.append((checkout, output, subprocess.Popen(
+                ['bash', '--noprofile', '--norc', '-euo', 'pipefail', '-c', self.STEP['run']],
+                cwd=checkout, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
+        winners = []
+        for checkout, output, process in jobs:
+            self.assertEqual(process.wait(), 0)
+            if output.read_text():
+                winners.append(checkout)
+        self.assertEqual(len(winners), 1)
+        self.assertEqual((self.shared / 'ws').resolve(), winners[0].resolve())
+
+    def test_a_relative_cargo_home_is_the_checkout_s(self):
+        home = self.root / 'hosted-home'
+        self.assertEqual(self.run_step('work/app/app', home, cargo_home='cargo-cache')[0], 0)
+        self.assertEqual(os.readlink(self.shared / 'cargo-home'), str((self.root / 'work/app/app').resolve() / 'cargo-cache'))
+        # An absent cargo home is created, so the exported CARGO_HOME link does not dangle.
+        self.assertTrue((self.shared / 'cargo').resolve().is_dir())
+
+    def test_a_checkout_at_another_depth_keeps_its_own_paths(self):
+        # The archive is relative to the checkout, so only the depth both runner kinds share brings the
+        # links back at the same place; a container job's /__w/<repo>/<repo> would unpack elsewhere.
+        home = self.root / 'hosted-home'
+        for workspace in ('/__w/app/app', '/home/runner/work/extra/app/app'):
+            with self.subTest(workspace=workspace):
+                status, out = self.run_step('work/app/app', home, workspace=workspace)
+                self.assertEqual(status, 0)
+                self.assertIn('::notice::', out)
+                self.assertEqual(self.outputs, {})
+                self.assertFalse(self.shared.exists())
+        self.assertEqual(self.run_step('work/app/app', home, workspace='/home/runner/_work/app/app')[0], 0)
+        self.assertIn('workspaces', self.outputs)
+
+    def test_a_target_outside_the_checkout_keeps_its_own_paths(self):
+        home = self.root / 'hosted-home'
+        self.assertEqual(self.run_step('work/app/app', home, workspaces='. -> ../../../t')[0], 0)
+        self.assertEqual(self.outputs, {})
+        self.assertFalse(self.shared.exists())
+        self.assertEqual(self.run_step('work/app/app', home, workspaces='. -> build/out')[0], 0)
+        self.assertEqual(self.outputs['workspaces'], f'{self.shared}/ws -> build/out')
 
 
 class GateTests(unittest.TestCase):

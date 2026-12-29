@@ -7,6 +7,7 @@ import base64
 import copy
 import datetime as dt
 import hashlib
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -132,6 +133,8 @@ class CandidateTests(unittest.TestCase):
     def setUp(self):
         self.f = Fixture()
         nap = patch.object(c, 'RETRY_DELAY', 0, create=True); nap.start(); self.addCleanup(nap.stop)
+        # A missing analysis is refused at once in tests; the wait has its own test.
+        wait = patch.object(c, 'ANALYSIS_WAIT', 0); wait.start(); self.addCleanup(wait.stop)
 
     def admit(self, now=NOW):
         return c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=now)
@@ -231,6 +234,33 @@ class CandidateTests(unittest.TestCase):
         self.f.issues.pop(1); self.resolved('issue-2', '2' * 32, '2026-11-22T12:01:00+0000')
         result = self.admit()['sonar']
         self.assertEqual(([i['key'] for i in result['remaining']], [i['key'] for i in result['closed_since']]), (['issue-1'], ['issue-2']))
+
+    def test_resolved_history_fits_transport_and_checks_later_pages(self):
+        self.later(M)
+        # Sonar issue rows can be large even though the fingerprint is small.
+        # Put a reviewed post-C issue on a later page and the cutoff beyond it.
+        for i in range(70):
+            when = '2026-11-22T12:01:00+0000' if i < 26 else ANALYZED
+            issue = self.resolved(f'history-{i:02}', f'{i:032x}', when, message='x' * 5000)
+            if i < 26:
+                self.f.policy['sonar']['debt'].append({key: issue[key] for key in c.FINGERPRINT})
+
+        original = self.f.reply
+
+        def bounded_reply(provider, suffix):
+            reply = original(provider, suffix)
+            if provider == 'sonar' and 'resolved=true' in suffix:
+                c.n.require(len(json.dumps(reply).encode()) <= c.n.MAX_JSON_BYTES,
+                            'bounded JSON required')
+            return reply
+
+        with patch.object(self.f, 'reply', side_effect=bounded_reply):
+            receipt = self.admit()
+            self.assertEqual([i['key'] for i in receipt['sonar']['closed_since']],
+                             [f'history-{i:02}' for i in range(26)])
+            self.f.policy['sonar']['debt'].pop()  # Remove only the finding on the later page.
+            with self.assertRaisesRegex(ValueError, 'issue open at candidate C is not reviewed debt'):
+                self.admit()
 
     def test_unreviewed_issue_marked_false_positive_after_C_refuses(self):
         # Manual resolutions carry no closeDate (live data); updateDate still dates them after C.
@@ -489,6 +519,20 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not successful'): self.admit()
         self.assertIn(('github', '/actions/runs/610'), self.f.calls)
 
+    def test_newer_scheduled_rerun_does_not_replace_the_push_run_as_evidence(self):
+        # A scheduled CI run of the same commit runs fewer jobs; run 610 has no job inventory at all here.
+        self.f.runs.append({**self.f.run, 'id': 610, 'run_number': 21, 'event': 'schedule'})
+        self.assertEqual(self.admit()['workflows'][0]['run_id'], 600)
+
+    def test_newer_non_push_run_still_revokes_unless_completed_and_green(self):
+        for field, value in (('conclusion', 'failure'), ('conclusion', 'cancelled'), ('status', 'in_progress')):
+            self.f.runs[:] = [self.f.run, {**self.f.run, 'id': 610, 'run_number': 21, 'event': 'schedule', field: value}]
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'newer exact-C run not successful'): self.admit()
+
+    def test_older_scheduled_run_never_outranks_the_newest_push_run(self):
+        self.f.runs[:] = [{**self.f.run, 'id': 590, 'run_number': 19, 'event': 'schedule'}, self.f.run]
+        self.assertEqual(self.admit()['workflows'][0]['run_id'], 600)
+
     def test_required_pending_failed_skipped_and_paused_refuse(self):
         for field, value in (('status', 'in_progress'), ('conclusion', 'failure'), ('conclusion', 'cancelled'), ('conclusion', 'skipped')):
             original = self.f.run[field]; self.f.run[field] = value
@@ -526,6 +570,54 @@ class CandidateTests(unittest.TestCase):
         for attempt in (None, True, 1.0, '1', 0, -1, 2):
             self.f.job['run_attempt'] = attempt
             with self.subTest(attempt=attempt), self.assertRaisesRegex(ValueError, 'job source/attempt/result'):
+                self.admit()
+
+    def _jobs_reply(self, extra):
+        original = self.f.reply
+        def reply(provider, suffix):
+            data = original(provider, suffix)
+            if urlsplit(suffix).path == '/actions/runs/600/attempts/1/jobs':
+                rows = [self.f.job, *extra]
+                data['total_count'] = len(rows)
+                data['jobs'] = rows
+            return data
+        return patch.object(self.f, 'reply', side_effect=reply)
+
+    def test_skipped_unexpanded_matrix_jobs_sharing_a_name_are_admitted(self):
+        # GitHub names skipped matrix legs with the unexpanded template, so several
+        # skipped jobs can share a name that is not required evidence.
+        skipped = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'gate / cache warm (${{ matrix.os }})',
+                   'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
+                   'status': 'completed', 'conclusion': 'skipped', 'completed_at': DONE}
+        other = {**skipped, 'id': 703, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/704'}
+        with self._jobs_reply([skipped, other]):
+            receipt = self.admit()
+            self.assertEqual(receipt['workflows'][0]['jobs'][0]['name'], 'Test')
+            self.assertEqual(self.revalidate(receipt), receipt)
+
+    def test_mutually_exclusive_non_required_jobs_with_one_skipped_sibling_are_admitted(self):
+        # Mutually exclusive non-required helper jobs (e.g. gate / cache replace) can have
+        # one executed sibling and one skipped sibling sharing a display name.
+        ran = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'gate / cache replace',
+               'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
+               'status': 'completed', 'conclusion': 'success', 'completed_at': DONE}
+        skipped = {**ran, 'id': 703, 'conclusion': 'skipped',
+                   'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/704'}
+        with self._jobs_reply([ran, skipped]):
+            receipt = self.admit()
+            self.assertEqual(receipt['workflows'][0]['jobs'][0]['name'], 'Test')
+            self.assertEqual(self.revalidate(receipt), receipt)
+
+    def test_duplicate_non_skipped_or_required_job_names_still_refuse(self):
+        skipped = {'id': 701, 'run_id': 600, 'run_attempt': 1, 'name': 'Other',
+                   'head_sha': C, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/702',
+                   'status': 'completed', 'conclusion': 'success', 'completed_at': DONE}
+        with self._jobs_reply([skipped, {**skipped, 'id': 703, 'check_run_url': 'https://api.github.com/repos/' + REPO + '/check-runs/704'}]):
+            with self.assertRaisesRegex(ValueError, 'ambiguous job inventory'):
+                self.admit()
+        required = {**skipped, 'name': 'Test', 'conclusion': 'skipped'}
+        with self._jobs_reply([required]):
+            with self.assertRaisesRegex(ValueError, 'ambiguous job inventory'):
                 self.admit()
 
     def add_second_workflow(self):
@@ -660,6 +752,39 @@ class CandidateTests(unittest.TestCase):
             with patch.object(self.f.github, 'request', return_value=reply), self.assertRaises(ValueError):
                 c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
 
+    @patch.object(c, 'ANALYSIS_WAIT', 10 * 60)
+    def test_admission_waits_for_a_late_sonar_analysis_then_refuses_after_the_bound(self):
+        calls = []
+        def late(*a, **k):
+            calls.append(1)
+            if len(calls) < 3: raise c.NotAnalysed('no Sonar main analysis of exact candidate C')
+            return 'admitted'
+        with patch.object(c, '_admit_once', side_effect=late), patch.object(c.time, 'sleep') as sleep:
+            self.assertEqual(c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0), 'admitted')
+        self.assertEqual(len(calls), 3); self.assertEqual(sleep.call_count, 2)
+        clock = iter(range(0, 10 ** 6, c.ANALYSIS_POLL))
+        with patch.object(c, '_admit_once', side_effect=c.NotAnalysed('no Sonar main analysis of exact candidate C')), \
+             patch.object(c.time, 'sleep'), patch.object(c.time, 'monotonic', side_effect=lambda: next(clock)), \
+             self.assertRaisesRegex(ValueError, 'no Sonar main analysis'):
+            c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0)
+        # Any other refusal is not waited on.
+        with patch.object(c, '_admit_once', side_effect=c.n.InvalidNightly('gate failed')), patch.object(c.time, 'sleep') as sleep, \
+             self.assertRaisesRegex(ValueError, 'gate failed'):
+            c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0)
+        sleep.assert_not_called()
+
+    def test_a_list_that_grows_while_read_is_read_again_and_one_that_keeps_moving_refuses(self):
+        page = lambda total, first: {'total_count': total, 'jobs': [{'id': i} for i in range(first, first + 100)]}
+        # First read: page 1 says 150, page 2 says 151 (a check run landed). Second read is stable.
+        replies = [page(150, 0), page(151, 100), page(151, 0), {'total_count': 151, 'jobs': [{'id': i} for i in range(100, 151)]}]
+        with patch.object(self.f.github, 'request', side_effect=replies), patch.object(c.time, 'sleep') as sleep:
+            rows = c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
+        self.assertEqual([r['id'] for r in rows], list(range(151))); sleep.assert_called_once_with(c.LIST_WAIT)
+        moving = [page(150 + i, 0) if i % 2 == 0 else page(150 + i, 100) for i in range(2 * c.LIST_ATTEMPTS)]
+        with patch.object(self.f.github, 'request', side_effect=moving), patch.object(c.time, 'sleep'), \
+             self.assertRaisesRegex(ValueError, 'pagination total'):
+            c.Reads(self.f.github, self.f.sonar).rows('github', '/jobs?filter=all', 'jobs')
+
     def test_actual_security_rating_is_supported_not_replaced_with_count_metric(self):
         self.assertEqual(self.f.policy['sonar']['accepted_conditions'][0]['metric'], 'new_security_rating')
         c.contract(self.f.policy, self.f.producer)
@@ -730,6 +855,13 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(set(self.f.producer), {'repository', 'source_commit', 'run_id', 'run_attempt', 'run_number', 'workflow_id', 'workflow_path', 'created_at', 'tooling_revision'})
         self.admit()
         self.assertFalse(any('/actions/workflows/50' in path for _, path in self.f.calls))
+
+    def test_contract_accepts_main_tooling_revision(self):
+        self.f.producer['tooling_revision'] = 'main'
+        c.contract(self.f.policy, self.f.producer)
+        self.f.producer['tooling_revision'] = 'feature'
+        with self.assertRaises(ValueError):
+            c.contract(self.f.policy, self.f.producer)
 
     def test_ref_qualified_quality_run_path_is_canonical_and_other_refs_refuse(self):
         # GitHub's workflow-run schema documents the own-branch `path@main` form.

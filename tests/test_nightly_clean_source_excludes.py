@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/nightly-unsigned.yml"
 STEP = "Keep the shared helper checkouts out of the app's clean-source check"
 EXPECTED = ["/.nightly-tools/", "/.unsigned-plan", "/.unsigned-plan/", "/.unsigned-handoff/", "/craft-fonts/", "/craft-i18n/"]
-BUILD_JOBS = ("build", "build-macos", "build-linux", "build-linux-packages")
+BUILD_JOBS = ("build", "build-macos", "build-linux", "build-linux-packages", "build-linux-flatpak")
 
 
 def clean_env():

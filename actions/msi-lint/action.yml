@@ -1,0 +1,27 @@
+name: MSI script-host lint
+description: >-
+  Fail a release whose MSI can start a script host from a custom action (standards/processes.md
+  rule 1 in storytold/craft-contrib).
+
+inputs:
+  msi-glob:
+    description: The MSIs to check, as a PowerShell wildcard path. None matching is a warning.
+    default: dist/release/*.msi
+
+runs:
+  using: composite
+  steps:
+    - name: Check the MSIs' custom actions
+      shell: pwsh
+      env:
+        MSI_GLOB: ${{ inputs.msi-glob }}
+        LINT_SCRIPT: ${{ github.action_path }}/check-msi.ps1
+      run: |
+        $ErrorActionPreference = 'Stop'
+        # Test-Path first: Get-ChildItem throws when the glob's folder doesn't exist.
+        $msis = @(if (Test-Path -Path $env:MSI_GLOB) { Get-ChildItem -Path $env:MSI_GLOB -File })
+        # A package without an MSI has no custom actions to check.
+        if ($msis.Count -eq 0) { Write-Output "::warning title=MSI lint::No MSI matches $env:MSI_GLOB; nothing checked."; return }
+        foreach ($msi in $msis) {
+          & $env:LINT_SCRIPT -MsiPath $msi.FullName
+        }

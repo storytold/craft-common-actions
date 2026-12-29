@@ -1,0 +1,68 @@
+name: "Cold cache clear"
+
+# For a gate.yml call with `cache-workspace-crates` and `cold-build` (a nightly cold run): that run
+# never restores the rolling crates entry, so the old entry is only overlap while the cold build
+# saves its own, and the two together can push the repository over its 10 GB cache limit, which
+# evicts entries other workflows need. This deletes the old rolling entries when the gate's build
+# job starts saving (actions/cache-prune `clear-rolling-on-save`). When that job fails or is
+# canceled, before its save or during it, this job fails too, so "Re-run failed jobs" runs it again
+# beside the re-run build. It waits up to `watch-minutes` for the build to start, then up to
+# `watch-minutes` from the build's start for the save to finish. Call it beside the gate call:
+#
+#   cold-cache-clear:
+#     if: github.event_name == 'schedule'
+#     permissions: { actions: write }
+#     uses: storytold/craft-common-actions/.github/workflows/cold-cache-clear.yml@main
+#     with:
+#       build-job: '^gate / build \(ubuntu-'
+#       rolling-family: v2-rust-gate-crates-Linux-x64
+#       watch-minutes: 160
+on:
+  workflow_call:
+    inputs:
+      build-job:
+        description: "actions/cache-prune `clear-rolling-on-save`: a regular expression for the name of the gate's build job"
+        type: string
+        required: true
+      rolling-family:
+        description: "actions/cache-prune `rolling-family`: the build job's rolling keys without the profile hash and the run and attempt numbers"
+        type: string
+        required: true
+      watch-minutes:
+        description: "actions/cache-prune `watch-minutes`: above the gate call's `timeout-minutes`, so a build that runs to its limit still reaches its save"
+        type: number
+        required: true
+      timeout-minutes:
+        description: "Time limit of the job; above twice watch-minutes"
+        type: number
+        required: false
+        default: 360
+      tolerated-steps:
+        description: "actions/cache-prune `tolerated-steps`: the build job's steps with `continue-on-error: true`"
+        type: string
+        required: false
+        default: Trim the cache entry to this build
+
+permissions: {}
+
+jobs:
+  cold-cache-clear:
+    name: cold cache clear
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      actions: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Delete the old rolling entries before the save
+        uses: storytold/craft-common-actions/actions/cache-prune@main
+        with:
+          clear-rolling-on-save: ${{ inputs.build-job }}
+          rolling-family: ${{ inputs.rolling-family }}
+          # The same condition as the gate's `cache-save` for the build job.
+          cache-save: ${{ github.ref_name == github.event.repository.default_branch }}
+          tolerated-steps: ${{ inputs.tolerated-steps }}
+          watch-minutes: ${{ inputs.watch-minutes }}

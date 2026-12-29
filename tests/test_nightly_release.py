@@ -30,7 +30,7 @@ class PacketAPI(fixtures.API):
         self.calls.append((method, suffix))
         if method != "GET": self.writes.append((method, suffix, copy.deepcopy(data)))
         if method == "POST" and suffix == "/releases":
-            self.release = {**data, "id": 7, "published_at": None}
+            self.release = {**data, "id": 7, "published_at": None, "immutable": False}
             return copy.deepcopy(self.release)
         if method == "PATCH" and suffix == "/releases/7":
             self.release.update(data, published_at="2026-11-21T00:00:00Z" if self.bad_timestamp else "2026-11-22T02:00:00Z")
@@ -63,6 +63,57 @@ class PacketAPI(fixtures.API):
         asset = {"id": len(self.assets)+1, "name": name, "size": size, "digest": "sha256:"+digest, "state": "uploaded"}
         self.assets.append(asset); self.writes.append(("UPLOAD", name, size))
         return copy.deepcopy(asset)
+
+
+class InitialNightlyVersionTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = json.loads((ROOT / "nightly-apps.json").read_text())
+
+    def test_stencilcraft_starts_at_reviewed_version_before_stable_release(self):
+        with patch.object(b, "app_name", return_value="stencilcraft"):
+            self.assertEqual(b.release_base(self.registry, []),
+                             {"kind": "initial-nightly", "version": "0.1.0"})
+
+    def test_boxcraft_starts_at_reviewed_version_before_stable_release(self):
+        with patch.object(b, "app_name", return_value="boxcraft"):
+            self.assertEqual(b.release_base(self.registry, []),
+                             {"kind": "initial-nightly", "version": "0.1.0"})
+
+    def test_loopcraft_starts_at_reviewed_version_before_stable_release(self):
+        with patch.object(b, "app_name", return_value="loopcraft"):
+            self.assertEqual(b.release_base(self.registry, []),
+                             {"kind": "initial-nightly", "version": "0.1.1"})
+
+    def test_subsequent_nightly_keeps_the_initial_version(self):
+        initial = {"kind": "initial-nightly", "version": "0.1.0"}
+        release = {"id": 24, "tag_name": "v0.1.0-nightly.20261129.123.1.g123456789abc",
+                   "draft": False, "prerelease": True,
+                   "body": b.MARKER_V2 + json.dumps({"plan": {"stable_base": initial}})}
+        with patch.object(b, "app_name", return_value="stencilcraft"):
+            self.assertEqual(b.release_base(self.registry, [release]), initial)
+
+    def test_subsequent_nightly_keeps_the_initial_version_with_published_metadata(self):
+        for app, version in (("stencilcraft", "0.1.0"), ("loopcraft", "0.1.1")):
+            with self.subTest(app=app), patch.object(b, "app_name", return_value=app):
+                initial = {"kind": "initial-nightly", "version": version}
+                release = {
+                    "id": 24, "tag_name": f"v{version}-nightly.20261129.123.1.g123456789abc",
+                    "draft": False, "prerelease": True,
+                    "body": "Nightly notes.\n\n" + b.pub.hidden_publication(
+                        b.MARKER_V2, {"plan": {"stable_base": initial}}),
+                }
+                self.assertEqual(b.release_base(self.registry, [release]), initial)
+
+    def test_first_stable_release_takes_precedence(self):
+        stable = {"id": 23, "tag_name": "v0.2.0", "draft": False, "prerelease": False,
+                  "published_at": "2026-11-29T00:00:00Z"}
+        with patch.object(b, "app_name", return_value="stencilcraft"):
+            self.assertEqual(b.release_base(self.registry, [stable]),
+                             {"release_id": 23, "tag": "v0.2.0", "version": "0.2.0"})
+
+    def test_other_apps_still_require_published_stable(self):
+        with patch.object(b, "app_name", return_value="photocraft"), self.assertRaises(b.n.Unavailable):
+            b.release_base(self.registry, [])
 
 
 class BridgeTests(unittest.TestCase):
@@ -187,6 +238,24 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "quality refusal"):
                 b.initial_admission(self.policy, self.env, 100, 1, self.fx.api, object(), self.registry, now=self.fx.now)
         self.assertFalse(any("artifacts" in suffix for _, suffix in self.fx.api.calls))
+
+    def test_equal_published_commit_is_up_to_date_even_when_its_quality_analysis_has_aged_out(self):
+        self.fx.api.calls.clear()
+        aged = b.n.Unavailable("candidate C was analysed too long ago")
+        with patch.object(b.c, "admit_candidate", side_effect=aged) as quality, patch.object(b, "publication_state", side_effect=b.UpToDate("candidate already published; equal source is skipped, not renewed")):
+            with self.assertRaisesRegex(b.UpToDate, "already published"):
+                b.initial_admission(self.policy, self.env, 100, 1, self.fx.api, object(), self.registry, now=self.fx.now)
+        quality.assert_not_called()
+        self.assertFalse(any("artifacts" in suffix for _, suffix in self.fx.api.calls))
+
+    def test_aged_out_analysis_still_refuses_a_commit_that_is_not_published(self):
+        aged = b.n.Unavailable("candidate C was analysed too long ago")
+        for early in (self.plan, b.n.InvalidNightly("synthetic freshness refusal"), b.n.Unavailable("synthetic outage")):
+            with self.subTest(early=early):
+                effect = early if isinstance(early, Exception) else None
+                with patch.object(b.c, "admit_candidate", side_effect=aged), patch.object(b, "publication_state", side_effect=effect, return_value=self.plan):
+                    with self.assertRaisesRegex(b.n.Unavailable, "too long ago"):
+                        b.initial_admission(self.policy, self.env, 100, 1, self.fx.api, object(), self.registry, now=self.fx.now)
 
     def test_successful_early_snapshot_precedes_artifacts_and_returns_separate_roles(self):
         observed = []
@@ -316,12 +385,76 @@ class BridgeTests(unittest.TestCase):
         git("-c", "user.name=Synthetic Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Synthetic policy fixture")
         env = {**self.env, "GITHUB_SHA": b.git_head(source), "TOOLING_REVISION": policy["signer_tooling_revision"]}
         with patch.object(b.signing, "command", side_effect=AssertionError("native executable allowlist must stay unchanged")):
-            self.assertEqual(b.source_policy(source, env), policy)
+            self.assertEqual(b.source_policy(source, env), b.r.shared_nightly_policy(policy))
         # A modified/untracked worktree JSON cannot replace the committed protected root.
         (source/".github/nightly-signing-policy.json").write_text("{}")
-        self.assertEqual(b.source_policy(source, env), policy)
+        self.assertEqual(b.source_policy(source, env), b.r.shared_nightly_policy(policy))
         with self.assertRaises(ValueError): b.source_policy(source, {**env, "GITHUB_SHA": "f"*40})
         with self.assertRaises(ValueError): b.git_read(source, ["push"])
+
+    def test_source_policy_and_gh_attest_verify_accept_main_tooling_revision(self):
+        source = self.root/"git-main-fixture"; source.mkdir()
+        def git(*args):
+            return subprocess.run(["git", "-C", str(source), *args], check=True, capture_output=True).stdout
+        git("init", "--quiet")
+        (source/".github").mkdir()
+        policy = {**self.policy,
+            "producer_tooling_revision": "main",
+            "signer_tooling_revision": "main",
+            "producer_workflow_ref": "storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@main"}
+        b.write_json(source/".github/nightly-signing-policy.json", policy)
+        git("add", ".github/nightly-signing-policy.json")
+        git("-c", "user.name=Synthetic Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Main policy fixture")
+        env = {**self.env, "GITHUB_SHA": b.git_head(source), "TOOLING_REVISION": "main"}
+        self.assertEqual(b.source_policy(source, env), b.r.shared_nightly_policy(policy))
+        self.assertEqual(b.source_policy(source, {**env, "DEFINING_SHA": b.git_head(ROOT)}), b.r.shared_nightly_policy(policy))
+        with self.assertRaisesRegex(ValueError, "defining workflow SHA"):
+            b.source_policy(source, {**env, "DEFINING_SHA": "f"*40})
+        with self.assertRaisesRegex(ValueError, "reviewed signer pin"):
+            b.source_policy(source, {**env, "TOOLING_REVISION": b.git_head(ROOT)})
+
+        # _gh_attest_verify relies on --signer-workflow (never mutually exclusive --cert-identity) and omits --signer-digest when producer_tooling_revision == "main".
+        payload = self.root/"payload.zip"; payload.write_bytes(b"zip")
+        payload_sha = hashlib.sha256(b"zip").hexdigest()
+        req = copy.deepcopy(self.request)
+        req["policy_sha256"] = b.r.digest(policy)
+        req["producer"]["tooling_revision"] = "main"
+        req["signer"]["tooling_revision"] = "main"
+        base = "https://github.com/" + policy["repository"]
+        main_builder = "https://github.com/storytold/craft-common-actions/.github/workflows/nightly-unsigned.yml@refs/heads/main"
+        verified_json = [{"verificationResult": {
+            "signature": {"certificate": {
+                "issuer": "https://token.actions.githubusercontent.com",
+                "buildSignerURI": main_builder, "buildSignerDigest": "b"*40,
+                "sourceRepositoryURI": base, "sourceRepositoryIdentifier": str(policy["repository_id"]),
+                "sourceRepositoryRef": "refs/heads/main", "sourceRepositoryDigest": req["producer"]["source_commit"],
+                "buildConfigURI": base+"/"+policy["producer_workflow_path"]+"@refs/heads/main"}},
+            "statement": {
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [{"name": "payload.zip", "digest": {"sha256": payload_sha}}],
+                "predicateType": "https://slsa.dev/provenance/v1",
+                "predicate": {
+                    "buildDefinition": {
+                        "buildType": "https://actions.github.io/buildtypes/workflow/v1",
+                        "externalParameters": {"workflow": {"repository": base, "path": policy["producer_workflow_path"], "ref": "refs/heads/main"}},
+                        "internalParameters": {"github": {"event_name": req["producer"]["event"], "repository_id": str(policy["repository_id"])}},
+                        "resolvedDependencies": [{"uri": "git+"+base+"@refs/heads/main", "digest": {"gitCommit": req["producer"]["source_commit"]}}]},
+                    "runDetails": {"builder": {"id": main_builder},
+                        "metadata": {"invocationId": base+f"/actions/runs/{req['producer']['run_id']}/attempts/{req['producer']['run_attempt']}"}}}}}}]
+        seen = []
+        def fake_run(argv, **kwargs):
+            seen.append(argv)
+            if argv[:2] == ["gh", "--version"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=b"gh version 2.102.0\n")
+            kwargs["stdout"].write(json.dumps(verified_json).encode())
+            return subprocess.CompletedProcess(argv, 0)
+        with patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}):
+            claims = b._gh_attest_verify(policy, req, payload, payload_sha, runner=fake_run)
+        self.assertEqual(claims["builder"], main_builder)
+        verify_argv = seen[1]
+        self.assertNotIn("--signer-digest", verify_argv)
+        self.assertNotIn("--cert-identity", verify_argv)
+        self.assertIn("--signer-workflow", verify_argv)
 
     def history(self, *, live=False, missing_signature=False):
         """Frozen v1 Windows-only publication (legacy v2 policy), or a v2 all-platform one."""
@@ -750,7 +883,8 @@ class BridgeTests(unittest.TestCase):
             output.write_bytes(source_zip.read_bytes() if unchanged else b"synthetic notarized bytes, not native qualification")
             if extra: (output.parent/"keychain-leftover").write_text("x")
             return ""
-        def verify(archive, version, pending, env, payload):
+        def verify(archive, version, pending, env, payload, platform):
+            self.assertEqual(platform, "macos-aarch64")
             calls["verify_env"] = dict(env); calls["verified_archive"] = Path(archive)
             return verified
         env = {**self.env, **{name: "synthetic-"+name for name in b.plat.signing.APPLE_SECRETS},
@@ -872,6 +1006,81 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "final asset digest"):
             b.previous_publication(api, self.registry, self.policy, self.request, [api.release])
 
+    def test_combined_release_emits_linux_distro_packages_into_nightly_json(self):
+        state, packet = self.publication_fixture(); api = self.publication_api()
+        combined = self.root/"combined"
+        version = self.plan["identity"]["version"]
+        armored = b"-----BEGIN PGP SIGNATURE-----\nfixture\n-----END PGP SIGNATURE-----\n"
+        binary_sig = b"\x89\x02\x04\x00binary-sig-fixture"
+        extra_files = {
+            f"photocraft-{version}-linux-x86_64.flatpak": b"flatpak-x64",
+            f"photocraft-{version}-linux-x86_64.flatpak.asc": armored,
+            f"photocraft-{version}-linux-aarch64.flatpak": b"flatpak-arm64",
+            f"photocraft-{version}-linux-aarch64.flatpak.asc": armored,
+            f"photocraft-{version}-linux-x86_64.deb": b"deb-x64",
+            f"photocraft-{version}-linux-x86_64.deb.asc": armored,
+            f"photocraft-{version}-linux-x86_64.rpm": b"rpm-x64",
+            f"photocraft-{version}-linux-x86_64.rpm.asc": armored,
+            f"photocraft-{version}-linux-x86_64.AppImage": b"appimage-x64",
+            f"photocraft-{version}-linux-x86_64.AppImage.asc": armored,
+            f"photocraft-{version}-linux-x86_64.AppImage.zsync": b"zsync-x64",
+            f"photocraft-{version}-linux-x86_64.AppImage.zsync.asc": armored,
+            f"photocraft-{version}-linux-x86_64.pkg.tar.zst": b"arch-x64",
+            f"photocraft-{version}-linux-x86_64.pkg.tar.zst.sig": binary_sig,
+            f"photocraft-{version}-linux-x86_64.oci-manifest.json": b'{"schemaVersion":2}',
+            f"photocraft-{version}-linux-x86_64.oci.sig": b"\x89oci-sig",
+        }
+        for name, data in extra_files.items():
+            (combined/name).write_bytes(data)
+            state["signing"][LINUX]["support"][name] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+        result = b.publish(self.policy, state, combined, packet, self.root/"ownership", api, lambda: True, self.registry)
+        self.assertEqual(result["id"], 7)
+        feed = json.loads((packet/"NIGHTLY.json").read_text())
+        self.assertEqual(feed["schema"], "craft-nightly/v2")
+        linux_targets = {(row["target"]["arch"], row["target"]["format"]): row for row in feed["artifacts"] if row["target"]["os"] == "linux"}
+        self.assertEqual(set(linux_targets), {
+            ("x86_64", "tar_gz"),
+            ("x86_64", "flatpak"), ("aarch64", "flatpak"),
+            ("x86_64", "deb"), ("x86_64", "rpm"),
+            ("x86_64", "appimage"), ("x86_64", "arch_pkg"),
+        })
+        for row in linux_targets.values():
+            self.assertEqual(row["isolation"], {
+                "associations": "none",
+                "package_identity": "ai.storyteller.photocraft.nightly",
+                "profile_contract": "nightly",
+                "profile_version": 1,
+            })
+        self.assertEqual(linux_targets[("x86_64", "arch_pkg")]["signature"]["name"],
+                         f"photocraft-{version}-linux-x86_64.pkg.tar.zst.sig")
+        self.assertEqual(linux_targets[("x86_64", "flatpak")]["signature"]["name"],
+                         f"photocraft-{version}-linux-x86_64.flatpak.asc")
+        # Auxiliary files are uploaded and checksummed, but not promoted into NIGHTLY.json artifacts.
+        uploaded = {name for _, name, _ in [w for w in api.writes if w[0] == "UPLOAD"]}
+        self.assertTrue(set(extra_files) <= uploaded)
+        feed_asset_names = {row["asset"]["name"] for row in feed["artifacts"]}
+        self.assertNotIn(f"photocraft-{version}-linux-x86_64.AppImage.zsync", feed_asset_names)
+        self.assertNotIn(f"photocraft-{version}-linux-x86_64.oci-manifest.json", feed_asset_names)
+
+    def test_admitted_first_signer_creation_skew_round_trips_as_history(self):
+        path = '/actions/runs/200/attempts/1'
+        self.fx.modify_run(200, 'created_at', '2026-11-22T00:00:01Z')
+        self.fx.api.rows[path]['created_at'] = '2026-11-22T00:00:02Z'
+        self.request = self.fx.invoke()
+        api, release = self.history(live=True)
+        prior = b.previous_publication(api, self.registry, self.policy, self.request, [release])
+        self.assertEqual(prior['identity'], self.plan['identity'])
+        for updates in ({'created_at': '2026-11-22T00:00:03Z'},
+                        {'created_at': '2026-11-22T00:00:00Z'},
+                        {'run_started_at': '2026-11-22T00:00:02Z'},
+                        {'head_sha': 'f'*40}, {'run_attempt': 2}):
+            with self.subTest(updates=updates):
+                api, release = self.history(live=True)
+                api.rows[path].update(updates)
+                with self.assertRaisesRegex(ValueError, 'prior exact run'):
+                    b.previous_publication(api, self.registry, self.policy, self.request, [release])
+
     def test_live_v2_history_requires_the_linux_detached_signature(self):
         # A receipt that simply omits Linux support must not authenticate history (the feed requires the .asc).
         api, release = self.history(live=True, missing_signature=True)
@@ -893,6 +1102,35 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             b.previous_publication(api, self.registry, self.policy, self.request, [both])
 
+
+
+class SonarReadRetryTests(unittest.TestCase):
+    def reads(self, replies):
+        calls = []
+        def connection(host, timeout):
+            reply = replies.pop(0); calls.append(host)
+            conn = types.SimpleNamespace(request=lambda *a, **k: None, close=lambda: None)
+            if isinstance(reply, Exception):
+                def fail(): raise reply
+                conn.getresponse = fail
+            else:
+                conn.getresponse = lambda: types.SimpleNamespace(status=reply, read=lambda limit: b'{"ok": 1}')
+            return conn
+        return calls, connection
+
+    def test_5xx_and_transport_failures_are_read_again_and_4xx_is_not(self):
+        sonar = b.SonarTransport()
+        calls, connection = self.reads([502, ConnectionResetError(), 200])
+        with patch.object(b.http.client, "HTTPSConnection", connection):
+            self.assertEqual(sonar.request("GET", "/api/x", sleep=lambda s: None), {"ok": 1})
+        self.assertEqual(calls, ["sonarcloud.io"] * 3)
+        calls, connection = self.reads([503] * b.SONAR_ATTEMPTS)
+        with patch.object(b.http.client, "HTTPSConnection", connection), self.assertRaisesRegex(b.n.Unavailable, "503"):
+            sonar.request("GET", "/api/x", sleep=lambda s: None)
+        calls, connection = self.reads([404, 200])
+        with patch.object(b.http.client, "HTTPSConnection", connection), self.assertRaises(b.n.InvalidNightly):
+            sonar.request("GET", "/api/x", sleep=lambda s: None)
+        self.assertEqual(len(calls), 1)
 
 if __name__ == "__main__": unittest.main()
 

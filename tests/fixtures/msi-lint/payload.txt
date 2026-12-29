@@ -1,0 +1,1 @@
+Payload of a made-up package for the MSI lint test.

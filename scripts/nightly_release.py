@@ -67,9 +67,28 @@ def write_json(path, value):
         stream.write(raw)
 
 
+SONAR_ATTEMPTS = 3
+SONAR_PAUSE = 10  # seconds before a failed Sonar read is tried again
+
+
+class SonarBusy(n.Unavailable):
+    """SonarCloud answered 5xx."""
+
+
 class SonarTransport:
     """Public read-only fixed-host transport; no token, redirect or settings API."""
-    def request(self, method, path, data=None):
+    def request(self, method, path, data=None, sleep=time.sleep):
+        # A read changes nothing, so a 5xx or transport failure is read again (stencilcraft
+        # 52272909018 refused on one 502); a 4xx or bad reply still refuses at once.
+        for attempt in range(1, SONAR_ATTEMPTS + 1):
+            try:
+                return self._read(method, path, data)
+            except (OSError, http.client.HTTPException, SonarBusy):
+                if attempt == SONAR_ATTEMPTS:
+                    raise
+                sleep(SONAR_PAUSE)
+
+    def _read(self, method, path, data):
         n.require(method == "GET" and data is None and isinstance(path, str) and
             path.startswith("/api/") and not any(x in path for x in "\r\n\0"), "invalid Sonar read")
         connection = http.client.HTTPSConnection("sonarcloud.io", timeout=30)
@@ -77,10 +96,42 @@ class SonarTransport:
             connection.request("GET", path, headers={"Accept": "application/json", "User-Agent": "craft-nightly/v3"})
             response = connection.getresponse()
             raw = response.read(n.MAX_JSON_BYTES+1)
+            if response.status >= 500:
+                raise SonarBusy("Sonar read failed: "+str(response.status))
             n.require(response.status == 200, "Sonar read failed: "+str(response.status))
             return loads(raw)
         finally:
             connection.close()
+
+
+def release_base(registry, rows):
+    """Use a published stable base, or an explicit reviewed initial version for a new app."""
+    try:
+        return p.stable_base(rows)
+    except n.Unavailable:
+        version = n.app_record(registry, app_name()).get("initial_nightly_version")
+        if version is None:
+            raise
+    # A bootstrap is a distinct metadata record, not a fictitious stable release.
+    # A published stable release always takes precedence. Subsequent nightlies
+    # keep the initial base only while the prior publication names that same base.
+    initial = {"kind": "initial-nightly", "version": version}
+    for row in rows:
+        if row.get("draft") is True:
+            continue
+        n.require(row.get("draft") is False and row.get("prerelease") is True,
+                  "initial nightly version requires no published stable release")
+        n.require(p.newest_nightly([row]) is not None, "initial nightly version requires nightly-only history")
+    previous = p.newest_nightly(rows)
+    if previous is not None:
+        body = previous.get("body")
+        n.require(isinstance(body, str) and body.count(MARKER_V2) == 1 and MARKER not in body,
+                  "initial nightly version requires recorded publication history")
+        prior = loads(pub.publication_text(body, MARKER_V2).encode())
+        n.require(isinstance(prior, dict) and isinstance(prior.get("plan"), dict)
+                  and prior["plan"].get("stable_base") == initial,
+                  "initial nightly base differs from recorded history")
+    return initial
 
 
 def identity_plan_v1(registry, producer, stable):
@@ -133,8 +184,8 @@ def unsigned_plan(api, registry, environment):
     path = p.run_workflow_path(row, "main")
     actual = p.verified_run({**row, "path": path}, environment)
     producer = {**actual, "run_id": actual["id"], "run_attempt": actual["attempt"],
-        "tooling_revision": r.commit(environment.get("TOOLING_REVISION"))}
-    return identity_plan(registry, producer, p.stable_base(p.releases(api))), producer
+        "tooling_revision": r.tooling_revision(environment.get("TOOLING_REVISION"))}
+    return identity_plan(registry, producer, release_base(registry, p.releases(api))), producer
 
 
 def finite_files(directory, names):
@@ -219,11 +270,15 @@ def verified_history_roles(api, policy, request):
         role = request[name]; branch = r.signer_branch(policy) if name == "signer" else "main"
         run = api.request("GET", f"/actions/runs/{role['run_id']}/attempts/{role['run_attempt']}")
         r.repository(policy, run.get("repository")); r.repository(policy, run.get("head_repository"))
+        # A live v3 request retains the canonical creation time. Compare the known skew
+        # to the exact attempt, not the root endpoint, which can now describe a rerun.
+        created_matches = run.get("created_at") == role["created_at"] or (
+            policy.get("schema") == r.LIVE_POLICY and r.first_attempt_creation_skew(role, run))
         n.require(run.get("id") == role["run_id"] and run.get("run_attempt") == role["run_attempt"] and
             run.get("head_sha") == role["source_commit"] and run.get("workflow_id") == role["workflow_id"] and
             run.get("head_branch") == branch and p.run_workflow_path(run, branch) == role["workflow_path"] and
             run.get("event") == role["event"] and run.get("run_number") == role["run_number"] and
-            run.get("created_at") == role["created_at"] and run.get("run_started_at") == role["run_started_at"] and
+            created_matches and run.get("run_started_at") == role["run_started_at"] and
             run.get("triggering_actor", {}).get("login") == role["triggering_actor"] and run.get("status") == "completed" and
             run.get("conclusion") == "success", "prior exact run/attempt differs or failed")
     # A skipped/green wrapper does not prove publication. Require the exact source-owned step.
@@ -251,7 +306,8 @@ def prior_policy(api, policy, request, current_request):
         0 < blob["size"] <= n.MAX_JSON_BYTES and isinstance(blob.get("content"), str), "missing bounded prior protected policy")
     raw = base64.b64decode(blob["content"].replace("\n", ""), validate=True)
     n.require(len(raw) == blob["size"], "prior policy size differs")
-    old_policy = loads(raw); r.request_contract(old_policy, request)
+    old_policy = r.recorded_nightly_policy(loads(raw), request.get("policy_sha256"))
+    r.request_contract(old_policy, request)
     n.require(old_policy["repository"] == policy["repository"] and old_policy["repository_id"] == policy["repository_id"] and
         old_policy["signer_workflow_path"] == policy["signer_workflow_path"], "historical trust root differs")
     return old_policy
@@ -270,8 +326,12 @@ def previous_publication(api, registry, policy, current_request, rows):
     """Authenticate historical protected-release evidence; never execute old code.
 
     Like v1 ownership evidence, Actions metadata is source-owned evidence, not an
-    independent tag-creator signature. Immutable nightly tags/releases are an
-    activation prerequisite. Pruning remains off and has no path through here.
+    independent tag-creator signature. For v2 and marked v1 history, verify
+    the listed release, current tag, and recorded asset digests. Markerless
+    history checks release policy, run provenance, and tag, not asset digests.
+    None proves that a repository writer never changed or removed a release.
+    A mutable-release pilot must not infer permission to publish again from
+    an empty listing. Pruning is separate.
     """
     release = p.newest_nightly(rows)
     if release is None:
@@ -280,7 +340,7 @@ def previous_publication(api, registry, policy, current_request, rows):
     n.require(isinstance(body, str), "invalid prior release body")
     if MARKER_V2 in body:
         n.require(body.count(MARKER_V2) == 1 and MARKER not in body, "ambiguous previous-publication marker")
-        prior = loads(body.split(MARKER_V2, 1)[1].encode())
+        prior = loads(pub.publication_text(body, MARKER_V2).encode())
         n.fields(prior, {"schema", "request", "plan", "quality", "signing"}, "published release policy")
         n.require(prior["schema"] == "craft-nightly-release-publication/v2", "unknown prior publication")
         request = prior["request"]; producer = request["producer"]
@@ -317,7 +377,7 @@ def previous_publication(api, registry, policy, current_request, rows):
         prior = p.verify_prior(api, registry, release)  # Frozen legacy historical parser, no process-env substitution.
         return {"identity": prior["identity"], "run": prior["run"]}
     n.require(body.count(MARKER) == 1, "ambiguous previous-publication marker")
-    prior = loads(body.split(MARKER, 1)[1].encode())
+    prior = loads(pub.publication_text(body, MARKER).encode())
     n.fields(prior, {"schema", "request", "plan", "quality", "signing"}, "published release policy")
     n.require(prior["schema"] == "craft-nightly-release-publication/v1", "unknown prior publication")
     request = prior["request"]; producer = request["producer"]
@@ -337,7 +397,7 @@ def previous_publication(api, registry, policy, current_request, rows):
 
 def publication_state(api, registry, policy, request):
     rows = p.releases(api)
-    stable = p.stable_base(rows)
+    stable = release_base(registry, rows)
     plan = identity_plan(registry, request["producer"], stable)
     # All-or-nothing: the protected policy must sign exactly the admitted registry set.
     n.require(sorted(plan["platforms"]) == r.policy_platforms(policy), "protected policy platforms differ from admitted registry targets")
@@ -354,7 +414,17 @@ def initial_admission(policy, environment, run_id, attempt, api, sonar, registry
     quality = {}
     def before_artifacts(producer):
         quality.update(c.admit_candidate(policy["candidate_policy"], producer, api, sonar, now=now))
-    request = r.validate_request(policy, environment, run_id, attempt, api, now=now, before_artifacts=before_artifacts)
+    def already_published(roles):
+        # Only an authenticated "this commit is the newest published nightly" ends the run here.
+        # Any other outcome carries on to the full admission below, which decides it as before.
+        try:
+            publication_state(api, registry, policy, roles)
+        except UpToDate:
+            raise
+        except (n.Unavailable, pub.APIError, http.client.HTTPException, OSError, ValueError, KeyError, TypeError):
+            return
+    request = r.validate_request(policy, environment, run_id, attempt, api, now=now,
+        before_artifacts=before_artifacts, already_published=already_published)
     n.require(bool(quality), "early candidate snapshot missing")
     return {"request": request, "quality": quality, "plan": publication_state(api, registry, policy, request)}
 
@@ -393,7 +463,7 @@ def linux_package_paths(pkg_dir, version, *, app=None, formats=None):
     for entry in sorted(root.iterdir()):
         if entry.is_dir() and not entry.is_symlink():
             continue
-        n.require(n.NAME.fullmatch(entry.name) and f"-{version}-linux-" in entry.name and
+        n.require(n.NAME.fullmatch(entry.name) and any(f"-{version}-{os_name}-" in entry.name for os_name in ("linux", "freebsd", "web")) and
             entry.name.endswith(r.PACKAGE_SUPPORT_SUFFIXES), f"invalid Linux package {entry.name}")
         present[entry.name] = entry
     if formats is not None:
@@ -416,11 +486,13 @@ def _gh_attest_verify(policy, request, file_path, payload_sha256, *, subject_nam
     with tempfile.TemporaryDirectory(prefix="nightly-gh-verify-", dir=os.environ["RUNNER_TEMP"]) as temporary:
         evidence = Path(temporary)/"verified.json"
         with evidence.open("xb") as stream:
-            runner(["gh", "attestation", "verify", str(Path(file_path).resolve()),
-                "--repo", policy["repository"], "--signer-workflow", workflow,
-                "--signer-digest", policy["producer_tooling_revision"], "--source-ref", "refs/heads/main",
-                "--source-digest", request["producer"]["source_commit"], "--deny-self-hosted-runners", "--format", "json"],
-                check=True, stdout=stream, timeout=120)
+            cmd = ["gh", "attestation", "verify", str(Path(file_path).resolve()),
+                "--repo", policy["repository"], "--signer-workflow", workflow]
+            if policy["producer_tooling_revision"] != "main":
+                cmd += ["--signer-digest", policy["producer_tooling_revision"]]
+            cmd += ["--source-ref", "refs/heads/main",
+                "--source-digest", request["producer"]["source_commit"], "--deny-self-hosted-runners", "--format", "json"]
+            runner(cmd, check=True, stdout=stream, timeout=120)
         return r.verify_unsigned_attestation(policy, request, n.bounded_json(evidence), payload_sha256,
             subject_name=subject_name)
 
@@ -641,19 +713,23 @@ def combine(state, directories, output):
 
 
 def publish(policy, state, combined, packet, ownership, api, guard, registry):
-    """Only new immutable nightlies; public-but-unreconciled state is never retried."""
+    """Publish a new tag and prerelease; never retry a public-but-unreconciled write."""
     packet = owned_output(packet)
     ownership = owned_output(ownership)
     plan = state["plan"]; prepared = plan["identity"]
     ident = {key: value for key, value in prepared.items() if key not in {"version", "ready"}}
-    feed = n.build_feed_v2(registry, ident, prepared["version"], combined)
+    all_support = tuple(sorted(
+        name
+        for receipt in state["signing"].values()
+        for name in receipt["support"]
+    ))
+    feed = n.build_feed_v2(registry, ident, prepared["version"], combined, extra_assets=all_support)
     feed_names = {entry["asset"]["name"] for entry in feed["artifacts"]} | {
         entry["signature"]["name"] for entry in feed["artifacts"] if "signature" in entry
     }
     extra_assets = tuple(sorted(
         name
-        for receipt in state["signing"].values()
-        for name in receipt["support"]
+        for name in all_support
         if name not in feed_names
     ))
     n.stage_feed_v2(registry, ident, prepared["version"], feed, combined, packet, extra_assets=extra_assets)
@@ -748,9 +824,18 @@ def source_policy(source, environment):
     policy = loads(git_read(source, ["show", "HEAD:.github/nightly-signing-policy.json"]))
     r.validate_policy(policy)
     tooling = Path(__file__).resolve().parent.parent
-    n.require(git_head(tooling) ==
-        policy["signer_tooling_revision"] == environment.get("TOOLING_REVISION"), "executing tooling checkout differs from reviewed signer pin")
-    return policy
+    tooling_head = git_head(tooling)
+    if policy["signer_tooling_revision"] == "main":
+        n.require(environment.get("TOOLING_REVISION") == "main",
+            "executing tooling checkout differs from reviewed signer pin")
+        if "DEFINING_SHA" in environment:
+            n.require(tooling_head == environment["DEFINING_SHA"],
+                "executing tooling checkout differs from defining workflow SHA")
+    else:
+        n.require(tooling_head ==
+            policy["signer_tooling_revision"] == environment.get("TOOLING_REVISION"),
+            "executing tooling checkout differs from reviewed signer pin")
+    return r.shared_nightly_policy(policy)
 
 
 def main():
@@ -768,6 +853,9 @@ def main():
             n.require(args.platform in plat.SUPPORTED, "unsupported release-ref platform")
         if args.mode.startswith("main-"):
             n.require(args.platform, "exact producer platform required")
+            platforms = json.loads(env.get("NIGHTLY_PLATFORMS", "[]"))
+            n.require(isinstance(platforms, list), "expected a producer platform list")
+            registry = apps.macos_registry(registry, app_name(), platforms)
             repository = n.trusted_context(registry, app_name(), env)["repository"]
             api = pub.HTTPTransport(repository, env.get("GH_TOKEN", ""))
             plan, producer = unsigned_plan(api, registry, env)
@@ -809,6 +897,7 @@ def main():
             outputs(plan_outputs(plan, args.platform)); return
         n.require(args.source, "actual protected release checkout required")
         policy = source_policy(args.source, env)
+        registry = apps.macos_registry(registry, app_name(), r.policy_platforms(policy))
         n.require(policy["schema"] == r.LIVE_POLICY, "live release-ref signing requires policy v3")
         api = pub.HTTPTransport(policy["repository"], env.get("GH_TOKEN", "")); sonar = SonarTransport()
         if args.mode == "admit":
