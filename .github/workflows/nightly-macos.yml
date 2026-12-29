@@ -106,6 +106,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/build-stage-handover@main
         with:
           mode: prepare
+          target: ${{ matrix.arch }}-apple-darwin
       - name: Fetch the compiled library crates
         if: inputs.build-stages
         uses: storytold/craft-common-actions/actions/build-stage-handover@main

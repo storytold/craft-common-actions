@@ -93,6 +93,19 @@ class NightlyMacosTests(unittest.TestCase):
         self.assertEqual(identity("link", "link-package", "2026-01-02", "2"), libraries)
         self.assertNotEqual(identity("whole", "all", "2026-01-02", "2"), libraries)
 
+    def test_both_stages_record_their_inputs_after_every_checkout(self):
+        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        for job, next_mode in (("libraries", "save"), ("build", "restore")):
+            with self.subTest(job=job):
+                steps = jobs[job]["steps"]
+                uses = [step.get("uses", "") for step in steps]
+                handovers = [index for index, name in enumerate(uses) if "/build-stage-handover@" in name]
+                self.assertEqual([steps[index]["with"]["mode"] for index in handovers], ["prepare", next_mode])
+                self.assertEqual(steps[handovers[0]]["with"]["target"], "${{ matrix.arch }}-apple-darwin")
+                sources = [index for index, name in enumerate(uses) if "checkout" in name or "rust-toolchain" in name]
+                self.assertEqual(len(sources), 3)
+                self.assertLess(max(sources), handovers[0])
+
 
 if __name__ == "__main__":
     unittest.main()
