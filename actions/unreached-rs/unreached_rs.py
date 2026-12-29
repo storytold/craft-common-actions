@@ -210,8 +210,8 @@ def workspace_crates(root):
     if "package" in manifest:
         queue.append(root)
     for pat in ws.get("members", []):
-        # `glob` refuses ".", which names the root package.
-        queue += [root] if os.path.normpath(pat) == "." else [p for p in sorted(root.glob(pat)) if p.is_dir()]
+        # `glob` refuses ".", which names the root package, queued above when there is one.
+        queue += [] if os.path.normpath(pat) == "." else [p for p in sorted(root.glob(pat)) if p.is_dir()]
     while queue:
         crate = queue.pop(0)
         key = crate.resolve()
