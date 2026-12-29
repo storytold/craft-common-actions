@@ -1922,7 +1922,8 @@ sharded test archive, or the single-job `cargo llvm-cov` build. Give newline-sep
 lines, for example `VECTORCRAFT_EMBED_FONTS=1` so the test binaries compile their fonts in, as the
 app's gate does, instead of reading them from a folder that the shard runners lack. Each name must be
 a shell identifier outside the reserved names the workflow itself uses (`__craft_archive_*`,
-`GITHUB_*`, `RUNNER_*`, `PATH` and the step's own variables), and a malformed line or a reserved
+`GITHUB_*`, `RUNNER_*`, `PATH`, the variables the workflow's own `env` sets, such as `HTTP_TIMEOUT`, and the step's own
+variables, such as `PROPTEST_RNG_SEED`), and a malformed line or a reserved
 name fails the build. Blank lines are skipped. Test shards do not receive these variables, because
 the point is compile-time configuration; the single-job `cargo llvm-cov` path runs its tests in the
 same step, so its tests do see them. The default is empty.
