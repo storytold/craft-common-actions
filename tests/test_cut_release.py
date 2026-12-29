@@ -3,6 +3,7 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("cut_release", ROOT / "scripts/cut_release.py")
@@ -174,6 +175,118 @@ class Bump(unittest.TestCase):
         calls = []
         cut_release.bump(d, "0.21.0", run=lambda *a, **kw: calls.append(a))
         self.assertEqual(calls, [])
+
+
+def gh_fake(table):
+    """A stand-in for gh_json: the first (prefix, answer) whose prefix starts the gh arguments.
+    An answer that is callable is called, so a repeated read can give different results."""
+    def fake(*args):
+        for prefix, answer in table:
+            if args[:len(prefix)] == prefix:
+                return answer() if callable(answer) else answer
+        raise AssertionError(f"unexpected gh call: {args}")
+    return fake
+
+
+def job(name, conclusion):
+    return {"name": name, "conclusion": conclusion}
+
+
+TURN = job("gate / main CI turn", "success")
+TESTED = [TURN, job("gate / build", "success"), job("gate / test", "success")]
+SUPERSEDED = [TURN, job("gate / build", "skipped"), job("gate / test", "skipped")]
+
+
+class GreenMain(unittest.TestCase):
+    def test_a_superseded_run_is_skipped_for_an_older_tested_run(self):
+        runs = [{"databaseId": 2, "headSha": "b" * 40}, {"databaseId": 1, "headSha": "a" * 40}]
+        jobs = {2: SUPERSEDED, 1: TESTED}
+        fake = gh_fake([
+            (("run", "list"), runs),
+            (("run", "view", "2"), {"jobs": jobs[2]}),
+            (("run", "view", "1"), {"jobs": jobs[1]}),
+        ])
+        with mock.patch.object(cut_release, "gh_json", fake), mock.patch.object(cut_release, "say"):
+            self.assertEqual(cut_release.green_main("storytold/demo", "CI"), "a" * 40)
+
+    def test_no_run_with_work_is_an_error(self):
+        fake = gh_fake([
+            (("run", "list"), [{"databaseId": 1, "headSha": "a" * 40}]),
+            (("run", "view"), {"jobs": SUPERSEDED}),
+        ])
+        with mock.patch.object(cut_release, "gh_json", fake), mock.patch.object(cut_release, "say"):
+            with self.assertRaises(SystemExit):
+                cut_release.green_main("storytold/demo", "CI")
+
+
+class PreviousRelease(unittest.TestCase):
+    def test_explicit_version_and_title_still_resolve_the_previous_release(self):
+        fake = gh_fake([(("release", "list"), [{"tagName": "v0.20.0", "name": "Demo v0.20.0"}])])
+        with mock.patch.object(cut_release, "gh_json", fake):
+            self.assertEqual(cut_release.previous_release("storytold/demo", "0.21.0", "Demo"), ("v0.20.0", "Demo"))
+
+    def test_a_first_release_has_no_previous_release(self):
+        fake = gh_fake([(("release", "list"), [])])
+        with mock.patch.object(cut_release, "gh_json", fake):
+            self.assertEqual(cut_release.previous_release("storytold/demo", "0.1.0", "Demo"), ("", ""))
+
+    def test_without_version_and_title_a_missing_release_still_exits(self):
+        fake = gh_fake([(("release", "list"), [])])
+        with mock.patch.object(cut_release, "gh_json", fake):
+            with self.assertRaises(SystemExit):
+                cut_release.previous_release("storytold/demo", None, None)
+
+
+class Publish(unittest.TestCase):
+    SHA = "c" * 40
+    TAG = "v0.21.0"
+    PUBLISH = ("gh", "release", "edit", TAG, "-R", "storytold/demo", "--draft=false")
+
+    def draft(self, names, target=None):
+        return {"isDraft": True, "targetCommitish": target or self.SHA, "assets": [{"name": n} for n in names]}
+
+    def publish(self, reads, event="push", published=None):
+        """Runs wait_and_publish against fake gh. `published` is the previous release's asset names
+        (None: there is no previous release); the previous release is resolved the way main() does."""
+        table = [
+            (("run", "list"), [{"databaseId": 9, "headSha": self.SHA, "event": event}]),
+            (("run", "view"), {"status": "completed", "conclusion": "success", "jobs": [job("release / linux", "success")]}),
+            (("release", "view", self.TAG), lambda: next(reads)),
+            (("release", "list"), [] if published is None else [{"tagName": "v0.20.0", "name": "Demo v0.20.0"}]),
+            (("release", "view", "v0.20.0"), {"assets": [{"name": n} for n in published or []]}),
+        ]
+        edits = []
+        with mock.patch.object(cut_release, "gh_json", gh_fake(table)), \
+                mock.patch.object(cut_release, "sh", lambda *cmd, **kw: edits.append(cmd)), \
+                mock.patch.object(cut_release, "say"):
+            previous, _ = cut_release.previous_release("storytold/demo", "0.21.0", "Demo")
+            cut_release.wait_and_publish("storytold/demo", self.SHA, self.TAG, previous)
+        return edits
+
+    def test_a_draft_whose_target_is_another_commit_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.publish(iter([self.draft(["a.zip"], target="d" * 40)]))
+
+    def test_a_release_run_that_was_not_a_push_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.publish(iter([self.draft(["a.zip"])]), event="workflow_dispatch")
+
+    def test_a_draft_that_changes_before_publishing_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.publish(iter([self.draft(["a.zip"]), self.draft(["a.zip", "b.zip"])]))
+
+    def test_explicit_version_and_title_still_apply_the_asset_count_guard(self):
+        with self.assertRaises(SystemExit):
+            self.publish(iter([self.draft(["a.zip"]), self.draft(["a.zip"])]), published=["a.zip", "b.zip"])
+
+    def test_the_first_release_publishes_without_a_count_to_compare(self):
+        edits = self.publish(iter([self.draft(["a.zip"]), self.draft(["a.zip"])]), published=None)
+        self.assertEqual(edits, [self.PUBLISH])
+
+    def test_an_unchanged_draft_with_the_same_count_publishes(self):
+        edits = self.publish(iter([self.draft(["a.zip", "b.zip"]), self.draft(["a.zip", "b.zip"])]),
+                             published=["a.zip", "b.zip"])
+        self.assertEqual(edits, [self.PUBLISH])
 
 
 if __name__ == "__main__":
