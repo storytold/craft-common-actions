@@ -183,7 +183,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertNotIn(forbidden, self.safe)
         uses = re.findall(r"uses:\s*(\S+)", self.safe)
         self.assertEqual(len(uses), 2)
-        self.assertRegex(uses[0], r"^step-security/harden-runner@[0-9a-f]{40}$")
+        self.assertTrue(uses[0].startswith("step-security/harden-runner@"))
+        self.assertIsNotNone(resolve_pinned_commit(uses[0], workflow=".github/workflows/nightly-release-no-key.yml"), uses[0])
         self.assertIn("egress-policy: audit", self.safe)
         self.assertTrue(uses[1].startswith("actions/checkout@"))
         # The release-ref branch is merged; pull requests and manual dispatch remain.
