@@ -35,6 +35,13 @@ MAX_READS = 640
 MAX_PAGES = 20
 PAGE_SIZE = 100
 MAX_ITEMS = MAX_PAGES * PAGE_SIZE
+# Whole re-reads of a paginated list whose total changed while it was read, and the pause between them.
+LIST_ATTEMPTS = 3
+LIST_WAIT = 5
+
+
+class _ListMoved(Exception):
+    """A paginated list's total changed between its pages."""
 # Resolved issue rows include messages and other heavy metadata. Keep each
 # request below the transport cap in normal use without reducing the scan's
 # row budget. Oversized responses and the global read bound still fail closed.
@@ -50,6 +57,15 @@ RETRY_DELAY = 20     # seconds between them
 
 class Retry(n.Unavailable):
     """A new Sonar main analysis landed during collection: collect again, never a refusal by itself."""
+
+
+class NotAnalysed(n.InvalidNightly):
+    """Admission found no Sonar main analysis of C. SonarCloud can register a finished scan's analysis
+    minutes after the workflow ends, so admission waits for it (ANALYSIS_WAIT) before refusing."""
+
+
+ANALYSIS_WAIT = 10 * 60  # seconds admission waits for C's analysis to appear; the validate job allows 35 min
+ANALYSIS_POLL = 60       # seconds between looks
 # Revalidation's fixed reads, one page each, on the normal path where main's latest analysis L is a
 # later commit than C: the Sonar snapshot (C's analysis, gate, latest analysis, the C-in-L compare,
 # C's measures, unresolved and updated-since issue pages, Sonar check list and reread, then the
@@ -202,6 +218,17 @@ class Reads:
         return result
 
     def rows(self, provider, path, key, identity='id'):
+        # A list can grow while it is read (a workflow the producer's completion triggered adds check
+        # runs to the same commit). A total that changes between pages restarts the whole read, with
+        # the same bounds; only a list that keeps moving is refused.
+        for attempt in range(1, LIST_ATTEMPTS + 1):
+            try:
+                return self._rows(provider, path, key, identity)
+            except _ListMoved:
+                n.require(attempt < LIST_ATTEMPTS, 'missing/changed/unbounded pagination total')
+                time.sleep(LIST_WAIT)
+
+    def _rows(self, provider, path, key, identity):
         result = []; seen = set(); total = None
         for page in range(1, MAX_PAGES + 1):
             suffix = ('&per_page=' if provider == 'github' else '&ps=') + str(PAGE_SIZE) + ('&page=' if provider == 'github' else '&p=') + str(page)
@@ -209,7 +236,9 @@ class Reads:
             rows = reply.get(key)
             paging = reply.get('paging', {})
             count = reply.get('total_count') if provider == 'github' else paging.get('total')
-            n.require(type(count) is int and 0 <= count <= MAX_ITEMS and (total is None or total == count), 'missing/changed/unbounded pagination total')
+            n.require(type(count) is int and 0 <= count <= MAX_ITEMS, 'missing/changed/unbounded pagination total')
+            if total is not None and total != count:
+                raise _ListMoved()
             if provider == 'sonar':
                 n.require(paging.get('pageIndex') == page and paging.get('pageSize') == PAGE_SIZE, 'Sonar pagination position differs')
             n.require(isinstance(rows, list) and len(rows) <= PAGE_SIZE and all(isinstance(r, dict) for r in rows), 'invalid bounded page')
@@ -646,7 +675,18 @@ def _retrying(collect, now):
 
 
 def admit_candidate(policy, producer, github, sonar, *, now):
-    return _retrying(lambda when: _admit_once(policy, producer, github, sonar, now=when), now)
+    started = time.monotonic()
+    while True:
+        try:
+            return _retrying(lambda when: _admit_once(policy, producer, github, sonar, now=when),
+                             now + (time.monotonic() - started))
+        except NotAnalysed:
+            left = ANALYSIS_WAIT - (time.monotonic() - started)
+            if left <= 0:
+                raise
+            pause = min(ANALYSIS_POLL, left)  # the last look comes at the end of the wait, not a pause before it
+            print(f'No Sonar main analysis of candidate C yet; looking again in {pause:.0f} s', flush=True)
+            time.sleep(pause)
 
 
 def revalidate_candidate(policy, producer, receipt, github, sonar, *, now):
@@ -658,7 +698,7 @@ def _admit_once(policy, producer, github, sonar, *, now):
     s = contract(policy, producer)
     n.require(type(now) in (int, float) and now >= legacy.timestamp(producer['created_at']), 'invalid current admission time')
     reads = Reads(github, sonar, now)
-    snapshot = _snapshot(reads, s, producer, now)
+    snapshot = _snapshot(reads, s, producer, now, missing=NotAnalysed)
     ancestry = _ancestry(reads, producer['source_commit'], None)
     workflows = _workflows(reads, policy, producer, now)
     # Main may advance beyond C, but may not drop C during collection.

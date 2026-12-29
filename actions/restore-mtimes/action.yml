@@ -54,7 +54,8 @@ runs:
         fi
         base=$(tr -d '[:space:]' < "$META/commit")
         # git waits on a stalled connection without a limit of its own: end a transfer that stays
-        # under 10 bytes/s for 60 s.
+        # under 10 bytes/s for 60 s. git prefers GIT_HTTP_LOW_SPEED_* when the job sets them, as
+        # gate.yml does.
         if ! git -c http.lowSpeedLimit=10 -c http.lowSpeedTime=60 fetch --quiet --depth=1 origin "$base"; then
           echo "::warning::cache commit $base cannot be fetched: Cargo builds everything"
           exit 0

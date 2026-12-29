@@ -18,21 +18,24 @@ class CoverageSamplingTests(unittest.TestCase):
             (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
         option = workflow['on']['workflow_call']['inputs']['sampled-rust-tests']
         self.assertEqual((option['type'], option['default']), ('boolean', 'false'))
-        for job, name in (('coverage', "Run this shard's tests"), ('sonarcloud', 'Generate Rust coverage')):
+        for job, name, tests in (('coverage', "Run this shard's tests", 'nextest run'),
+                                 ('sonarcloud', 'Generate Rust coverage', 'llvm-cov --workspace')):
             step = next(step for step in workflow['jobs'][job]['steps'] if step.get('name') == name)
             self.assertEqual(step['env']['SAMPLED_RUST_TESTS'], '${{ inputs.sampled-rust-tests }}')
-            for sampled, expected in (('false', 'unset unset'), ('true', '8 64')):
+            # The seed of the property tests is the same with and without sampling.
+            for sampled, expected in (('false', 'unset unset 1592629887'), ('true', '8 64 1592629887')):
                 with self.subTest(job=job, sampled=sampled), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     cargo = root / 'cargo'
                     cargo.write_text(
                         '#!/bin/sh\n'
-                        'printf "%s %s\\n" "${CRAFT_HOSTILE_DIVISOR-unset}" "${PROPTEST_CASES-unset}"\n'
+                        'printf "%s %s: %s %s %s\\n" "$1" "$2" "${CRAFT_HOSTILE_DIVISOR-unset}" "${PROPTEST_CASES-unset}" "${PROPTEST_RNG_SEED-unset}"\n'
                         'if [ "$1" = nextest ]; then touch profraw/test.profraw; fi\n', encoding='utf-8')
                     cargo.chmod(0o755)
                     env = os.environ.copy()
                     env.pop('CRAFT_HOSTILE_DIVISOR', None)
                     env.pop('PROPTEST_CASES', None)
+                    env.pop('PROPTEST_RNG_SEED', None)
                     result = subprocess.run(
                         ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', step['run']],
                         cwd=root, capture_output=True, text=True, encoding='utf-8',
@@ -43,4 +46,6 @@ class CoverageSamplingTests(unittest.TestCase):
                              'SQLX_OFFLINE_INPUT': 'false', 'RUST_TEST_THREADS_INPUT': '', 'COVERAGE_IGNORE': ''},
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(expected, result.stdout.splitlines())
+                    # The command that runs the tests, not the report that follows it.
+                    self.assertEqual([line for line in result.stdout.splitlines() if line.startswith(f'{tests}: ')],
+                                     [f'{tests}: {expected}'], result.stdout)

@@ -217,6 +217,11 @@ on:
         type: boolean
         required: false
         default: false
+      dev-codegen-units:
+        description: "Optional integer in 1..=4294967295 (Cargo u32 range) set as CARGO_PROFILE_DEV_CODEGEN_UNITS; applies whenever set, and is worth trying with CARGO_INCREMENTAL=0 (e.g. 32). Empty leaves the repository's profile alone. Entries in env or linux-env/windows-env are appended after this input and override it"
+        type: string
+        required: false
+        default: ""
       cache-name:
         description: "Names this call's dependency-cache entry (`gate-<name>`), so several calls of this workflow in one job do not share one key and overwrite each other's entry; empty keeps the `gate` entry"
         type: string
@@ -299,10 +304,20 @@ on:
         required: false
         default: 0
       main-ci-interval-minutes:
-        description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits end cancelled. The wait happens on a GitHub-hosted runner. 0 runs every push at once, as before"
+        description: "On pushes to the default branch: the least time between the starts of two main CI runs of the calling workflow. One run works at a time and finishes; when it ends, the run for the newest tip starts, and runs for older commits end cancelled. The wait happens on a GitHub-hosted runner. 0 (default) runs every push at once, so no main commit is superseded and each has a CI result (the nightly signer needs one for its exact commit)"
         type: number
         required: false
-        default: 30
+        default: 0
+      egress-policy:
+        description: "Harden-Runner egress policy for this workflow's Linux jobs that build the caller's code. `audit` (default) only reports outbound connections. `block` lets them reach only the shared allow list in this workflow plus `allowed-endpoints`. Windows and macOS legs always audit"
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra `host:port` entries, separated by spaces or newlines, that the Linux build jobs may reach under `egress-policy: block`, on top of the shared list. Wildcards only as a leading `*.`"
+        type: string
+        required: false
+        default: ""
     outputs:
       main-ci-turn:
         description: "On pushes to the default branch with main-ci-interval-minutes above 0: `run`, or `superseded` when a newer commit took the turn and every leg was skipped; empty otherwise, and when a newer push cancelled the turn"
@@ -317,6 +332,9 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
 
 jobs:
   # On pushes to the default branch, waits until this run may start (actions/main-ci-turn): every
@@ -345,7 +363,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Wait for the turn
         id: turn
         uses: storytold/craft-common-actions/actions/main-ci-turn@main
@@ -377,7 +399,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Name this call's warm artifacts
         id: warm-namespace
         if: inputs.warm-split
@@ -622,43 +648,38 @@ jobs:
         name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
           allowed-endpoints: >
-            *.amazontrust.com:80
-            *.blob.core.windows.net:443
-            esm.ubuntu.com:443
-            motd.ubuntu.com:443
-            *.crates.io:443
-            *.github.com:443
-            *.githubusercontent.com:443
-            *.microsoft.com:443
-            *.rust-lang.org:443
-            *.ubuntu.com:80
-            *.ubuntu.com:443
             api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
             archive.ubuntu.com:80
             archive.ubuntu.com:443
             azure.archive.ubuntu.com:80
             azure.archive.ubuntu.com:443
             crates.io:443
+            esm.ubuntu.com:443
             ftp.tu-chemnitz.de:443
-            github.com:443
             index.crates.io:443
-            *.dotsrc.org:443
-            *.kernel.org:443
             mirrors.dotsrc.org:443
             mirrors.edge.kernel.org:443
-            objects.githubusercontent.com:443
+            motd.ubuntu.com:443
             packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
             release-assets.githubusercontent.com:443
             security.ubuntu.com:80
             security.ubuntu.com:443
+            sh.rustup.rs:443
             static.crates.io:443
             static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
 
       # Default-branch writes remain the default. Maintainers can explicitly opt manual branch runs
       # into branch-scoped writes; pull-request runs never save a cache.
@@ -672,6 +693,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}
@@ -951,6 +973,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}
@@ -1025,6 +1048,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}
@@ -1240,6 +1264,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}
@@ -1525,6 +1550,7 @@ jobs:
           windows-env: ${{ inputs.windows-env }}
           dev-debug: ${{ inputs.dev-debug }}
           dev-strip: ${{ inputs.dev-strip }}
+          dev-codegen-units: ${{ inputs.dev-codegen-units }}
           free-disk-space: ${{ inputs.free-disk-space }}
           packages: ${{ inputs.packages }}
           toolchain: ${{ inputs.toolchain }}

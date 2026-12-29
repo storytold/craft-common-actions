@@ -509,7 +509,11 @@ for every app with the Linux OpenPGP signing target. The existing OpenPGP
 signer verifies same-run provenance and signs both the FreeBSD tarball and the
 native package for amd64 and arm64. Each download has a detached `.asc`
 signature and a checksum in the release. The native nightly installs the
-`<app>-nightly` command and uses the app's nightly profile.
+`<app>-nightly` command and uses the app's nightly profile. Like the Linux
+nightly packages, it also installs the app's desktop entry, AppStream metainfo and
+`assets/app-icon/<app>-nightly.png` (from `packaging/linux/ai.storyteller.<app>.desktop`
+and `.metainfo.xml.in`), named `<App> Nightly` under the id the nightly window
+reports, and without MIME types, so a nightly takes no file associations.
 
 The optional `architectures` input overrides the check matrix with a JSON array,
 for example `'["aarch64"]'` for a dedicated ARM check or
@@ -1202,13 +1206,16 @@ gate and export `CRAFT_PSD_CORPUS` through `$GITHUB_ENV`; a failed fetch stops t
 
 #### Main CI turn
 
-On a push to the default branch, a `main CI turn` job runs first, on `ubuntu-24.04`, and every other
+The turn is off by default (`main-ci-interval-minutes: 0`): every push to the default branch runs
+its whole CI at once and none is superseded, so every commit on main has a CI result. The nightly
+signer admits only a commit whose own main CI run succeeded, so a turn that skips commits leaves
+most nightlies without one. With a positive interval, on a push to the default branch, a `main CI turn` job runs first, on `ubuntu-24.04`, and every other
 job waits for it (actions/main-ci-turn):
 
 - One run of the calling workflow does its work at a time. It runs to the end; a newer push never
   cancels it.
 - When it ends, the run for the newest tip of the default branch starts, at least
-  `main-ci-interval-minutes` (default 30) after the previous start. A gate run counts as ended once
+  `main-ci-interval-minutes` after the previous start. A gate run counts as ended once
   every `gate (<os>)` job has its result and only `cache warm` legs are still running; those legs
   finish beside the next run. With `warm-split`, when the next run's warm legs restore the entry
   before these legs save theirs, the next run's `cache warm (<os>)` merge leg saves nothing.
@@ -1233,8 +1240,8 @@ job waits for it (actions/main-ci-turn):
 - When GitHub cannot be read, or after 300 minutes of waiting, the run starts anyway and the job
   summary says why.
 
-Pull requests, schedules and manual runs skip the turn and run as before. A repository picks its
-own spacing, or turns the turn off with 0:
+Pull requests, schedules and manual runs skip the turn and run as before. A repository that needs
+the turn anyway (runner capacity over a result for every commit) opts in with an interval:
 
 ```yaml
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
@@ -1256,6 +1263,7 @@ its own `key`:
 ```yaml
   turn:
     uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+    with: { interval-minutes: 60 }
   test-without-heif:
     needs: turn
     if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' }}
@@ -1274,8 +1282,8 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run. Every push to main gets its own run, which the
-# gate's main CI turn lets work one at a time, skipping the ones a newer commit supersedes.
+# A newer push to a PR branch cancels its older run. Every push to main gets its own run and, with the
+# default main-ci-interval-minutes (0), tests its commit at once: no main commit is superseded.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -1426,6 +1434,12 @@ retired: a file that still carries them fails and is moved with
 `python3 actions/house-rules/house_rules.py write-agents --directory <app> --source <craft-contrib>`.
 `rust` only applied to the retired blocks; it is still accepted, so callers need no change.
 
+When the repository has a root `ACCESSIBILITY.md`, the same workflow also checks its `craft-accessibility`
+block (RFC-0086): the shared `standards/app-accessibility.md` between `<!-- craft-accessibility:start source=... sha256=... -->`
+and `<!-- craft-accessibility:end -->`, with the same digest, commit-on-`main` and older-revision rules. The text after the
+end marker is the repository's own section and is not checked. Without the file the step passes. Write the block with
+`python3 actions/house-rules/accessibility_block.py write --directory <app> --source <craft-contrib>`.
+
 The caller is only the workflow call. The reusable workflow checks the app out and checks
 craft-contrib out at `main` with full history.
 
@@ -1491,6 +1505,26 @@ owner's permissions. Tags default to the branch name, the semver tag and `latest
 branch, and the `tags` input replaces those metadata-action rules. `timeout-minutes` (default 60)
 bounds each platform build; the manifest merge has its own 15-minute limit.
 
+### 12. App-side jobs as shared workflows
+
+Jobs that an app used to write out in its own workflows. Each file's header comment has a caller
+example; the caller keeps its triggers, concurrency and the `if` that decides when the job runs.
+
+- `pr-lint.yml`: gate.yml's lint leg (`lint-command`) alone on one open pull request, from a
+  `workflow_dispatch` with the pull request's number. It lints the head merged with the newest base
+  and reports the result as a commit status (`status-context`, default `lint`) on the head.
+- `nightly-check.yml`: an app's Nightly packaging suites without a feed run: its Python suite,
+  `bash -n` and shellcheck of its nightly shell scripts, and its PowerShell suites on Windows.
+- `nightly-macos.yml`: builds the unsigned macOS Nightly (`packaging/macos/nightly.sh`) for
+  aarch64 and x86_64, checks it with `packaging/macos/nightly-verify.sh --expect unsigned` and keeps
+  the zip for seven days.
+- `cache-prune.yml`: `actions/cache-prune` after each main CI attempt; with `refill-workflow`, it
+  also starts that workflow on main when main has lost its cache entry (`refill-key-pattern`).
+- `cold-cache-clear.yml`: beside a nightly cold gate.yml run, deletes the old rolling crates entry
+  as the build starts saving its new one (`actions/cache-prune` `clear-rolling-on-save`).
+- `release-rpm-smoke.yml`: installs a release run's Linux RPMs on Fedora, Rocky Linux and openSUSE
+  (x86_64 and aarch64) under Xvfb and runs the caller's `check-script` in each container.
+
 ## Download a nightly web build
 
 Apps with a working web packager can opt in by setting `web-packages: true` on
@@ -1530,7 +1564,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/checkout-craft-fonts`: Checks out `storytold/craft-fonts` at a designated ref.
 - `actions/checkout-craft-i18n`: Checks out `storytold/craft-i18n` at the caller's `craft-i18n.rev`, if any, and sets `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`.
 - `actions/resolve-version`: Slices version from `packaging/env.sh` and validates format.
-- `actions/freebsd-host-build`: Prepares an Ubuntu runner to build a Rust workspace for FreeBSD without a VM: installs clang and lld, makes a sysroot in `/var/tmp/craft-freebsd`, adds the target to the workspace's toolchain, and sets `CARGO_BUILD_TARGET` and the linker, C compiler and pkg-config variables for later steps. `base.txz` is checked against the release's `MANIFEST`, the package catalog against the signing key `base.txz` ships, and each package against the catalog. Inputs: `arch` (`x86_64` or `aarch64`), `release` (for example `15.1`) and `packages`, all required, and `test-args`, which the outputs `archive-args`, `run-args` and `doc-args` split between `cargo nextest archive`, `cargo nextest run` and `cargo test --doc` as JSON arrays (`doc-args` is `null` when the arguments select targets or a test).
+- `actions/freebsd-host-build`: Prepares an Ubuntu runner to build a Rust workspace for FreeBSD without a VM: installs clang and lld, makes a sysroot in `/var/tmp/craft-freebsd`, installs or updates the channel `rust-toolchain.toml` names (else `stable`) with the target, and sets `CARGO_BUILD_TARGET` and the linker, C compiler and pkg-config variables for later steps. `base.txz` is checked against the release's `MANIFEST`, the package catalog against the signing key `base.txz` ships, and each package against the catalog. Inputs: `arch` (`x86_64` or `aarch64`), `release` (for example `15.1`) and `packages`, all required, and `test-args`, which the outputs `archive-args`, `run-args` and `doc-args` split between `cargo nextest archive`, `cargo nextest run` and `cargo test --doc` as JSON arrays (`doc-args` is `null` when the arguments select targets or a test).
 - `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`).
 - `actions/install-wix`: Installs WiX toolset and UI/Util extensions.
 - `actions/install-nfpm`: Installs `nfpm` with strict SHA256 checksum verification.
@@ -1548,7 +1582,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/install-wasm-bindgen`: Builds the wasm-bindgen release named in the app's `Cargo.lock` with patched copies of walrus 0.27.3 and id-arena 2.3.0 that use less memory, and puts it on `PATH`, where Trunk prefers it to its own download. It takes one to two minutes. The output is the same as the released binary's, apart from the walrus version in the `producers` section. VectorCraft's 403 MB wasm needs 8 GB with it and 21 GB with the released binary. When the build fails, or the release does not use walrus 0.27, it warns and Trunk downloads the released binary. `release.yml`'s `web` job and the nightly web build run it.
 - `actions/add-swap`: For a Linux job that needs more memory than the runner has. Adds a swap file of up to 16 GiB, leaving 20 GiB free on `/`, and turns on zswap with a pool of up to 40% of RAM, so that swapped memory stays compressed in RAM. It warns and adds the plain swap file where the kernel has no zswap. Use it once per job, on a runner that is discarded after the job: it does not remove the swap file or restore the zswap settings. `release.yml`'s `web` and `web-optimize` jobs run it, and so does `gate.yml`'s Linux `build` job with `add-swap: true`.
 - `actions/defer-wasm-opt`: Moves a Trunk build's `wasm-opt` from `release.yml`'s `web` job to its `web-optimize` job. `mode: prepare` exports `DEFER_WASM_OPT_BUILD`, a command that runs the packaging command with a `wasm-opt` stand-in on `PATH` and runs it again with Trunk's own `wasm-opt` when deferral cannot be used; `finish` hands `dist/` over for upload; `replay` runs the recorded calls with the Binaryen release Trunk would have downloaded (checked against its published SHA-256) and updates the integrity values; `check-names` checks the packaged file names.
-- `actions/draft-release`: Collects artifacts, signs the Linux packages when given `signing-key`, calculates (and signs) SHA256 checksums, and publishes/updates draft GitHub release.
+- `actions/draft-release`: Collects artifacts, signs the Linux packages when given `signing-key`, calculates (and signs) SHA256 checksums unless `checksums: "false"`, and publishes/updates draft GitHub release. Set `retain: "true"` and `checksums: "false"` when a platform workflow adds assets to a shared draft whose `SHA256SUMS.txt(.asc)` is owned by another workflow.
 - `actions/import-signing-key`: Imports an ASCII-armored OpenPGP signing key into a private `GNUPGHOME` and exports `GNUPGHOME`, `SIGNING_FPR` and `SIGNING_PUBKEY`; an empty key does nothing.
 - `actions/import-macos-certificate`: Imports a Developer ID Application certificate into a private temporary keychain and exports `MACOS_SIGN_IDENTITY` and `MACOS_KEYCHAIN` (see "macOS code signing").
 - `actions/packaging-lint`: Steps for packaging linter.
@@ -1556,9 +1590,18 @@ Individual actions are also available for composing custom pipelines:
 - `actions/windows-install-policy`: Builds and checks metadata-only Windows installer fixtures, or checks an existing MSI against the caller's installation policy (see "Windows installation policy").
 - `actions/setup-windows-signing`: Exports the shared Authenticode signing script (`CRAFT_SIGN_SCRIPT`) for the app's packaging step (see "Windows code signing").
 - `actions/ast-grep`: Installs a pinned ast-grep, runs the caller's rule tests and scans with its `sgconfig.yml` (see `ast-grep.yml`).
+- `actions/cli-package-check`: Reads the file list of a Linux or FreeBSD package (a tar archive, a `.pkg`, a `.deb` or an `.rpm`) and fails unless it installs the bash, zsh and fish completions and a man page for the CLI and for each subcommand, as RFC-0018 rules 1.9 and 2.7 ask. `subcommands` lists the subcommands; `binary` is a built CLI whose `--help` "Commands:" block is added to them. It reads the list only, so it runs after the app's package step on any runner with `tar` and `python3`; a `.deb` also needs `dpkg-deb` and an `.rpm` needs `rpm` on the runner:
+
+  ```yaml
+  - uses: storytold/craft-common-actions/actions/cli-package-check@main
+    with:
+      package: dist/photocraft-0.24.0-linux-x86_64.tar.gz
+      cli: photocraft-cli
+      subcommands: convert info run batch droplet commands mcp serve
+  ```
 - `actions/export-app-build-env`: Sets the app's own `<PREFIX>_VERSION`, `<PREFIX>_BUILD_DATE` and `<PREFIX>_BUILD_SHA` for the steps after it, with the prefix its `packaging/env.sh` reads (or `env-prefix`); its `names` output lists them for a VM's `envs`.
 - `actions/release-codegen-units`: Checks `release.yml`'s `codegen-units` input and, when it is set, exports `CARGO_PROFILE_RELEASE_CODEGEN_UNITS` for the rest of the job; an empty value exports nothing. A value that is not a whole number from 1 to 4294967295 fails the step. Run it before the Rust cache step, since rust-cache keys on `CARGO_*` variables.
-- `actions/check-git-sources`: The check `git-sources.yml` runs, for a job that has already checked out the app; `allowed-prefix` changes where git dependencies may come from (default `git+https://github.com/storytold/`).
+- `actions/check-git-sources`: The check `git-sources.yml` runs, for a job that has already checked out the app. When `cargo` is rustup's, the check first installs or updates `RUSTUP_TOOLCHAIN`, else the channel `rust-toolchain.toml` names, else rustup's default, else `stable`; if that fails or takes more than two minutes, it prints a warning. `cargo metadata --locked` then runs with the first of that toolchain, rustup's default and `stable` that is installed. The check fails when none is, when `actions/rust-channel` does not accept the toolchain file, or when cargo takes longer than `metadata-seconds` (default `300`). cargo runs in an empty folder outside the checkout, so no setting of the checkout's Cargo config applies to it, `[registries]` included. The check reads the config files from the workspace up to the top of the checkout, and fails on one that replaces, patches or overrides a source or includes another file. It also fails when `working-directory` is outside the checkout, also through a link, and when `cargo`, `rustup` or `rustc` would run from the checkout. `allowed-prefix` changes where git dependencies may come from (default `git+https://github.com/storytold/`).
 - `actions/check-pins`: Fails when a git dependency commit the checkout pins is not merged into that dependency's integration branch. It reads every tracked `Cargo.lock` (`source = "git+...#<sha>"` in `[[package]]` and `[[patch.unused]]`), every dependency with a `git` URL in a tracked `Cargo.toml` (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, their `[target.<cfg>.*]` forms, `[workspace.dependencies]`, `[patch.<source>]` and `[replace]`), and the Rust string constants `extra-rev-files` names, one `path:CONSTANT=owner/repo` per line (a constant typed `&str` or `&'static str`, `str` also written as a `core::primitive` or `std::primitive` path, the type or `str` also in parentheses, its literal plain (with escapes decoded) or raw; the literal may be on a later line than the declaration; declarations in comments and string literals, declarations with no value, declarations in a `macro_rules!` rule's matcher or with a metavariable (`$rev`) as the value in its template and constants of other types are skipped). Every pin must be a full commit hash (40 lowercase hexadecimal digits): a `rev` or constant that is a branch, a tag, an abbreviated hash or any other text, a `git` dependency with no `rev` (one with a `branch`, a `tag` or neither), and a `Cargo.lock` source whose commit is not a full hash each fail the step and are not looked up on GitHub, even when `Cargo.lock` records a full commit for that dependency; the other pins are still checked. For each repository and commit it reads the branch's tip and asks GitHub's compare API for `<tip>...<commit>`, and the commit passes when the status is `identical` or `behind`. `integration-branches` (`owner/repo=branch` items, comma- or newline-separated) names the branch; the default is `storytold/egui=next,storytold/winit=craft/0.30.13,storytold/harfbuzz=rust-subset-15.0.0`, and any other repository uses its default branch. A failing commit is reported as `<file>: <owner>/<repo>@<sha10> is not on <branch>`, followed by `(head of open <repo>#<n>: merge it first, then pin its merge commit)` when it is the head of an open pull request into that branch, or `(head of open <repo>#<n>, which targets <base>, not <branch>)` when no such pull request is found and one into another branch is. Every pin is compared before any pull request is looked up. The step also fails on a pin whose URL is not a GitHub https or ssh URL, a named constant that is not in its file, a file it reads that is larger than 16 MiB or leads outside the checkout (a symbolic link, say), an `integration-branches` value that names two branches for one repository, a named branch the repository does not have, a GitHub request that fails three times (sleeping at most 15 seconds in all between attempts), and a request GitHub rate-limits for longer than that sleep. After a rate limit, a branch or compare request to the same GitHub API sleeps until the limit resets when that fits in the request's 15 seconds and fails without being sent otherwise, and a pull request lookup is skipped until the limit resets. `github-token` defaults to `github.token` and is sent only to `https://api.github.com` (a redirect to another origin is not followed); a token with a space, a line break or a character outside printable ASCII fails the step when there are pins to check. A checkout with pins needs `GITHUB_API_URL` to be `https://api.github.com`, so the step fails on GitHub Enterprise Server. `directory` (default `.`) is the checkout to read, inside the workspace, the `path` given to `actions/checkout` when there is one; failures in a checkout other than the workspace are reported as error annotations without a file. It needs a full checkout (a tracked `Cargo.toml` or `Cargo.lock` missing from a sparse checkout fails the step) and a `python3` of 3.11 or newer (Ubuntu 24.04 has 3.12; Ubuntu 22.04 has 3.10).
 
   ```yaml
@@ -1585,8 +1628,10 @@ Individual actions are also available for composing custom pipelines:
       align-environment: true
   ```
 - `actions/cache-trim`: For a leg that saves the dependency cache (gate.yml runs it). Trims the target directory's build units (`<profile>/build/<package>/<hash>/`, Cargo's unit layout) using the build's record in `CRAFT_CACHE_UNITS`, before rust-cache's post step saves. `actions/rust-cache` sets `CRAFT_CACHE_UNITS` in a leg that saves; the build appends Cargo's JSON messages to it: run cargo with `--message-format json-render-diagnostics` (nextest: `--cargo-message-format json-render-diagnostics`), which keeps the diagnostics readable on stderr, and append the stdout lines that start with `{"reason":`. Record every cargo command of the leg, the one that builds a cargo-alias tool included. When an unrecorded unit was built in this job (a file newer than the start time actions/rust-cache writes beside the record), the trim keeps it and warns with the unit name. It still removes unrecorded units from earlier jobs, so an incomplete record does not save all restored units. An unrecorded command that used one of those restored units will rebuild it on the next run. Without a record it changes nothing. `max-size` caps the gigabytes the kept units hold on disk: over it, recorded executables in unit directories are removed, largest first, integration tests, benchmarks and examples before unit-test harnesses and binaries; an executable with another hard link (a copy in the profile directory) is not removed, and libraries and build scripts stay. `drop-executables` names packages (spaces or commas) whose recorded executables are removed before the cap applies, for packages nearly every change rebuilds; their libraries and build scripts stay. A `max-size` that is not a positive number fails the step with an error and trims nothing. A trim that fails warns and exits 1; gate.yml runs it with `continue-on-error`, since the failure leaves a usable cache.
-- `actions/rust-channel`: Names the toolchain, targets and components a job installs: those of the checkout's `rust-toolchain.toml` (`channel`, `targets`, `components`) when it has one, merged with the caller's `targets` and `components`, else the caller's `toolchain` (default `stable`). Pass its outputs to the toolchain action (`toolchain`, `targets`, `components`) right after the checkout. rustup runs cargo with the file's channel, so a job that installs `stable` beside a file that names another release would make rustup fetch that release without the job's targets. Apps without the file get what they asked for. release.yml and windows-arm64.yml use it.
+- `actions/rust-channel`: Names the toolchain, targets and components a job installs: those of the checkout's `rust-toolchain.toml` (`channel`, `targets`, `components`) when it has one, merged with the caller's `targets` and `components`, else the caller's `toolchain` (default `stable`). As in rustup, the older `rust-toolchain` is read too, before `rust-toolchain.toml` in a folder that has both, and parent folders are searched when the working directory has neither. The file's `channel` must be `stable`, `beta`, `nightly` or a version, with an optional date and host, and its targets and components plain names; the action fails on any other value and on `path`. The caller's inputs are passed on as they are. Pass its outputs to the toolchain action (`toolchain`, `targets`, `components`) right after the checkout. rustup runs cargo with the file's channel, so a job that installs `stable` beside a file that names another release would make rustup fetch that release without the job's targets. Apps without the file get what they asked for. release.yml and windows-arm64.yml use it.
 - `actions/cache-prune`: For a caller job with `permissions: actions: write`. Deletes a branch's cache entries that no run will restore again: all but the newest rolling `cache-workspace-crates` entry per job, OS and architecture; and of the other rust-cache entries, and of `<name>-<sha256>` entries for the names in `content-keys`, each older entry once nothing has used it since the newest of its family was created. A job's rolling entry also replaces its plain rust-cache entries for the same OS and architecture (the ones written before the job turned `cache-workspace-crates` on), each once nothing has used it since the newest rolling entry was created; a plain entry never replaces a rolling one. Other entries (apt packages, tool caches) stay. Families leave out the environment and lockfile hashes, so a toolchain or lockfile update replaces the old entry; two jobs sharing one key name with different toolchains or environments would count as one family. `watch: true` runs beside the run's jobs and prunes each time one of `saving-jobs` (regular expressions on the jobs API's names, matching the skipped job's name too) finishes, ending when none is queued or running, once the cache list shows an entry created after the last one started (at most three more 30-second polls), or after `watch-minutes`, with one more pass; `dry-run: true` only lists. A failed pass warns and the next one tries again; a failure that stops the script warns and exits 1, so run it with `continue-on-error: true`. `clear-rolling-on-save` (a regular expression naming the one job that saves the rolling entry) is for a cold build instead: when that job's `save-step` (default `Post Setup`) starts, it deletes the `rolling-family` entries (required) created before the run started, then exits 1 unless the step succeeds and the new entry is listed, waiting at most `watch-minutes` from that job's start. It deletes nothing and fails on a run whose `github.ref` is not `ref` or when `cache-save` is not `true`; `tolerated-steps` lists the saving job's steps whose failure does not stop the deletion; see the cold-build note under the dependency cache above. `replace-rolling` (`<cache-version>-rust-<cache job>`, as gate.yml's `cache replace` job passes it) deletes only that job's rolling entries created before the run started, for each OS and architecture whose family holds an entry created since, and nothing else; it fails on a run whose `github.ref` is not `ref`, and an HTTP 403 from the cache API warns and exits 1.
+- `actions/prune-gate-archives`: For a caller job with `permissions: actions: write`. Lists or permanently deletes non-expired run artifacts matching `prefixes` (default `gate-archive-,gate-shard-,gate-build-`), reporting `deleted-count` and `freed-bytes`. `dry-run: true` (the default) lists; pass `dry-run: 'false'` explicitly to delete. Any other value fails before artifact access. For HTTP 401/403 the action reports a notice and stops without failing the caller.
+  Run cleanup only after **all** downstream jobs and workflows that download these artifacts have finished, including separate workflows. After deletion, a partial rerun that needs those archives cannot reuse them; rerun the producer jobs together with their consumers, or rerun the full gate to recreate the archives. Use `dry-run: true` to confirm the target run and prefixes before enabling deletion.
 - `actions/restore-mtimes`: For a `cache-workspace-crates` entry. `mode: record`, in the job that saves the entry, writes the commit it was built from, its checkout path and the commits of the craft-i18n and craft-fonts checkouts to `.ci-cache-meta`, which the entry keeps. `mode: restore`, after the restore, gives every tracked file an old mtime and touches the files that differ between that commit and HEAD, so Cargo rebuilds only the units that read a changed file; the external checkouts get old mtimes only while they are at the recorded commits. Without a marker, when the commit cannot be fetched, or when the entry was built in another checkout path, it changes nothing and Cargo rebuilds every workspace crate.
 - `actions/gate-setup`: The setup a `gate.yml` job runs after its checkout: craft-fonts and craft-i18n, the caller's environment, Linux packages, the Rust toolchain and cargo tools, the dependency cache through `actions/rust-cache` (with `actions/restore-mtimes` for `cache-workspace-crates`), sccache, and the caller's setup command and its cache. It takes `gate.yml`'s inputs plus which parts a job needs; other workflows have no use for it.
 - `actions/main-ci-turn`: The wait `gate.yml` and `main-ci-turn.yml` run before main CI (see "Main CI turn" under `gate.yml`). Run it in a job named `main CI turn` on a GitHub-hosted runner, followed by a step named `Start main CI` with `if: steps.<id>.outputs.run == 'true'`; other runs read both names. Outputs `run` (`false` when superseded), `decision` and `reason`.
@@ -1599,8 +1644,9 @@ Individual actions are also available for composing custom pipelines:
   ```
 
   The same step fails when a crate's sources name a path into another crate's directory (an `include!`/`include_str!`/`include_bytes!` or `#[path]` path, a `../` literal in a file that uses `CARGO_MANIFEST_DIR`, or a `../` literal that names a tracked file in a build script or test code, which Cargo runs from the crate's directory; test code is a file under `tests/` or `benches/`, a file with a `#[test]`, `#[cfg(test)]` or path-qualified test attribute such as `#[tokio::test]`, and the files that test roots and `#[cfg(test)] mod` declarations name; a read of the repository root is declared as `"."`) that `reads` does not cover, or a path to documentation outside every crate (`*.md`, `docs/`, `LICENSE*` and the `docs` globs) that `reads` does not cover, or when a declared path matches no tracked file. A change to a file in a root package runs every test, except documentation, which runs the root package's tests and the crates that declare reading it. A crate's sources include the files its `#[path]` modules and literal `include!` calls name, in any crate, and the files those name in turn. A crate whose tests read the files of every crate (a source audit that walks the tree from the root) sets `reads-every-member = true` in the same table; its own tests then run for a change in any crate (the crates that depend on it are not selected for that change), and the step does not check its reads of other member crates' files. Its reads of documentation outside every crate, and of the root package's documentation when the crate is not the root package, still need `reads` entries. The step cannot see such a walk, so the crate declares it by hand. A literal of parent steps alone (`"../"`, `"/../"`) does not count as a read when it is test data: a row of a tuple table, inline or bound by `let`, `const` or `static` inside a function, that only one `for` loop uses and only as an argument inside an `assert_eq!`, `assert_ne!`, `debug_assert_eq!`, `debug_assert_ne!` or print macro (the loop body must bind no name (`let`, `for`, `match`, `if let`, `while`, a closure, a local item, or a macro other than the standard assert, print and value ones, which may expand to a binding), an entry must be the whole macro argument or the whole argument of proven functions that are each the whole argument of the next, a value compared with an entry must be a plain value or another entry, and a capture must be in the macro's own format string, whether the table is inline or bound; for a bound table, the file must also not use `include!`, the binding must carry only built-in attributes and a declared type must be an array or slice of `&str` tuples); the whole argument of a call inside one of those macros or `assert!` or `debug_assert!`, when every call around it is a proven function, the outermost call, followed only by methods listed below without arguments, is the whole macro argument after any `&` or `!`, and the value it is compared with in `assert_eq!` or `assert_ne!` is a plain value; or, in a file that does not use `CARGO_MANIFEST_DIR` or `include!` (under any name), a `"/../"` entry of a `const` or `static` table of string literals (not byte or C strings), declared as an array or slice of `&str`, that is not `pub` and carries no attribute but the built-in ones listed below, when every use of the table is a `len` or `is_empty` call on it, a `len` or `is_empty` call on one entry indexed by an integer literal (`STEPS[0]`) whose result no further call, field or index uses, an `as_bytes` call on one such entry whose bytes are the whole argument of an assert or print macro (compared only with a plain value), one side of an `==` or `!=` with a plain value in one, or the only argument of a statement that calls a proven function, drops its result and ends with `;`, directly or through a `let` name, untyped or typed as a byte slice, used only that way (`let token = TOKENS[0].as_bytes(); fuzz(token);`), or a `for` loop whose body passes each entry only as the whole argument of an assert or print macro or as the only argument of such statements, such as `for t in TOKENS { parse(t); }` (each `len`, `is_empty` or `as_bytes` call counts only in a crate root that declares no method of that name and imports nothing from another file, since a trait can give the array, an entry or a reference to one its own method; every reference of the table's name counts, also one through another module's path such as `other::TOKENS`; a use of the table's name after a `let` of the same name counts as a use of the table; a table outside a function body counts only in a crate root that declares no module in another file, since a child module or an including file can see it). A proven function is a free function of the same file, called by its name alone, that is not an associated function, carries no attribute but the built-in lint, `inline`, `must_use`, `cold`, `doc`, `cfg`, `test`, `should_panic`, `ignore` and `repr` ones, whose name the file mentions only to declare it, call it unqualified, call a path that ends in it, name a method or field, or import it with `use super::name;` or `use self::name;` (so no `let`, parameter, pattern or other import binds it), and every declaration of which in the file (a `cfg` may remove any one) has parameters and a return type that are strings, byte slices, numbers, `bool` or `char`, owned or behind a shared reference (not `&mut`; the file must declare or import nothing under those names, import only items of the current module, items of the parent module from inside an inline module, and standard-library paths, since an imported trait can add a method, and not use `include!`), and a body that names no type, constant or constructor (no identifier that starts with a capital letter), no `::` path and no item, uses only standard assert and value macros, passes no function of the file as a value, and calls only proven functions and the methods `len`, `is_empty`, `as_bytes`, `as_str`, `contains`, `starts_with`, `ends_with`, `iter`, `chars`, `bytes`, `position`, `any`, `all`, `unwrap_or`, `is_ascii_alphabetic`, `split`, `trim` and `to_owned`, none of which the file declares. A proof stops, and the call counts as a possible read, after 64 functions. A plain value is a string literal, a `bool`, a number, a proven call, or one `==` or `!=` of two of them. An item around the literal or entry, such as the test function, with an attribute other than the built-in ones (`#[tokio::test]`) keeps the read, since an attribute macro receives the whole item, and so does code inside a `macro_rules!` body or a helper declared inside another macro's arguments, an attribute the step cannot read whole, or any of these exemptions in a file whose code outside strings and comments holds a non-ASCII character, since Rust also takes combining marks into names and treats each normalization form of a name as the same name. A file that invokes a macro other than the standard ones, defines or imports a macro, puts an attribute other than the built-in ones on any item, declares or imports an item named `std`, `core` or `alloc`, or binds a value or parameter under a primitive type's name (`static u8: Probe`) holds no proven function, since such a macro may declare a function that shadows the file's helper. Any other call or value, such as a method that another file or module may implement (`assert!(disk.list("../").is_ok())`), a constructor such as `Some`, an imported or aliased name, a function of another file, or a value whose `PartialEq` may be another file's, counts as a possible read. In a file that invokes `print!` or `println!`, or whose text holds `cargo` in any letter case, none of these exemptions apply (tuple tables bound by `let`, `const` or `static`, `"/../"` tables, and literals inside an assert or print macro, alone or as a call's argument), and a tuple table written inline in its loop's header counts only when the loop body also prints nothing and calls no function, since a build script prints Cargo directives (`cargo::rerun-if-changed=`) to standard output, also ones built from pieces, and a printed path may reach Cargo. In a file that another file may declare or include as a module, a method call inside a proven function's body counts as a possible read, since a trait of that file may supply the method. In a file that declares a module in another file (`mod support;`), a macro named alone does not count as a standard assert or print macro for the proven calls, the helper bodies the step reads, the tables bound by `let`, `const` or `static`, or the `"/../"` tables, since that module may export a macro of the same name. An assert or print macro around the literal or the table's use still counts there when it is named through `std` (`std::assert!`). A string in a tuple table's loop body or a `"/../"` table's loop body that spells a character with a hexadecimal or Unicode escape (`"\x7b"`) or continues onto the next line with a trailing `\`, holds a capture with spaces (`"{t }"`), or that another macro may format, keeps the table's entries reads, and so does, for either kind of table, a use inside the arguments of a macro other than the standard assert and print macros, an `.iter()` or `.into_iter()` loop in a file that declares a method of that name or imports from another file, or, for a `"/../"` table, such a string anywhere in the file. An assert or print macro that the file defines with `macro_rules!` where the invocation can see it, exports with `#[macro_export]`, or imports under that name from an item of another name, does not count as one unless the invocation names it through `std` or `core` and the file declares or imports nothing named `std`, `core` or `alloc`. For a `"/../"` table entry and for the whole argument of a call inside the macro, the invocation must also name the macro alone or through `std` or `core` (the `alloc` crate exports no assert or print macro), the file must not import a macro of that name from outside the standard library, glob-import anything but `self::*` or `super::*` in an inline module, or take macros with `#[macro_use]` (also through `cfg_attr`) from a module file or a crate or with an inner `#![macro_use]`, and neither the macro nor a plain call that receives an entry may sit inside the arguments of any other macro. The step does not read macro definitions in other files, such as a `macro_rules!` that a parent module defines before `mod child;`, so in a file that is not a crate root (the member's `build.rs`, `src/lib.rs`, `src/main.rs`, a file in `src/bin/`, or a file directly under `tests/`, `benches/` or `examples/`), or that another file declares or includes as a module (any file, when a file that a member compiles imports `include!` under another name or passes it anything but one string literal or `concat!(env!("OUT_DIR"), "...")` with no `..` in the second literal), no macro counts as an assert, print or value macro for these exemptions, since that file's scope, which the step does not read, may also bind `std` itself.
-- `actions/house-rules`: The check `house-rules.yml` runs. `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
+- `actions/house-rules`: The check `house-rules.yml` runs; it also checks the `craft-accessibility` block of `ACCESSIBILITY.md` when that file exists (`accessibility_block.py`, RFC-0086). `source` is a checkout of craft-contrib with `main` history (refresh `origin/main` before checking; the local `main` ref is used only when `origin/main` is absent, never `HEAD`); `require-rust` applied only to the retired house-rules blocks and is ignored.
 - `actions/sonar-lcov`: The step `sonarcloud.yml` runs on `lcov.info` after either Rust coverage path. Records whose `SF:` paths name the same file once `..` is resolved (a source that two crates compile through `#[path]`) are merged into one, with line, function and branch counts summed and `LF`/`LH`, `FNF`/`FNH` and `BRF`/`BRH` recounted. Counts above 2147483647 are lowered to 2147483647. Other records are written back byte for byte. SonarCloud's Rust sensor keeps only one record per file and reports `Duplicate file`, and it reports `Number format error` for a count that does not fit a 32-bit integer and drops that line's coverage. A report it cannot parse fails the step and is left unchanged.
+- `actions/mysql-test-fixture`: Uses the MySQL server and client that the hosted Ubuntu runner image provides to start a socket-only test database: fresh data in a `/tmp/mysql-fixture.*` directory (not `RUNNER_TEMP`, which Ubuntu's mysqld AppArmor profile does not allow it to write), socket `/tmp/mysql.sock`, `--skip-networking` and `--mysqlx=OFF`. It takes an optional `expected-mysql-version` input (`major.minor`, for example `8.4`) and logs the `mysqld --version` line. When the input is omitted, the fixture uses the runner image's installed MySQL and does not check its version. When it is set, the fixture fails, naming the version found and the version expected, if the image ships a different major.minor, so a pinned runner image change cannot pass silently. Fails also when the image has no `mysqld` or `mysql`, or when the socket path already exists. `test-mysql-test-fixture.yml` runs three smoke jobs. `smoke` runs on `ubuntu-latest` (pins `8.4`) and `ubuntu-24.04` (pins `8.0`); `smoke-default` runs on `ubuntu-24.04` with the input omitted, which covers the default path that a caller takes when it does not pin a version. Each job starts the fixture and checks that it accepts a write and a read over the socket and that TCP is disabled. The pinned `smoke` jobs first confirm that a deliberately wrong expected version (`9.9`) fails before any data is written.
 
 ### Verified release archives
 
@@ -1678,6 +1724,25 @@ the policy are relative to the packaging directory (`packaging-directory`, defau
 `packaging/windows`), and the icon to the app root two levels above it. An app's
 `test-legacy-fixture.ps1` there runs first, if it has one.
 
+An app whose own script install-tests its MSI with stub binaries (install, upgrade, repair,
+uninstall) names it in `msi-install-test-script`, relative to the repository root:
+
+```yaml
+jobs:
+  windows-install-policy:
+    uses: storytold/craft-common-actions/.github/workflows/windows-install-policy.yml@main
+    with:
+      msi-install-test-script: packaging/windows/test-msi.ps1
+```
+
+A second job, `Windows MSI install test (stub binaries)`, then installs the same WiX 5.0.2 with the UI
+and Util extensions on a fresh `windows-latest` runner and runs the script with `pwsh` from the
+repository root. That shell is elevated and the runner is thrown away afterwards, so the script may
+install per-machine. Its temporary folder (`TEMP` and `TMP`) is `$RUNNER_TEMP/msi-install-test`, and
+when the job fails the `.log` files under it (the script's `msiexec /l*v` logs, if it writes them
+under the temporary folder) are uploaded as the `msi-install-test-logs-<attempt>` artifact. Without
+the input the job is skipped. The script builds its own MSI: nothing here builds the app.
+
 This checks an app's own installer against its own policy. It is for MSIs from the caller's own
 build, or for this repository's fixtures, and is not a general inspector for third-party MSI
 packages. To check the MSI an app's packaging job just built, that job uses the action with
@@ -1719,7 +1784,9 @@ When an app moves to the shared workflow it replaces only its `windows-install-p
 the pre-signing check in its `package.ps1` until its packaging calls the shared checker.
 
 The test workflow builds two made-up apps in `tests/fixtures/windows-install-policy` (one with its
-own wizard, one with the WiX UI wizard) and checks that mismatched or incomplete policies fail.
+own wizard, one with the WiX UI wizard) and checks that mismatched or incomplete policies fail. Its
+call of the reusable workflow also passes the WiX UI fixture's `test-msi.ps1`, which installs that
+app to a custom folder, upgrades it, checks the folder is kept, and uninstalls it.
 
 ## macOS code signing
 
@@ -1748,6 +1815,48 @@ The shared `release.yml` imports the certificate with this action, so an app's o
 calls `release.yml@main` gets main's action, and one that pins `release.yml` to a commit signs with
 that commit's action.
 
+## Egress policy
+
+Linux jobs using StepSecurity's Harden-Runner can block outbound connections outside their
+allow lists. Jobs that run the same operations for every caller use fixed lists where audit
+data is available. Jobs with too few recorded runs stay in audit mode.
+
+The shared lists draw on audit logs from 11 November to 28 December 2026. They also cover
+fallback hosts such as the FreeBSD archive and the mirrors that `configure-apt-mirrors` can
+select, plus optional Docker Hub publication from the Flatpak jobs.
+
+Jobs that run caller commands or build caller code default to `audit`. Set `egress-policy`
+to `block` and use `allowed-endpoints` for extra hosts your app needs. These inputs apply to
+the following jobs.
+
+- The build, lint, gate and cache jobs in `gate.yml`
+- The Linux builds in `freebsd.yml`, `nightly-unsigned.yml`, `docker-build.yml` and `nix.yml`
+- The Linux, Flatpak, Arch, FreeBSD, RISC-V, web, web-optimize and server builds in `release.yml`
+- The synthetic job in `nightly-check.yml` and the lint job in `pr-lint.yml`
+
+```yaml
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      egress-policy: block          # default audit
+      allowed-endpoints: >          # on top of the shared list
+        getartcraft.com:443
+```
+
+Jobs that can block list GitHub and its API explicitly so checkout and API calls can run
+even when StepSecurity's GitHub domain lookup fails. Publishing jobs also list the upload
+or registry hosts they use.
+
+If a non-wildcard host cannot resolve at startup, [Harden-Runner's agent](https://github.com/step-security/agent/blob/v0.18.2/agent.go#L163-L175)
+can revert its rules and leave the job running without egress blocking. Check the job
+annotations for resolution errors, including typos in `allowed-endpoints`.
+
+Windows and macOS legs always audit. When a job fails under `block`, find the refused host in
+Harden-Runner's report for the run (the insights link its post-step prints), then add it to the
+caller's `allowed-endpoints` when the app needs it, or to the shared list when every app does.
+
+`tests/test_harden_runner_egress.py` checks the policy on Linux jobs that use Harden-Runner.
+Each job that always audits needs a documented reason in the test.
+
 ## Job time limits
 
 Limits live on executable jobs in these reusable workflows, since caller jobs
@@ -1757,6 +1866,7 @@ using `uses` cannot set `timeout-minutes`.
 | --- | ---: |
 | Packaging lint | 15 |
 | Windows installation policy | 10 |
+| Windows MSI install test | 20 |
 | Release version / draft publication | 10 |
 | Release macOS, Windows, Linux, Flatpak, RISC-V and server builds | 90 |
 | Release web build (cargo and wasm-bindgen) | 120 |
@@ -1769,7 +1879,7 @@ using `uses` cannot set `timeout-minutes`.
 | Changed paths | 5 |
 | Git sources | 5 |
 | Docker build, per platform / manifest merge | 60 / 15 |
-| SonarCloud, including coverage (`timeout-minutes` input) | 90 |
+| SonarCloud, including coverage (`timeout-minutes` input) | 150 |
 
 A gate that hangs (a test deadlocked, a process waiting on a window) would run until the job
 timeout, and GitHub only reports the job as cancelled. Pass `gate-timeout-minutes`, a few minutes
@@ -1790,8 +1900,29 @@ times. `CARGO_HTTP_TIMEOUT` and `http.timeout` in a Cargo config file take prece
 SonarCloud, release, nightly, FreeBSD and Windows workflows set `HTTP_TIMEOUT: 60` for all their
 jobs and keep cargo's default number of retries.
 
-SonarCloud callers whose instrumented workspace tests exceed the 90-minute
-default can pass `timeout-minutes: 120` under the calling job's `with`. This
+From Rust 1.101 cargo fetches git dependencies with the `git` command by default and passes it no
+timeout. The gate commands, the caller's `setup-command` and the `check-git-sources` action set
+`CARGO_NET_GIT_FETCH_WITH_CLI=false`, which keeps cargo's own transport, unless the caller's `env`
+sets another value. `sonarcloud.yml`, `freebsd.yml` and `windows-arm64.yml` set it from their input
+`cargo-git-fetch-with-cli` (a boolean, default `false`), because a reusable workflow does not get the
+`env` of the workflow that calls it. `windows-diagnose.yml` and the git dependency checks of the
+release and nightly workflows always set it to `false`. The variable takes precedence over
+`net.git-fetch-with-cli` in a Cargo config file, so a repository that needs the `git` command, for
+its credentials or configuration, sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` in `gate.yml`'s `env`
+input and passes `cargo-git-fetch-with-cli: true` to those three workflows. `HTTP_TIMEOUT` does not
+end a stalled fetch of the `git` command. Over HTTPS the limit in the next paragraph does; a fetch
+over SSH has no limit.
+
+The `git` command, which `actions/checkout` runs too, has no limit of its own for a stalled
+transfer. The reusable workflows with a checkout, except the release, nightly and Flatpak image
+ones, set `GIT_HTTP_LOW_SPEED_LIMIT: 10000` and `GIT_HTTP_LOW_SPEED_TIME: 60`: git gives up on a
+transfer that stays under 10,000 bytes per second for 60 seconds, and `actions/checkout` tries a
+failed fetch again, three times in all. The limit starts once the connection is set up; a server
+that never finishes the TLS handshake ends the attempt after curl's own 300 seconds. A caller's own
+jobs, outside these workflows, need the two variables in their `env`.
+
+SonarCloud callers whose instrumented workspace tests exceed the 150-minute
+default can pass a larger `timeout-minutes` under the calling job's `with`. This
 changes the job's time budget without dropping tests or coverage. Pass
 `fonts-ref` at the app's tested craft-fonts commit when its tests need those
 fonts. The pinned fonts are available both when compiling the test archive and
@@ -1800,6 +1931,16 @@ so missing embedded fonts fail explicitly. Use `linux-test-packages` to install 
 `pdf-test-fonts: true` to provision their pinned PDF fixtures outside the checkout
 and set `CRAFT_PDF_TEST_FONT_DIR` before archive compilation and either test runner. Fixture provisioning
 failures stop that job and prevent the dependent scan. The scan still needs to finish and pass its quality gate.
+
+Pass `archive-build-env` to set environment variables for the instrumented coverage build only: the
+sharded test archive, or the single-job `cargo llvm-cov` build. Give newline-separated `NAME=value`
+lines, for example `VECTORCRAFT_EMBED_FONTS=1` so the test binaries compile their fonts in, as the
+app's gate does, instead of reading them from a folder that the shard runners lack. Each name must be
+a shell identifier outside the reserved names the workflow itself uses (`__craft_archive_*`,
+`GITHUB_*`, `RUNNER_*`, `PATH` and the step's own variables), and a malformed line or a reserved
+name fails the build. Blank lines are skipped. Test shards do not receive these variables, because
+the point is compile-time configuration; the single-job `cargo llvm-cov` path runs its tests in the
+same step, so its tests do see them. The default is empty.
 
 Sharded Rust coverage continues after test failures when the shard produced coverage profiles, so
 SonarCloud can still analyse the code. Each shard reports its test outcome in the job summary;
@@ -1821,9 +1962,47 @@ The environment contains only coverage.py and the runner’s Python standard lib
 caller coverage configuration is ignored so parallel-data settings cannot hide the report.
 Set `sonar.python.coverage.reportPaths=python-coverage.xml` in the caller's Sonar
 configuration and classify its test files as tests. The script runs in full, but
-is omitted from the production coverage report. Missing inputs, failed tests or
-report generation stop the job; empty inputs leave existing callers unchanged.
+is omitted from the production coverage report. Missing inputs or
+report generation stop the job before the scan. Failed tests do not: the scan still runs, and a
+failure step after it fails the job, as Rust and JavaScript/TypeScript test failures do. Empty
+inputs leave existing callers unchanged.
 This step requires the Sonar token, so token-independent CI should also run the tests.
+
+SonarCloud needs the `SONAR_CLOUD_PAT` or `SONAR_TOKEN` secret. Without one, the instrumented
+tests, coverage and scan do not run, because those jobs depend on the token. The job summary says
+so, and what the job concludes depends on the event and on `sonar-required`:
+
+- Untrusted runs are summary-only, and the workflow decides that itself. It does not rely on GitHub
+  withholding secrets from forks. A run is trusted when its event runs trusted code (`push`,
+  `workflow_dispatch`, `workflow_run`, `merge_group` or `schedule`), or when it is a
+  `pull_request` whose head repository is this repository. Every other run is untrusted by
+  default: a pull request from a fork, a pull request with no head repository, and any event not
+  on that list. An untrusted run starts no shard matrix, build, test or scan, even when a token is
+  present, and the token is not checked. The job writes a summary saying analysis did not run
+  because the run is not from a trusted origin, emits a notice and succeeds, whatever
+  `sonar-required` is. The check is not evidence of a scan.
+- Dependabot runs never receive Actions secrets, even from this repository, only Dependabot
+  secrets. This covers Dependabot pull requests and pushes alike; the actor is the only guard. A
+  Dependabot run with no token writes a summary saying analysis did not run because of that,
+  succeeds with a notice, and is never failed by `sonar-required`.
+- Pushes, same-repository pull requests, manual dispatches, `workflow_run`, `schedule` and
+  `merge_group` events with no token
+  (Dependabot's runs are covered above). With `sonar-required: false` (the default, for
+  migration) the job succeeds with a warning annotation and a summary saying analysis did not
+  run, so the check is not evidence of a scan.
+  With `sonar-required: true` the job fails and names the missing secret. Set it to `true` once
+  the caller's token is provisioned.
+
+`sonar-required` is one migration switch with two effects. `true` requires the token on trusted
+runs, as above, and enforces the quality gate: the scan passes `-Dsonar.qualitygate.wait=true`, so
+it waits for the SonarCloud quality gate and a failed gate fails the scan step, so the job fails.
+`false` (the default) passes no quality-gate argument, so the gate is not enforced. Both effects
+flip together, per caller, when the caller's token is provisioned.
+
+Rust LCOV preparation is fatal: if `sonar-lcov` cannot rewrite `lcov.info`, the job fails and the
+scan does not run, so no coverage records are silently dropped. This is intended. A caller whose
+current `lcov.info` fails to parse turns red after this change, because the report would otherwise
+be scanned with coverage silently dropped.
 
 Workspaces run their tests as four parallel `cargo nextest` partitions by
 default. One job builds the instrumented test archive; each partition runs from

@@ -48,8 +48,9 @@ runs:
           identity=$(sed -n 's/^identity=//p' .craft-nightly/admission)
           [[ "$identity" =~ ^[a-zA-Z0-9.-]+\.nightly$ ]]
           [[ "$display" =~ ^[a-zA-Z0-9\ -]+$ ]]
-          printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' SOURCE_COMMIT='%s' NIGHTLY_CLI='%s'\n" \
-            "$APP" "$ARCH" "$VERSION" "$display" "$GITHUB_SHA" "$NIGHTLY_CLI" >> .craft-nightly/env
+          printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' IDENTITY='%s' SOURCE_COMMIT='%s' NIGHTLY_CLI='%s'\n" \
+            "$APP" "$ARCH" "$VERSION" "$display" "$identity" "$GITHUB_SHA" "$NIGHTLY_CLI" >> .craft-nightly/env
+          cp "$GITHUB_ACTION_PATH/nightly-desktop.sh" .craft-nightly/desktop.sh
           sed -e "s|@BINARY@|../libexec/$APP-nightly/gui|" -e "s|@APP_ID@|$identity|" \
             "$tools/nightly-launcher.sh.in" > .craft-nightly/launcher
           cp "$tools/nightly_cli.py" .craft-nightly/

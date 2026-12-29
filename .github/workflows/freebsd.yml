@@ -90,6 +90,21 @@ on:
         type: boolean
         required: false
         default: false
+      cargo-git-fetch-with-cli:
+        description: "Fetch git dependencies with the git command instead of cargo's own transport, for a repository that needs git's credentials or configuration. Sets CARGO_NET_GIT_FETCH_WITH_CLI"
+        type: boolean
+        required: false
+        default: false
+      egress-policy:
+        description: "Harden-Runner egress policy for this workflow's Linux jobs that build the caller's code. `audit` (default) only reports outbound connections. `block` lets them reach only the shared allow list in this workflow plus `allowed-endpoints`. Windows and macOS legs always audit"
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra `host:port` entries, separated by spaces or newlines, that the Linux build jobs may reach under `egress-policy: block`, on top of the shared list. Wildcards only as a leading `*.`"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -100,6 +115,9 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
   # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
   HTTP_TIMEOUT: 60
 
@@ -129,11 +147,42 @@ jobs:
       CARGO_TARGET_DIR: /var/tmp/craft-tests/target
       # Build script output stays there too when the caller configures a separate build directory.
       CARGO_BUILD_BUILD_DIR: /var/tmp/craft-tests/target
+      # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+      CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.freebsd.org:443
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            download.freebsd.org:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            pkg.freebsd.org:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - name: Validate the inputs
         shell: bash
         env:
@@ -405,11 +454,47 @@ jobs:
       CARGO_TARGET_DIR: /var/tmp/craft-target
       CARGO_INCREMENTAL: 0
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
+      # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+      CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            0.freebsd.pool.ntp.org:123
+            2.freebsd.pool.ntp.org:123
+            *.amazontrust.com:80
+            archive.freebsd.org:443
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            cloudfront.aws.pkgbase.freebsd.org:443
+            crates.io:443
+            download.freebsd.org:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            hpiers.obspm.fr:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            pkg.freebsd.org:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            vuxml.freebsd.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -538,7 +623,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ inputs.nightly-app != '' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "HTTP_TIMEOUT CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
+          envs: "HTTP_TIMEOUT GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME CARGO_NET_GIT_FETCH_WITH_CLI CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR
@@ -562,7 +647,7 @@ jobs:
             pkg install -y bash git curl pkgconf cmake-core python3 libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib dejavu
             # Both legs compile on the x86_64 guest with a rustup toolchain: the Rust release that
             # the caller's rust-toolchain.toml names, or stable when it names none.
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
       - name: Set up the aarch64 cross toolchain
         if: matrix.arch == 'aarch64'
         shell: freebsd {0}
@@ -692,6 +777,18 @@ jobs:
           # Compile and link a program against the installed standard library.
           printf 'fn main() {}\n' > "$X/std-check.rs"
           rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
+      # Keep the previous JSON layout and input order for compatible cache entries.
+      - name: Exclude network settings from the FreeBSD build configuration
+        id: cache-config
+        shell: bash
+        env:
+          BUILD_INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          {
+            echo 'configuration<<EOF'
+            jq 'del(."egress-policy", ."allowed-endpoints", ."cargo-git-fetch-with-cli")' <<< "$BUILD_INPUTS"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
       # The restore copies the debug profile's dependency artifacts into the guest. A restore that
       # times out leaves a partial target, which the build deletes before it starts. After such a
       # restore the package and save steps copy only the profiles this job exports from the guest.
@@ -709,7 +806,7 @@ jobs:
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           # The aarch64 package archives "Set up the aarch64 cross toolchain" extracts into the sysroot.
           target-packages: ${{ matrix.arch == 'aarch64' && '/var/tmp/craft-cross/cache' || '' }}
-          configuration: ${{ toJSON(inputs) }}
+          configuration: ${{ steps.cache-config.outputs.configuration }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
       # Host ENOSPC can kill the runner before it uploads the guest build log.
       # Measure bytes and inodes after the VM and restored cache occupy the host.
@@ -1028,7 +1125,7 @@ jobs:
         with:
           phase: package
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
-          configuration: ${{ toJSON(inputs) }}
+          configuration: ${{ steps.cache-config.outputs.configuration }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
       - name: Build and validate the FreeBSD package
         if: inputs.run-package-check && matrix.arch != 'aarch64'
@@ -1388,7 +1485,7 @@ jobs:
         with:
           phase: save
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
-          configuration: ${{ toJSON(inputs) }}
+          configuration: ${{ steps.cache-config.outputs.configuration }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
           key: ${{ steps.cargo-cache.outputs.key }}
 
