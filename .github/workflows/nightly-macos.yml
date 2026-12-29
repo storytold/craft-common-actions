@@ -19,6 +19,10 @@ name: "Nightly macOS build"
 #       with:
 #         app-name: vectorcraft
 #         craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+#
+# With `build-stages: true`, one job for each architecture compiles the library crates and hands the
+# target folder to the build job, which links and packages. Neither job then takes as long as the
+# whole build.
 on:
   workflow_call:
     inputs:
@@ -31,10 +35,15 @@ on:
         type: string
         required: true
       timeout-minutes:
-        description: "Time limit of each build"
+        description: "Time limit of each build, and of each libraries job with build-stages"
         type: number
         required: false
         default: 180
+      build-stages:
+        description: "Compile the library crates in a job of their own, then link and package in the build job. The app's nightly.sh must take `--stage libraries` and `--stage link-package`"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +51,10 @@ permissions:
 jobs:
   build:
     name: Nightly .app (${{ matrix.arch }}, unsigned)
+    needs: [libraries]
+    # The libraries job is skipped without build-stages. With build-stages, each build leg needs
+    # the artifact ID from its matching libraries leg.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -55,35 +68,56 @@ jobs:
       intel-zip: ${{ steps.hand-over.outcome == 'success' && steps.identity.outputs.zip || '' }}
     env:
       NIGHTLY_ARCH: ${{ matrix.arch }}
+      NIGHTLY_STAGE: ${{ inputs.build-stages && 'link-package' || 'all' }}
       APP_NAME: ${{ inputs.app-name }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
       HTTP_TIMEOUT: 60
     steps:
-      - name: Harden runner
+      - &harden-runner
+        name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out craft-fonts
+      - &checkout-fonts
+        name: Check out craft-fonts
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
         with:
           ref: ${{ inputs.craft-fonts-ref }}
-      - id: rust
+      - &rust-channel
+        id: rust
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
           targets: ${{ matrix.arch }}-apple-darwin
-      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
+      - &rust-toolchain
+        uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
+      - &prepare-stage
+        name: Prepare the sources for a build in stages
+        if: inputs.build-stages
+        uses: storytold/craft-common-actions/actions/build-stage-handover@main
+        with:
+          mode: prepare
+      - name: Fetch the compiled library crates
+        if: inputs.build-stages
+        uses: storytold/craft-common-actions/actions/build-stage-handover@main
+        with:
+          mode: restore
+          artifact-id: ${{ needs.libraries.outputs[matrix.arch] }}
+          path: ${{ runner.temp }}/nightly-targets
       # A version of the prepared Nightly form for this commit; the real one comes from the feed's
-      # identity job. Only nightly.sh's input checks read it.
-      - name: Prepare a Nightly identity for this commit
+      # identity job. Only nightly.sh's input checks read it. The stages of one build share it: the
+      # date and the run attempt can differ between the two jobs.
+      - &identity
+        name: Prepare a Nightly identity for this commit
         id: identity
         run: |
           set -euo pipefail
@@ -96,6 +130,14 @@ jobs:
           sha="$(git rev-parse HEAD)"
           date="$(date -u +%Y-%m-%d)"
           version="$base-nightly.${date//-/}.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.g${sha:0:12}"
+          shared="$RUNNER_TEMP/nightly-targets/nightly-identity"
+          case "$NIGHTLY_STAGE" in
+            libraries)
+              mkdir -p "$(dirname "$shared")"
+              echo "$date $version" >"$shared"
+              ;;
+            link-package) read -r date version <"$shared" ;;
+          esac
           {
             echo "${prefix}_BUILD_SHA=$sha"
             echo "${prefix}_BUILD_DATE=$date"
@@ -107,7 +149,8 @@ jobs:
       # its builds. The flag changes neither what is built nor what cargo rebuilds. `arch -arm64` is for
       # the x86_64 build, whose script runs under Rosetta: without it, the compiler and linker that
       # rustc starts would run under Rosetta too.
-      - name: Run cargo natively and record the time of each crate
+      - &cargo-shim
+        name: Run cargo natively and record the time of each crate
         run: |
           set -euo pipefail
           cargo="$(command -v cargo)"
@@ -126,7 +169,8 @@ jobs:
           } >"$shim/cargo"
           chmod 755 "$shim/cargo"
           echo "$shim" >>"$GITHUB_PATH"
-      - name: Build the unsigned Nightly bundle
+      - &nightly-script
+        name: Run the app's Nightly script
         id: build
         env:
           PREFIX: ${{ steps.identity.outputs.prefix }}
@@ -142,7 +186,12 @@ jobs:
           if [[ "$NIGHTLY_ARCH" == x86_64 ]]; then
             shell=(arch -x86_64 /bin/bash)
           fi
-          "${shell[@]}" packaging/macos/nightly.sh --arch "$NIGHTLY_ARCH"
+          # Without build-stages, the script need not know --stage.
+          arguments=(--arch "$NIGHTLY_ARCH")
+          if [[ "$NIGHTLY_STAGE" != all ]]; then
+            arguments+=(--stage "$NIGHTLY_STAGE")
+          fi
+          "${shell[@]}" packaging/macos/nightly.sh "${arguments[@]}"
       - name: Hand the x86_64 archive to its check on an Intel Mac
         id: hand-over
         if: matrix.arch == 'x86_64'
@@ -176,10 +225,58 @@ jobs:
         with:
           name: ${{ inputs.app-name }}-nightly-macos-${{ matrix.arch }}-timings-${{ github.run_attempt }}
           # The app's script may put each target in its own folder, up to two levels down.
-          path: |
+          path: &timing-report-paths |
             ${{ runner.temp }}/nightly-targets/cargo-timings/*.html
             ${{ runner.temp }}/nightly-targets/*/cargo-timings/*.html
             ${{ runner.temp }}/nightly-targets/*/*/cargo-timings/*.html
+          if-no-files-found: warn
+          retention-days: 7
+
+  libraries:
+    name: Nightly libraries (${{ matrix.arch }})
+    if: inputs.build-stages
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64]
+    runs-on: macos-15
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      aarch64: ${{ matrix.arch == 'aarch64' && steps.hand-over.outputs.artifact-id || '' }}
+      x86_64: ${{ matrix.arch == 'x86_64' && steps.hand-over.outputs.artifact-id || '' }}
+    # Cargo compares these values too: keep them the same as in the build job, except NIGHTLY_STAGE.
+    env:
+      NIGHTLY_ARCH: ${{ matrix.arch }}
+      NIGHTLY_STAGE: libraries
+      APP_NAME: ${{ inputs.app-name }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      HTTP_TIMEOUT: 60
+    steps:
+      - *harden-runner
+      - *checkout
+      - *checkout-fonts
+      - *rust-channel
+      - *rust-toolchain
+      - *prepare-stage
+      - *identity
+      - *cargo-shim
+      - *nightly-script
+      # After a successful handover, the build job uploads both timing reports.
+      - name: Hand the compiled crates to the build job
+        id: hand-over
+        uses: storytold/craft-common-actions/actions/build-stage-handover@main
+        with:
+          mode: save
+          name: ${{ inputs.app-name }}-nightly-macos-${{ matrix.arch }}-libraries
+          path: ${{ runner.temp }}/nightly-targets
+      - name: Keep cargo's timing report
+        if: ${{ failure() && steps.build.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.app-name }}-nightly-macos-${{ matrix.arch }}-timings-${{ github.run_attempt }}
+          path: *timing-report-paths
           if-no-files-found: warn
           retention-days: 7
 

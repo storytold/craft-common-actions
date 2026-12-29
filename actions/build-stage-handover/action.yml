@@ -1,0 +1,110 @@
+name: "Build stage handover"
+description: >-
+  Lets one job continue a Cargo build that another job of the same run began. Both jobs run
+  `prepare` from the workspace root after checkout and toolchain setup. It refuses an existing
+  build and gives the workspace files and folders one old file time. The first job builds and
+  runs `save` to upload the target folder with its permissions and file times. The second job
+  runs `restore` with the artifact ID, then builds. Both jobs need the same source files,
+  toolchain, environment, and paths for the checkout, Cargo home, and target folder. Every
+  local source file must be inside the workspace. The action leaves out any Cargo build folder
+  (`build.build-dir`) outside `path`. The action runs on Linux and macOS. Save and restore need
+  zstd on the runner.
+
+inputs:
+  mode:
+    description: "prepare, save or restore"
+    required: true
+  name:
+    description: "Artifact name for save. A rerun of the job that saves replaces it"
+    required: false
+    default: ""
+  artifact-id:
+    description: "ID of the artifact to download for restore"
+    required: false
+    default: ""
+  path:
+    description: "Path of the target folder for save and restore. It must not exist before restore"
+    required: false
+    default: ""
+
+outputs:
+  artifact-id:
+    description: "ID of the artifact uploaded by save"
+    value: ${{ steps.upload.outputs.artifact-id }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check the inputs
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        NAME: ${{ inputs.name }}
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+        FOLDER: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        case "$MODE" in
+          prepare) ;;
+          save)
+            if [[ -z "$NAME" || -z "$FOLDER" ]]; then
+              echo "::error::mode save needs name and path"
+              exit 1
+            fi
+            ;;
+          restore)
+            if [[ -z "$ARTIFACT_ID" ]]; then
+              echo "::error::the job that saves the folder did not succeed for this build"
+              exit 1
+            fi
+            if [[ -z "$FOLDER" ]]; then
+              echo "::error::mode restore needs path"
+              exit 1
+            fi
+            ;;
+          *)
+            echo "::error::mode must be prepare, save or restore, not '$MODE'"
+            exit 1
+            ;;
+        esac
+    - name: Set the workspace file times
+      if: inputs.mode == 'prepare'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/handover.sh" prepare
+    - name: Pack the target folder
+      if: inputs.mode == 'save'
+      shell: bash
+      env:
+        FOLDER: ${{ inputs.path }}
+      run: bash "$GITHUB_ACTION_PATH/handover.sh" pack "$FOLDER" "$RUNNER_TEMP/build-stage-handover/target.tar.zst"
+    - name: Upload the target folder
+      id: upload
+      if: inputs.mode == 'save'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ runner.temp }}/build-stage-handover/target.tar.zst
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 1
+        compression-level: 0
+    - name: Download the target folder
+      id: download
+      if: inputs.mode == 'restore'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ inputs.artifact-id }}
+        path: ${{ runner.temp }}/build-stage-handover
+    - name: Say how to get the target folder again
+      if: ${{ failure() && steps.download.outcome == 'failure' }}
+      shell: bash
+      env:
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+      run: |
+        echo "::error::cannot download artifact $ARTIFACT_ID. It may be more than a day old. Rerun all jobs"
+    - name: Unpack the target folder
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        FOLDER: ${{ inputs.path }}
+      run: bash "$GITHUB_ACTION_PATH/handover.sh" unpack "$FOLDER" "$RUNNER_TEMP/build-stage-handover/target.tar.zst"
