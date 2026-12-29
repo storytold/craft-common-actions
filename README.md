@@ -1183,7 +1183,7 @@ Only the unsharded test/build leg uploads, never lint, cache-warm, or test-shard
 Callers must choose distinct names for different feature configurations or producer jobs.
 
 After the gate, the job fails if `Cargo.lock` changed. Legs run with `fail-fast: false`; each has
-`timeout-minutes` (default 60). A job only some apps need, such as a web build or a Windows-only
+`timeout-minutes` (default 150). A job only some apps need, such as a web build or a Windows-only
 check, can be a second call with its own `command`, `os`, `tools` and `targets`, and its own
 `cache-version` so its cache (another profile or target) doesn't share the main gate's key:
 
@@ -1882,14 +1882,16 @@ using `uses` cannot set `timeout-minutes`.
 | Windows installation policy | 10 |
 | Windows MSI install test | 20 |
 | Release version / draft publication | 10 |
-| Release macOS, Windows, Linux, Flatpak, RISC-V and server builds | 90 |
+| Release macOS builds (`macos-build`, `macos`) | 300 |
+| Release Windows build | 180 |
+| Release Linux, Flatpak, RISC-V and server builds | 90 |
 | Release web build (cargo and wasm-bindgen) | 120 |
 | Release web-optimize (wasm-opt and packaging) | 45 |
 | Release FreeBSD | 300 |
 | Standalone FreeBSD build, test and optional package | 360 |
 | Standalone FreeBSD build on Linux (`host-build`), per architecture | 240 |
 | Windows ARM64 package / install | 180 / 30 |
-| CI gate, per leg (`timeout-minutes` input) | 60 |
+| CI gate, per leg (`timeout-minutes` input) | 150 |
 | Changed paths | 5 |
 | Git sources | 5 |
 | Docker build, per platform / manifest merge | 60 / 15 |
