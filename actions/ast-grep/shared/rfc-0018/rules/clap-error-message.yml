@@ -16,6 +16,7 @@ rule:
     - pattern: Error::raw(ErrorKind::$KIND, $MSG)
     - pattern: clap::Error::raw(ErrorKind::$KIND, $MSG)
     - pattern: clap::Error::raw(clap::ErrorKind::$KIND, $MSG)
+    - pattern: clap::Error::raw(clap::error::ErrorKind::$KIND, $MSG)
 constraints:
   MSG:
     any:

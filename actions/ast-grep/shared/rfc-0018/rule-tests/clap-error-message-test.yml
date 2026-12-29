@@ -16,3 +16,4 @@ invalid:
   - cmd.error(ErrorKind::InvalidValue, "bad value".to_owned())
   - clap::Error::raw(ErrorKind::InvalidValue, "bad value")
   - cmd.error(ErrorKind::InvalidValue, r#"bad value"#)
+  - clap::Error::raw(clap::error::ErrorKind::InvalidValue, "bad value")
