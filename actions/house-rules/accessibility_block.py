@@ -144,7 +144,7 @@ def write_block(directory: str, source: str, revision: str | None) -> str:
             current = handle.read()
     updated = apply_block(current, render(sha, content))
     with path.open("w", encoding="utf-8", newline="") as handle:
-        handle.write(updated)  # NOSONAR
+        handle.write(updated)
     return sha
 
 
