@@ -35,9 +35,8 @@ applies, except on FreeBSD, which builds with 16 codegen units unless a value is
 FreeBSD Cargo cache keeps a separate entry for each value. A value that is not a whole number from
 1 to 4294967295 fails each build job before it compiles.
 - **Windows** (x64, ARM64 MSI installer with WiX v5, CLI, Azure Trusted Signing). After packaging, `actions/msi-lint` fails the build, and so the draft, when an MSI custom action can start PowerShell or another script host.
-- **macOS** (universal or the architectures in `macos-architectures`; the job expects `packaging/macos/*.sh`; set `has-macos: false` to skip)
-- **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm; the job expects `packaging/linux/package.sh`; set `has-linux: false` to skip, which skips Flatpak too)
-- **Flatpak** (x86_64, aarch64 bundle generation; the job expects `packaging/linux/flatpak-bundle.sh`; set `has-flatpak: false` to skip)
+- **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm)
+- **Flatpak** (x86_64, aarch64 bundle generation)
 - **FreeBSD** (FreeBSD 15.1-STABLE VM build & packaging for x86_64 and aarch64; aarch64 is cross-compiled in the same x86_64 VM and set by default through `freebsd-architectures`, see #39; `freebsd-host-build: true` compiles on a Linux runner and packages in the VM, see [`freebsd.yml`](#4-freebsdyml))
 - **Arch Linux** (x86_64, aarch64 `.pkg.tar.zst` built via `makepkg` from release tarball, named by bundle id; set `has-arch: false` to skip)
 - **WebAssembly** (wasm32-unknown-unknown with Trunk). The `web` job compiles the app and uploads
