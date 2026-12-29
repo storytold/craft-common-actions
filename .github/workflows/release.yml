@@ -103,6 +103,21 @@ on:
         type: boolean
         required: false
         default: true
+      has-macos:
+        description: "Whether to build and notarize the macOS release; the job also expects packaging/macos/*.sh"
+        type: boolean
+        required: false
+        default: true
+      has-linux:
+        description: "Whether to build the Linux packages (.deb, .rpm, .tar.gz, portable zip); the job also expects packaging/linux/package.sh"
+        type: boolean
+        required: false
+        default: true
+      has-flatpak:
+        description: "Whether to build the Flatpak bundle; it needs has-linux as well"
+        type: boolean
+        required: false
+        default: true
       wix-version:
         description: "Version of WiX tool to install"
         type: string
@@ -535,7 +550,7 @@ jobs:
     # Builds each architecture listed in macos-architectures (default: ["universal"]) before notarization.
     timeout-minutes: 300
     name: macOS ${{ matrix.arch }}
-    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && inputs.photocraft-024-draft-id == '' }}
+    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && inputs.photocraft-024-draft-id == '' && inputs.has-macos }}
     needs: [version, macos-build]
     runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
@@ -912,7 +927,7 @@ jobs:
           if-no-files-found: error
 
   linux:
-    if: inputs.photocraft-024-draft-id == ''
+    if: inputs.photocraft-024-draft-id == '' && inputs.has-linux
     timeout-minutes: 90
     name: Linux ${{ matrix.arch }}
     needs: [version]
@@ -1046,7 +1061,7 @@ jobs:
           if-no-files-found: error
 
   flatpak:
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.linux.result == 'success' || (inputs.photocraft-024-draft-id != '' && needs.linux.result == 'skipped')) }}
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && inputs.has-linux && inputs.has-flatpak && (needs.linux.result == 'success' || (inputs.photocraft-024-draft-id != '' && needs.linux.result == 'skipped')) }}
     timeout-minutes: 90
     name: Flatpak ${{ matrix.arch }}
     needs: [version, linux]
@@ -2436,7 +2451,7 @@ jobs:
   release:
     timeout-minutes: 10
     name: Draft GitHub Release
-    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}
+    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || !inputs.has-macos || needs.macos.result == 'success') }}
     needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd-build, freebsd, web, web-optimize, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
