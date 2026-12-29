@@ -60,8 +60,12 @@ the inventory and the ad-hoc `--version` smoke there, then hands off the ZIP as
 `macos-15` too (`compile-macos-intel`, with `nightly.sh --arch x86_64` under Rosetta
 and cargo running natively). `build-macos-intel` then requires the plan and the ZIP that
 were compiled, runs the inventory and the smoke, and seals the ZIP on `macos-15-intel`.
-If only that job failed, rerun all jobs: the plan names the run attempt. The release
-signer requires every admitted platform's artifact from the one producer run.
+
+If any build or attest job fails, use "Re-run all jobs". The release signer requires every
+admitted platform's artifact from one attempt of one producer run. After "Re-run failed
+jobs", the build and attest jobs stop at their first step, unless `git-sources` or
+`select-platforms` ran again too. The FreeBSD packages are built before
+`attest-linux-packages` refuses such a rerun.
 
 Signer (`nightly-release.yml`, release branch):
 

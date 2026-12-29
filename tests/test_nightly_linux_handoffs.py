@@ -167,7 +167,8 @@ class LinuxPackageHandoffTests(unittest.TestCase):
         while added := {name for name in JOBS if needs[name] & bound} - bound:
             bound |= added
         self.assertLessEqual({"build", "attest", "build-macos", "attest-macos", "compile-macos-intel", "build-macos-intel",
-                              "attest-macos-intel", "build-linux", "attest-linux", "attest-linux-packages"}, bound)
+                              "attest-macos-intel", "build-linux", "attest-linux", *PACKAGE_JOBS, "build-web",
+                              "attest-linux-packages"}, bound)
         for name in sorted(bound | {"nightly-identity"}):
             with self.subTest(job=name):
                 self.assertLessEqual({"git-sources", "select-platforms"}, needs[name])
