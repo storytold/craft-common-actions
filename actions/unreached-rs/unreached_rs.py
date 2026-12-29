@@ -325,15 +325,18 @@ def text(done):
 
 
 def changed_files(root, base, token=""):
-    """Repo-relative .rs paths the change adds or modifies against base, or None when there is no base or it cannot be fetched."""
+    """Repo-relative .rs paths the change adds or modifies against base, or None when there is no base
+    (empty or all zeros, as on a branch's first push). A base that is named but cannot be fetched exits 1."""
     if not base or set(base) == {"0"}:
         return None
     if git(root, "cat-file", "-e", f"{base}^{{commit}}").returncode:
         fetched = git(root, "fetch", "--no-tags", "--depth=1", "origin", base, token=token)
         if fetched.returncode:
-            # A push's previous head can be gone after a force-push; that is no reason to fail the run.
-            print(f"::warning::unreached-rs: cannot fetch base {base}: {fetched.stderr.decode(errors='replace').strip()}")
-            return None
+            # Skipping here would pass a change that was never checked, so the run fails. A push's
+            # previous head that a force-push removed lands here too; rerun with the base available.
+            message = f"unreached-rs: cannot fetch base {base}: {fetched.stderr.decode(errors='replace').strip()}"
+            print(f"::error::{message}")
+            raise SystemExit(1)
     diff = git(root, "diff", "-z", "--name-status", "--no-renames", "--diff-filter=AM", base, "HEAD", "--", "*.rs")
     if diff.returncode:
         raise SystemExit(f"git diff failed: {diff.stderr.decode(errors='replace').strip()}")
