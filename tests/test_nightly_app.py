@@ -694,7 +694,7 @@ class GeneralizedWorkflowTests(unittest.TestCase):
                 self.assertIn("needs.admit-app.outputs.ok == 'true'", job['if'])
                 self.assertIn('admit-app', job['needs'])
         gated = {name for name, job in jobs.items() if "needs.admit-app.outputs.ok == 'true'" in job.get('if', '')}
-        self.assertEqual(gated, {'git-sources', 'select-platforms', 'build', 'build-macos', 'build-macos-intel', 'build-linux',
+        self.assertEqual(gated, {'git-sources', 'select-platforms', 'build', 'build-macos', 'compile-macos-intel', 'build-macos-intel', 'build-linux',
                                  'build-linux-packages', 'build-linux-flatpak', 'build-linux-arch-arm', 'attest-linux-packages'})
 
     def test_release_signer_takes_the_app_name(self):
