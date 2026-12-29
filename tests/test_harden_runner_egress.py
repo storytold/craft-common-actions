@@ -140,6 +140,21 @@ class HardenRunnerEgressTests(unittest.TestCase):
                     required.add("ghcr.io:443")
                 self.assertSetEqual(required.difference(entries(step)), set())
 
+    def test_freebsd_fixture_host_keeps_the_apt_mirrors_for_its_qemu_install(self):
+        # The VM action apt-installs QEMU on the host; under block those mirrors must stay listed.
+        apt_mirrors = {
+            "archive.ubuntu.com:80", "archive.ubuntu.com:443",
+            "azure.archive.ubuntu.com:80", "azure.archive.ubuntu.com:443",
+            "ftp.tu-chemnitz.de:443",
+            "mirrors.dotsrc.org:443", "mirrors.edge.kernel.org:443",
+            "ports.ubuntu.com:80", "ports.ubuntu.com:443",
+            "security.ubuntu.com:80", "security.ubuntu.com:443",
+        }
+        lists = {(file, job_id): set(entries(step)) for file, job_id, _, step, _ in STEPS}
+        for key in [("cargo-runner-fixtures.yml", "freebsd")]:
+            with self.subTest(job=key):
+                self.assertSetEqual(apt_mirrors.difference(lists[key]), set())
+
     def test_optional_download_and_publication_paths_are_allowed(self):
         lists = {(file, job_id): set(entries(step)) for file, job_id, _, step, _ in STEPS}
         for key in [("freebsd.yml", "host-build"), ("freebsd.yml", "freebsd"), ("release.yml", "freebsd")]:
