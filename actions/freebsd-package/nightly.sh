@@ -32,6 +32,23 @@ fi
 for notice in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   if [ -f "$notice" ]; then install -m 644 "$notice" "$prefix/share/doc/$APP-nightly/"; fi
 done
+# For a program that reads a font folder: the folder with that id, which compile.sh wrote, beside the
+# program, and the licenses of its craft-fonts faces.
+wanted=$(python3 -I .craft-nightly/font_folder_id.py "$APP" "$binary")
+if [ -n "$wanted" ]; then
+  if [ "$(cat .craft-nightly/fonts/id.txt 2>/dev/null)" != "$wanted" ]; then
+    echo "::error::the $APP nightly for FreeBSD $ARCH reads font folder $wanted, which the build did not write" >&2
+    exit 1
+  fi
+  fonts="$prefix/libexec/$APP-nightly/fonts"
+  cp -R .craft-nightly/fonts "$fonts"
+  chmod -R u=rwX,go=rX "$fonts"
+  for license in craft-fonts/fonts/*/OFL.txt; do
+    [ -f "$license" ] || continue
+    family=$(basename "$(dirname "$license")")
+    install -m 644 "$license" "$prefix/share/doc/$APP-nightly/OFL-$family.txt"
+  done
+fi
 # The launcher entry, metainfo and icon, as the Linux nightly packages have them.
 sh .craft-nightly/desktop.sh "$binary" "$prefix"
 tar -C "$prefix" -czf "dist/release/$APP-$VERSION-freebsd-$ARCH.tar.gz" bin libexec share

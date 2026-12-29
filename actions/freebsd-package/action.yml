@@ -17,10 +17,10 @@ inputs:
     description: Prepared build date
     default: ""
   nightly-compile:
-    description: With nightly-app, only compile the program on this Linux runner, after actions/freebsd-host-build, and write it to .craft-nightly/output/ (true or false)
+    description: With nightly-app, only compile the program on this Linux runner, after actions/freebsd-host-build, and write it to .craft-nightly/output/, with a tar archive of its font folder when the app has one (true or false)
     default: "false"
   nightly-program:
-    description: Folder outside the checkout with the program that nightly-compile wrote in another job for the same version and architecture; the guest packages it instead of compiling one
+    description: Folder outside the checkout with the files that nightly-compile wrote in another job for the same version and architecture; the guest packages it instead of compiling one
     default: ""
 runs:
   using: composite
@@ -61,6 +61,7 @@ runs:
           printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' IDENTITY='%s' SOURCE_COMMIT='%s'\n" \
             "$APP" "$ARCH" "$VERSION" "$display" "$identity" "$GITHUB_SHA" >> .craft-nightly/env
           cp "$GITHUB_ACTION_PATH/nightly-compile.sh" .craft-nightly/compile.sh
+          cp "$GITHUB_ACTION_PATH/font_folder_id.py" .craft-nightly/
           # The name keeps the program of another version or architecture out of the package.
           program="$APP-$VERSION-freebsd-$ARCH"
           if [[ "$COMPILE" == true ]]; then
@@ -72,9 +73,16 @@ runs:
             sh .craft-nightly/compile.sh
             mkdir .craft-nightly/output
             cp "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/$APP" ".craft-nightly/output/$program"
+            if [[ -d .craft-nightly/fonts ]]; then tar -C .craft-nightly/fonts -cf ".craft-nightly/output/$program-fonts.tar" .; fi
             exit 0
           fi
-          if [[ -n "$PROGRAM" ]]; then cp "$PROGRAM/$program" .craft-nightly/program; fi
+          if [[ -n "$PROGRAM" ]]; then
+            cp "$PROGRAM/$program" .craft-nightly/program
+            if [[ -f "$PROGRAM/$program-fonts.tar" ]]; then
+              mkdir .craft-nightly/fonts
+              tar -C .craft-nightly/fonts -xf "$PROGRAM/$program-fonts.tar"
+            fi
+          fi
           cp "$GITHUB_ACTION_PATH/nightly-desktop.sh" .craft-nightly/desktop.sh
           sed -e "s|@BINARY@|../libexec/$APP-nightly/gui|" -e "s|@APP_ID@|$identity|" \
             "$tools/nightly-launcher.sh.in" > .craft-nightly/launcher
