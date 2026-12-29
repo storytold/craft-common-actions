@@ -38,7 +38,7 @@ FreeBSD Cargo cache keeps a separate entry for each value. A value that is not a
 - **macOS** (universal or the architectures in `macos-architectures`; the job expects `packaging/macos/*.sh`; set `has-macos: false` to skip)
 - **Linux** (x86_64, aarch64 AppImage, deb, rpm, tar.gz via nfpm; the job expects `packaging/linux/package.sh`; set `has-linux: false` to skip, which skips Flatpak too)
 - **Flatpak** (x86_64, aarch64 bundle generation; the job expects `packaging/linux/flatpak-bundle.sh`; set `has-flatpak: false` to skip)
-- **FreeBSD** (FreeBSD 15.1-STABLE VM build & packaging for x86_64 and aarch64; aarch64 is cross-compiled in the same x86_64 VM and set by default through `freebsd-architectures`, see #39)
+- **FreeBSD** (FreeBSD 15.1-STABLE VM build & packaging for x86_64 and aarch64; aarch64 is cross-compiled in the same x86_64 VM and set by default through `freebsd-architectures`, see #39; `freebsd-host-build: true` compiles on a Linux runner and packages in the VM, see [`freebsd.yml`](#4-freebsdyml))
 - **Arch Linux** (x86_64, aarch64 `.pkg.tar.zst` built via `makepkg` from release tarball, named by bundle id; set `has-arch: false` to skip)
 - **WebAssembly** (wasm32-unknown-unknown with Trunk). The `web` job compiles the app and uploads
   `dist/` with the unoptimized wasm; the `web-optimize` job runs Trunk's `wasm-opt` calls with the
@@ -467,6 +467,23 @@ because the native package takes its name and version from it; a name without
 architecture. Apps without a `package.sh` use the built-in packager, which already
 handles the cross target.
 
+`freebsd-host-build: true` (default `false`) in `release.yml` compiles the programs on a Linux
+runner. A `FreeBSD compile (<arch>)` job for each architecture runs `cargo build --release --locked`
+for the packages `<app-name>` and `<app-name>-cli` with clang and lld against a FreeBSD sysroot
+(`actions/freebsd-host-build`). The `FreeBSD <arch>` job then copies the programs into the VM and
+packages them there with `packaging/freebsd/package.sh --skip-build`. Artifact and package names do
+not change. On `x86_64` it first checks in the VM that both programs find their libraries and that
+`<app-name>-cli --version` runs; the `aarch64` programs are not started. The input requires:
+
+- Cargo packages named after `app-name` and `app-name-cli`, each with a program of the same name;
+- a `packaging/freebsd/package.sh` that accepts `--skip-build` and then leaves the programs in the
+  target folder unchanged; the job fails if it changes them. The compile job does not read Cargo
+  features or compiler flags from that script.
+
+The VM still installs the Rust toolchain, and the arm64 sysroot for `aarch64`: `package.sh` can run
+`xtask`, and the native package takes its dependencies from the sysroot's packages. No Cargo cache
+is restored or saved for these jobs. A failed compile job prevents the draft.
+
 FreeBSD 15.1 releases include a native `.pkg` beside each architecture’s `.tar.gz`.
 Both contain the same application build. The native package installs under
 `/usr/local` and records the ports packages that supply its linked libraries.
@@ -610,9 +627,17 @@ With `host-build`:
   `--doc`, `--no-run`, `--manifest-path`, `--target`, `--target-dir`, `--artifact-dir`, more than one
   test name before `--` and harness options that nextest lacks fail the job. `--manifest-path`,
   `--target`, `--target-dir` and `--artifact-dir` in `cargo-build-extra-args` fail it too;
-- `test-runner` must be `nextest`, and `custom-test-command` and `nightly-app` must be empty;
+- `test-runner` must be `nextest`, and `custom-test-command` must be empty;
 - the job fails if a workspace library has doc tests, because a Linux runner cannot run them for
   FreeBSD.
+
+`nightly-unsigned.yml` compiles the FreeBSD nightly this way with `freebsd-host-build: true` (default
+`false`). The `build on Linux` jobs then run only `cargo build --locked --release --bin <app>`, with
+16 codegen units as in the VM and `build-jobs` compiles at a time (4 by default; the VM uses 2). A VM
+job for each architecture packages the program when both are compiled, and the `x86_64` one also
+starts it to check its version. For a nightly, `cargo-build-extra-args` has no effect and the job
+does not look for doc tests. A caller that sets `nightly-app` and `host-build` in `freebsd.yml`
+itself has to set `skip-tests` too.
 
 Tests (default and custom) run as an ordinary user, `craft-test`, not root: root is never
 refused a file, so a test that expects "permission denied" would fail. The build and packaging
@@ -1549,7 +1574,15 @@ example; the caller keeps its triggers, concurrency and the `if` that decides wh
   for seven days (`<app-name>-nightly-macos-<arch>-unsigned`). `nightly.sh --arch x86_64` runs under
   Rosetta. Two more artifacts stay for seven days: the x86_64 zip before its check
   (`<app-name>-nightly-macos-x86_64-unchecked-<attempt>`), and, when cargo wrote one, its report of
-  the time each crate took (`<app-name>-nightly-macos-<arch>-timings-<attempt>`).
+  the time each crate took (`<app-name>-nightly-macos-<arch>-timings-<attempt>`). With
+  `build-stages: true` (default `false`), a job for each architecture first runs
+  `nightly.sh --stage libraries` and hands its target folder over as the artifact
+  `<app-name>-nightly-macos-<arch>-libraries`. The artifact stays for one day.
+  Each build job restores the artifact by ID from its matching libraries job, then runs
+  `nightly.sh --stage link-package`. If the libraries job fails, its build job fails too. The build
+  job also fails if its architecture, toolchain, app commit or craft-fonts commit is not that of the
+  libraries job, for example because `craft-fonts-ref` names a branch that moved. Rerun all jobs then.
+  The app's script must take both stages. `timeout-minutes` (180) applies to each of these jobs.
 - `cache-prune.yml`: `actions/cache-prune` after each main CI attempt; with `refill-workflow`, it
   also starts that workflow on main when main has lost its cache entry (`refill-key-pattern`).
 - `cold-cache-clear.yml`: beside a nightly cold gate.yml run, deletes the old rolling crates entry
@@ -1584,18 +1617,18 @@ Individual actions are also available for composing custom pipelines:
 - `actions/checkout-craft-i18n`: Checks out `storytold/craft-i18n` at the caller's `craft-i18n.rev`, if any, and sets `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`.
 - `actions/resolve-version`: Slices version from `packaging/env.sh` and validates format.
 - `actions/freebsd-host-build`: Prepares an Ubuntu runner to build a Rust workspace for FreeBSD without a VM: installs clang and lld, makes a sysroot in `/var/tmp/craft-freebsd`, installs or updates the channel `rust-toolchain.toml` names (else `stable`) with the target, and sets `CARGO_BUILD_TARGET` and the linker, C compiler and pkg-config variables for later steps. `base.txz` is checked against the release's `MANIFEST`, the package catalog against the signing key `base.txz` ships, and each package against the catalog. Inputs: `arch` (`x86_64` or `aarch64`), `release` (for example `15.1`) and `packages`, all required, and `test-args`, which the outputs `archive-args`, `run-args` and `doc-args` split between `cargo nextest archive`, `cargo nextest run` and `cargo test --doc` as JSON arrays (`doc-args` is `null` when the arguments select targets or a test).
-- `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`).
+- `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`); `nightly-compile` (default `false`; `true` only compiles the nightly program on this Linux runner, after `actions/freebsd-host-build`, and writes it to `.craft-nightly/output/`); `nightly-program` (empty by default; a folder outside the checkout with the program that `nightly-compile` wrote in another job for the same version and architecture, which the guest packages instead of compiling one).
 - `actions/install-wix`: Installs WiX toolset and UI/Util extensions.
 - `actions/install-nfpm`: Installs `nfpm` with strict SHA256 checksum verification.
 - `actions/install-linux-deps`: Installs Linux system build libraries and nfpm.
-- `actions/install-apt-packages`: Installs the given Ubuntu packages and keeps the downloaded `.deb` files in the Actions cache, so later runs install without the mirror download. By default only pushes to the default branch save the cache; PRs restore it. For an app's CI:
+- `actions/install-apt-packages`: Installs the given Ubuntu packages and keeps the downloaded `.deb` files in the Actions cache, so later runs skip the package download. Every run still updates the package indexes. Each index update attempt and the first two package download attempts can take up to 5 minutes each. The third package download attempt can take up to 10 minutes. By default only pushes to the default branch save the cache; PRs restore it. For an app's CI:
 
   ```yaml
   - uses: storytold/craft-common-actions/actions/install-apt-packages@main
     with:
       packages: pkg-config libxkbcommon-dev libwayland-dev mesa-vulkan-drivers
   ```
-- `actions/configure-apt-mirrors`: Points the runner's Ubuntu archive sources at a mirror list that reaches beyond ubuntu.com, with the mirrors that answer first: the image's own mirrors (azure.archive, archive and security.ubuntu.com, or ports.ubuntu.com on arm), then `mirrors.edge.kernel.org` and `mirrors.dotsrc.org` (amd64) or `mirrors.dotsrc.org` and `ftp.tu-chemnitz.de` (arm). `install-apt-packages` runs it before every download attempt; run it before a plain `apt-get update`. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
+- `actions/configure-apt-mirrors`: Points the runner's Ubuntu archive sources at a mirror list that reaches beyond ubuntu.com, with the mirrors that answer first: the image's own mirrors (azure.archive, archive and security.ubuntu.com, or ports.ubuntu.com on arm), then `mirrors.edge.kernel.org` and `mirrors.dotsrc.org` (amd64) or `mirrors.dotsrc.org` and `ftp.tu-chemnitz.de` (arm). A mirror goes behind the other answering mirrors for the rest of the job if it runs out of time (10 seconds) before sending 3 MiB of the release's universe package index. A missing index file leaves it in place. `install-apt-packages` runs it before every download attempt, with `--lead-was-slow` after an attempt that ran out of time, which moves the first mirror the same way. Run it before a plain `apt-get update`. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
 - `actions/install-riscv64-cross`: Installs Ubuntu ports RISC-V multiarch and cross-compilers. amd64 and riscv64 come from one pair of mirrors serving the same snapshot: Ubuntu's own (archive, security and ports.ubuntu.com), then `mirrors.dotsrc.org` for both, then `mirrors.edge.kernel.org` with `ftp.tu-chemnitz.de` (ports); the image's own Ubuntu sources are disabled in that job. Each Multi-Arch: same package installed on the runner is pinned to the newest version both architectures have when an upload has reached only one of them, which can move an installed package back a version. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
 - `actions/install-trunk`: Installs Trunk for WebAssembly builds.
 - `actions/install-wasm-bindgen`: Builds the wasm-bindgen release named in the app's `Cargo.lock` with patched copies of walrus 0.27.3 and id-arena 2.3.0 that use less memory, and puts it on `PATH`, where Trunk prefers it to its own download. It takes one to two minutes. The output is the same as the released binary's, apart from the walrus version in the `producers` section. VectorCraft's 403 MB wasm needs 8 GB with it and 21 GB with the released binary. When the build fails, or the release does not use walrus 0.27, it warns and Trunk downloads the released binary. `release.yml`'s `web` job and the nightly web build run it.
@@ -1652,6 +1685,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/prune-gate-archives`: For a caller job with `permissions: actions: write`. Lists or permanently deletes non-expired run artifacts matching `prefixes` (default `gate-archive-,gate-shard-,gate-build-`), reporting `deleted-count` and `freed-bytes`. `dry-run: true` (the default) lists; pass `dry-run: 'false'` explicitly to delete. Any other value fails before artifact access. For HTTP 401/403 the action reports a notice and stops without failing the caller.
   Run cleanup only after **all** downstream jobs and workflows that download these artifacts have finished, including separate workflows. After deletion, a partial rerun that needs those archives cannot reuse them; rerun the producer jobs together with their consumers, or rerun the full gate to recreate the archives. Use `dry-run: true` to confirm the target run and prefixes before enabling deletion.
 - `actions/restore-mtimes`: For a `cache-workspace-crates` entry. `mode: record`, in the job that saves the entry, writes the commit it was built from, its checkout path and the commits of the craft-i18n and craft-fonts checkouts to `.ci-cache-meta`, which the entry keeps. `mode: restore`, after the restore, gives every tracked file an old mtime and touches the files that differ between that commit and HEAD, so Cargo rebuilds only the units that read a changed file; the external checkouts get old mtimes only while they are at the recorded commits. Without a marker, when the commit cannot be fetched, or when the entry was built in another checkout path, it changes nothing and Cargo rebuilds every workspace crate.
+- `actions/build-stage-handover`: Lets one job continue a Cargo build that another job of the same run began. It runs on Linux and macOS. Both jobs run `mode: prepare` from the workspace root after checkout and toolchain setup. It refuses a target or build folder reported by Cargo if it already holds a build. It records the inputs of the build: `target` (the Rust target triple, empty for the host), the output of `rustc -vV`, and the commit of each Git checkout in the workspace. It then gives the workspace files and folders one old file time. `mode: save` takes `name` and `path`. It uploads the folder and the recorded inputs for one day, preserves the folder's permissions and file times, and returns `artifact-id`. `mode: restore` takes that `artifact-id` and `path` after `prepare` in the second job. It fails if the ID is missing, the folder already exists, the artifact is gone, or the two jobs recorded different inputs. Save and restore need zstd on the runner. Rerun all jobs after a day, or if a Rust release appeared or a checked-out branch or tag moved after the first job. The action does not compare files that no commit holds, the environment, or the paths of the checkout, Cargo home, and target folder. Both jobs need the same ones. Every local source file must be inside the workspace. The action leaves out any Cargo build folder (`build.build-dir`) outside `path`.
 - `actions/gate-setup`: The setup a `gate.yml` job runs after its checkout: craft-fonts and craft-i18n, the caller's environment, Linux packages, the Rust toolchain and cargo tools, the dependency cache through `actions/rust-cache` (with `actions/restore-mtimes` for `cache-workspace-crates`), sccache, and the caller's setup command and its cache. It takes `gate.yml`'s inputs plus which parts a job needs; other workflows have no use for it.
 - `actions/main-ci-turn`: The wait `gate.yml` and `main-ci-turn.yml` run before main CI (see "Main CI turn" under `gate.yml`). Run it in a job named `main CI turn` on a GitHub-hosted runner, followed by a step named `Start main CI` with `if: steps.<id>.outputs.run == 'true'`; other runs read both names. Outputs `run` (`false` when superseded), `decision` and `reason`.
 - `actions/gate-run`: Runs one of `gate.yml`'s commands with bash; with `timeout-minutes`, GNU `timeout` stops the command after that many minutes, and the log lists the processes still running a minute before.
@@ -1893,6 +1927,7 @@ using `uses` cannot set `timeout-minutes`.
 | Release web build (cargo and wasm-bindgen) | 120 |
 | Release web-optimize (wasm-opt and packaging) | 45 |
 | Release FreeBSD | 300 |
+| Release FreeBSD compile on Linux (`freebsd-host-build`), per architecture | 180 |
 | Standalone FreeBSD build, test and optional package | 360 |
 | Standalone FreeBSD build on Linux (`host-build`), per architecture | 240 |
 | Windows ARM64 package / install | 180 / 30 |
