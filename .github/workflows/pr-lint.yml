@@ -26,6 +26,16 @@ name: "Pull request lint"
 on:
   workflow_call:
     inputs:
+      egress-policy:
+        description: "Harden-Runner policy for the Linux job running the caller's command. Set to block to restrict egress to the shared list and allowed-endpoints."
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra host:port entries for the caller's command in block mode, separated by spaces or newlines."
+        type: string
+        required: false
+        default: ""
       pr:
         description: "Pull request number"
         type: string
@@ -105,7 +115,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Pick the head
         id: pull
         shell: bash
@@ -146,7 +160,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Set the status to pending
         shell: bash
         env:
@@ -183,7 +201,33 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # The caller's command may need hosts outside the shared list.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.head }}
@@ -280,7 +324,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Set the status to the result
         shell: bash
         env:

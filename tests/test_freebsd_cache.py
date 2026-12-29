@@ -5,6 +5,7 @@ actual transfer scripts without needing a FreeBSD host or the Actions service.
 """
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -781,6 +782,7 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
         "freebsd-architectures", "has-server", "dry-run", "publish", "allow-fewer-assets",
         "macos-runner", "macos-architectures", "macos-split-build", "macos-cargo-features", "macos-regression-manifest",
         "macos-regression-runner-class", "macos-regression-baseline", "save-cargo-cache", "stage-flatpak-oci",
+        "egress-policy", "allowed-endpoints",  # Harden-Runner's network policy; a build that passes is the same build.
     }
 
     def test_release_cache_key_names_every_input_that_changes_the_freebsd_build(self):
@@ -840,6 +842,30 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                                         text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_freebsd_cache_configuration_excludes_only_network_inputs(self):
+        data = yaml.load((ROOT / ".github/workflows/freebsd.yml").read_text(), Loader=yaml.BaseLoader)
+        steps = data["jobs"]["freebsd"]["steps"]
+        prepare = next(step for step in steps if step.get("id") == "cache-config")
+        self.assertEqual(prepare["env"]["BUILD_INPUTS"], "${{ toJSON(inputs) }}")
+        inputs = {key: value.get("default") for key, value in data["on"]["workflow_call"]["inputs"].items()}
+        inputs.update({"skip-tests": True, "custom-test-command": "cargo test\necho 'done'"})
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            for policy, hosts in [("audit", ""), ("block", "example.org:443\nexample.net:443")]:
+                inputs.update({"egress-policy": policy, "allowed-endpoints": hosts})
+                output.write_text("")
+                subprocess.run(["bash", "-eo", "pipefail", "-c", prepare["run"]], check=True,
+                               env=dict(os.environ, BUILD_INPUTS=json.dumps(inputs), GITHUB_OUTPUT=str(output)))
+                lines = output.read_text().splitlines()
+                self.assertEqual(lines[0], "configuration<<EOF")
+                self.assertEqual(lines[-1], "EOF")
+                expected = {k: v for k, v in inputs.items() if k not in ("egress-policy", "allowed-endpoints")}
+                self.assertEqual("\n".join(lines[1:-1]), json.dumps(expected, indent=2))
+        cache = [step for step in steps if "/freebsd-cargo-cache@" in step.get("uses", "")]
+        self.assertEqual(len(cache), 3)
+        for step in cache:
+            self.assertEqual(step["with"]["configuration"], "${{ steps.cache-config.outputs.configuration }}")
+
     def test_both_workflows_restore_before_build_save_after_and_keep_release_coverage(self):
         for filename in ("freebsd.yml", "release.yml"):
             with self.subTest(workflow=filename):
@@ -883,7 +909,7 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                     "github.event_name != 'pull_request' && github.event_name != 'pull_request_target' && "), save["if"])
                 self.assertNotIn("||", save["if"])
                 if filename == "freebsd.yml":
-                    self.assertIn("toJSON(inputs)", restore["with"]["configuration"])
+                    self.assertEqual(restore["with"]["configuration"], "${{ steps.cache-config.outputs.configuration }}")
                 else:
                     self.assertEqual(restore["with"]["configuration"], save["with"]["configuration"])
                     self.assertEqual(restore["with"]["target"], save["with"]["target"])
