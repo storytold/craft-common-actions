@@ -483,6 +483,29 @@ class GateWorkflowTests(unittest.TestCase):
                     self.assertEqual(bool(actual), bool(name) and part == 'test')
 
 
+class GateCommandTests(unittest.TestCase):
+    STEP = RUN_STEP
+
+    def run_gate(self, command):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory, 'ran')
+            status, out, _, _ = run_script(self.STEP['run'], {'GATE': command.replace('MARK', f"touch '{marker}'"),
+                                                              'GATE_TIMEOUT': '0'}, directory)
+            return status, out, marker.exists()
+
+    def test_a_whitespace_only_command_is_refused(self):
+        for command in ('   ', '\n\t', ' \n '):
+            with self.subTest(command=repr(command)):
+                status, out, ran = self.run_gate(command)
+                self.assertEqual(status, 1, out)
+                self.assertIn('::error::', out)
+                self.assertFalse(ran)
+
+    def test_a_command_with_words_runs(self):
+        status, out, ran = self.run_gate('MARK')
+        self.assertEqual((status, ran), (0, True), out)
+
+
 class GateTimeoutTests(unittest.TestCase):
     STEP = RUN_STEP
 
@@ -3250,6 +3273,14 @@ class ShardInputTests(unittest.TestCase):
                 self.assertEqual((status, outputs), (1, []))
                 self.assertIn(message, out)
 
+    def test_a_whitespace_only_shard_command_is_refused_like_an_empty_one(self):
+        for shard in ('', '  ', ' \t\n '):
+            with self.subTest(shard=shard):
+                status, out, outputs = self.run_step(shard=shard)
+                self.assertEqual((status, outputs), (1, []))
+                self.assertIn('test-shards needs shard-command', out)
+        self.assertEqual(self.run_step(shard='cargo nextest run')[0], 0)
+
     def test_an_archive_without_shards_is_an_error(self):
         # The select job runs for an archive-command alone, so the step can refuse it.
         self.assertIn("inputs.archive-command != ''", JOBS['select']['if'])
@@ -3703,13 +3734,23 @@ class ShardEnvironmentTests(unittest.TestCase):
 class ResultTests(unittest.TestCase):
     STEP = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
 
-    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', ran='', log=False):
+    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', ran='', log=False, select='success'):
         with tempfile.TemporaryDirectory() as directory:
             for marker, leg_status in markers.items():
                 Path(directory, marker).write_text(leg_status + '\n')
             status, out, _, _ = run_script(self.STEP['run'], {'RESULT': directory, 'OS': os, 'SHARDS': shards,
-                                                              'BUILD': build, 'RAN': ran})
+                                                              'BUILD': build, 'RAN': ran, 'SELECT_RESULT': select})
             return (status, re.findall(r'::error::(.*)', out)) + ((out,) if log else ())
+
+    def test_a_select_that_did_not_pass_fails_the_result_at_once(self):
+        # The legs' markers all passed, but the selection that chose them did not: nothing is trusted.
+        shards = {f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)}
+        for select in ('failure', 'cancelled', ''):
+            with self.subTest(select=select):
+                status, errors = self.run_step(shards, select=select)
+                self.assertEqual(status, 1)
+                self.assertEqual(len(errors), 1)
+                self.assertIn('select did not pass', errors[0])
 
     def test_passes_when_every_shard_passed(self):
         self.assertEqual(self.run_step({f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)}), (0, []))
