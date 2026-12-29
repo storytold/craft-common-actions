@@ -34,7 +34,7 @@ class FreeBSDRunTests(unittest.TestCase):
     def run_vm(self, *, command="", fail_test=0, package="valid", package_check=True,
                skip_tests=False, fonts=False, require_fonts=False, fail_build=False, arch="x86_64", restore_failed=False, checkpoint_failed=False,
                cross_env=None, root=False, build_extra_args="", test_extra_args="", build_jobs="4",
-               runner=None, members=None):
+               runner=None, members=None, git_cli="false"):
         if cross_env is None:
             cross_env = arch == "aarch64"
         inputs = {key: value.get("default", "") for key, value in DATA["on"]["workflow_call"]["inputs"].items()}
@@ -46,6 +46,7 @@ class FreeBSDRunTests(unittest.TestCase):
             "build-jobs": build_jobs,
             "cargo-build-extra-args": build_extra_args,
             "cargo-test-extra-args": test_extra_args,
+            "cargo-git-fetch-with-cli": git_cli,
         })
         if runner is not None:
             inputs["test-runner"] = runner
@@ -94,6 +95,7 @@ printf '%s|%s|%s|%s\\n' "$1" "${CRAFT_FONTS_DIR-}" "${CRAFT_FONTS_REQUIRED-}" "$
 python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >> "$PWD/args.jsonl"
 printf '%s\\n' "${CARGO_BUILD_TARGET-}" >> "$PWD/target.log"
 printf '%s\\n' "$CARGO_BUILD_JOBS" >> "$PWD/jobs.log"
+printf '%s\\n' "${CARGO_NET_GIT_FETCH_WITH_CLI-unset}" >> "$PWD/transport.log"
 if [ "$1" = build ]; then
   [ "$FAIL_BUILD" = false ] || exit 31
 else
@@ -144,7 +146,7 @@ elif [ "$PACKAGE_MODE" = multiple ]; then
 fi
 """)
             env = os.environ.copy()
-            for key in ("CRAFT_FONTS_DIR", "CRAFT_FONTS_REQUIRED"):
+            for key in ("CRAFT_FONTS_DIR", "CRAFT_FONTS_REQUIRED", "CARGO_NET_GIT_FETCH_WITH_CLI"):
                 env.pop(key, None)
             # The VM wrapper forwards only the configured SSH SendEnv names.
             vm = next(step for step in STEPS if step.get("uses", "").startswith("step-security/freebsd-vm@"))
@@ -176,9 +178,10 @@ fi
             args_log = work / "args.jsonl"
             args = [json.loads(line) for line in args_log.read_text().splitlines()] if args_log.exists() else []
             jobs = (work / "jobs.log").read_text().splitlines() if (work / "jobs.log").exists() else []
+            transports = (work / "transport.log").read_text().splitlines() if (work / "transport.log").exists() else []
             metadata_log = work / "metadata-args.jsonl"
             metadata = [json.loads(line) for line in metadata_log.read_text().splitlines()] if metadata_log.exists() else []
-            outcome = dict(jobs=jobs, metadata=metadata, admin=admin, work=str(work), targets=targets, package_log=package_log, remaining=remaining, code=result.returncode, packaged=(work / "package-ran").exists(),
+            outcome = dict(jobs=jobs, transports=transports, metadata=metadata, admin=admin, work=str(work), targets=targets, package_log=package_log, remaining=remaining, code=result.returncode, packaged=(work / "package-ran").exists(),
                            log=log, args=args, injected=(work / "injected").exists(), output=result.stdout + result.stderr)
             return outcome
 
@@ -190,6 +193,14 @@ fi
                 # The build, the nextest run, the doc tests and the package.
                 self.assertEqual(result["jobs"], [jobs, jobs, jobs, jobs])
                 self.assertTrue(result["packaged"])
+
+    def test_the_callers_choice_of_git_transport_reaches_cargo_in_the_guest(self):
+        for value in ("false", "true"):
+            with self.subTest(value=value):
+                result = self.run_vm(git_cli=value, root=True, package_check=False)
+                self.assertEqual(result["code"], 0, result)
+                # The build, the nextest run and the doc tests.
+                self.assertEqual(result["transports"], [value, value, value])
 
     def test_extra_args_preserve_quotes_escapes_and_empty_values(self):
         value = '--features "feature one"\n\t-p path\\ with\\ spaces --config \'say "hi"\' ""'

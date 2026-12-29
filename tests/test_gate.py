@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -571,7 +572,7 @@ class CargoStallTests(unittest.TestCase):
                 self.assertRegex(self.seconds(run, **env), r'^[1-9][0-9]*$')
                 self.assertEqual(self.seconds(run, HTTP_TIMEOUT='7', **env), '7')
 
-    def test_the_git_dependency_checks_and_the_freebsd_host_build_keep_cargos_transport(self):
+    def test_the_git_dependency_checks_keep_cargos_transport(self):
         # From Rust 1.101 cargo fetches with the `git` command, which HTTP_TIMEOUT does not end.
         name = 'CARGO_NET_GIT_FETCH_WITH_CLI'
         action = yaml.load((ROOT / 'actions/check-git-sources/action.yml').read_text(), Loader=yaml.BaseLoader)
@@ -579,7 +580,7 @@ class CargoStallTests(unittest.TestCase):
         for value, expected in (('', 'false'), ('true', 'true')):
             self.assertEqual(self.seconds(action['runs']['steps'][0]['run'], **env, **{name: value}), expected)
         for workflow, job in (('release', 'git-sources'), ('nightly-unix', 'git-sources'), ('nightly-unsigned', 'git-sources'),
-                              ('nightly-windows', 'git-sources'), ('freebsd', 'host-build')):
+                              ('nightly-windows', 'git-sources')):
             with self.subTest(workflow=workflow):
                 jobs = yaml.load((ROOT / f'.github/workflows/{workflow}.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)['jobs']
                 self.assertEqual(jobs[job].get('env', {}).get(name), 'false')
@@ -592,6 +593,34 @@ class CargoStallTests(unittest.TestCase):
             for value, expected in (('', 'false'), ('true', 'true')):
                 with self.subTest(title, value=value):
                     self.assertEqual(self.seconds(run, **env, **{name: value}), expected)
+
+    def test_callers_of_the_reusable_workflows_choose_cargos_transport(self):
+        # A reusable workflow does not get its caller's workflow-level `env`, so an input sets it.
+        name = 'CARGO_NET_GIT_FETCH_WITH_CLI'
+        for file, job_id, title in (('sonarcloud', 'build', 'Build instrumented test archive'),
+                                    ('sonarcloud', 'sonarcloud', 'Fetch locked Rust dependencies'),
+                                    ('sonarcloud', 'sonarcloud', 'Generate Rust coverage'),
+                                    ('freebsd', 'host-build', 'Build the workspace and its tests')):
+            workflow = yaml.load((ROOT / f'.github/workflows/{file}.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+            job = workflow['jobs'][job_id]
+            run = next(s for s in job['steps'] if s.get('name') == title)['run']
+            for value in ('false', 'true'):
+                with self.subTest(workflow=file, step=title, value=value), tempfile.TemporaryDirectory() as directory:
+                    for tool, text in (('cargo', f'#!/bin/sh\necho "${{{name}-unset}}" >> "$CALLS"\n'), ('jq', '#!/bin/sh\n')):
+                        Path(directory, tool).write_text(text, encoding='utf-8')
+                        Path(directory, tool).chmod(0o755)
+                    log = Path(directory, 'calls')
+                    setting = {**workflow['env'], **job.get('env', {})}[name]
+                    result = subprocess.run(
+                        ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=directory,
+                        capture_output=True, text=True, timeout=60,
+                        env={**os.environ, 'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}', 'CALLS': str(log),
+                             name: setting.replace('${{ inputs.cargo-git-fetch-with-cli }}', value),
+                             'RUNNER_TEMP': directory, 'GITHUB_OUTPUT': str(Path(directory, 'output')),
+                             'CARGO_FEATURES': '', 'SQLX_OFFLINE_INPUT': 'false', 'RUST_TEST_THREADS_INPUT': '',
+                             'COVERAGE_IGNORE': '', 'CARGO_BUILD_EXTRA_ARGS': '', 'CARGO_BUILD_TARGET': 'x86_64-unknown-freebsd'})
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(set(log.read_text(encoding='utf-8').splitlines()), {value})
 
     def test_every_other_job_that_runs_cargo_has_a_network_timeout(self):
         # cargo at the start of a command, so not under `timeout`, or an app's build script.
@@ -614,13 +643,23 @@ class CargoStallTests(unittest.TestCase):
                 with self.subTest(workflow=path.name, job=job_id):
                     self.assertRegex(env.get('HTTP_TIMEOUT', ''), r'^[1-9][0-9]*$')
                     if own_transport:
-                        self.assertEqual(env.get('CARGO_NET_GIT_FETCH_WITH_CLI'), 'false')
+                        expected = 'false'
+                        if 'workflow_call' in workflow['on']:
+                            expected = '${{ inputs.cargo-git-fetch-with-cli }}'
+                            option = workflow['on']['workflow_call']['inputs']['cargo-git-fetch-with-cli']
+                            # GitHub refuses a value that is not a boolean.
+                            self.assertEqual((option['type'], option['default']), ('boolean', 'false'))
+                        self.assertEqual(env.get('CARGO_NET_GIT_FETCH_WITH_CLI'), expected)
                     # A virtual machine's guest sees only the variables its step forwards.
                     for s in job.get('steps', []):
+                        if own_transport:
+                            self.assertNotIn('CARGO_NET_GIT_FETCH_WITH_CLI', s.get('env', {}))
                         if 'envs' in s.get('with', {}):
                             self.assertIn('HTTP_TIMEOUT', s['with']['envs'].split())
                             if own_transport:
-                                self.assertIn('CARGO_NET_GIT_FETCH_WITH_CLI', s['with']['envs'].split())
+                                # The `git` command, when the caller chooses it, has limits of its own.
+                                self.assertLessEqual({'CARGO_NET_GIT_FETCH_WITH_CLI', *GitStallTests.SETTINGS},
+                                                     set(s['with']['envs'].split()))
         self.assertGreater(found, 0)
 
 
@@ -714,8 +753,10 @@ class GitStallTests(unittest.TestCase):
     def test_the_pull_request_lint_fetches_history_again_after_a_failure(self):
         workflow = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
         run = next(s for s in workflow['jobs']['lint']['steps'] if s.get('id') == 'merge')['run']
-        # The stand-in's fetch fails `FAILURES` times. The command after the fetch ends the script with 7.
-        git = ('#!/bin/sh\nif [ "$1" != fetch ]; then exit 7; fi\necho "$*" >> "$CALLS"\n'
+        # The stand-in's fetch fails `FAILURES` times and leaves the repository shallow. The command
+        # after the fetch ends the script with 7.
+        git = ('#!/bin/sh\nif [ "$2" = --is-shallow-repository ]; then echo true; exit; fi\n'
+               'if [ "$1" != fetch ]; then exit 7; fi\necho "$*" >> "$CALLS"\n'
                '[ "$(wc -l < "$CALLS")" -gt "$FAILURES" ]\n')
         for failures, status, calls in ((0, 7, 1), (1, 7, 2), (2, 7, 3), (9, 1, 3)):
             with self.subTest(failures=failures), tempfile.TemporaryDirectory() as directory:
@@ -732,6 +773,46 @@ class GitStallTests(unittest.TestCase):
                 fetches = log.read_text(encoding='utf-8').splitlines()
                 self.assertEqual(fetches, [fetches[0]] * calls)
                 self.assertIn('--unshallow origin ' + '1' * 40, fetches[0])
+
+    def test_the_pull_request_lint_recovers_when_the_failed_fetch_completed_the_history(self):
+        workflow = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+        run = next(s for s in workflow['jobs']['lint']['steps'] if s.get('id') == 'merge')['run']
+        real = shutil.which('git')
+        # The real git, but the first fetch reports a failure after it has fetched everything. The
+        # command after the fetch ends the script with 7.
+        git = ('#!/bin/sh\nif [ "$1" = fetch ]; then\n  echo "$*" >> "$CALLS"\n  "$REAL_GIT" "$@" || exit\n'
+               '  [ "$(wc -l < "$CALLS")" -gt 1 ]\n  exit\nfi\n'
+               'if [ "$2" = --is-shallow-repository ]; then exec "$REAL_GIT" "$@"; fi\nexit 7\n')
+        with tempfile.TemporaryDirectory() as directory:
+            env = {**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
+                   'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
+                   'GIT_AUTHOR_NAME': 'a', 'GIT_AUTHOR_EMAIL': 'a@example.com',
+                   'GIT_COMMITTER_NAME': 'a', 'GIT_COMMITTER_EMAIL': 'a@example.com'}
+
+            def call(*args):
+                return subprocess.run([real, *args], check=True, env=env, capture_output=True, text=True).stdout.strip()
+
+            source, clone, tools = (Path(directory, name) for name in ('source', 'clone', 'tools'))
+            call('init', '-q', '-b', 'main', str(source))
+            call('-C', str(source), 'config', 'uploadpack.allowFilter', 'true')
+            for subject in ('one', 'two', 'three'):
+                call('-C', str(source), 'commit', '-q', '--allow-empty', '-m', subject)
+            call('clone', '-q', '--depth=1', source.as_uri(), str(clone))
+            self.assertEqual(call('-C', str(clone), 'rev-parse', '--is-shallow-repository'), 'true')
+            tools.mkdir()
+            for name, text in (('git', git), ('sleep', '#!/bin/sh\n')):
+                Path(tools, name).write_text(text, encoding='utf-8')
+                Path(tools, name).chmod(0o755)
+            log = Path(directory, 'calls')
+            result = subprocess.run(
+                ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=clone,
+                capture_output=True, text=True, timeout=60,
+                env={**env, 'PATH': f'{tools}{os.pathsep}{env["PATH"]}', 'CALLS': str(log), 'REAL_GIT': real,
+                     'HEAD_SHA': call('-C', str(source), 'rev-parse', 'HEAD'), 'BRANCH': 'main'})
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+            self.assertEqual(['--unshallow' in line.split() for line in log.read_text(encoding='utf-8').splitlines()],
+                             [True, False])
+            self.assertEqual(call('-C', str(clone), 'rev-list', '--count', 'refs/remotes/origin/main'), '3')
 
 
 @unittest.skipUnless(os.environ.get('RUN_NATIVE_CARGO_FIXTURE') == '1', 'native Cargo fixture opt-in')

@@ -86,6 +86,13 @@ on:
         type: boolean
         required: false
         default: false
+      cargo-git-fetch-with-cli:
+        description: >-
+          Fetch git dependencies with the git command instead of cargo's own transport, for a
+          repository that needs git's credentials or configuration. Sets CARGO_NET_GIT_FETCH_WITH_CLI.
+        type: boolean
+        required: false
+        default: false
       build-cache:
         description: >-
           Restore and save the instrumented archive build's dependency cache (about 1.3 GB, saved on
@@ -151,7 +158,7 @@ env:
   # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
   HTTP_TIMEOUT: 60
   # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
-  CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
+  CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
 
 jobs:
   plan:

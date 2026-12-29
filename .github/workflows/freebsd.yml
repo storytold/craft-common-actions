@@ -86,6 +86,11 @@ on:
         type: boolean
         required: false
         default: false
+      cargo-git-fetch-with-cli:
+        description: "Fetch git dependencies with the git command instead of cargo's own transport, for a repository that needs git's credentials or configuration. Sets CARGO_NET_GIT_FETCH_WITH_CLI"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -129,7 +134,7 @@ jobs:
       # Build script output stays there too when the caller configures a separate build directory.
       CARGO_BUILD_BUILD_DIR: /var/tmp/craft-tests/target
       # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
-      CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
+      CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -407,7 +412,7 @@ jobs:
       CARGO_INCREMENTAL: 0
       CARGO_BUILD_JOBS: ${{ inputs.build-jobs }}
       # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
-      CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
+      CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -541,7 +546,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ inputs.nightly-app != '' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "HTTP_TIMEOUT CARGO_NET_GIT_FETCH_WITH_CLI CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
+          envs: "HTTP_TIMEOUT GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME CARGO_NET_GIT_FETCH_WITH_CLI CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR

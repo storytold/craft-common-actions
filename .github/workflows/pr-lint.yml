@@ -210,7 +210,10 @@ jobs:
           set -euo pipefail
           # The merge needs the history of both sides, without the contents of old files.
           for attempt in 1 2 3; do
-            if git fetch --no-tags --filter=blob:none --unshallow origin \
+            # A failed fetch can leave a complete repository, and git refuses to unshallow that.
+            unshallow=()
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then unshallow=(--unshallow); fi
+            if git fetch --no-tags --filter=blob:none "${unshallow[@]}" origin \
               "$HEAD_SHA" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then break; fi
             if [ "$attempt" = 3 ]; then
               echo "::error::the history of the two branches could not be fetched"
