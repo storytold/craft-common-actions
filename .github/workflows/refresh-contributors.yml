@@ -24,7 +24,8 @@ env:
 jobs:
   refresh:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The time grows with the history: an app with 11,600 merged pull requests took 12 to 14 minutes.
+    timeout-minutes: 45
     outputs:
       artifact-name: contributor-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
