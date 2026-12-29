@@ -121,6 +121,46 @@ class UnreachedRsTests(unittest.TestCase):
         git(self.root, "commit", "-qm", "vendor the patch")
         self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^"), (1, ["vendor/patched/src/orphan.rs"]))
 
+    def test_changed_targets_of_a_nested_workspace(self):
+        self.tree({"Cargo.toml": '[workspace]\nmembers = ["crates/app"]\n',
+                   "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n',
+                   "crates/app/src/lib.rs": ""})
+        git(self.root, "init", "-q")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "base")
+        write(self.root, {
+            "crates/app/fuzz/Cargo.toml": '[package]\nname = "app-fuzz"\nversion = "0.0.0"\n'
+                                          '[[bin]]\nname = "read"\npath = "fuzz_targets/read.rs"\n'
+                                          '[workspace]\nmembers = ["."]\nexclude = ["patched"]\n'
+                                          '[patch.crates-io]\npatched = { path = "patched" }\n',
+            "crates/app/fuzz/patched/Cargo.toml": '[package]\nname = "patched"\nversion = "1.0.0"\n',
+            "crates/app/fuzz/patched/src/lib.rs": "",
+            "crates/app/fuzz/fuzz_targets/read.rs": "mod shared;\nfn main() {}\n",
+            "crates/app/fuzz/fuzz_targets/shared.rs": "",
+            "crates/app/fuzz/fuzz_targets/orphan.rs": "",
+        })
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "fuzz the reader")
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^"),
+                         (1, ["crates/app/fuzz/fuzz_targets/orphan.rs"]))
+
+    def test_an_allowed_file_beside_a_broken_manifest_passes(self):
+        git(self.root, "init", "-q")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "base")
+        write(self.root, {"tests/fixtures/broken/Cargo.toml": "[package\n", "tests/fixtures/broken/src/lib.rs": "",
+                          "tests/fixtures/member/Cargo.toml": '[workspace]\nmembers = ["a"]\n',
+                          "tests/fixtures/member/a/Cargo.toml": "[package\n",
+                          "tests/fixtures/member/a/src/lib.rs": "",
+                          "tests/fixtures/type/Cargo.toml": "[workspace]\nmembers = [42]\n",
+                          "tests/fixtures/type/src/lib.rs": ""})
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "broken manifests to read")
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^", "--allow", "**/fixtures/**"), (0, []))
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^"),
+                         (1, ["tests/fixtures/broken/src/lib.rs", "tests/fixtures/member/a/src/lib.rs",
+                              "tests/fixtures/type/src/lib.rs"]))
+
     def test_diff_mode_without_base_passes(self):
         self.assertEqual(run(self.root, "--mode", "diff"), (0, []))
 
