@@ -11,10 +11,17 @@ runs:
         # amd64 and riscv64 from one pair of mirrors serving the same snapshot, with fallbacks
         # outside ubuntu.com; the script explains the choice.
         sudo "$GITHUB_ACTION_PATH/select-mirrors.sh"
-        sudo apt-get update
+        # Only the selected Ubuntu mirrors supply the cross toolchain. An unrelated feed
+        # on the runner (e.g. packages.microsoft.com) can fail the entire update with a 403.
+        sources=$(mktemp --suffix=.list)
+        trap 'rm -f "$sources"' EXIT
+        cat /etc/apt/sources.list.d/{amd64-primary,amd64-security,riscv64}.list > "$sources"
+        apt_sources=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
+        # Leave the other feeds' cached indexes intact for subsequent steps.
+        sudo apt-get update "${apt_sources[@]}" --no-list-cleanup
         # Multi-Arch: same packages held at a version both architectures have; the script explains.
-        sudo "$GITHUB_ACTION_PATH/match-versions.sh"
-        sudo apt-get install -y --no-install-recommends --allow-downgrades \
+        sudo "$GITHUB_ACTION_PATH/match-versions.sh" "${apt_sources[@]}"
+        sudo apt-get install "${apt_sources[@]}" -y --no-install-recommends --allow-downgrades \
           gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu libc6-dev-riscv64-cross libc6-dev:riscv64 qemu-user \
           libxkbcommon-dev:riscv64 libwayland-dev:riscv64 libx11-dev:riscv64 libxrandr-dev:riscv64 \
           libxi-dev:riscv64 libgl1-mesa-dev:riscv64 libasound2-dev:riscv64 libdbus-1-dev:riscv64 pkg-config \
