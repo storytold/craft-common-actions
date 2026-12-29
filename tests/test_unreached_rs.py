@@ -124,8 +124,17 @@ class UnreachedRsTests(unittest.TestCase):
     def test_diff_mode_without_base_passes(self):
         self.assertEqual(run(self.root, "--mode", "diff"), (0, []))
 
-    def test_diff_mode_with_an_unfetchable_base_passes(self):
-        self.assertEqual(run(self.root, "--mode", "diff", "--base", "1" * 40), (0, []))
+    def test_diff_mode_with_an_all_zero_base_passes(self):
+        # A branch's first push names no base: that is absent, not a base that failed to fetch.
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", "0" * 40), (0, []))
+
+    def test_diff_mode_with_an_unfetchable_base_fails(self):
+        # A named base that cannot be fetched must not pass: nothing was checked.
+        done = subprocess.run([sys.executable, str(SCRIPT), "--directory", str(self.root), "--mode", "diff",
+                               "--base", "1" * 40], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("::error::unreached-rs: cannot fetch base " + "1" * 40, done.stdout)
+        self.assertNotIn("::warning::", done.stdout)
 
     def test_a_base_that_looks_like_an_option_is_refused(self):
         self.assertEqual(run(self.root, "--mode", "diff", "--base=--upload-pack=touch x"), (2, []))

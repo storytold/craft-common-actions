@@ -216,6 +216,7 @@ jobs:
         env:
           PLATFORMS: ${{ steps.select.outputs.platforms }}
           LINUX_PACKAGE_FORMATS: ${{ inputs.linux-package-formats }}
+          WEB_PACKAGES: ${{ inputs.web-packages }}
         run: |
           python3 -I -B - <<'PY'
           import json, os, sys
@@ -229,6 +230,9 @@ jobs:
               sys.exit('linux-package-formats must be a JSON array of distinct supported formats')
           if fmts and 'linux-x86_64' not in platforms:
               sys.exit('linux-package-formats requires linux-x86_64 in platforms')
+          # The web ZIP is built only with the Linux jobs, so without linux-x86_64 it would be dropped silently.
+          if os.environ['WEB_PACKAGES'] == 'true' and 'linux-x86_64' not in platforms:
+              sys.exit('web-packages requires linux-x86_64 in platforms')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
               stream.write('formats='+json.dumps(sorted(fmts), separators=(',', ':'))+'\n')
           PY
@@ -1554,6 +1558,8 @@ jobs:
       craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
       architectures: '["x86_64","aarch64"]'
       skip-tests: true
+      egress-policy: ${{ inputs.egress-policy }}
+      allowed-endpoints: ${{ inputs.allowed-endpoints }}
 
   attest-linux-packages:
     needs: [admit-app, select-platforms, build-linux-packages, build-linux-flatpak, build-linux-arch-arm, build-freebsd-packages, build-web]

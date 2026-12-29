@@ -321,6 +321,26 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.stderr.strip(), "linux-package-formats must be a JSON array of distinct supported formats")
                 self.assertFalse(output.exists())
 
+    def test_web_packages_need_linux_x86_64_in_the_platforms(self):
+        import os, subprocess, tempfile, textwrap
+
+        block = jobs(self.unsigned)["select-platforms"].split("      - name: Validate optional Linux package formats", 1)[1]
+        script = textwrap.dedent(block.split("        run: |\n", 1)[1])
+        cases = [
+            ('["macos-aarch64"]', "true", 1, "web-packages requires linux-x86_64 in platforms"),
+            ('["linux-x86_64"]', "true", 0, ""),
+            ('["macos-aarch64"]', "false", 0, ""),
+        ]
+        for platforms, web, status, message in cases:
+            with self.subTest(platforms=platforms, web=web), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)/"output"
+                env = dict(os.environ, PLATFORMS=platforms, LINUX_PACKAGE_FORMATS="[]", WEB_PACKAGES=web,
+                    GITHUB_OUTPUT=str(output))
+                result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(output.exists(), status == 0)
+
     def test_outside_git_origin_refuses_without_running_cargo(self):
         import os, subprocess, sys, tempfile, textwrap
         for name in ("nightly-unsigned.yml",):  # windows/unix: their own test files

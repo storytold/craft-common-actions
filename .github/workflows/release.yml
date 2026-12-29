@@ -2219,7 +2219,7 @@ jobs:
           save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
         if: inputs.version != ''
-        run: cargo xtask version set "$VERSION" || cargo run --locked -q -p xtask -- version set "$VERSION" || true
+        run: cargo xtask version set "$VERSION" || cargo run --locked -q -p xtask -- version set "$VERSION"
       - name: Build and package (tar.gz)
         run: packaging/server/package.sh
       - name: Check the archive
@@ -2227,11 +2227,11 @@ jobs:
         env:
           APP_NAME: ${{ inputs.app-name }}
         run: |
-          tar -tzf "dist/release/$APP_NAME-server-$VERSION-linux-${{ matrix.arch }}.tar.gz" || true
+          tar -tzf "dist/release/$APP_NAME-server-$VERSION-linux-${{ matrix.arch }}.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-server-linux-${{ matrix.arch }}
-          path: dist/release/*.tar.gz
+          path: dist/release/${{ inputs.app-name }}-server-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   release:

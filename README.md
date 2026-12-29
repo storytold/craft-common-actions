@@ -1183,7 +1183,7 @@ Only the unsharded test/build leg uploads, never lint, cache-warm, or test-shard
 Callers must choose distinct names for different feature configurations or producer jobs.
 
 After the gate, the job fails if `Cargo.lock` changed. Legs run with `fail-fast: false`; each has
-`timeout-minutes` (default 60). A job only some apps need, such as a web build or a Windows-only
+`timeout-minutes` (default 150). A job only some apps need, such as a web build or a Windows-only
 check, can be a second call with its own `command`, `os`, `tools` and `targets`, and its own
 `cache-version` so its cache (another profile or target) doesn't share the main gate's key:
 
@@ -1596,7 +1596,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/install-wasm-bindgen`: Builds the wasm-bindgen release named in the app's `Cargo.lock` with patched copies of walrus 0.27.3 and id-arena 2.3.0 that use less memory, and puts it on `PATH`, where Trunk prefers it to its own download. It takes one to two minutes. The output is the same as the released binary's, apart from the walrus version in the `producers` section. VectorCraft's 403 MB wasm needs 8 GB with it and 21 GB with the released binary. When the build fails, or the release does not use walrus 0.27, it warns and Trunk downloads the released binary. `release.yml`'s `web` job and the nightly web build run it.
 - `actions/add-swap`: For a Linux job that needs more memory than the runner has. Adds a swap file of up to 16 GiB, leaving 20 GiB free on `/`, and turns on zswap with a pool of up to 40% of RAM, so that swapped memory stays compressed in RAM. It warns and adds the plain swap file where the kernel has no zswap. Use it once per job, on a runner that is discarded after the job: it does not remove the swap file or restore the zswap settings. `release.yml`'s `web` and `web-optimize` jobs run it, and so does `gate.yml`'s Linux `build` job with `add-swap: true`.
 - `actions/defer-wasm-opt`: Moves a Trunk build's `wasm-opt` from `release.yml`'s `web` job to its `web-optimize` job. `mode: prepare` exports `DEFER_WASM_OPT_BUILD`, a command that runs the packaging command with a `wasm-opt` stand-in on `PATH` and runs it again with Trunk's own `wasm-opt` when deferral cannot be used; `finish` hands `dist/` over for upload; `replay` runs the recorded calls with the Binaryen release Trunk would have downloaded (checked against its published SHA-256) and updates the integrity values; `check-names` checks the packaged file names.
-- `actions/draft-release`: Collects artifacts, signs the Linux packages when given `signing-key`, calculates (and signs) SHA256 checksums unless `checksums: "false"`, and publishes/updates draft GitHub release. Set `retain: "true"` and `checksums: "false"` when a platform workflow adds assets to a shared draft whose `SHA256SUMS.txt(.asc)` is owned by another workflow.
+- `actions/draft-release`: Collects artifacts, signs the Linux packages when given `signing-key`, calculates (and signs) SHA256 checksums unless `checksums: "false"`, and publishes/updates draft GitHub release. Set `retain: "true"` and `checksums: "false"` when a platform workflow adds assets to a shared draft whose `SHA256SUMS.txt(.asc)` is owned by another workflow. With `checksums: "true"` the action refuses staged `SHA256SUMS.txt` or `SHA256SUMS.txt.asc` files and symlinks, since it generates both. `allow-published: "true"` requires `retain: "true"`, so updating a published release never deletes its assets.
 - `actions/import-signing-key`: Imports an ASCII-armored OpenPGP signing key into a private `GNUPGHOME` and exports `GNUPGHOME`, `SIGNING_FPR` and `SIGNING_PUBKEY`; an empty key does nothing.
 - `actions/import-macos-certificate`: Imports a Developer ID Application certificate into a private temporary keychain and exports `MACOS_SIGN_IDENTITY` and `MACOS_KEYCHAIN` (see "macOS code signing").
 - `actions/packaging-lint`: Steps for packaging linter.
@@ -1882,14 +1882,16 @@ using `uses` cannot set `timeout-minutes`.
 | Windows installation policy | 10 |
 | Windows MSI install test | 20 |
 | Release version / draft publication | 10 |
-| Release macOS, Windows, Linux, Flatpak, RISC-V and server builds | 90 |
+| Release macOS builds (`macos-build`, `macos`) | 300 |
+| Release Windows build | 180 |
+| Release Linux, Flatpak, RISC-V and server builds | 90 |
 | Release web build (cargo and wasm-bindgen) | 120 |
 | Release web-optimize (wasm-opt and packaging) | 45 |
 | Release FreeBSD | 300 |
 | Standalone FreeBSD build, test and optional package | 360 |
 | Standalone FreeBSD build on Linux (`host-build`), per architecture | 240 |
 | Windows ARM64 package / install | 180 / 30 |
-| CI gate, per leg (`timeout-minutes` input) | 60 |
+| CI gate, per leg (`timeout-minutes` input) | 150 |
 | Changed paths | 5 |
 | Git sources | 5 |
 | Docker build, per platform / manifest merge | 60 / 15 |
