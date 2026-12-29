@@ -146,6 +146,15 @@ class AccessibilityBlockTests(unittest.TestCase):
         self.assertTrue(self.target.read_text(encoding="utf-8").endswith(example))
         self.assertEqual(self.check(), ([], []))
 
+    def test_a_fenced_example_after_a_bom_is_local_text_and_the_bom_is_kept(self):
+        example = "\ufeff```text\n" + block.END + "\n```\n"
+        self.target.write_text(example, encoding="utf-8")
+        self.write()
+        written = self.target.read_text(encoding="utf-8")
+        self.assertTrue(written.startswith("\ufeff<!-- craft-accessibility:start"), written[:60])
+        self.assertTrue(written.endswith(example[1:]))
+        self.assertEqual(self.check(), ([], []))
+
     def test_a_repository_without_the_file_has_nothing_to_check(self):
         self.assertEqual(block.main(["check", "--directory", str(self.app), "--source", str(self.source)]), 0)
 
