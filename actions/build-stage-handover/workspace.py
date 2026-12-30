@@ -3,8 +3,8 @@
   folders <restored-build>  read `cargo metadata` from stdin and print the target and build folders
                             that exist, one on each line. Fail if one of them holds files, unless
                             restored-build is true
-  record <times>            write the time of each workspace file and folder that is not OLD. Leave
-                            out the build folders, read from stdin as `folders` prints them
+  record <times>            write the time of each workspace file and folder. Leave out the build
+                            folders, read from stdin as `folders` prints them
   apply <times>             give the files and folders in the list these times again
 
 The only caller is handover.sh, which checks the arguments.
@@ -15,8 +15,6 @@ import os
 from pathlib import Path
 import sys
 
-OLD = 978307200 * 10**9  # 2001-01-01 in nanoseconds, the time that handover.sh prepare sets
-
 
 def folders(restored_build):
     """Print existing Cargo output folders. Refuse populated folders unless restored_build is true."""
@@ -26,18 +24,17 @@ def folders(restored_build):
         if folder and Path(folder).is_dir():
             if restored_build != "true" and any(Path(folder).iterdir()):
                 sys.exit(f"::error::{folder} already holds a build")
-            sys.stdout.buffer.write(f"{folder}\n".encode())
+            # Without links: find -samefile in handover.sh does not follow one.
+            sys.stdout.buffer.write(f"{Path(folder).resolve()}\n".encode())
 
 
 def record(output):
-    """Save workspace file and folder times, leaving out build folders and the old time."""
+    """Save the times of the workspace files and folders, leaving out the build folders."""
     build_folders = [os.stat(line) for line in sys.stdin.buffer.read().decode().split("\n") if line]
     times = {}
 
     def add(path):
-        time = os.lstat(path).st_mtime_ns
-        if time != OLD:
-            times[Path(path).as_posix()] = time
+        times[Path(path).as_posix()] = os.lstat(path).st_mtime_ns
 
     def fail(error):
         raise error

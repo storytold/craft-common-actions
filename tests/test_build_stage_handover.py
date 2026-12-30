@@ -223,8 +223,15 @@ class BuildStageHandoverTests(unittest.TestCase):
         if not json.loads(metadata.stdout).get("build_directory"):
             self.skipTest("cargo metadata does not report build_directory")
         commit = self.commit_all(self.checkout)
-        write(build / "clone/file", "")
-        self.commit_all(build / "clone")
+        outputs = self.checkout / "outputs"
+        write(outputs / "clone/file", "")
+        self.commit_all(outputs / "clone")
+        if os.name == "nt":  # A symbolic link needs a privilege there.
+            outputs.rename(build)
+        else:
+            build.symlink_to(outputs)
+        # restore-mtimes gives most files the old time, which the next job needs too.
+        os.utime(self.checkout / "src", (OLD, OLD))
 
         refused = self.handover("prepare", self.inputs, cwd=self.checkout, check=False)
         self.assertNotEqual(refused.returncode, 0)
@@ -232,10 +239,11 @@ class BuildStageHandoverTests(unittest.TestCase):
         self.handover("prepare", self.inputs, "", "true", cwd=self.checkout)
         inputs = self.inputs.read_text()
         self.assertIn(f"commit of .: {commit}", inputs)
-        self.assertNotIn("commit of ./build-output/", inputs)
+        self.assertNotIn("clone", inputs)
         times = json.loads(Path(f"{self.inputs}.times").read_text(encoding="utf-8"))
         self.assertIn("src/lib.rs", times)
-        self.assertFalse(any(Path(path).parts[:1] == (build.name,) for path in times))
+        self.assertEqual(times["src"], OLD * 10**9)
+        self.assertFalse(any("clone" in path for path in times))
 
     @unittest.skipUnless(shutil.which("cargo") and shutil.which("zstd"), "needs cargo and zstd")
     def test_restore_refuses_a_build_with_other_inputs(self):
@@ -335,6 +343,37 @@ class BuildStageHandoverTests(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("is not the root of a Git checkout", refused.stderr)
         self.assertFalse(self.target.exists())
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
+    def test_unpack_restores_times_for_paths_that_exist(self):
+        (self.root / ".git").mkdir()
+        write(self.inputs, "target: host\n")
+        write(self.target / "file", "first")
+        self.handover("pack", self.target, self.archive, self.inputs)
+        remove(self.target)
+
+        regular = self.root / "regular"
+        write(regular, "")
+        recorded_time = OLD * 1_000_000_000
+        times = {"missing": recorded_time, regular.name: recorded_time}
+        supports_link_times = os.utime in os.supports_follow_symlinks
+        if supports_link_times:
+            link_target = self.root / "link-target"
+            write(link_target, "")
+            os.utime(link_target, (OLD + 2, OLD + 2))
+            target_time = link_target.stat().st_mtime_ns
+            link = self.root / "link"
+            link.symlink_to(link_target.name)
+            times[link.name] = recorded_time
+        write(self.archive.parent / "times.json", json.dumps(times))
+
+        self.handover("unpack", self.target, self.archive, self.inputs)
+
+        self.assertFalse(os.path.lexists(self.root / "missing"))
+        self.assertEqual(regular.stat().st_mtime_ns, recorded_time)
+        if supports_link_times:
+            self.assertEqual(link.lstat().st_mtime_ns, recorded_time)
+            self.assertEqual(link_target.stat().st_mtime_ns, target_time)
 
     def test_pack_reports_a_missing_folder(self):
         refused = self.handover("pack", self.target, self.archive, self.inputs, check=False)

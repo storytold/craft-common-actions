@@ -23,10 +23,12 @@ description: >-
   home. Cargo downloads the sources that are missing there, or fails with `--offline`. The second
   job can restore them from a cache of its own. In both jobs CARGO_HOME must be the same path when
   Cargo runs, because Cargo compiles the outside crates again if their path differs.
-  `actions/rust-cache` with `cache-workspace-crates` changes CARGO_HOME on Linux. If the first job
-  uses it, the second job needs it too, with `restore: false` and without `save-if`.
+  `actions/rust-cache` with `cache-workspace-crates` can change CARGO_HOME on Linux. For example,
+  CARGO_HOME stays the same when the target folder is outside the checkout. If the first job uses
+  it, the second job needs it too, with `restore: false` and without `save-if`.
 
-  The action runs on Linux, macOS and Windows. Save and restore need zstd on the runner.
+  The action runs on Linux, macOS and Windows. The runner needs Python 3 for prepare and restore,
+  and zstd for save and restore.
 
 inputs:
   mode:
