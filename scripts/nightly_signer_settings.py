@@ -34,6 +34,11 @@ REQUIRED_SIGNING_JOBS = {"sign-windows", "sign-macos", "sign-linux"}
 # Older pinned workflows predate Intel. When present, its job must meet the same environment checks.
 SIGNING_JOBS = REQUIRED_SIGNING_JOBS | {"sign-macos-intel"}
 GUARD = "${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}"
+# release.yml's flatpak job: the same guard with one more condition, so it admits the environment in fewer cases
+# (never for a frozen PhotoCraft 0.24 promotion that only verifies). Exact text, like GUARD.
+FLATPAK_PROMOTION_GUARD = ("${{ !inputs.dry-run && github.ref == 'refs/heads/release' && "
+                           "(inputs.photocraft-024-draft-id == '' || inputs.photocraft-024-publish) && 'release' || '' }}")
+STABLE_GUARDS = (GUARD, FLATPAK_PROMOTION_GUARD)
 SHA40 = re.compile(r"[0-9a-f]{40}")
 # The only reusable workflows an app may call: craft-common-actions' own, at a plain ref (local ./ calls are
 # files in the same .github/workflows listing, so they are checked there).
@@ -247,13 +252,14 @@ def callee_problems(callee, ref, seen, depth=1, nightly=False, signer=False):
         if signer and name in SIGNING_JOBS:
             if env != ENV or "uses" in job:
                 problems.append(f"{where} job {name} must bind environment {ENV!r} on a native signing job")
-        elif env is not None and (nightly or env != GUARD):
+        elif env is not None and (nightly or env not in STABLE_GUARDS):
             problems.append(f"{where} job {name} binds environment {env!r} without the stable-only guard"
                             if not nightly else f"{where} job {name} binds an environment outside native signing jobs")
         uses = job.get("uses")
         if uses is None:
             continue
-        local = re.fullmatch(r"\./\.github/workflows/([A-Za-z0-9_.-]+\.ya?ml)", uses)
+        # `./` and `$/` both name a workflow file of the callee's own repository at the commit being read.
+        local = re.fullmatch(r"[.$]/\.github/workflows/([A-Za-z0-9_.-]+\.ya?ml)", uses)
         nested = (local.group(1), ref) if local else (CCA_CALL.fullmatch(uses).groups() if CCA_CALL.fullmatch(uses) else None)
         if nested is None:
             problems.append(f"{where} job {name} calls {uses!r}, outside {CCA}")
