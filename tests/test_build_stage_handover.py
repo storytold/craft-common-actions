@@ -1,6 +1,7 @@
 """actions/build-stage-handover: a second job that restores the target folder of the first one
 compiles no crate again, although its checkout and its Cargo home are new. The restore fails when
 the inputs of the two jobs differ. The first job can continue a build from a cache."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -152,15 +153,20 @@ class BuildStageHandoverTests(unittest.TestCase):
         self.handover("prepare", self.inputs, "", "true", cwd=self.checkout)
         refused = self.handover("unpack", self.target, self.archive, self.inputs, check=False)
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("without restored-build", refused.stderr)
+        self.assertIn("run mode prepare without restored-build before mode restore", refused.stderr)
         self.assertFalse(self.target.exists())
         self.handover("prepare", self.inputs, cwd=self.checkout)
         self.handover("unpack", self.target, self.archive, self.inputs, cwd=self.checkout)
         self.assertNotIn("Compiling", self.build())
         self.assertEqual(self.run_program("app"), "changed")
-        # The next artifact that this job restores may have no recorded times.
         self.assertFalse((self.archive.parent / "times.json").exists())
         self.handover("pack", self.target, self.archive, self.inputs)
+        other_target = self.target.with_name("other-target")
+        refused = self.handover("unpack", other_target, self.archive, self.inputs,
+                                cwd=self.checkout, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("run mode prepare without restored-build before mode restore", refused.stderr)
+        self.assertFalse(other_target.exists())
 
         # A third job builds the example, which only the cache has built. Its source changed since.
         self.start_job()
@@ -204,6 +210,32 @@ class BuildStageHandoverTests(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("already holds a build", refused.stderr)
         self.assertEqual(source.stat().st_mtime_ns, before)
+
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
+    def test_prepare_with_a_separate_build_folder(self):
+        build = self.checkout / "build-output"
+        self.env["CARGO_BUILD_BUILD_DIR"] = str(build)
+        write(self.checkout / "Cargo.toml", '[package]\nname = "app"\nversion = "0.1.0"\n')
+        write(self.checkout / "src/lib.rs", "")
+        self.run_command("cargo", "generate-lockfile", cwd=self.checkout)
+        metadata = self.run_command("cargo", "metadata", "--no-deps", "--format-version", "1",
+                                    "--locked", cwd=self.checkout)
+        if not json.loads(metadata.stdout).get("build_directory"):
+            self.skipTest("cargo metadata does not report build_directory")
+        commit = self.commit_all(self.checkout)
+        write(build / "clone/file", "")
+        self.commit_all(build / "clone")
+
+        refused = self.handover("prepare", self.inputs, cwd=self.checkout, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("build-output already holds a build", refused.stderr)
+        self.handover("prepare", self.inputs, "", "true", cwd=self.checkout)
+        inputs = self.inputs.read_text()
+        self.assertIn(f"commit of .: {commit}", inputs)
+        self.assertNotIn("commit of ./build-output/", inputs)
+        times = json.loads(Path(f"{self.inputs}.times").read_text(encoding="utf-8"))
+        self.assertIn("src/lib.rs", times)
+        self.assertFalse(any(Path(path).parts[:1] == (build.name,) for path in times))
 
     @unittest.skipUnless(shutil.which("cargo") and shutil.which("zstd"), "needs cargo and zstd")
     def test_restore_refuses_a_build_with_other_inputs(self):
@@ -290,6 +322,19 @@ class BuildStageHandoverTests(unittest.TestCase):
         refused = self.handover("prepare", self.inputs, check=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("is not the root of a Git checkout", refused.stderr)
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
+    def test_unpack_with_times_needs_a_git_checkout(self):
+        write(self.inputs, "target: host\n")
+        write(self.target / "file", "first")
+        self.handover("pack", self.target, self.archive, self.inputs)
+        write(self.archive.parent / "times.json", "{}")
+        remove(self.target)
+
+        refused = self.handover("unpack", self.target, self.archive, self.inputs, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("is not the root of a Git checkout", refused.stderr)
+        self.assertFalse(self.target.exists())
 
     def test_pack_reports_a_missing_folder(self):
         refused = self.handover("pack", self.target, self.archive, self.inputs, check=False)

@@ -79,11 +79,11 @@ jobs:
           echo 'fn main() { println!("cargo::rerun-if-changed=data"); }' >build.rs
           echo 'fn main() {}' >src/main.rs
           cargo generate-lockfile
-      - &prepare
-        name: Prepare the sources
+      - name: Prepare the sources
         uses: ./actions/build-stage-handover
         with:
           mode: prepare
+          restored-build: true
       - name: Build
         shell: bash
         run: cargo build --locked -v
@@ -115,13 +115,21 @@ jobs:
       - *checkout
       - *toolchain
       - *fixture
-      - *prepare
+      - name: Prepare the sources
+        uses: ./actions/build-stage-handover
+        with:
+          mode: prepare
       - name: Restore the target folder
         uses: ./actions/build-stage-handover
         with:
           mode: restore
           artifact-id: ${{ needs.first.outputs[runner.os] }}
           path: ${{ github.workspace }}/target
+      - name: Check the restored source time
+        shell: bash
+        run: |
+          newer="$(find src/main.rs -newermt 2002-01-01 -print)"
+          test -n "$newer"
       - name: Build again without compiling
         shell: bash
         run: |

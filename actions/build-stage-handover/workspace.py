@@ -7,6 +7,7 @@
                             out the build folders, read from stdin as `folders` prints them
   apply <times>             give the files and folders in the list these times again
 
+The only caller is handover.sh, which checks the arguments.
 The lists are UTF-8, which is not Python's default for stdin and stdout on Windows.
 """
 import json
@@ -18,6 +19,7 @@ OLD = 978307200 * 10**9  # 2001-01-01 in nanoseconds, the time that handover.sh 
 
 
 def folders(restored_build):
+    """Print existing Cargo output folders. Refuse populated folders unless restored_build is true."""
     metadata = json.load(sys.stdin.buffer)
     for key in ("target_directory", "build_directory"):
         folder = metadata.get(key)
@@ -28,6 +30,7 @@ def folders(restored_build):
 
 
 def record(output):
+    """Save workspace file and folder times, leaving out build folders and the old time."""
     build_folders = [os.stat(line) for line in sys.stdin.buffer.read().decode().split("\n") if line]
     times = {}
 
@@ -51,6 +54,8 @@ def record(output):
 
 
 def apply(source):
+    """Restore recorded times, skipping paths missing from this checkout and links on systems
+    that cannot set the time of a link itself."""
     links = os.utime in os.supports_follow_symlinks
     for path, time in json.loads(Path(source).read_text(encoding="utf-8")).items():
         # The other job can have files that no commit holds, such as the names of Git packs. Cargo

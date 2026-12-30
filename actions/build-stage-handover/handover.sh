@@ -35,7 +35,7 @@ workspace() {
 
 # The Rust target, the toolchain, and the commit of each Git checkout in the workspace. A branch or
 # tag that moves between two jobs gives them different commits, which the file times do not show.
-# The build folders are left out: only one of the two jobs can have a checkout there.
+# Leave out checkouts in the target folder and Cargo's build folder.
 list_inputs() {
   local target="$1" folders="$2" folder entries entry commit
   local search=(.)
@@ -61,12 +61,11 @@ prepare() {
   folders="$(cargo metadata --no-deps --format-version 1 --locked | workspace folders "$restored")"
   list_inputs "$target" "$folders" >"$inputs"
   cat "$inputs"
-  rm -f "$inputs.times" "$inputs.restored-build"
+  rm -f "$inputs.times"
   if [[ "$restored" == true ]]; then
     # One old time would hide the files that changed after the restored build. The next job needs
     # these times too: the target folder can hold older outputs that this job does not build.
     workspace record "$inputs.times" <<<"$folders"
-    : >"$inputs.restored-build"
     return
   fi
   # -h sets the time of the symbolic link itself.
@@ -96,8 +95,7 @@ unpack() {
   # Files that are already there could mix with those of the earlier stage.
   [[ ! -e "$folder" ]] || die "$folder already exists"
   [[ -s "$inputs" ]] || die "$inputs does not exist: run mode prepare first"
-  # The files of this checkout would be newer than the artifact, and Cargo would compile them again.
-  [[ ! -e "$inputs.restored-build" ]] || die "a job that runs mode restore must run mode prepare without restored-build"
+  [[ ! -e "$inputs.times" ]] || die "run mode prepare without restored-build before mode restore"
   [[ -s "$saved" ]] || die "the artifact does not list the inputs of its build"
   if [[ "$(<"$saved")" != "$(<"$inputs")" ]]; then
     diff -u "$saved" "$inputs" >&2 || true
@@ -106,14 +104,13 @@ unpack() {
   [[ ! -e "$times" || -e .git ]] || die "$PWD is not the root of a Git checkout"
   mkdir -p "$folder"
   zstd -q -dc <"$archive" | tar -C "$folder" -xpf -
-  rm -f "$archive"
   if [[ -e "$times" ]]; then
     # After the new folder has changed the time of its parent.
     workspace apply "$times"
-    # For a later stage, if this job saves the folder too. Moved, because the next artifact that
-    # this job restores may have no recorded times.
+    # Keep the times if this job saves the folder for a later stage.
     mv -f "$times" "$inputs.times"
   fi
+  rm -f "$archive"
 }
 
 case "${1:-}" in
