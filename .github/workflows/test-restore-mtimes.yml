@@ -1,0 +1,71 @@
+name: restore-mtimes test
+
+on:
+  pull_request:
+    paths:
+      - actions/restore-mtimes/**
+      - tests/test_restore_mtimes.py
+      - .github/workflows/test-restore-mtimes.yml
+  push:
+    branches: [main]
+    paths:
+      - actions/restore-mtimes/**
+      - tests/test_restore_mtimes.py
+      - .github/workflows/test-restore-mtimes.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
+jobs:
+  tests:
+    name: restore-mtimes (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: restore-mtimes unit tests
+        run: |
+          python=$(command -v python || command -v python3)
+          "$python" -m unittest tests/test_restore_mtimes.py -v
+      - name: Record this commit
+        uses: ./actions/restore-mtimes
+        with:
+          mode: record
+      - name: Restore at the same commit
+        uses: ./actions/restore-mtimes
+        with:
+          mode: restore
+      - name: Every tracked file and directory is old
+        run: |
+          python=$(command -v python || command -v python3)
+          "$python" - <<'PYTHON'
+          import os, subprocess, sys
+          paths = subprocess.run(['git', 'ls-files', '-z'], check=True, stdout=subprocess.PIPE).stdout.split(b'\0')
+          paths += subprocess.run(['git', 'ls-tree', '-r', '-d', '-z', '--name-only', 'HEAD'], check=True,
+                                  stdout=subprocess.PIPE).stdout.split(b'\0')
+          paths = [os.fsdecode(path) for path in paths if path]
+          new = [path for path in paths if os.stat(path).st_mtime != 978307200]
+          print(f'{len(paths)} paths, {len(new)} new')
+          sys.exit(1 if new or not paths else 0)
+          PYTHON
