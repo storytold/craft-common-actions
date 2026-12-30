@@ -423,7 +423,7 @@ class RestoreMtimesTests(unittest.TestCase):
                         f'::warning::cache commit {label} cannot be fetched: Cargo builds everything'
                     ])
 
-            marker.write_text(git(app, 'rev-parse', 'HEAD') + '\n')
+            marker.write_bytes(git(app, 'rev-parse', 'HEAD').encode() + b'\n')
             checkout.write_bytes(checkout.read_bytes().ljust(64 * 1024 + 1, b'\n'))
             cases = [('exceeds 64 KiB', None), ('cannot be read', Path.mkdir)]
             if hasattr(os, 'mkfifo'):
