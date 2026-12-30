@@ -1,0 +1,44 @@
+name: "Time budget"
+description: >-
+  Warns when the job it runs in has used more than a share of its time limit, so the job can be
+  split or made faster before GitHub cancels it at the limit. With `fail: true` it fails the job
+  instead. Run it as the job's last step with `if: '!cancelled()'`, so that it also reports for
+  a job whose tests failed. It counts from the job's start and leaves out the steps' post actions,
+  such as a cache save. It makes one GitHub API request, or up to three when a request fails. When
+  GitHub cannot be read, or the job has no Python 3.7 or newer, it warns and passes.
+
+inputs:
+  limit-minutes:
+    description: "The job's timeout-minutes, which no context gives to a step. A number above 0"
+    required: true
+  percent:
+    description: "Share of the limit, in percent, that the job may use. A number above 0 and below 100"
+    required: false
+    default: "50"
+  fail:
+    description: "'true' fails the job over the share, 'false' warns. Pass github.event_name == 'schedule' as an expression to fail scheduled runs only"
+    required: false
+    default: "false"
+  token:
+    description: "Token that reads the job; a public repository needs no permission beyond contents: read, a private one actions: read"
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Compare the job's time with its limit
+      shell: bash
+      env:
+        LIMIT_MINUTES: ${{ inputs.limit-minutes }}
+        PERCENT: ${{ inputs.percent }}
+        FAIL: ${{ inputs.fail }}
+        TOKEN: ${{ inputs.token }}
+        JOB_ID: ${{ job.check_run_id }}
+      run: |
+        for python in python3 python; do
+          if "$python" -c 'import sys; sys.exit(sys.version_info < (3, 7))' 2>/dev/null; then
+            exec "$python" -I "$GITHUB_ACTION_PATH/time_budget.py"
+          fi
+        done
+        echo "::warning title=Time budget::The job's time was not checked, because the job has no Python 3.7 or newer"
