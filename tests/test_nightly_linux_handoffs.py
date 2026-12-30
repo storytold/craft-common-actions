@@ -156,13 +156,24 @@ class LinuxPackageHandoffTests(unittest.TestCase):
                 for name in ("build-freebsd-packages", "build-web"):
                     self.assertEqual(evaluate(JOBS[name]["if"], context), platform == "linux-x86_64")
 
-    def test_every_linux_job_first_refuses_a_partial_rerun(self):
+    def test_every_build_and_attest_job_first_refuses_a_partial_rerun(self):
         for name in ("git-sources", "select-platforms"):
             self.assertEqual(JOBS[name]["outputs"]["run-attempt"], "${{ github.run_attempt }}")
-        for name in (*PACKAGE_JOBS, "nightly-identity", "build-linux", "attest-linux", "build-web", "attest-linux-packages"):
+        needs = {name: {job["needs"]} if isinstance(job.get("needs"), str) else set(job.get("needs", []))
+                 for name, job in JOBS.items()}
+        # The jobs that name an artifact by the attempt, and every job that needs one of them.
+        bound = {name for name, job in JOBS.items() for step in job.get("steps", [])
+                 if "github.run_attempt" in str(step.get("with", {}).get("name", ""))}
+        while added := {name for name in JOBS if needs[name] & bound} - bound:
+            bound |= added
+        self.assertLessEqual({"build", "attest", "build-macos", "attest-macos", "compile-macos-intel", "build-macos-intel",
+                              "attest-macos-intel", "build-linux", "attest-linux", *PACKAGE_JOBS, "build-web",
+                              "attest-linux-packages"}, bound)
+        for name in sorted(bound | {"nightly-identity"}):
             with self.subTest(job=name):
-                self.assertLessEqual({"git-sources", "select-platforms"}, set(JOBS[name]["needs"]))
+                self.assertLessEqual({"git-sources", "select-platforms"}, needs[name])
                 step = JOBS[name]["steps"][0]
+                self.assertEqual(step["shell"], "bash")
                 self.assertEqual(step["env"], {"SOURCES_ATTEMPT": "${{ needs.git-sources.outputs.run-attempt }}",
                                                "PLATFORMS_ATTEMPT": "${{ needs.select-platforms.outputs.run-attempt }}"})
                 self.assertNotIn("if", step)
