@@ -201,23 +201,59 @@ def gh_json(*args: str):
     return json.loads(sh("gh", *args) or "null")
 
 
-def last_release(repo: str) -> tuple[str, str]:
-    """(tag, title) of the newest published, non-prerelease release; the title without its version."""
+def last_release(repo: str, required: bool = True) -> tuple[str, str]:
+    """(tag, title) of the newest published, non-prerelease release; the title without its version.
+    Without `required`, a repository with no published release gives ("", "") instead of exiting."""
     rows = gh_json("release", "list", "-R", repo, "--exclude-drafts", "--exclude-pre-releases",
                    "--limit", "1", "--json", "tagName,name")
     if not rows:
+        if not required:
+            return "", ""
         raise SystemExit(f"{repo} has no published release: pass --version and --title")
     tag, name = rows[0]["tagName"], rows[0]["name"] or ""
-    return tag, re.sub(r"\s+v?\d+\.\d+\.\d+\S*$", "", name) or repo.split("/")[-1]
+    return tag, without_version(name) or repo.split("/")[-1]
+
+
+def previous_release(repo: str, version: str | None, title: str | None) -> tuple[str, str]:
+    """The release the asset-count guard compares with. An explicit --version and --title still
+    resolve it; only a first release (none published yet) leaves it empty."""
+    if version and title:
+        return last_release(repo, required=False)
+    return last_release(repo)
+
+
+def without_version(title: str) -> str:
+    """The title without a last word that starts with a version (`v1.2.3`, `1.2.3-rc.1`) and the space before it."""
+    body = title.removesuffix("\n")
+    words = body.split()
+    last = words[-1] if words else ""
+    head = body[:len(body) - len(last)]
+    if last and body.endswith(last) and head[-1:].isspace() and re.match(r"v?\d+\.\d+\.\d", last):
+        return head.rstrip() + title[len(body):]
+    return title
+
+
+TURN_JOB = "main ci turn"  # gate.yml's and main-ci-turn.yml's job; the job name carries the caller's prefix
+
+
+def did_work(jobs: list[dict]) -> bool:
+    """True when a job other than the main CI turn concluded success. A superseded run passes its
+    turn job and skips every other job, so it tested nothing."""
+    return any(j.get("conclusion") == "success"
+               and j["name"].rsplit(" / ", 1)[-1].strip().casefold() != TURN_JOB
+               for j in jobs)
 
 
 def green_main(repo: str, workflow: str) -> str:
-    """The newest commit on main whose `workflow` run for a push passed."""
+    """The newest commit on main whose `workflow` push run passed with work that ran."""
     rows = gh_json("run", "list", "-R", repo, "--workflow", workflow, "--branch", "main", "--event", "push",
-                   "--status", "success", "--limit", "1", "--json", "headSha")
-    if not rows:
-        raise SystemExit(f"no passing {workflow!r} run on main in {repo}")
-    return rows[0]["headSha"]
+                   "--status", "success", "--limit", "20", "--json", "databaseId,headSha")
+    for row in rows:
+        jobs = gh_json("run", "view", str(row["databaseId"]), "-R", repo, "--json", "jobs")["jobs"]
+        if did_work(jobs):
+            return row["headSha"]
+        say(f"skipping run {row['databaseId']} for {row['headSha'][:10]}: no job other than the main CI turn ran")
+    raise SystemExit(f"no passing {workflow!r} run on main in {repo} whose jobs ran (checked {len(rows)})")
 
 
 def cargo_check(root: Path) -> None:
@@ -226,18 +262,40 @@ def cargo_check(root: Path) -> None:
     sh("cargo", "metadata", "--locked", "--format-version", "1", cwd=root)
 
 
+def sync_contributor_credits(root: Path, repo: str) -> str:
+    """Refresh an existing offline fallback for the sync PR, after the release tree is prepared."""
+    if not (root / "contributors/contributors.json").is_file():
+        return ""
+    generator = Path(__file__).resolve().parents[1] / "actions/refresh-contributors/refresh_contributors.py"
+    result = subprocess.run([sys.executable, str(generator), "--repo", repo, "--directory", str(root)],
+                            env={**os.environ, "GITHUB_REF_NAME": "main"})
+    if result.returncode:
+        # The generator writes atomically. A failed metadata lookup cannot stop a release or erase the previous credits.
+        message = "Contributor refresh failed. The sync PR retains the previous offline credits."
+        say(message)
+        return message
+    return "The sync PR also refreshes the offline contributor credits from its main base."
+
+
 def commit(root: Path, message: str) -> str:
     sh("git", "commit", "-q", "-am", message, cwd=root)
     return sh("git", "rev-parse", "HEAD", cwd=root)
+
+
+def identity(draft: dict) -> tuple:
+    """What publishing relies on: draft state, target commit and the asset names."""
+    return draft["isDraft"], draft["targetCommitish"], tuple(sorted(a["name"] for a in draft["assets"]))
 
 
 def wait_and_publish(repo: str, sha: str, tag: str, previous: str = "", allow_fewer: bool = False) -> None:
     rid = None
     for _ in range(40):
         rows = gh_json("run", "list", "-R", repo, "--workflow", "release.yml", "--branch", "release",
-                       "--json", "databaseId,headSha", "--limit", "20")
-        rid = next((r["databaseId"] for r in rows if r["headSha"] == sha), None)
-        if rid:
+                       "--json", "databaseId,headSha,event", "--limit", "20")
+        # A dispatched test build at the same commit must not shadow the push run that cut the draft.
+        match = next((r for r in rows if r["headSha"] == sha and r["event"] == "push"), None)
+        if match:
+            rid = match["databaseId"]
             break
         time.sleep(15)
     if not rid:
@@ -250,9 +308,11 @@ def wait_and_publish(repo: str, sha: str, tag: str, previous: str = "", allow_fe
         bad = [j["name"] for j in run["jobs"] if j["conclusion"] not in ("success", "skipped")]
         raise SystemExit(f"release.yml {run['conclusion']}: {', '.join(bad)}. Rerun those jobs, then publish "
                          f"with: gh release edit {tag} -R {repo} --draft=false")
-    draft = gh_json("release", "view", tag, "-R", repo, "--json", "isDraft,assets")
+    draft = gh_json("release", "view", tag, "-R", repo, "--json", "isDraft,assets,targetCommitish")
     if not draft["isDraft"] or not draft["assets"]:
         raise SystemExit(f"{tag} is not a draft with assets; not publishing")
+    if draft["targetCommitish"] != sha:
+        raise SystemExit(f"{tag} targets {draft['targetCommitish']}, not {sha}: not publishing")
     # A build job that is skipped (an app turning a platform off, or anything else) leaves the
     # run green, so the draft must carry at least as many assets as the last release.
     if previous:
@@ -260,6 +320,10 @@ def wait_and_publish(repo: str, sha: str, tag: str, previous: str = "", allow_fe
         if len(draft["assets"]) < before and not allow_fewer:
             raise SystemExit(f"{tag} has {len(draft['assets'])} assets where {previous} had {before}: not publishing. "
                              f"Check the run, then publish by hand or rerun with --allow-fewer-assets.")
+    # Read the draft again right before publishing: it must still be the draft verified above.
+    fresh = gh_json("release", "view", tag, "-R", repo, "--json", "isDraft,assets,targetCommitish")
+    if identity(fresh) != identity(draft):
+        raise SystemExit(f"{tag} changed between the check and publishing (draft, target or assets): not publishing")
     sh("gh", "release", "edit", tag, "-R", repo, "--draft=false")
     say(f"published https://github.com/{repo}/releases/tag/{tag} ({len(draft['assets'])} assets)")
 
@@ -286,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
         if shutil.which(tool) is None:
             raise SystemExit(f"{tool} is needed")
 
-    last, title = last_release(a.repo) if not (a.version and a.title) else ("", a.title)
+    last, title = previous_release(a.repo, a.version, a.title)
     title = a.title or title
     version = a.version or next_version(last, a.part)
     tag = f"v{version}"
@@ -317,12 +381,14 @@ def main(argv: list[str] | None = None) -> int:
         head = sh("git", "rev-parse", "HEAD", cwd=work)
 
         sync = None
+        credits_note = ""
         if not a.no_sync:
             sh("git", "checkout", "-q", "-B", f"release-sync-{version}", "origin/main", cwd=work)
             on_main = workspace_version(work)
             if version_key(on_main) >= version_key(version):
                 say(f"main is at {on_main}, not behind {version}: no sync pull request")
             else:
+                credits_note = sync_contributor_credits(work, a.repo)
                 bump(work, version, members=workspace_members(work))
                 cargo_check(work)
                 sync = commit(work, f"Release: {title} {tag} on main")
@@ -337,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
             url = sh("gh", "pr", "create", "-R", a.repo, "--base", "main", "--head", f"release-sync-{version}",
                      "--title", f"Release: {title} {tag} on main", "--body",
                      f"Brings the {tag} version bump to main. The release was cut from {sha} with "
-                     f"`scripts/cut_release.py` (storytold/craft-common-actions); this changes only version strings.")
+                     f"`scripts/cut_release.py` (storytold/craft-common-actions). {credits_note}".rstrip())
             say(f"sync PR {url}")
             merge = subprocess.run(["gh", "pr", "merge", url, "--auto", "--squash"], capture_output=True, text=True)
             if merge.returncode == 0:

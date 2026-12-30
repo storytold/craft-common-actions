@@ -4,14 +4,29 @@ on:
     paths: [.github/workflows/photo-feature-comparison.yml]
 permissions:
   contents: read
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
 jobs:
   inventory:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
-          egress-policy: audit
+          # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            crates.io:443
+            index.crates.io:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: storytold/photocraft
@@ -22,6 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 057297bb0b0872244ac0910e640db8d87e46572f
+          rustup toolchain install stable --profile minimal --no-self-update
           cargo +stable --version
           sha256sum Cargo.toml Cargo.lock
           mkdir "$RUNNER_TEMP/photo-feature-comparison"

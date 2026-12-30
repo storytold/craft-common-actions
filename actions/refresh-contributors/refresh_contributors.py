@@ -2,7 +2,8 @@
 """Refresh release credits using local Git statistics and authenticated GitHub identities.
 
 Requires Python 3.11+, Git and gh. The existing snapshot is replaced atomically only
-after all collection and consent checks succeed; no commit or push is performed.
+after collection succeeds; unavailable permission checks leave dependent optional
+name preferences unverified. No commit or push is performed.
 """
 import argparse
 from datetime import datetime, timezone
@@ -69,7 +70,8 @@ def run(args, cwd, input_text=None):
     result = subprocess.run(args, cwd=cwd, input=input_text.encode("utf-8") if input_text is not None else None,
                             capture_output=True, timeout=600)
     if result.returncode:
-        raise RuntimeError(f"{args[0]} failed: {result.stderr.decode('utf-8', errors='replace').strip()}")
+        command = " ".join(args[:3]) if args[:2] == ["gh", "api"] else args[0]
+        raise RuntimeError(f"{command} failed: {result.stderr.decode('utf-8', errors='replace').strip()}")
     return result.stdout.decode("utf-8")
 
 
@@ -79,6 +81,63 @@ def api(root, endpoint, query, paginate=False):
     if paginate:
         args.append("--paginate")
     return [json.loads(line) for line in run(args, root).splitlines() if line.strip()]
+
+
+def direct_commit_nodes(root, repo, shas, fields):
+    """Isolate an unavailable author link without discarding another commit's identities."""
+    owner, name = repo.split("/")
+    objects = " ".join(f'c{i}: object(oid: "{sha}") {{ ... on Commit {{ {fields} }} }}'
+                       for i, sha in enumerate(shas))
+    query = ("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { "
+             + objects + " } }")
+    body = json.dumps(dict(query=query, variables=dict(owner=owner, name=name)))
+    try:
+        data = json.loads(run(["gh", "api", "graphql", "--input", "-"], root, input_text=body))["data"]["repository"]
+    except RuntimeError as error:
+        if "Not Found" not in str(error):
+            raise
+        if len(shas) > 1:
+            middle = len(shas) // 2
+            return (direct_commit_nodes(root, repo, shas[:middle], fields)
+                    + direct_commit_nodes(root, repo, shas[middle:], fields))
+        if " user { login }" not in fields:
+            raise
+        # Some accounts have a REST identity but their GraphQL user link is
+        # unavailable. Recover only a single-author commit whose attribution is exact.
+        node = direct_commit_nodes(root, repo, shas, fields.replace(" user { login }", ""))[0]
+        actors = node["authors"]["nodes"]
+        if (node["authors"]["pageInfo"]["hasNextPage"] or len(actors) != 1
+                or not node["author"].get("email") or actors[0].get("email") != node["author"]["email"]):
+            raise ValueError(f"Cannot recover complete co-author identities for {shas[0]}") from error
+        records = api(root, f"repos/{repo}/commits/{shas[0]}", "{sha, login: .author.login, kind: .author.type}")
+        if len(records) != 1 or records[0].get("sha") != shas[0]:
+            raise ValueError(f"Missing REST commit identity for {shas[0]}")
+        account = records[0]
+        if account["kind"] == "User" and (not isinstance(account["login"], str) or not account["login"]):
+            raise ValueError(f"Invalid REST account identity for {shas[0]}")
+        user = dict(login=account["login"]) if account["kind"] == "User" else None
+        node["author"]["user"] = user
+        actors[0]["user"] = user
+        return [node]
+    nodes = []
+    for i, sha in enumerate(shas):
+        node = data.get(f"c{i}")
+        if not node or node.get("oid") != sha:
+            raise ValueError(f"GitHub identity response is missing requested commit: {sha}")
+        nodes.append(node)
+    return nodes
+
+
+def remaining_commit_pages(root, repo, head, seen):
+    """Resolve every remaining reachable SHA when GitHub cannot page deep history."""
+    shas = [sha for sha in run(["git", "rev-list", head], root).splitlines() if sha not in seen]
+    if any(not re.fullmatch(r"[0-9a-f]{40,64}", sha) for sha in shas):
+        raise ValueError("Invalid commit ID in local history")
+    fields = """oid author { email user { login } } signature { state signer { login } }
+        authors(first: 100) { nodes { email user { login } } pageInfo { hasNextPage } }"""
+    for start in range(0, len(shas), 50):
+        batch = shas[start:start + 50]
+        yield dict(nodes=direct_commit_nodes(root, repo, batch, fields))
 
 
 def commit_authors(root, repo, head):
@@ -96,10 +155,23 @@ def commit_authors(root, repo, head):
     }"""
     identities, authors, linked, seen_cursors = {}, {}, {}, set()
     cursor = None
+    fallback_pages = None
     while True:
-        body = json.dumps(dict(query=query, variables=dict(owner=owner, name=name, head=head, cursor=cursor)))
-        data = json.loads(run(["gh", "api", "graphql", "--input", "-"], root, input_text=body))
-        page = data["data"]["repository"]["object"]["history"]
+        if fallback_pages is None:
+            body = json.dumps(dict(query=query, variables=dict(owner=owner, name=name, head=head, cursor=cursor)))
+            try:
+                data = json.loads(run(["gh", "api", "graphql", "--input", "-"], root, input_text=body))
+                page = data["data"]["repository"]["object"]["history"]
+            except RuntimeError as error:
+                if cursor is None or "Not Found" not in str(error):
+                    raise
+                print("Warning: GitHub history page unavailable; resolving remaining reachable commits directly", file=sys.stderr)
+                fallback_pages = iter(remaining_commit_pages(root, repo, head, identities))
+        if fallback_pages is not None:
+            try:
+                page = next(fallback_pages)
+            except StopIteration:
+                return identities, authors, linked
         for node in page["nodes"]:
             sha = node["oid"]
             if sha in identities:
@@ -126,6 +198,8 @@ def commit_authors(root, repo, head):
             identities[sha] = primary["login"] if signed_by_author else None
             linked[sha] = primary["login"] if primary and primary["login"] in people else None
             authors[sha] = {login.casefold(): login for login in people}
+        if fallback_pages is not None:
+            continue
         if not page["pageInfo"]["hasNextPage"]:
             return identities, authors, linked
         cursor = page["pageInfo"]["endCursor"]
@@ -326,7 +400,15 @@ def verified_people(root, repo, people, identities, pull_authors, head="HEAD", l
                 allowed = False
                 break
             if actor not in permissions:
-                permissions[actor] = single_value(root, f"repos/{repo}/collaborators/{actor}/permission", ".permission")
+                try:
+                    permissions[actor] = single_value(root, f"repos/{repo}/collaborators/{actor}/permission", ".permission")
+                except RuntimeError:
+                    # A release token can read history but cannot necessarily inspect
+                    # collaborators. Keep username/statistical credit; do not authorize
+                    # optional names without evidence of the writer's permission.
+                    permissions[actor] = None
+                    print(f"Warning: cannot verify repository permission for {actor}; "
+                          "dependent name preferences remain unverified", file=sys.stderr)
             if permissions[actor] not in ("admin", "write"):
                 allowed = False
                 break

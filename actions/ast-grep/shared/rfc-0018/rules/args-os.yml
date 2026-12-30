@@ -1,0 +1,250 @@
+id: args-os
+language: rust
+severity: error
+message: std::env::args() panics on an argument that isn't valid Unicode
+note: |
+  Read std::env::args_os() and let clap parse the OsStrings, so a Latin-1 file name reaches the
+  command (or is a usage error) instead of aborting before anything is printed (photocraft#1108).
+utils:
+  # The name `args` brought in from std::env by an import item, in each shape an import can take:
+  # `std::env::{args}`, `std::{env::{args}}`, `std::{env::args}` and the root group `{std::env::args}`.
+  # Each shape matches its own path structurally, so a `crate::local::{args}` group, a grouped
+  # `args as x` (a use_as_clause, not an identifier) or a sibling group never count.
+  # The std path is accepted with or without a leading `::`, and only at the root of an import: a
+  # `std` or `std::env` group, or a `std::env::args` path, nested under another group's prefix
+  # (`use crate::local::{std::env::args}`) is a different path and is not matched.
+  bare-group-member:
+    any:
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^(::)?std::env$' }
+          - has:
+              field: list
+              has: { kind: identifier, regex: '^args$' }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^(::)?std$' }
+          - has:
+              field: list
+              has:
+                any:
+                  - kind: scoped_use_list
+                    all:
+                      - has: { field: path, regex: '^env$' }
+                      - has:
+                          field: list
+                          has: { kind: identifier, regex: '^args$' }
+                  - kind: scoped_identifier
+                    regex: '^env::args$'
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
+      - kind: scoped_identifier
+        regex: '^(::)?std::env::args$'
+        inside: { kind: use_list, stopBy: neighbor }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
+  # The same shapes for `args as $F`, with $F bound by the call.
+  renamed-group-member:
+    any:
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^(::)?std::env$' }
+          - has:
+              field: list
+              has:
+                kind: use_as_clause
+                all:
+                  - has: { field: path, regex: '^args$' }
+                  - has: { field: alias, pattern: $F }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^(::)?std$' }
+          - has:
+              field: list
+              has:
+                any:
+                  - kind: scoped_use_list
+                    all:
+                      - has: { field: path, regex: '^env$' }
+                      - has:
+                          field: list
+                          has:
+                            kind: use_as_clause
+                            all:
+                              - has: { field: path, regex: '^args$' }
+                              - has: { field: alias, pattern: $F }
+                  - kind: use_as_clause
+                    all:
+                      - has: { field: path, regex: '^env::args$' }
+                      - has: { field: alias, pattern: $F }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
+      - kind: use_as_clause
+        inside: { kind: use_list, stopBy: neighbor }
+        all:
+          - has: { field: path, regex: '^(::)?std::env::args$' }
+          - has: { field: alias, pattern: $F }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
+  # The module `env` brought in from std by an import item, in the shapes `std::env` takes in a
+  # use: `use std::env;`, `std::{env}`, `std::env::{self}` and the root group `{std::env}`. Only
+  # such an import makes the short `env::args()` path std's; an `env` module of the app does not.
+  env-group-member:
+    any:
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^(::)?std$' }
+          - has:
+              field: list
+              has: { kind: identifier, regex: '^env$' }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
+      - kind: scoped_use_list
+        all:
+          - has: { field: path, regex: '^(::)?std::env$' }
+          - has:
+              field: list
+              has: { kind: self }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
+      - kind: scoped_identifier
+        regex: '^(::)?std::env$'
+        inside: { kind: use_list, stopBy: neighbor }
+        not:
+          inside: { kind: scoped_use_list, stopBy: end }
+rule:
+  any:
+    - pattern: std::env::args()
+    # A short `env::args()` only where `std::env` is imported under the name `env`, in the scope
+    # the import is visible in (see the scope note below).
+    - all:
+        - pattern: env::args()
+        - any:
+            - all:
+                - inside:
+                    kind: source_file
+                    stopBy: end
+                    has:
+                      kind: use_declaration
+                      any:
+                        - regex: '^(pub(\([^)]*\))?\s+)?use\s+(::)?std::env\s*;'
+                        - has:
+                            matches: env-group-member
+                            stopBy: end
+                - not:
+                    inside: { kind: mod_item, stopBy: end }
+            - inside:
+                kind: block
+                stopBy: { kind: mod_item }
+                has:
+                  kind: use_declaration
+                  any:
+                    - regex: '^(pub(\([^)]*\))?\s+)?use\s+(::)?std::env\s*;'
+                    - has:
+                        matches: env-group-member
+                        stopBy: end
+            - inside:
+                kind: mod_item
+                stopBy: { kind: mod_item }
+                has:
+                  kind: declaration_list
+                  has:
+                    kind: use_declaration
+                    any:
+                      - regex: '^(pub(\([^)]*\))?\s+)?use\s+(::)?std::env\s*;'
+                      - has:
+                          matches: env-group-member
+                          stopBy: end
+    # A bare args() only where an import of std::env::args under that name is visible at the call,
+    # not any function named args (`args as os_args` binds os_args, so a local args() stays valid).
+    #
+    # Scope: an import is visible in the file root or the block (or module body) that holds it as a
+    # direct item, and in what is nested inside that block. Each branch stops at the nearest
+    # `mod` boundary, because a child module does not see its parent's imports: a `mod` that
+    # defines its own args() is not matched by the root's import. Blocks are searched up to the
+    # enclosing `mod`; the module-body branch looks only at the nearest `mod`.
+    - all:
+        - pattern: args()
+        - any:
+            - all:
+                - inside:
+                    kind: source_file
+                    stopBy: end
+                    has:
+                      kind: use_declaration
+                      any:
+                        - regex: '^(pub(\([^)]*\))?\s+)?use\s+(::)?std::env::args\s*;'
+                        - has:
+                            matches: bare-group-member
+                            stopBy: end
+                - not:
+                    inside: { kind: mod_item, stopBy: end }
+            - inside:
+                kind: block
+                stopBy: { kind: mod_item }
+                has:
+                  kind: use_declaration
+                  any:
+                    - regex: '^(pub(\([^)]*\))?\s+)?use\s+(::)?std::env::args\s*;'
+                    - has:
+                        matches: bare-group-member
+                        stopBy: end
+            - inside:
+                kind: mod_item
+                stopBy: { kind: mod_item }
+                has:
+                  kind: declaration_list
+                  has:
+                    kind: use_declaration
+                    any:
+                      - regex: '^(pub(\([^)]*\))?\s+)?use\s+(::)?std::env::args\s*;'
+                      - has:
+                          matches: bare-group-member
+                          stopBy: end
+    # The renamed import: the call binds $F, then a visible import must bring std::env::args in as
+    # $F, alone or in a group. The same scope as above.
+    - all:
+        - pattern: $F()
+        - any:
+            - all:
+                - inside:
+                    kind: source_file
+                    stopBy: end
+                    has:
+                      any:
+                        - pattern: use std::env::args as $F;
+                        - pattern: use ::std::env::args as $F;
+                        - kind: use_declaration
+                          has:
+                            matches: renamed-group-member
+                            stopBy: end
+                - not:
+                    inside: { kind: mod_item, stopBy: end }
+            - inside:
+                kind: block
+                stopBy: { kind: mod_item }
+                has:
+                  any:
+                    - pattern: use std::env::args as $F;
+                    - pattern: use ::std::env::args as $F;
+                    - kind: use_declaration
+                      has:
+                        matches: renamed-group-member
+                        stopBy: end
+            - inside:
+                kind: mod_item
+                stopBy: { kind: mod_item }
+                has:
+                  kind: declaration_list
+                  has:
+                    any:
+                      - pattern: use std::env::args as $F;
+                      - pattern: use ::std::env::args as $F;
+                      - kind: use_declaration
+                        has:
+                          matches: renamed-group-member
+                          stopBy: end

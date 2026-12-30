@@ -79,7 +79,7 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                        CARGO_TARGET_DIR=str(target), GITHUB_WORKSPACE=str(guest),
                        REAL_RSYNC=shutil.which('rsync'), VERSION='1.0.0', INPUT_VERSION=input_version,
                        FAIL_BUILD=str(fail_build).lower(), WITH_CLI=str(with_cli).lower(), APP_NAME='fixture',
-                       ARCH=arch, CARGO_LOG=str(log))
+                       ARCH=arch, CARGO_LOG=str(log), HOST_BUILD='false')
             env.pop('CARGO_BUILD_TARGET', None)
             script = BUILD.replace('${{ inputs.app-name }}', 'fixture').replace('${{ matrix.arch }}', arch)
             script = script.replace('${{ steps.cargo-cache.outcome }}', 'failure')
@@ -137,6 +137,197 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                 if code:
                     self.assertIn('must honor CARGO_BUILD_TARGET', result[4])
 
+
+class FreeBSDHostBuildTests(unittest.TestCase):
+    """The steps that take the programs compiled on Linux into the guest and package them there."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.tools = self.root / 'tools'
+        self.tools.mkdir()
+        self.tool('git', 'exit 0')
+        self.tool('ssh', 'shift; exec sh -c "$1"')  # ssh freebsd COMMAND
+        self.tool('cargo', 'echo "$*" >> "$CARGO_LOG"')
+        self.log = self.root / 'cargo.log'
+
+    def tool(self, name, script):
+        path = self.tools / name
+        path.write_text(f'#!/bin/sh\n{script}\n')
+        path.chmod(0o755)
+
+    def run_step(self, name, shell, arch='x86_64', job='freebsd', **variables):
+        script = next(step['run'] for step in DATA['jobs'][job]['steps'] if step.get('name') == name)
+        script = script.replace('${{ steps.cargo-cache.outcome }}', 'skipped').replace('/var/tmp/', f'{self.root}/')
+        env = dict(os.environ, HOME=str(self.root), PATH=f"{self.tools}{os.pathsep}{os.environ['PATH']}",
+                   APP_NAME='fixture', ARCH=arch, VERSION='1.0.0', INPUT_VERSION='', HOST_BUILD='true',
+                   CARGO_TARGET_DIR=str(self.root / 'craft-target'), CARGO_LOG=str(self.log))
+        env.pop('CARGO_BUILD_TARGET', None)
+        env.pop('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', None)
+        env.update(variables)
+        return subprocess.run([shell, '-e', '-c', script], cwd=self.root, env=env, capture_output=True, text=True)
+
+    def test_the_guest_packages_the_programs_compiled_on_linux(self):
+        script = self.root / 'packaging/freebsd/package.sh'
+        script.parent.mkdir(parents=True)
+        self.assertIn('HOST_BUILD', VM['with']['envs'].split())  # The guest sees only forwarded variables.
+        script.write_text('''set -eu
+[ "$*" = --skip-build ] || cargo build
+bin="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
+[ -x "$bin/fixture" ] && [ -x "$bin/fixture-cli" ]
+mkdir -p dist/release
+tar -C "$bin" -czf "dist/release/fixture-$VERSION-freebsd-$ARCH.tar.gz" fixture fixture-cli
+''')
+        (self.root / 'craft-cross').mkdir()
+        for arch in ('x86_64', 'aarch64'):
+            with self.subTest(arch=arch):
+                if arch == 'aarch64':
+                    (self.root / 'craft-cross/env').write_text('export CARGO_BUILD_TARGET=aarch64-unknown-freebsd\n')
+                programs = self.root / 'craft-freebsd-binaries'
+                programs.mkdir()
+                for name in ('fixture', 'fixture-cli'):
+                    (programs / name).write_text(f'{name} for {arch}')
+                copied = self.run_step('Copy the programs compiled on Linux to the guest', 'bash', arch)
+                self.assertEqual(copied.returncode, 0, copied.stderr)
+                packaged = self.run_step('Build and package', 'sh', arch)
+                self.assertEqual(packaged.returncode, 0, packaged.stderr)
+                with tarfile.open(self.root / f'dist/release/fixture-1.0.0-freebsd-{arch}.tar.gz') as archive:
+                    self.assertEqual(archive.extractfile('fixture').read().decode(), f'fixture for {arch}')
+                self.assertFalse(self.log.exists(), 'the guest compiled the programs again')
+                shutil.rmtree(self.root / 'dist')
+        # A script that accepts --skip-build and builds all the same.
+        script.write_text('echo rebuilt > "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/fixture"\n' + script.read_text())
+        rebuilt = self.run_step('Build and package', 'sh', 'aarch64')
+        self.assertNotEqual(rebuilt.returncode, 0)
+        self.assertIn('changed the programs', rebuilt.stderr)
+
+    def test_a_failed_copy_to_the_guest_fails_the_step(self):
+        (self.root / 'craft-freebsd-binaries').mkdir()
+        (self.root / 'craft-freebsd-binaries/fixture').touch()
+        self.tool('ssh', 'cat >/dev/null; exit 255')
+        result = self.run_step('Copy the programs compiled on Linux to the guest', 'bash')
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_a_program_that_does_not_start_on_freebsd_stops_the_release(self):
+        release = self.root / 'craft-target/release'
+        release.mkdir(parents=True)
+        (release / 'fixture').touch()
+        cli = release / 'fixture-cli'
+        found = 'echo "libc.so.7 => /lib/libc.so.7 (0x1)"'
+        missing = 'case "$1" in *-cli) ;; *) echo "libgtk-3.so.0 => not found (0)" ;; esac'
+        for name, ldd, status, expected in (('starts', found, 0, True), ('missing library', missing, 0, False),
+                                            ('ldd fails', 'exit 1', 0, False), ('CLI fails', found, 3, False)):
+            with self.subTest(name):
+                self.tool('ldd', ldd)
+                cli.write_text(f'#!/bin/sh\nexit {status}\n')
+                cli.chmod(0o755)
+                result = self.run_step('Start the programs compiled on Linux', 'sh')
+                self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+
+    def test_an_app_that_cannot_package_prebuilt_programs_fails_before_the_compile(self):
+        script = self.root / 'packaging/freebsd/package.sh'
+        script.parent.mkdir(parents=True)
+        for arch, text, expected in (('x86_64', None, False), ('x86_64', 'cargo build', False),
+                                     ('riscv64', '--skip-build) SKIP=1', False), ('aarch64', '--skip-build) SKIP=1', True)):
+            with self.subTest(arch=arch, text=text):
+                if text is not None:
+                    script.write_text(text + '\n')
+                result = self.run_step('Check the FreeBSD host build inputs', 'bash', arch, job='freebsd-build')
+                self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+
+    def test_the_linux_build_uses_the_guests_codegen_units(self):
+        self.tool('cargo', 'echo "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS" > "$CARGO_LOG"')
+        release = self.root / 'target/x86_64-unknown-freebsd/release'
+        release.mkdir(parents=True)
+        (release / 'fixture').touch()
+        name = 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS'
+        # The upload would accept one program without the other.
+        self.assertNotEqual(self.run_step('Build the FreeBSD programs', 'bash', job='freebsd-build',
+                                          CARGO_BUILD_TARGET='x86_64-unknown-freebsd').returncode, 0)
+        (release / 'fixture-cli').touch()
+        for given, expected in (({}, '16'), ({name: '4'}, '4')):
+            with self.subTest(given=given):
+                result = self.run_step('Build the FreeBSD programs', 'bash', job='freebsd-build',
+                                       CARGO_BUILD_TARGET='x86_64-unknown-freebsd', **given)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.log.read_text().strip(), expected)
+
+    def test_the_version_override_runs_on_the_linux_machine(self):
+        self.tool('cargo', 'echo "${CARGO_BUILD_TARGET:-host} $*" >> "$CARGO_LOG"; [ "$1" = run ]')
+        result = self.run_step('Apply version override', 'bash', job='freebsd-build',
+                               CARGO_BUILD_TARGET='x86_64-unknown-freebsd')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(),
+                         ['host xtask version set 1.0.0', 'host run --locked -q -p xtask -- version set 1.0.0'])
+
+
+VM = next(step for step in STEPS if str(step.get('uses', '')).startswith('step-security/freebsd-vm@'))
+CI = yaml.load((ROOT / '.github/workflows/freebsd.yml').read_text(), Loader=yaml.BaseLoader)
+CI_VM = next(step for step in CI['jobs']['freebsd']['steps'] if str(step.get('uses', '')).startswith('step-security/freebsd-vm@'))
+
+
+def arc_block(prepare):
+    """The guest memory guard: from the ARC comment through its closing fi."""
+    start = prepare.index('if [ "$(uname -s)" = FreeBSD ]; then')
+    return prepare[start:prepare.index('\nfi\n', start)+4]
+
+
+class FreeBSDReleaseMemoryTests(unittest.TestCase):
+    def test_release_guest_caps_the_zfs_arc_like_ci_before_any_build(self):
+        prepare = VM['with']['prepare']
+        self.assertIn('sysctl vfs.zfs.arc_max=1073741824', prepare)
+        self.assertIn('sysctl vm.pageout_oom_seq=120', arc_block(prepare))
+        self.assertEqual(arc_block(prepare), arc_block(CI_VM['with']['prepare']))
+        self.assertLess(prepare.index('vfs.zfs.arc_max'), prepare.index('pkg install'))
+        self.assertLess(prepare.index('vm.pageout_oom_seq'), prepare.index('pkg install'))
+
+    def test_only_freebsd_codegen_units_override_reaches_the_guest(self):
+        # The one release-profile change: codegen units for the FreeBSD guest's lower link memory,
+        # 16 unless the codegen-units input is set (test_release_inputs runs the guest step).
+        env = DATA['jobs']['freebsd']['env']
+        overrides = [key for key in env if key.startswith('CARGO_PROFILE_')]
+        self.assertEqual(overrides, ['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'])
+        self.assertIn('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', VM['with']['envs'].split())
+        self.assertEqual([name for name in VM['with']['envs'].split() if name.startswith('CARGO_PROFILE_')],
+                         ['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'])
+        # No other job sets a profile override, and the FreeBSD job has no LTO override.
+        for name, job in DATA['jobs'].items():
+            keys = [key for key in (job.get('env') or {}) if key.startswith('CARGO_PROFILE_')]
+            self.assertEqual(keys, ['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'] if name == 'freebsd' else [], name)
+            for step in job.get('steps', []):
+                self.assertFalse([key for key in (step.get('env') or {}) if key.startswith('CARGO_PROFILE_')], name)
+        self.assertNotIn('LTO', ' '.join(env))
+
+    def test_vm_size_build_jobs_and_release_profile_are_unchanged(self):
+        self.assertEqual((VM['with']['cpu'], VM['with']['mem']), ('4', '20480'))
+        self.assertEqual(DATA['jobs']['freebsd']['env']['CARGO_BUILD_JOBS'], '4')
+        for text in (VM['with']['prepare'], BUILD):
+            text = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+            for forbidden in ('mdconfig', 'swapon', 'CARGO_PROFILE_RELEASE', 'codegen-units', 'lto', 'thinlto'):
+                self.assertNotIn(forbidden, text)  # No ZFS-backed swap file; LTO settings stay the app's.
+
+    def test_host_swap_backs_the_guest_memory_in_both_workflows(self):
+        # The 20 GB guest is larger than the runner's RAM: a host swap file on ext4 must be
+        # enabled before the VM starts, in the release job and in the shared CI job.
+        for steps, vm in ((STEPS, VM), (CI['jobs']['freebsd']['steps'], CI_VM)):
+            self.assertEqual(vm['with']['mem'], '20480')
+            names = [step.get('name') for step in steps]
+            swap = names.index('Add host swap for the VM')
+            self.assertLess(swap, steps.index(vm))
+            # Unused toolchains are reclaimed before the swap file takes 16 GB of the root filesystem.
+            self.assertLess(names.index('Reclaim unused hosted toolchains'), swap)
+            # The whole script, in order: the file is formatted and enabled, and nothing else runs.
+            lines = [line.strip() for line in steps[swap]['run'].splitlines() if line.strip()]
+            self.assertEqual(lines, [
+                'set -euo pipefail',
+                'sudo fallocate -l 16G /craft-vm-swap',
+                'sudo chmod 600 /craft-vm-swap',
+                'sudo mkswap /craft-vm-swap >/dev/null',
+                'sudo swapon /craft-vm-swap',
+                'swapon --show',
+                'free -b',
+            ])
 
 if __name__ == '__main__':
     unittest.main()

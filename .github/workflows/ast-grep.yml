@@ -11,6 +11,11 @@ on:
         type: string
         required: false
         default: "sgconfig.yml"
+      shared-rules:
+        description: "Rule sets of the action's shared rules, separated by spaces: rfc-0018 and rfc-0018-string-error. Set config to an empty string to use them alone"
+        type: string
+        required: false
+        default: ""
       paths:
         description: "Paths to scan, relative to the repository root, separated by spaces or newlines"
         type: string
@@ -30,13 +35,23 @@ on:
 permissions:
   contents: read
 
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   scan:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -56,6 +71,7 @@ jobs:
         uses: $/actions/ast-grep
         with:
           config: ${{ inputs.config }}
+          shared-rules: ${{ inputs.shared-rules }}
           paths: ${{ inputs.paths }}
           version: ${{ inputs.version }}
           sha256: ${{ inputs.sha256 }}
