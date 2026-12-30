@@ -2,6 +2,8 @@
 from pathlib import Path
 import re
 import sys
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -96,6 +98,44 @@ class ReusableLockfileVerifierTests(unittest.TestCase):
                 self.assertIn('--verify', runs)
                 for writing in ('--relock', '--accept-moved', '--migrate-local-actions', 'git push'):
                     self.assertNotIn(writing, runs)
+
+    def test_unlocked_shared_step_checks_quoted_keys_and_nested_actions(self):
+        steps = _verifier()['jobs']['lockfile']['steps']
+        run = next(step['run'] for step in steps if step.get('name') == 'Verify the lockfile')
+        # Exercise the same parser as CI on an app with only an unlocked workflow.
+        # No downloader, network or third-party code is needed.
+        parser = run.split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / '.github/workflows'
+            folder.mkdir(parents=True)
+            (folder / 'actions.lock').write_text('dependencies: {}\nworkflows: {}\n')
+            wf = folder / 'ci.yaml'
+            shared = 'storytold/craft-common-actions/actions/cache-prune@main'
+            yaml_text = f"""jobs:
+  test:
+    steps:
+      - 'uses': "{shared}"
+      - uses: ./local
+"""
+            wf.write_text(yaml_text)
+            local = Path(tmp) / 'local'
+            local.mkdir()
+            spec = local / 'action.yml'
+
+            def verify():
+                return subprocess.run([sys.executable, '-c', parser, 'unused'], cwd=tmp,
+                                      capture_output=True, text=True)
+
+            sha = 'a' * 40
+            spec.write_text(f'runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@{sha}\n')
+            result = verify()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            spec.write_text(f'runs:\n  using: composite\n  steps:\n    - "uses": actions/checkout@v7 # @{sha}\n')
+            self.assertIn('inline commit SHAs', verify().stderr)
+            wf.write_text(yaml_text.replace('@main', '@' + sha))
+            self.assertIn('craft-common-actions at main', verify().stderr)
+            wf.write_text(yaml_text + '  other:\n    uses: vendor/repo/.github/workflows/ci.yml@v1\n')
+            self.assertIn('external workflow calls', verify().stderr)
 
     def test_tool_is_pinned_by_version_and_checksum(self):
         steps = [s for job in _verifier()['jobs'].values() for s in job['steps']]

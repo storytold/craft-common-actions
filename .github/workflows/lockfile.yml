@@ -64,13 +64,12 @@ jobs:
           from pathlib import Path
           import re
           import subprocess
+          import shlex
           import yaml
 
           root = Path('.github/workflows')
           shared = 'storytold/craft-common-actions'
           lock = yaml.load((root / 'actions.lock').read_text(), Loader=yaml.BaseLoader)
-          if any(dep.lower().startswith(shared + '@') for dep in lock['dependencies']):
-              raise SystemExit('Remove craft-common-actions from actions.lock so callers follow main')
 
           locked = []
           for path in sorted(root.iterdir()):
@@ -88,7 +87,7 @@ jobs:
                           raise SystemExit(f'{path} needs a full commit SHA for external workflow calls')
                   for step in job.get('steps', []):
                       ref = step.get('uses', '')
-                      if not ref or ref.startswith(('./', '$/', 'docker://')):
+                      if not ref:
                           continue
                       if ref.lower().startswith(shared + '/'):
                           if not ref.endswith('@main'):
@@ -97,11 +96,36 @@ jobs:
                       else:
                           remote.append(ref)
               if shared_step:
-                  if any(not re.fullmatch(r'[^@]+@[0-9a-f]{40}', ref) for ref in remote):
-                      raise SystemExit(f'{path} needs inline commit SHAs for third-party actions')
+                  # A local composite can itself use remote steps. Check the entire chain
+                  # without running any code or following a path outside the checkout.
+                  checked = set()
+                  while remote:
+                      ref = remote.pop()
+                      if ref.startswith(('./', '$/')):
+                          local = (Path.cwd() / ref[2:]).resolve()
+                          local.relative_to(Path.cwd())
+                          if local in checked:
+                              continue
+                          checked.add(local)
+                          spec = local / 'action.yml'
+                          if not spec.is_file():
+                              spec = local / 'action.yaml'
+                          spec.resolve().relative_to(Path.cwd())
+                          runs = yaml.load(spec.read_text(), Loader=yaml.BaseLoader)['runs']
+                          remote.extend(step['uses'] for step in runs.get('steps', []) if 'uses' in step)
+                      elif ref.lower().startswith(shared + '/'):
+                          if not ref.endswith('@main'):
+                              raise SystemExit(f'{path} must use craft-common-actions at main')
+                      elif not re.fullmatch(r'(?:docker://[^@]+@sha256:[0-9a-f]{64}|[^@]+@[0-9a-f]{40})', ref):
+                          raise SystemExit(f'{path} needs inline commit SHAs for third-party actions')
               else:
                   locked.append(str(path))
 
+          # Print the exact selection so local regeneration never pins shared steps.
+          if locked:
+              print('Regenerate from the repo root with ' + shlex.join(['gh', 'actions-lock', *locked]), flush=True)
+          if any(dep.lower().startswith(shared + '@') for dep in (lock.get('dependencies') or {})):
+              raise SystemExit('Remove craft-common-actions from actions.lock so callers follow main')
           if set(locked) != set(lock['workflows']):
               raise SystemExit('Regenerate actions.lock for the workflows without shared action steps')
           if locked:
