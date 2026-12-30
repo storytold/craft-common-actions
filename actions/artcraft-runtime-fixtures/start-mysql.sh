@@ -9,7 +9,9 @@ if [ -e "$socket" ] || [ -L "$socket" ]; then
 fi
 # Not under RUNNER_TEMP: the runner image confines mysqld with AppArmor, which denies it that
 # path (errno 13 for a directory the runner owns) and allows the temporary directory.
-root="$(mktemp -d "${TMPDIR:-/tmp}/artcraft-mysql.XXXXXX")"
+# Canonical base: cleanup.py compares the parent against the resolved temporary directory.
+base="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+root="$(mktemp -d "$base/artcraft-mysql.XXXXXX")"
 chmod 700 "$root"
 export ARTCRAFT_MYSQL_ROOT="$root"
 echo "ARTCRAFT_MYSQL_ROOT=$root" >> "$GITHUB_ENV"
@@ -39,6 +41,8 @@ for attempt in $(seq 1 60); do
       echo "::error::Unexpected MySQL data directory" >&2
       exit 1
     fi
+    # cleanup.py removes a leftover socket only when its inode matches this record.
+    stat -c %i "$socket" > "$root/socket-inode"
     echo "Isolated socket-only MySQL fixture ready"
     exit 0
   fi

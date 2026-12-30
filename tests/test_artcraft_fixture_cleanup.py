@@ -1,6 +1,7 @@
 """Cleanup rejects hostile directory/PID inputs without signaling anything."""
 from pathlib import Path
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,25 @@ class CleanupTests(unittest.TestCase):
             (root / 'process-start').write_text('incorrect')
             self.assertNotEqual(self.run_cleanup(base, root).returncode, 0)
             self.assertTrue(root.exists())
+
+    def test_leftover_socket_removed_only_when_it_is_the_recorded_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            sock = base / 'mysql.sock'
+            listener = socket.socket(socket.AF_UNIX)
+            self.addCleanup(listener.close)
+            listener.bind(str(sock))
+            script = SCRIPT.read_text().replace('Path("/tmp/mysql.sock")', f'Path("{sock}")')
+            inode = sock.lstat().st_ino
+            for recorded, kept in [(inode + 1, True), (inode, False)]:
+                root = base / 'artcraft-mysql.ABC123'
+                root.mkdir()
+                (root / 'socket-inode').write_text(str(recorded))
+                env = {**os.environ, 'TMPDIR': str(base), 'ARTCRAFT_MYSQL_ROOT': str(root)}
+                p = subprocess.run([sys.executable, '-c', script], env=env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertFalse(root.exists())
+                self.assertEqual(sock.exists(), kept)
 
 if __name__ == '__main__':
     unittest.main()

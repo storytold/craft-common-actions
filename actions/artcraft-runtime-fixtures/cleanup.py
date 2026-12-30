@@ -4,8 +4,10 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import tempfile
+import stat
 import time
+
+SOCKET = Path("/tmp/mysql.sock")  # the fixed path start-mysql.sh uses
 
 
 def cleanup():
@@ -13,7 +15,8 @@ def cleanup():
     if not raw:
         return
     root = Path(raw)
-    base = Path(tempfile.gettempdir()).resolve(strict=True)  # where start-mysql.sh creates it
+    # Same selection as start-mysql.sh's ${TMPDIR:-/tmp}; tempfile.gettempdir() also reads TEMP and TMP.
+    base = Path(os.environ.get("TMPDIR") or "/tmp").resolve(strict=True)
     if (not root.is_absolute() or root.parent != base
             or not re.fullmatch(r"artcraft-mysql\.[A-Za-z0-9]{6}", root.name)
             or root.is_symlink()):
@@ -49,6 +52,14 @@ def cleanup():
                 time.sleep(0.1)
             else:
                 raise RuntimeError("MySQL did not stop; preserving fixture")
+    # A killed mysqld leaves its socket behind. Remove it only when it is the one
+    # start-mysql.sh recorded for this fixture, never an unrelated server's.
+    inode = root / "socket-inode"
+    if inode.is_file() and not inode.is_symlink() and SOCKET.is_socket():
+        st = os.lstat(SOCKET)
+        if (stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+                and inode.read_text().strip() == str(st.st_ino)):
+            SOCKET.unlink()
     shutil.rmtree(root)
 
 
