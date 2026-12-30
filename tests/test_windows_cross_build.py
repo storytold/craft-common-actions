@@ -3,6 +3,7 @@
 test-windows-cross-build.yml runs the action, compiles a crate with it and runs the tests on Windows."""
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ class WindowsCrossBuildTests(unittest.TestCase):
         self.bin = self.root / 'path'
         self.output = self.root / 'output'
         self.env = dict(os.environ, PATH=f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
-                        GITHUB_ACTION_PATH=str(ACTION), GITHUB_ENV=str(self.root / 'env'),
+                        GITHUB_ACTION_PATH=str(ACTION), GITHUB_WORKSPACE=str(self.root), GITHUB_ENV=str(self.root / 'env'),
                         GITHUB_PATH=str(self.root / 'paths'), GITHUB_OUTPUT=str(self.output))
 
     def program(self, path, body='exit 0'):
@@ -44,15 +45,27 @@ class WindowsCrossBuildTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
                 self.assertEqual(self.output.read_text(encoding='utf-8').startswith('key='), accepted)
 
-    def test_a_download_with_another_checksum_leaves_the_folder_as_it_was(self):
+    def test_a_failed_download_or_unpacking_leaves_the_folder_as_it_was(self):
         self.program(self.bin / 'curl', 'while [ "$1" != -o ]; do shift; done; echo other > "$2"')
         sdk = self.root / 'sdk'
         sdk.mkdir()
         (sdk / 'kept').touch()
-        result = self.run_bash(ACTION / 'sdk.sh', sdk)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('FAILED', result.stdout)
-        self.assertTrue((sdk / 'kept').is_file())
+        with self.subTest('another checksum'):
+            result = self.run_bash(ACTION / 'sdk.sh', sdk)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('FAILED', result.stdout)
+            self.assertTrue((sdk / 'kept').is_file())
+        # The checksums pass from here on, and tar unpacks an xwin that writes a part and fails.
+        self.program(self.bin / 'sha256sum')
+        self.program(self.root / 'xwin', 'echo ran\nwhile [ "$1" != --output ]; do shift; done\n'
+                                         'mkdir -p "$2"; touch "$2/partial"; exit 3')
+        version = re.search(r'(?m)^xwin_version=(\S+)$', (ACTION / 'sdk.sh').read_text(encoding='utf-8'))[1]
+        self.program(self.bin / 'tar', f'dir="$4/xwin-{version}-x86_64-unknown-linux-musl"\n'
+                                       'mkdir "$dir"; cp "$XWIN" "$dir/xwin"')
+        with self.subTest('xwin fails'):
+            result = self.run_bash(ACTION / 'sdk.sh', sdk, XWIN=str(self.root / 'xwin'))
+            self.assertEqual((result.returncode, result.stdout), (3, 'ran\n'), result.stderr)
+            self.assertEqual([path.name for path in sdk.iterdir()], ['kept'])
 
     def test_all_tools_come_from_the_release_clang_names(self):
         llvm = self.root / 'llvm-18/bin'
@@ -74,6 +87,10 @@ class WindowsCrossBuildTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('has no llvm-lib', result.stdout)
         self.assertFalse((self.root / 'env').exists())
+
+        result = self.run_bash(ACTION / 'environment.sh', windows, PATH=str(self.root / 'empty'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('clang is not on PATH', result.stdout)
 
 
 if __name__ == '__main__':

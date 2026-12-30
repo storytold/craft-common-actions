@@ -4,12 +4,18 @@ on:
   pull_request:
     paths:
       - actions/windows-cross-build/**
+      - actions/configure-apt-mirrors/**
+      - actions/install-apt-packages/**
+      - actions/rust-channel/**
       - tests/fixtures/windows-cross-build/**
       - .github/workflows/test-windows-cross-build.yml
   push:
     branches: [main]
     paths:
       - actions/windows-cross-build/**
+      - actions/configure-apt-mirrors/**
+      - actions/install-apt-packages/**
+      - actions/rust-channel/**
       - tests/fixtures/windows-cross-build/**
       - .github/workflows/test-windows-cross-build.yml
   workflow_dispatch:

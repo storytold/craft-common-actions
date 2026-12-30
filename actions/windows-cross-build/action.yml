@@ -19,8 +19,9 @@ runs:
           echo "::error::windows-cross-build needs an x86-64 Linux runner, not $RUNNER_OS $RUNNER_ARCH"
           exit 1
         fi
-        # sdk.sh holds every pinned version and checksum, so a new pin gets a new entry.
-        hash=$(sha256sum < "$GITHUB_ACTION_PATH/sdk.sh")
+        # sdk.sh holds the SDK's pinned versions and checksums, so a new pin gets a new entry. The entry
+        # stores the folder relative to the workspace, so it only fits runners with the same workspace path.
+        hash=$({ cat "$GITHUB_ACTION_PATH/sdk.sh"; echo "$GITHUB_WORKSPACE"; } | sha256sum)
         echo "key=windows-sdk-v1-${hash%% *}" >> "$GITHUB_OUTPUT"
     - name: Install clang, lld and nasm
       shell: bash

@@ -8,7 +8,11 @@ root=${1:?usage: environment.sh <root>}
 sdk=$root/sdk
 bin=$root/bin
 # One LLVM release for all tools, the one `clang` names.
-llvm=$(dirname "$(readlink -f "$(command -v clang)")")
+if ! clang=$(command -v clang); then
+  echo "::error::windows-cross-build: clang is not on PATH"
+  exit 1
+fi
+llvm=$(dirname "$(readlink -f "$clang")")
 
 mkdir -p "$bin"
 # clang works as clang-cl under that name; Ubuntu ships the name only in clang-tools.
