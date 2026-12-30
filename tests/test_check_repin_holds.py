@@ -1,0 +1,205 @@
+"""The craft-libs repin hold check, run on small checkouts with a stand-in GitHub API."""
+from contextlib import redirect_stdout
+from pathlib import Path
+import base64
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.error
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "actions/check-repin-holds"))
+import check_repin_holds  # noqa: E402
+from check_pins import GitHub  # noqa: E402
+
+BEFORE, HELD, UNKNOWN = "a" * 40, "b" * 40, "c" * 40
+HOLDS = """
+[[hold]]
+id = "theme-id"
+pr = 9481
+apps = ["photocraft"]
+reason = "The grey moved."
+"""
+LIFT = '[workspace.metadata.craft-libs.lifted-holds]\ntheme-id = "a_saved_grey_stays_grey"\n'
+TEST = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a_saved_grey_stays_grey() {}\n}\n"
+
+
+def source(rev, repo="storytold/craft-libs"):
+    return f"git+https://github.com/{repo}?rev={rev}#{rev}"
+
+
+class CheckRepinHoldsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.requests = []
+        self.holds = HOLDS
+        self.failure = None
+        self.write("Cargo.toml", "[workspace]\n")
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def pin(self, *sources):
+        self.write("Cargo.lock", "version = 4\n" + "".join(
+            f'\n[[package]]\nname = "dep{i}"\nversion = "0.1.0"\nsource = "{each}"\n' for i, each in enumerate(sources)))
+
+    def answer(self, path):
+        """craft-libs as GitHub shows it: BEFORE has no hold file, HELD has self.holds, no other commit exists."""
+        self.requests.append(path)
+        if self.failure:
+            raise self.failure
+        place, _, rev = path.partition("?ref=")
+        if place.endswith("/contents") and rev in (BEFORE, HELD):
+            return [{"name": "Cargo.toml"}] + ([{"name": "repin-holds.toml"}] if rev == HELD else [])
+        if place.endswith("/contents/repin-holds.toml") and rev == HELD:
+            return {"content": base64.encodebytes(self.holds.encode()).decode()}
+        raise urllib.error.HTTPError(path, 404, "Not Found", {}, io.BytesIO(b""))
+
+    def run_check(self, app="photocraft", **env):
+        output = io.StringIO()
+        api = GitHub(opener=self.answer, sleep=lambda seconds: None)
+        with redirect_stdout(output), patch.dict(os.environ, {"GITHUB_ACTIONS": "", "GITHUB_REPOSITORY": f"storytold/{app}", **env}):
+            code = check_repin_holds.main(["--directory", str(self.root)], api=api)
+        return code, output.getvalue()
+
+    def test_a_revision_from_before_the_hold_passes(self):
+        self.pin(source(BEFORE))
+        self.assertEqual(self.run_check()[0], 0)
+
+    def test_a_held_app_fails_and_is_told_how_to_lift_the_hold(self):
+        self.pin(source(HELD))
+        code, output = self.run_check()
+        self.assertEqual(code, 1)
+        for part in ("photocraft", HELD[:10], "theme-id", "craft-libs/pull/9481", "The grey moved.", "lifted-holds"):
+            self.assertIn(part, output)
+
+    def test_an_app_the_hold_does_not_name_passes(self):
+        self.pin(source(HELD))
+        self.assertEqual(self.run_check("boxcraft")[0], 0)
+
+    def test_one_held_revision_among_several_fails(self):
+        self.pin(source(BEFORE), source(HELD))
+        self.assertEqual(self.run_check()[0], 1)
+
+    def test_a_fork_of_craft_libs_is_read_too(self):
+        self.pin(source(HELD, "someone/craft-libs"))
+        self.assertEqual(self.run_check()[0], 1)
+        self.assertTrue(all(path.startswith("/repos/someone/craft-libs/") for path in self.requests))
+
+    def test_a_running_test_lifts_the_hold(self):
+        self.pin(source(HELD))
+        self.write("Cargo.toml", LIFT)
+        self.write("crates/ui/src/theme.rs", TEST)
+        self.assertEqual(self.run_check()[0], 0)
+
+    def test_only_a_test_that_runs_lifts_the_hold(self):
+        self.pin(source(HELD))
+        self.write("Cargo.toml", LIFT)
+        for name, code in {
+            "no such function": "fn other() {}\n",
+            "not a test": TEST.replace("    #[test]\n", ""),
+            "a helper of the test build": TEST.replace("#[test]", "#[cfg(test)]"),
+            "commented out": TEST.replace("    #[test]\n    fn", "    // #[test]\n    // fn"),
+            "ignored": TEST.replace("#[test]\n", "#[test]\n    // slow\n    #[ignore = \"slow\"]\n"),
+            "ignored on one system": TEST.replace("#[test]\n", "#[test]\n    #[cfg_attr(windows, ignore)]\n"),
+        }.items():
+            with self.subTest(name):
+                self.write("crates/ui/src/theme.rs", code)
+                self.assertEqual(self.run_check()[0], 1)
+
+    def test_lifting_another_hold_lifts_nothing(self):
+        self.pin(source(HELD))
+        self.write("Cargo.toml", LIFT.replace("theme-id", "other-hold"))
+        self.write("crates/ui/src/theme.rs", TEST)
+        self.assertEqual(self.run_check()[0], 1)
+
+    def test_a_lift_that_names_no_test_function_fails(self):
+        self.pin(source(HELD))
+        self.write("crates/ui/src/theme.rs", TEST)
+        for value in ('""', "true", '".*"'):
+            with self.subTest(value):
+                self.write("Cargo.toml", LIFT.replace('"a_saved_grey_stays_grey"', value))
+                self.assertEqual(self.run_check()[0], 1)
+
+    def test_a_revision_github_does_not_know_fails(self):
+        self.pin(source(UNKNOWN))
+        code, output = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("does not know", output)
+
+    def test_no_answer_from_github_fails(self):
+        self.pin(source(HELD))
+        self.failure = urllib.error.URLError("no route")
+        self.assertEqual(self.run_check()[0], 1)
+
+    def test_a_hold_file_that_could_be_misread_fails(self):
+        self.pin(source(HELD))
+        for name, holds in {
+            "not TOML": "[[hold",
+            "a misspelled table": HOLDS.replace("[[hold]]", "[[holds]]"),
+            "a misspelled key": HOLDS.replace("apps", "app"),
+            "an app in capitals": HOLDS.replace("photocraft", "PhotoCraft"),
+            "apps as text": HOLDS.replace('["photocraft"]', '"photocraft"'),
+        }.items():
+            with self.subTest(name):
+                self.holds = holds
+                self.assertEqual(self.run_check()[0], 1)
+
+    def test_a_broken_lock_file_fails(self):
+        self.write("Cargo.lock", "[[package")
+        self.assertEqual(self.run_check()[0], 1)
+
+    def test_a_checkout_without_craft_libs_asks_github_nothing(self):
+        self.assertEqual(self.run_check()[0], 0)
+        self.pin("registry+https://github.com/rust-lang/crates.io-index", source(HELD, "storytold/egui"))
+        self.assertEqual(self.run_check()[0], 0)
+        self.assertEqual(self.requests, [])
+
+    def test_a_hold_text_starts_no_workflow_command(self):
+        self.pin(source(HELD))
+        self.holds = HOLDS.replace("The grey moved.", "One.\\n::error::Two")
+        output = self.run_check(GITHUB_ACTIONS="true")[1]
+        self.assertEqual([line[:7] for line in output.splitlines()], ["::error"])
+
+
+@unittest.skipUnless(os.name == "posix", "the step runs on Linux")
+class GateRunStepTests(unittest.TestCase):
+    """The step of actions/gate-run that runs the check."""
+    STEPS = yaml.load((ROOT / "actions/gate-run/action.yml").read_text(), Loader=yaml.BaseLoader)["runs"]["steps"]
+
+    def run_step(self, check, python=None):
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder, "check.py")
+            script.write_text(check)
+            path = os.environ["PATH"]
+            if python:
+                stand_in = Path(folder, "python3")
+                stand_in.write_text(python)
+                stand_in.chmod(0o755)
+                path = f"{folder}:{path}"
+            return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.STEPS[0]["run"]], cwd=folder,
+                                  env={**os.environ, "PATH": path, "CHECK_PATH": str(script)}, capture_output=True, text=True, timeout=60)
+
+    def test_a_hold_stops_the_gate_before_its_command(self):
+        self.assertEqual([step["name"] for step in self.STEPS], ["craft-libs repin holds", "Gate"])
+        self.assertEqual(self.run_step("raise SystemExit(1)").returncode, 1)
+        self.assertEqual(self.run_step("").returncode, 0)
+
+    def test_a_python_without_tomllib_warns_and_goes_on(self):
+        result = self.run_step("raise SystemExit(1)", python="#!/bin/sh\nexit 1\n")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("::warning", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
