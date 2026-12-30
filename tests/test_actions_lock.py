@@ -136,6 +136,11 @@ class ReusableLockfileVerifierTests(unittest.TestCase):
             self.assertIn('craft-common-actions at main', verify().stderr)
             wf.write_text(yaml_text + '  other:\n    uses: vendor/repo/.github/workflows/ci.yml@v1\n')
             self.assertIn('external workflow calls', verify().stderr)
+            wf.write_text(f'jobs:\n  test:\n    steps:\n      - parallel:\n'
+                          f'          - uses: {shared}\n          - uses: actions/checkout@{sha}\n')
+            self.assertEqual(verify().returncode, 0)
+            wf.write_text(wf.read_text().replace(sha, 'v7'))
+            self.assertIn('inline commit SHAs', verify().stderr)
 
     def test_tool_is_pinned_by_version_and_checksum(self):
         steps = [s for job in _verifier()['jobs'].values() for s in job['steps']]
