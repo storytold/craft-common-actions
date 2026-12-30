@@ -17,7 +17,9 @@ description: >-
   the existing build and leaves the file times as they are, so Cargo compiles the changed files.
   It records these times, and `restore` sets them in the second job. An output of the cache entry
   that the first job did not build again is then still out of date there. The second job restores no
-  target folder from a cache and leaves `restored-build` out.
+  target folder from a cache and leaves `restored-build` out. Steps of the second job that write
+  workspace files must run after `restore`. Otherwise `restore` can give a changed file an old time,
+  and Cargo does not compile it again.
 
   The artifact holds only the target folder, without the registry and Git folders of the Cargo
   home. Cargo downloads the sources that are missing there, or fails with `--offline`. The second

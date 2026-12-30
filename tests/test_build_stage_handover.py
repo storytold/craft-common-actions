@@ -230,6 +230,8 @@ class BuildStageHandoverTests(unittest.TestCase):
             outputs.rename(build)
         else:
             build.symlink_to(outputs)
+            (self.checkout / "sources").symlink_to("src")
+            (self.checkout / "dangling").symlink_to("missing")
         # restore-mtimes gives most files the old time, which the next job needs too.
         os.utime(self.checkout / "src", (OLD, OLD))
 
@@ -244,6 +246,10 @@ class BuildStageHandoverTests(unittest.TestCase):
         self.assertIn("src/lib.rs", times)
         self.assertEqual(times["src"], OLD * 10**9)
         self.assertFalse(any("clone" in path for path in times))
+        # Unpacking makes a real folder at the path of a link, and its time comes from the archive.
+        self.assertNotIn(build.name, times)
+        if os.name != "nt":
+            self.assertLessEqual({"sources", "dangling"}, times.keys())
 
     @unittest.skipUnless(shutil.which("cargo") and shutil.which("zstd"), "needs cargo and zstd")
     def test_restore_refuses_a_build_with_other_inputs(self):

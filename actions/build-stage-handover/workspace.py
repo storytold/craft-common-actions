@@ -29,7 +29,7 @@ def folders(restored_build):
 
 
 def record(output):
-    """Save the times of the workspace files and folders, leaving out the build folders."""
+    """Save the times of the workspace files and folders, leaving out the build folders and links to them."""
     build_folders = [os.stat(line) for line in sys.stdin.buffer.read().decode().split("\n") if line]
     times = {}
 
@@ -42,7 +42,7 @@ def record(output):
     add(".")
     for parent, directories, files in os.walk(".", onerror=fail):
         directories[:] = [name for name in directories
-                          if not any(os.path.samestat(os.lstat(os.path.join(parent, name)), folder)
+                          if not any(os.path.samestat(os.stat(os.path.join(parent, name)), folder)
                                      for folder in build_folders)]
         for name in directories + files:
             add(os.path.join(parent, name))
