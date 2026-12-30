@@ -152,17 +152,34 @@ def restore_tracked_times(paths, *, best_effort=False):
     return failed
 
 
+def changed_since(commit, *options):
+    """The tracked paths whose committed, staged or edited state differs from a commit.
+    --no-renames lists a moved file's old path too."""
+    return git_paths(*options, 'diff', '--no-renames', '--name-only', '-z', commit)
+
+
+def refresh(paths):
+    """Makes changed files look new, and so the nearest directory that still exists above each,
+    which is the only trace a deleted file leaves."""
+    here = [path for path in paths if not through_link(os.path.dirname(path))]
+    for path in here:
+        make_new(path)
+    for folder in {nearest_directory(path) for path in here} - {''}:
+        make_new(folder)
+
+
 def make_external_old(name):
     """Return whether the external checkout could be processed."""
     if through_link(name):
         return False
     try:
-        paths = tracked('-C', name)
+        paths, edited = tracked('-C', name), changed_since('HEAD', '-C', name)
     except subprocess.CalledProcessError:
         print(f'::warning::cannot list tracked paths in {name}')
         return False
     paths = [name, *(os.path.join(name, path) for path in paths)]
     failed = restore_tracked_times(paths, best_effort=True)
+    refresh([os.path.join(name, path) for path in edited])
     if failed:
         print(f'external checkouts: {name} has {failed} paths left as checked out')
     return True
@@ -209,18 +226,11 @@ def restore():
     if fetch.returncode != 0 or subprocess.run(['git', 'cat-file', '-e', base + '^{commit}']).returncode != 0:
         print(f'::warning::cache commit {base} cannot be fetched: Cargo builds everything')
         return
-    # --no-renames lists a moved file's old path too.
-    changed = git_paths('diff', '--no-renames', '--name-only', '-z', base, 'HEAD')
+    changed = changed_since(base)
     # Directories get an old mtime too: Cargo reads a directory's own mtime when a build script
     # watches it (cargo::rerun-if-changed=<dir>), and the checkout gave every directory a new one.
     restore_tracked_times(tracked())
-    # A changed file looks new, and so does the nearest directory that still exists above it,
-    # which is the only trace a deleted file leaves.
-    changed_here = [path for path in changed if not through_link(os.path.dirname(path))]
-    for path in changed_here:
-        make_new(path)
-    for folder in {nearest_directory(path) for path in changed_here} - {''}:
-        make_new(folder)
+    refresh(changed)
     print(f'cache commit {base}, {len(changed)} changed files touched')
     for path in changed[:LISTED]:
         # No line starts with a name, or with the rest of one after a line break: the runner would

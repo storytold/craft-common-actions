@@ -48,6 +48,9 @@ class RestoreMtimesTests(unittest.TestCase):
             Path(app, 'src/staged').mkdir()
             commit(app, 'src/staged/lib.rs', 's')
             commit(app, 'src/staged/gone.rs', 's')
+            Path(app, 'src/edited').mkdir()
+            commit(app, 'src/edited/staged.rs', 'before')
+            commit(app, 'src/edited/edited.rs', 'before')
             Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n')
             self.run_step(app, 'record')
             git(app, 'push', '-q', 'origin', 'HEAD:main')
@@ -58,13 +61,15 @@ class RestoreMtimesTests(unittest.TestCase):
             Path(app, 'unstaged.rs').unlink()
             Path(app, 'src/unstaged/sub/only.rs').unlink()
             Path(app, 'src/unstaged/sub').rmdir()
-            # Staged changes are in no commit: the deletion shows in its directory, the new file stays new.
+            # Changes that are in no commit.
             git(app, 'rm', '-q', 'src/staged/gone.rs')
-            Path(app, 'src/kept/added.rs').write_text('a')
-            git(app, 'add', 'src/kept/added.rs')
+            Path(app, 'src/staged/added.rs').write_text('a')
+            git(app, 'add', 'src/staged/added.rs')
+            Path(app, 'src/edited/staged.rs').write_text('after, staged')
+            git(app, 'add', 'src/edited/staged.rs')
+            Path(app, 'src/edited/edited.rs').write_text('after, not staged')
             for path in app.glob('src/**/*'):
                 os.utime(path, (OLD, OLD))
-            os.utime(app / 'src/kept/added.rs')
             os.utime(app, (OLD + 100, OLD + 100))
             root_mtime = app.stat().st_mtime
 
@@ -72,7 +77,7 @@ class RestoreMtimesTests(unittest.TestCase):
             self.assertIn('\n- src/-n \u00e9\u65e5.rs\n', out)
             # The directory of the deleted file is gone too, so the one above it is the trace.
             for name in ('src/-n \u00e9\u65e5.rs', 'to.rs', 'src', 'src/unstaged', 'src/staged',
-                         'src/kept/added.rs'):
+                         'src/staged/added.rs', 'src/edited/staged.rs', 'src/edited/edited.rs'):
                 self.assertGreater(os.stat(app / name).st_mtime, OLD, name)
             for name in ('src/kept', 'src/kept/lib.rs'):
                 self.assertEqual(os.stat(app / name).st_mtime, OLD, name)
@@ -262,11 +267,14 @@ class RestoreMtimesTests(unittest.TestCase):
             pins.rmdir()
             pins.write_bytes(recorded)
 
-            # The commit does not cover an untracked file.
+            # The commit covers neither an untracked file nor an edit.
             Path(fonts, 'untracked.ttf').write_text('u')
             self.run_step(app, 'restore')
             self.assertEqual(os.stat(fonts / 'font.ttf').st_mtime, OLD)
             self.assertGreater(os.stat(fonts / 'untracked.ttf').st_mtime, OLD)
+            Path(fonts, 'font.ttf').write_text('edited')
+            self.run_step(app, 'restore')
+            self.assertGreater(os.stat(fonts / 'font.ttf').st_mtime, OLD)
 
             # A new craft-fonts commit under the same pin text leaves its files new.
             commit(fonts, 'font.ttf', 'g')

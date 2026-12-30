@@ -2,8 +2,8 @@ name: "Restore mtimes"
 description: >-
   Makes Cargo's fingerprints match a cache that keeps workspace build artifacts, on Linux, macOS and
   Windows. `restore` reads the cache commit from .ci-cache-meta/commit. It gives old mtimes only to
-  tracked paths present in the working tree and touches files that differ between that commit and
-  HEAD. A missing tracked path makes the nearest existing directory above it new, up to but excluding
+  tracked paths present in the working tree and touches tracked files there that differ from that
+  commit. A missing tracked path makes the nearest existing directory above it new, up to but excluding
   the checkout root. Paths behind a symbolic link are left alone. `record` writes the marker for the
   next run. Without a marker, when the old commit cannot be fetched, or when the entry was built in
   another checkout path, `restore` does nothing and Cargo rebuilds the workspace crates. Needs
