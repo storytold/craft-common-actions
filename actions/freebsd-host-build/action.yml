@@ -44,8 +44,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends clang lld llvm pkg-config zstd
+        "$GITHUB_ACTION_PATH/../install-apt-packages/install.sh" clang lld llvm pkg-config zstd
         clang --version
     - name: Make the FreeBSD sysroot
       shell: bash

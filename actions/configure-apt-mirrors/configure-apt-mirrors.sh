@@ -18,7 +18,8 @@
 # mirror is measured. A missing index file leaves the mirror in place. The mirrors in that file
 # come after the other answering ones for the rest of the job, the latest addition last.
 #
-# Usage: configure-apt-mirrors.sh [--lead-was-slow]
+# Usage: configure-apt-mirrors.sh [--no-cloud-init-wait] [--lead-was-slow]
+#   --no-cloud-init-wait  the caller has already waited for cloud-init.
 #   --lead-was-slow  a download from the current list ran out of time: its first mirror counts as
 #                    slow, whatever it sends now.
 #
@@ -32,6 +33,11 @@
 # (_https._tcp.<host>) are turned off: Harden-Runner blocks those names, and apt does not need them.
 set -euo pipefail
 
+cloud_init_wait=1
+if [[ "${1-}" == --no-cloud-init-wait ]]; then
+  cloud_init_wait=
+  shift
+fi
 lead_was_slow=
 if [[ "$#" -eq 1 && "${1-}" == --lead-was-slow ]]; then
   lead_was_slow=1
@@ -41,7 +47,9 @@ elif [[ "$#" -ne 0 ]]; then
 fi
 
 # cloud-init may still be about to write ubuntu.sources; changing it before then is undone.
-"$(dirname "${BASH_SOURCE[0]}")/wait-for-cloud-init.sh"
+if [[ -n "$cloud_init_wait" ]]; then
+  "$(dirname "${BASH_SOURCE[0]}")/wait-for-cloud-init.sh"
+fi
 
 # CRAFT_APT_ROOT and CRAFT_APT_ARCH stand in for / and the dpkg architecture in tests.
 root=${CRAFT_APT_ROOT:-}

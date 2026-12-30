@@ -96,6 +96,14 @@ jobs:
           gh run view "$RUN_ID" --json headSha,url > results/source.json
           gh run download "$RUN_ID" --name "release-linux-$ARCH" --dir packages
           sha256sum packages/*.rpm > results/rpm-sha256.txt
+      - name: Install the virtual display
+        uses: $/actions/install-apt-packages
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
+        with:
+          cache: false
+          packages: xvfb xauth
       - name: Install and start the RPM on the target distribution
         env:
           DISTRO: ${{ matrix.distro }}
@@ -104,8 +112,6 @@ jobs:
           [[ "$CHECK" =~ ^[A-Za-z0-9_./-]+\.py$ && "$CHECK" != *..* ]]
           checks_dir="$PWD/$(dirname "$CHECK")"
           check_name=$(basename "$CHECK")
-          sudo apt-get update -qq
-          sudo apt-get install -y xvfb
           Xvfb :99 -screen 0 1440x900x24 -ac -nolisten tcp > results/xvfb.log 2>&1 &
           for _attempt in {1..20}; do
             [ -S /tmp/.X11-unix/X99 ] && break

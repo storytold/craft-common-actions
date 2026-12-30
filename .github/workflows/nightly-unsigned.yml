@@ -1447,14 +1447,12 @@ jobs:
           app-name: ${{ inputs.app-name }}
           version: ${{ steps.plan.outputs.version }}
           date: ${{ steps.plan.outputs.build-date }}
-      - name: Configure apt mirrors
-        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
       - name: Install flatpak-builder
         run: |
-          sudo apt-get update
           # elfutils is only a Recommends of flatpak-builder, but flatpak-builder runs its eu-strip
           # on every module it builds with debuginfo, such as the apps' cups-client.
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils librsvg2-common skopeo
+          .nightly-tools/actions/install-apt-packages/install.sh \
+            flatpak flatpak-builder elfutils librsvg2-common skopeo
           if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi

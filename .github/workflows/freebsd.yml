@@ -215,8 +215,6 @@ jobs:
           ref: ${{ inputs.craft-fonts-ref }}
       - name: Check out craft-i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
-      - name: Configure apt mirrors
-        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
       - name: Reclaim unused hosted toolchains
         shell: bash
         run: |
@@ -229,6 +227,9 @@ jobs:
         id: cross
         timeout-minutes: 30
         uses: $/actions/freebsd-host-build
+        env:
+          APT_NETWORK_TIMEOUT: 90
+          APT_NETWORK_LAST_TIMEOUT: 180
         with:
           arch: ${{ matrix.arch }}
           release: ${{ inputs.freebsd-release }}
