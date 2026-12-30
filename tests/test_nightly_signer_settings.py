@@ -318,9 +318,9 @@ class SettingsTests(unittest.TestCase):
                # A `$/` call stays in craft-common-actions, so its callee is read and checked like a `./` one.
                "nested unguarded by $/": {".github/workflows/gate.yml": "jobs:\n  t:\n    uses: $/.github/workflows/inner.yml\n",
                                           ".github/workflows/inner.yml": "jobs:\n  i:\n    environment: release\n"},
-               # Only the two exact guards pass: the same text with `||` in place of `&&` admits more, and refuses.
+               # Only the exact stable guard passes: replacing `&&` with `||` admits more, and refuses.
                "widened guard": {".github/workflows/release.yml": GUARDED.replace(
-                   s.GUARD.replace("'", "''"), s.FLATPAK_PROMOTION_GUARD.replace(") &&", ") ||").replace("'", "''"))}}
+                   s.GUARD.replace("'", "''"), s.GUARD.replace("&& 'release'", "|| 'release'").replace("'", "''"))}}
         for label, (change, message) in cases.items():
             fake = FakeGitHub()
             fake.cca.update(cca.get(label, {}))
@@ -347,11 +347,11 @@ class SettingsTests(unittest.TestCase):
         self.assertIn(f"repos/{CCA}/contents/.github/workflows/gate.yml?ref=main", fake.reads)
         self.assertIn(f"repos/{CCA}/contents/.github/workflows/release.yml?ref=main", fake.reads)
 
-    def test_the_flatpak_promotion_guard_and_a_same_repository_call_pass(self):
+    def test_a_same_repository_call_passes(self):
         fake = FakeGitHub()
-        fake.cca[".github/workflows/release.yml"] = (GUARDED + "  flatpak:\n    runs-on: x\n    environment: "
-            + s.FLATPAK_PROMOTION_GUARD.replace("'", "''").join(["'", "'"]) + "\n    steps: []\n"
-            "  freebsd:\n    uses: $/.github/workflows/inner.yml\n")
+        fake.cca[".github/workflows/release.yml"] = (
+            GUARDED + "  freebsd:\n    uses: $/.github/workflows/inner.yml\n"
+        )
         fake.cca[".github/workflows/inner.yml"] = "jobs:\n  i:\n    runs-on: x\n    steps: []\n"
         self.assertIn("trust closure clean", self.closure(fake))
         self.assertIn(f"repos/{CCA}/contents/.github/workflows/inner.yml?ref=main", fake.reads)
