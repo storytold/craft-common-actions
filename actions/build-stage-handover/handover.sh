@@ -83,7 +83,8 @@ pack() {
   rm -f "$parent/times.json"
   [[ ! -e "$inputs.times" ]] || cp "$inputs.times" "$parent/times.json"
   # COPYFILE_DISABLE: macOS tar would add a ._ file for each file with extended attributes.
-  COPYFILE_DISABLE=1 tar --format=pax -C "$folder" -cf - . |
+  # cd instead of tar -C, which reads a backslash in a Windows path as an escape.
+  (cd "$folder" && COPYFILE_DISABLE=1 tar --format=pax -cf - .) |
     zstd -q -3 -T0 -c >"$archive"
   du -sh "$folder" "$archive"
 }
@@ -103,7 +104,7 @@ unpack() {
   fi
   [[ ! -e "$times" || -e .git ]] || die "$PWD is not the root of a Git checkout"
   mkdir -p "$folder"
-  zstd -q -dc <"$archive" | tar -C "$folder" -xpf -
+  zstd -q -dc <"$archive" | (cd "$folder" && tar -xpf -)
   if [[ -e "$times" ]]; then
     # After the new folder has changed the time of its parent.
     workspace apply "$times"
