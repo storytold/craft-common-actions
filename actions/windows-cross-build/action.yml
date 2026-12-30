@@ -1,0 +1,74 @@
+name: Set up a Windows build on a Linux runner
+description: >-
+  Prepares an x86-64 Ubuntu runner to compile Rust programs, tests and C code for
+  x86_64-pc-windows-msvc, and to run Clippy for that target. Installs clang, lld and nasm, puts the
+  pinned Windows SDK and C runtime in /var/tmp/craft-windows, adds the target and Clippy to the workspace's
+  Rust toolchain, and sets the linker and C compiler variables for the later steps. Run it in the checkout,
+  so that rust-toolchain.toml selects the toolchain, and pass --target x86_64-pc-windows-msvc to Cargo.
+  It accepts the license of the Microsoft SDK and C runtime (https://go.microsoft.com/fwlink/?LinkId=2086102).
+
+runs:
+  using: composite
+  steps:
+    - name: Check the runner and name the cache entry
+      id: sdk
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS-$RUNNER_ARCH" != Linux-X64 ]; then
+          echo "::error::windows-cross-build needs an x86-64 Linux runner, not $RUNNER_OS $RUNNER_ARCH"
+          exit 1
+        fi
+        # sdk.sh holds every pinned version and checksum, so a new pin gets a new entry.
+        hash=$(sha256sum < "$GITHUB_ACTION_PATH/sdk.sh")
+        echo "key=windows-sdk-v1-${hash%% *}" >> "$GITHUB_OUTPUT"
+    - name: Install clang, lld and nasm
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/../install-apt-packages/install.sh" clang lld llvm nasm'
+    - name: Restore the Windows SDK and C runtime
+      id: restore
+      continue-on-error: true
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: /var/tmp/craft-windows/sdk
+        key: ${{ steps.sdk.outputs.key }}
+    - name: Download the Windows SDK and C runtime
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/sdk.sh" /var/tmp/craft-windows/sdk
+    - name: Add the Windows target and Clippy to the Rust toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        bash "$GITHUB_ACTION_PATH/../rust-channel/install.sh"
+        # In the checkout, rustc resolves to the toolchain rust-toolchain.toml names, else to the job's default.
+        sysroot=$(rustc --print sysroot)
+        rustup target add --toolchain "${sysroot##*/}" x86_64-pc-windows-msvc
+        rustup component add --toolchain "${sysroot##*/}" clippy
+        rustc --version
+    - name: Set the compiler and linker variables
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/environment.sh" /var/tmp/craft-windows
+    - name: Compile and link a program
+      shell: bash
+      # Before the long build starts, and before the SDK is saved.
+      run: |
+        set -euo pipefail
+        check=$(mktemp -d)
+        printf '#include <windows.h>\n#include <string>\nextern "C" int width() { return GetSystemMetrics(SM_CXSCREEN) + (int)std::string("a").size(); }\n' > "$check/width.cpp"
+        # shellcheck disable=SC2086 # the flags are split on purpose
+        "$CXX_x86_64_pc_windows_msvc" --target=x86_64-pc-windows-msvc $CXXFLAGS_x86_64_pc_windows_msvc /MD /EHsc /c "/Fo$check/width.obj" -- "$check/width.cpp"
+        printf '#[link(name = "user32")]\nextern "C" { fn width() -> i32; }\nfn main() { println!("{}", unsafe { width() }); }\n' > "$check/check.rs"
+        rustc --edition 2021 --target x86_64-pc-windows-msvc -C "linker=$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER" \
+          -C "link-arg=$check/width.obj" -o "$check/check.exe" "$check/check.rs"
+        rm -r "$check"
+    - name: Save the Windows SDK and C runtime
+      if: >-
+        steps.restore.outputs.cache-hit != 'true'
+        && github.event_name == 'push'
+        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      continue-on-error: true
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: /var/tmp/craft-windows/sdk
+        key: ${{ steps.sdk.outputs.key }}

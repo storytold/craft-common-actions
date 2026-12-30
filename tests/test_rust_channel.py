@@ -289,7 +289,8 @@ class InstallOrderTests(unittest.TestCase):
     installing the channel compiles with an older release than one that installs it."""
 
     INSTALL = re.compile(r'rustup toolchain install|rust-channel/install\.sh')
-    INSTALL_ACTIONS = ('dtolnay-rust-toolchain@', '/actions/gate-setup', '/actions/freebsd-host-build')
+    HOST_BUILDS = ('freebsd-host-build', 'windows-cross-build')
+    INSTALL_ACTIONS = ('dtolnay-rust-toolchain@', '/actions/gate-setup', *(f'/actions/{name}' for name in HOST_BUILDS))
     # cargo or rustc at the start of a command, under `timeout` too, or in a Python argument list.
     COMMAND = re.compile(r'''(?m)(?:^|[;|&({]|\b(?:if|then|do)\b|\btimeout \S+)\s*(?:\w+=\S*\s+)*(?:cargo|rustc)\s+[-+a-z]'''
                          r'''|["'](?:cargo|rustc)["'],''')
@@ -299,8 +300,9 @@ class InstallOrderTests(unittest.TestCase):
         for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
             workflow = yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
             jobs.update({f'{path.name} {name}': job.get('steps', []) for name, job in workflow['jobs'].items()})
-        action = yaml.load((ROOT / 'actions/freebsd-host-build/action.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
-        jobs['freebsd-host-build'] = action['runs']['steps']
+        for name in self.HOST_BUILDS:
+            action = yaml.load((ROOT / f'actions/{name}/action.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+            jobs[name] = action['runs']['steps']
         found = 0
         for name, steps in jobs.items():
             # The FreeBSD guests install Rust when they are made.
