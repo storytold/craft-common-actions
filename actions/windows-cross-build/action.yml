@@ -41,27 +41,28 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # Install or update the channel in rust-toolchain.toml or rust-toolchain, or stable by default.
         bash "$GITHUB_ACTION_PATH/../rust-channel/install.sh"
-        # In the checkout, rustc resolves to the toolchain rust-toolchain.toml names, else to the job's default.
+        # Add the target and Clippy to the toolchain rustc resolves to in the checkout.
         sysroot=$(rustc --print sysroot)
         rustup target add --toolchain "${sysroot##*/}" x86_64-pc-windows-msvc
         rustup component add --toolchain "${sysroot##*/}" clippy
         rustc --version
     - name: Set the compiler and linker variables
       shell: bash
-      run: bash "$GITHUB_ACTION_PATH/environment.sh" /var/tmp/craft-windows
+      run: bash "$GITHUB_ACTION_PATH/environment.sh" /usr/bin/clang /var/tmp/craft-windows
     - name: Compile and link a program
       shell: bash
       # Before the long build starts, and before the SDK is saved.
       run: |
         set -euo pipefail
         check=$(mktemp -d)
-        printf '#include <windows.h>\n#include <string>\nextern "C" int width() { return GetSystemMetrics(SM_CXSCREEN) + (int)std::string("a").size(); }\n' > "$check/width.cpp"
+        printf '#include <windows.h>\n#include <string>\nint main() { return GetSystemMetrics(SM_CXSCREEN) + (int)std::string("a").size(); }\n' > "$check/width.cpp"
         # shellcheck disable=SC2086 # the flags are split on purpose
         "$CXX_x86_64_pc_windows_msvc" --target=x86_64-pc-windows-msvc $CXXFLAGS_x86_64_pc_windows_msvc /MD /EHsc /c "/Fo$check/width.obj" -- "$check/width.cpp"
-        printf '#[link(name = "user32")]\nextern "C" { fn width() -> i32; }\nfn main() { println!("{}", unsafe { width() }); }\n' > "$check/check.rs"
+        printf '#![no_main]\n' > "$check/check.rs"
         rustc --edition 2021 --target x86_64-pc-windows-msvc -C "linker=$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER" \
-          -C "link-arg=$check/width.obj" -o "$check/check.exe" "$check/check.rs"
+          -C "link-arg=$check/width.obj" -C link-arg=user32.lib -o "$check/check.exe" "$check/check.rs"
         rm -r "$check"
     - name: Save the Windows SDK and C runtime
       if: >-

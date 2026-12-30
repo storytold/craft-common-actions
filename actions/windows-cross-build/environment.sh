@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# Usage: environment.sh <root>
+# Usage: environment.sh <clang> <root>
 # Links the LLVM tools into <root>/bin and gives the later steps the variables that Cargo, the cc crate
 # and lld-link read for x86_64-pc-windows-msvc. The SDK is in <root>/sdk.
 set -euo pipefail
 
-root=${1:?usage: environment.sh <root>}
+clang=${1:?usage: environment.sh <clang> <root>}
+root=${2:?usage: environment.sh <clang> <root>}
 sdk=$root/sdk
 bin=$root/bin
-# One LLVM release for all tools, the one `clang` names.
-if ! clang=$(command -v clang); then
-  echo "::error::windows-cross-build: clang is not on PATH"
+if [ ! -f "$clang" ] || [ ! -x "$clang" ]; then
+  echo "::error::windows-cross-build: $clang is not an executable file"
   exit 1
 fi
-llvm=$(dirname "$(readlink -f "$clang")")
+clang=$(readlink -f "$clang")
+llvm=$(dirname "$clang")
 
 mkdir -p "$bin"
 # clang works as clang-cl under that name; Ubuntu ships the name only in clang-tools.
-ln -sfn "$llvm/clang" "$bin/clang-cl"
+ln -sfn "$clang" "$bin/clang-cl"
 for tool in lld-link llvm-lib llvm-rc; do
   if [ ! -x "$llvm/$tool" ]; then
     echo "::error::windows-cross-build: $llvm has no $tool"

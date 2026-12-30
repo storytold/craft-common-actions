@@ -183,14 +183,12 @@ class NextestVersionTests(unittest.TestCase):
         self.assert_installers_know_the_pin(self.documents)
 
     def test_rejects_an_installer_whose_manifest_stops_before_the_pin(self):
-        for filename, step in list(nextest_installer_steps(self.documents)):
+        for index, (filename, _) in enumerate(nextest_installer_steps(self.documents)):
             for ref in (MIRROR_V2_87_32, 'taiki-e/install-action@' + '0' * 40):
-                with self.subTest(filename=filename, ref=ref):
+                with self.subTest(filename=filename, index=index, ref=ref):
                     changed = deepcopy(self.documents)
-                    for _, changed_step in nextest_installer_steps(changed):
-                        if changed_step == step:
-                            changed_step['uses'] = ref
-                            break
+                    _, changed_step = list(nextest_installer_steps(changed))[index]
+                    changed_step['uses'] = ref
                     with self.assertRaises(AssertionError):
                         self.assert_installers_know_the_pin(changed)
 

@@ -72,25 +72,27 @@ class WindowsCrossBuildTests(unittest.TestCase):
         tools = ('clang', 'lld-link', 'llvm-lib', 'llvm-rc')
         for name in tools:
             self.program(llvm / name)
-        self.bin.mkdir()
-        (self.bin / 'clang').symlink_to(llvm / 'clang')
+        clang = self.root / 'clang'
+        clang.symlink_to(llvm / 'clang')
         # Another release first on PATH is not used.
+        self.program(self.bin / 'clang')
         self.program(self.bin / 'lld-link')
         windows = self.root / 'windows'
-        result = self.run_bash(ACTION / 'environment.sh', windows)
+        result = self.run_bash(ACTION / 'environment.sh', clang, windows)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual({path.resolve() for path in (windows / 'bin').iterdir()}, {llvm / name for name in tools})
 
         (llvm / 'llvm-lib').unlink()
         (self.root / 'env').unlink()
-        result = self.run_bash(ACTION / 'environment.sh', windows)
+        result = self.run_bash(ACTION / 'environment.sh', clang, windows)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('has no llvm-lib', result.stdout)
         self.assertFalse((self.root / 'env').exists())
 
-        result = self.run_bash(ACTION / 'environment.sh', windows, PATH=str(self.root / 'empty'))
+        clang.unlink()
+        result = self.run_bash(ACTION / 'environment.sh', clang, windows)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('clang is not on PATH', result.stdout)
+        self.assertIn(f'::error::windows-cross-build: {clang} is not an executable file', result.stdout)
 
 
 if __name__ == '__main__':
