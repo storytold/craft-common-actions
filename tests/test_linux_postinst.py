@@ -187,6 +187,9 @@ class StandInRoot(unittest.TestCase):
                 self.assertEqual(b"autorefresh=1\n" in tree[f"{repos}/artcraft.repo"][1], zypper)
                 self.assertTrue(all(mode == 0o644 for mode, _ in tree.values()))
                 self.assertIn(b"baseurl=https://getartcraft.com/rpm\n", tree[f"{repos}/artcraft.repo"][1])
+                self.assertIn(b"gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft\n",
+                              tree[f"{repos}/artcraft.repo"][1])
+                self.assertNotIn(b"gpgkey=https://", tree[f"{repos}/artcraft.repo"][1])
                 if shutil.which("gpg"):
                     self.assertEqual(fingerprints(tree["etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft"][1]), [FINGERPRINT])
                 self.assertEqual(self.rpm_imports(),
@@ -243,6 +246,29 @@ class StandInRoot(unittest.TestCase):
         self.assertFalse((self.root / "etc/yum.repos.d/artcraft.repo").exists())
         self.run_script("1")
         self.assertEqual(len(self.rpm_imports()), 1)
+
+    def test_rpm_refuses_a_replaced_or_altered_key_file(self):
+        dnf_calls = self.tmp / "dnf-calls"
+        dnf = self.bin / "dnf"
+        dnf.write_text(f'#!/bin/sh\necho "$@" >>{dnf_calls}\n')
+        dnf.chmod(0o755)
+        self.installed.write_text(self.STABLE + " " + self.SIGNED)
+        # An existing file holding another key is neither imported nor trusted.
+        self.make("etc/yum.repos.d", "etc/pki/rpm-gpg", "run")
+        key = self.root / "etc/pki/rpm-gpg/RPM-GPG-KEY-artcraft"
+        key.write_text("not the artcraft key\n")
+        self.run_script("1")
+        self.assertEqual(key.read_text(), "not the artcraft key\n")
+        self.assertFalse((self.root / "etc/yum.repos.d/artcraft.repo").exists())
+        self.assertEqual(self.rpm_imports(), [])
+        self.assertFalse(dnf_calls.exists())
+        # A key file modified during rpm --import stops publication and dnf -y makecache.
+        shutil.rmtree(self.root, ignore_errors=True)
+        self.make("etc/yum.repos.d", "run")
+        self.replace_tool("rpm", f'if [ "$1" = --import ]; then echo tampered >"{key}"; fi; real "$@"')
+        self.run_script("1")
+        self.assertFalse((self.root / "etc/yum.repos.d/artcraft.repo").exists())
+        self.assertFalse(dnf_calls.exists())
 
     def test_rpm_respects_quoted_disabled_source_with_default_port(self):
         self.make("etc/yum.repos.d", "run")
