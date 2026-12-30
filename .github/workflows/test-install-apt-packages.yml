@@ -81,6 +81,9 @@ jobs:
           done | sudo tee -a /etc/hosts
       - name: Install packages
         uses: $/actions/install-apt-packages
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
         with:
           # pkg-config is on every image and needs no download, so the outage legs add hello: a
           # package no image has, and a list no cache was saved for (save: never), so it has to
@@ -110,4 +113,4 @@ jobs:
           if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
             cp /etc/apt/sources.list.d/ubuntu.sources "$parts/"
           fi
-          sudo apt-get update -o Dir::Etc::SourceParts="$parts" -o APT::Update::Error-Mode=any
+          sudo timeout --kill-after=30 120 apt-get update -o Dir::Etc::SourceParts="$parts" -o APT::Update::Error-Mode=any

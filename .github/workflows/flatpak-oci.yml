@@ -42,26 +42,26 @@ jobs:
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/linux
 
-      - name: Configure apt mirrors
-        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
-
       - name: Install Flatpak and Skopeo
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder librsvg2-common skopeo
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        uses: $/actions/install-apt-packages
+        with:
+          cache: false
+          packages: flatpak flatpak-builder librsvg2-common skopeo
+
+      - name: Allow unprivileged user namespaces for the Flatpak sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Add Flathub Remote
         run: flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo

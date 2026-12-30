@@ -22,8 +22,8 @@ def resolve_pinned_commit(uses, *, workflow=None):
     """Return the 40-character commit SHA pinning `uses`, or None if it is not pinned.
 
     Accepts either an inline 40-character commit SHA (`owner/repo@<sha>`) or a version tag
-    (`owner/repo@vX.Y.Z`) recorded in `.github/workflows/actions.lock` (and listed under
-    `workflow` when a workflow path is given).
+    (`owner/repo@vX.Y.Z`) listed under this workflow in `.github/workflows/actions.lock`.
+    Composite action files need inline SHAs because callers use their own lockfiles.
     """
     if '@' not in uses:
         return None
@@ -32,15 +32,13 @@ def resolve_pinned_commit(uses, *, workflow=None):
         return None
     if COMMIT_SHA.fullmatch(ref):
         return ref
-    if not VERSION_TAG.fullmatch(ref):
+    if not workflow or not workflow.startswith('.github/workflows/') or not VERSION_TAG.fullmatch(ref):
         return None
     owner_repo = '/'.join(action.split('/')[:2]).lower()
     key = f'{owner_repo}@{ref}'
     lock = load_lockfile()
-    if workflow is not None:
-        wf_deps = lock.get('workflows', {}).get(workflow, [])
-        if key not in wf_deps:
-            return None
+    if key not in lock.get('workflows', {}).get(workflow, []):
+        return None
     entry = lock.get('dependencies', {}).get(key)
     if not entry or entry.get('ref') != ref:
         return None

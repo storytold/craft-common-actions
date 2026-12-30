@@ -532,6 +532,17 @@ nightly packages, it also installs the app's desktop entry, AppStream metainfo a
 and `.metainfo.xml.in`), named `<App> Nightly` under the id the nightly window
 reports, and without MIME types, so a nightly takes no file associations.
 
+A program that reads its fonts from a folder holds the text `<app>-font-folder-id:` followed by the
+16 lowercase hexadecimal digits in that folder's `id.txt`. For such a program the nightly build runs
+`font-folder --packaged <folder> <program>` of the app's `xtask` package, on the machine that
+compiles the program, to write the folder. The package installs it as `libexec/<app>-nightly/fonts`,
+beside the program, and the licenses of the craft-fonts families as
+`share/doc/<app>-nightly/OFL-<family>.txt`. Packaging fails when the build wrote no folder with
+the program's id. The compile step also lists the SHA-256 of every file in the folder and of the
+licenses. Packaging fails when a file is missing, changed or not on the list, before the files are
+installed and again in the finished `.tar.gz` and `.pkg`. Other programs, for example with
+`<app>-font-folder-id:embedded` or without the text, get no folder.
+
 The optional `architectures` input overrides the check matrix with a JSON array,
 for example `'["aarch64"]'` for a dedicated ARM check or
 `'["x86_64","aarch64"]'` for an explicit full check. Existing callers need no
@@ -632,10 +643,10 @@ With `host-build`:
 
 `nightly-unsigned.yml` compiles the FreeBSD nightly this way with `freebsd-host-build: true` (default
 `false`). The `build on Linux` jobs then run only `cargo build --locked --release --bin <app>`, with
-16 codegen units as in the VM and `build-jobs` compiles at a time (4 by default; the VM uses 2). A VM
-job for each architecture packages the program when both are compiled, and the `x86_64` one also
-starts it to check its version. For a nightly, `cargo-build-extra-args` has no effect and the job
-does not look for doc tests. A caller that sets `nightly-app` and `host-build` in `freebsd.yml`
+16 codegen units as in the VM and `build-jobs` compiles at a time (4 by default; the VM uses 2), and
+write the font folder of a program that reads one. A VM job for each architecture packages the
+program when both are compiled, and the `x86_64` one also starts it to check its version. For a
+nightly, `cargo-build-extra-args` has no effect and the job does not look for doc tests. A caller that sets `nightly-app` and `host-build` in `freebsd.yml`
 itself has to set `skip-tests` too.
 
 Tests (default and custom) run as an ordinary user, `craft-test`, not root: root is never
@@ -1635,11 +1646,11 @@ Individual actions are also available for composing custom pipelines:
 - `actions/checkout-craft-i18n`: Checks out `storytold/craft-i18n` at the caller's `craft-i18n.rev`, if any, and sets `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`.
 - `actions/resolve-version`: Slices version from `packaging/env.sh` and validates format.
 - `actions/freebsd-host-build`: Prepares an Ubuntu runner to build a Rust workspace for FreeBSD without a VM: installs clang and lld, makes a sysroot in `/var/tmp/craft-freebsd`, installs or updates the channel `rust-toolchain.toml` names (else `stable`) with the target, and sets `CARGO_BUILD_TARGET` and the linker, C compiler and pkg-config variables for later steps. `base.txz` is checked against the release's `MANIFEST`, the package catalog against the signing key `base.txz` ships, and each package against the catalog. Inputs: `arch` (`x86_64` or `aarch64`), `release` (for example `15.1`) and `packages`, all required, and `test-args`, which the outputs `archive-args`, `run-args` and `doc-args` split between `cargo nextest archive`, `cargo nextest run` and `cargo test --doc` as JSON arrays (`doc-args` is `null` when the arguments select targets or a test).
-- `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`); `nightly-compile` (default `false`; `true` only compiles the nightly program on this Linux runner, after `actions/freebsd-host-build`, and writes it to `.craft-nightly/output/`); `nightly-program` (empty by default; a folder outside the checkout with the program that `nightly-compile` wrote in another job for the same version and architecture, which the guest packages instead of compiling one).
+- `actions/freebsd-package`: Builds a `pkg(8)` package beside each FreeBSD 15.1 release tarball inside the FreeBSD guest (see `freebsd.yml`). Inputs: `arch` (`x86_64` or `aarch64`, required); `package-check` (default `false`; `true` lets a CI check accept a validated tarball whose name has no version, without building a package); `nightly-app`, `nightly-version` and `nightly-date` (empty by default; with `nightly-app` set it first builds the isolated nightly command and profile, and the package and tarball are copied to `.craft-nightly/output/`); `nightly-compile` (default `false`; `true` only compiles the nightly program on this Linux runner, after `actions/freebsd-host-build`, and writes it to `.craft-nightly/output/`, with a tar archive of its font folder, font licenses and their SHA-256 list when the app has one); `nightly-program` (empty by default; a folder outside the checkout with the files that `nightly-compile` wrote in another job for the same version and architecture, which the guest packages instead of compiling one).
 - `actions/install-wix`: Installs WiX toolset and UI/Util extensions.
 - `actions/install-nfpm`: Installs `nfpm` with strict SHA256 checksum verification.
 - `actions/install-linux-deps`: Installs Linux system build libraries and nfpm.
-- `actions/install-apt-packages`: Installs the given Ubuntu packages and keeps the downloaded `.deb` files in the Actions cache, so later runs skip the package download. Every run still updates the package indexes. Each index update attempt and the first two package download attempts can take up to 5 minutes each. The third package download attempt can take up to 10 minutes. By default only pushes to the default branch save the cache; PRs restore it. For an app's CI:
+- `actions/install-apt-packages`: Installs the given Ubuntu packages and keeps the downloaded `.deb` files in the Actions cache, so later runs skip the package download. Every run still updates the package indexes. By default only pushes to the default branch save the cache, and PRs restore it. `cache: false` (default `true`) neither restores nor saves the Actions cache. The other actions and workflows here install Ubuntu packages through this action or its `install.sh`, which takes the package names as arguments. `install-riscv64-cross` uses its own script. FreeBSD VM jobs are also an exception because `step-security/freebsd-vm` installs QEMU itself. Jobs with a short timeout set shorter limits in the step's `env`. `APT_NETWORK_TIMEOUT` defaults to 300 seconds for each index update attempt and the first two package download attempts. `APT_NETWORK_LAST_TIMEOUT` defaults to 600 seconds for the third package download attempt. Before the first attempt, the script waits once for cloud-init to finish, for at most `APT_NETWORK_TIMEOUT` seconds. Both values must be positive decimal integers without leading zeros. For an app's CI:
 
   ```yaml
   - uses: storytold/craft-common-actions/actions/install-apt-packages@main
@@ -1647,7 +1658,7 @@ Individual actions are also available for composing custom pipelines:
       packages: pkg-config libxkbcommon-dev libwayland-dev mesa-vulkan-drivers
   ```
 - `actions/configure-apt-mirrors`: Points the runner's Ubuntu archive sources at a mirror list that reaches beyond ubuntu.com, with the mirrors that answer first: the image's own mirrors (azure.archive, archive and security.ubuntu.com, or ports.ubuntu.com on arm), then `mirrors.edge.kernel.org` and `mirrors.dotsrc.org` (amd64) or `mirrors.dotsrc.org` and `ftp.tu-chemnitz.de` (arm). A mirror goes behind the other answering mirrors for the rest of the job if it runs out of time (10 seconds) before sending 3 MiB of the release's universe package index. A missing index file leaves it in place. `install-apt-packages` runs it before every download attempt, with `--lead-was-slow` after an attempt that ran out of time, which moves the first mirror the same way. Run it before a plain `apt-get update`. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
-- `actions/install-riscv64-cross`: Installs Ubuntu ports RISC-V multiarch and cross-compilers. amd64 and riscv64 come from one pair of mirrors serving the same snapshot: Ubuntu's own (archive, security and ports.ubuntu.com), then `mirrors.dotsrc.org` for both, then `mirrors.edge.kernel.org` with `ftp.tu-chemnitz.de` (ports); the image's own Ubuntu sources are disabled in that job. Each Multi-Arch: same package installed on the runner is pinned to the newest version both architectures have when an upload has reached only one of them, which can move an installed package back a version. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
+- `actions/install-riscv64-cross`: Installs Ubuntu ports RISC-V multiarch and cross-compilers. amd64 and riscv64 come from one pair of mirrors serving the same snapshot: Ubuntu's own (archive, security and ports.ubuntu.com), then `mirrors.dotsrc.org` for both, then `mirrors.edge.kernel.org` with `ftp.tu-chemnitz.de` (ports); the image's own Ubuntu sources are disabled in that job. Each Multi-Arch: same package installed on the runner is pinned to the newest version both architectures have when an upload has reached only one of them, which can move an installed package back a version. It makes up to three attempts using the timeout settings documented under `actions/install-apt-packages`. Each attempt updates the indexes and downloads the packages if the update succeeds. After a failed attempt, the other pairs come first. A job whose Harden-Runner policy blocks egress must allow those hosts on port 443.
 - `actions/install-trunk`: Installs Trunk for WebAssembly builds.
 - `actions/install-wasm-bindgen`: Builds the wasm-bindgen release named in the app's `Cargo.lock` with patched copies of walrus 0.27.3 and id-arena 2.3.0 that use less memory, and puts it on `PATH`, where Trunk prefers it to its own download. It takes one to two minutes. The output is the same as the released binary's, apart from the walrus version in the `producers` section. VectorCraft's 403 MB wasm needs 8 GB with it and 21 GB with the released binary. When the build fails, or the release does not use walrus 0.27, it warns and Trunk downloads the released binary. `release.yml`'s `web` job and the nightly web build run it.
 - `actions/add-swap`: For a Linux job that needs more memory than the runner has. Adds a swap file of up to 16 GiB, leaving 20 GiB free on `/`, and turns on zswap with a pool of up to 40% of RAM, so that swapped memory stays compressed in RAM. It warns and adds the plain swap file where the kernel has no zswap. Use it once per job, on a runner that is discarded after the job: it does not remove the swap file or restore the zswap settings. `release.yml`'s `web` and `web-optimize` jobs run it, and so does `gate.yml`'s Linux `build` job with `add-swap: true`.
@@ -2011,7 +2022,8 @@ sharded test archive, or the single-job `cargo llvm-cov` build. Give newline-sep
 lines, for example `VECTORCRAFT_EMBED_FONTS=1` so the test binaries compile their fonts in, as the
 app's gate does, instead of reading them from a folder that the shard runners lack. Each name must be
 a shell identifier outside the reserved names the workflow itself uses (`__craft_archive_*`,
-`GITHUB_*`, `RUNNER_*`, `PATH` and the step's own variables), and a malformed line or a reserved
+`GITHUB_*`, `RUNNER_*`, `PATH`, the variables the workflow's own `env` sets, such as `HTTP_TIMEOUT`, and the step's own
+variables, such as `PROPTEST_RNG_SEED`), and a malformed line or a reserved
 name fails the build. Blank lines are skipped. Test shards do not receive these variables, because
 the point is compile-time configuration; the single-job `cargo llvm-cov` path runs its tests in the
 same step, so its tests do see them. The default is empty.

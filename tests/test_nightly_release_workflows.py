@@ -76,7 +76,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("nightly_release_entry.py "+mode+" --platform "+platform+" --", graph[build])
             self.assertIn("name: nightly-unsigned-"+platform+"-${{ github.run_id }}-${{ github.run_attempt }}", graph[build])
             attester = graph[attest]
-            self.assertIn("needs: "+build, attester)
+            self.assertIn("needs: [git-sources, select-platforms, "+build+"]\n", attester)
             self.assertIn("id-token: write", attester)
             self.assertIn("EXPECTED_COMPILER_SHA256: ${{ needs."+build+".outputs.unsigned-sha256 }}", attester)
             self.assertIn("main-subject --platform "+platform, attester)

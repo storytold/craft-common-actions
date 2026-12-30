@@ -60,6 +60,7 @@ runs:
       uses: storytold/craft-common-actions/actions/install-apt-packages@main
       with:
         packages: rpm debsigs skopeo binutils
+        cache: false
 
     - name: Sign the Linux packages
       shell: bash

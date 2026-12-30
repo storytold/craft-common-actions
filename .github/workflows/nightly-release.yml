@@ -742,9 +742,10 @@ jobs:
           digest-mismatch: error
       - name: Install Linux package signing tools
         if: needs.validate.outputs.has-linux-packages == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm debsigs binutils skopeo
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
+        run: .nightly-tools/actions/install-apt-packages/install.sh rpm debsigs binutils skopeo
       - name: Recheck real ref, quality, pause and freshness before the signing secret is exposed
         env:
           GH_TOKEN: ${{ github.token }}

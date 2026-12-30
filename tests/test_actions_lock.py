@@ -19,13 +19,22 @@ class ActionsLockHelperTests(unittest.TestCase):
             sha,
         )
         self.assertEqual(
-            resolve_pinned_ref('actions/cache/restore@v6.1.0'),
+            resolve_pinned_ref('actions/cache/restore@v6.1.0', workflow='.github/workflows/nix.yml'),
             'actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9',
         )
         self.assertEqual(
             resolve_pinned_ref('Actions/cache@v6.1.0', workflow='.github/workflows/nix.yml'),
             'Actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9',
         )
+
+    def test_composite_steps_cannot_borrow_a_workflow_pin(self):
+        # The same action can be locked in a workflow and unprotected in a composite.
+        action = 'actions/checkout@v7.0.1'
+        sha = resolve_pinned_commit(action, workflow='.github/workflows/ast-grep.yml')
+        self.assertIsNotNone(sha)
+        self.assertIsNone(resolve_pinned_commit(action, workflow=None))
+        self.assertIsNone(resolve_pinned_ref(action, workflow='actions/example/action.yml'))
+        self.assertEqual(resolve_pinned_commit(f'actions/checkout@{sha}', workflow=None), sha)
 
     def test_rejects_unpinned_branch_floating_or_unlisted_refs(self):
         for bad in (

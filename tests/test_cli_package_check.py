@@ -88,6 +88,12 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('2 man pages', out)
 
+    def test_a_subcommand_named_twice_counts_once(self):
+        # The action joins `subcommands` with the ones `binary --help` lists, so a name can repeat.
+        once = run(['--cli', 'app-cli', '--subcommand', 'convert'], FULL)
+        twice = run(['--cli', 'app-cli', '--subcommand', 'convert', '--subcommand', 'convert'], FULL)
+        self.assertEqual(twice, once)
+
     def test_a_missing_file_fails_and_is_named(self):
         code, _, err = run(['--cli', 'app-cli'], FULL[:3])
         self.assertEqual(code, 1)

@@ -122,6 +122,21 @@ class SonarCloudArchiveEnvTests(unittest.TestCase):
                     self.assertEqual(seen, [])
                     self.assertEqual(argv, [])
 
+    def test_names_the_workflow_sets_itself_are_rejected(self):
+        # A name the workflow sets (in its env block or with a later export in the step) would be
+        # silently overwritten or would override the workflow's own setting, so each is refused.
+        import re
+        for step in (self.build_step, self.single_step):
+            names = set(DATA["env"]) | set(re.findall(r"^\s*export ([A-Za-z_][A-Za-z0-9_]*)=", step["run"], re.M))
+            if step is self.single_step:
+                self.assertIn("PROPTEST_RNG_SEED", names)
+            for name in sorted(names):
+                with self.subTest(step=step["name"], name=name):
+                    result, seen, argv = _run_build_step(step, f"{name}=x")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("is reserved for the workflow's own bookkeeping", result.stdout)
+                    self.assertEqual(argv, [])
+
     def test_empty_input_changes_nothing(self):
         result, seen, _ = _run_build_step(self.build_step, "")
         self.assertEqual(result.returncode, 0, result.stderr)

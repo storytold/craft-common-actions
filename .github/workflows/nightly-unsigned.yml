@@ -256,6 +256,21 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       unsigned-sha256: ${{ steps.seal.outputs.unsigned-sha256 }}
     steps:
+      # Artifact names end in the attempt number and the signer reads one attempt. "Re-run failed jobs"
+      # keeps the outputs of the jobs that succeeded. Every build and attest job needs git-sources and
+      # select-platforms, so all of them run again when either of those two does.
+      - &refuse-partial-rerun
+        name: Refuse a rerun of only some build jobs
+        # The default shell of a Windows runner is PowerShell.
+        shell: bash
+        env:
+          SOURCES_ATTEMPT: ${{ needs.git-sources.outputs.run-attempt }}
+          PLATFORMS_ATTEMPT: ${{ needs.select-platforms.outputs.run-attempt }}
+        run: |
+          if [[ "$GITHUB_RUN_ATTEMPT" != "$SOURCES_ATTEMPT" && "$GITHUB_RUN_ATTEMPT" != "$PLATFORMS_ATTEMPT" ]]; then
+            echo "::error::attempt $GITHUB_RUN_ATTEMPT reruns only some build jobs, and the artifacts of one nightly must all come from one attempt; use \"Re-run all jobs\""
+            exit 1
+          fi
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -360,7 +375,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   attest:
-    needs: build
+    needs: [git-sources, select-platforms, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -371,6 +386,7 @@ jobs:
     outputs:
       unsigned-sha256: ${{ steps.subject.outputs.unsigned-sha256 }}
     steps:
+      - *refuse-partial-rerun
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -431,6 +447,7 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       unsigned-sha256: ${{ steps.seal.outputs.unsigned-sha256 }}
     steps:
+      - *refuse-partial-rerun
       - &build-macos-select-python-for-nightly-helpers
         name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -564,7 +581,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   attest-macos:
-    needs: build-macos
+    needs: [git-sources, select-platforms, build-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -573,6 +590,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - *refuse-partial-rerun
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -638,6 +656,7 @@ jobs:
       plan-sha256: ${{ steps.hash.outputs.plan-sha256 }}
       archive-sha256: ${{ steps.hash.outputs.archive-sha256 }}
     steps:
+      - *refuse-partial-rerun
       - *build-macos-select-python-for-nightly-helpers
       - *build-macos-harden-runner
       - *build-macos-checkout
@@ -725,6 +744,7 @@ jobs:
       # The compile job's hash, so the attester accepts only the bytes that were compiled.
       unsigned-sha256: ${{ needs.compile-macos-intel.outputs.archive-sha256 }}
     steps:
+      - *refuse-partial-rerun
       - *build-macos-select-python-for-nightly-helpers
       - *build-macos-harden-runner
       - *build-macos-checkout
@@ -796,7 +816,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   attest-macos-intel:
-    needs: build-macos-intel
+    needs: [git-sources, select-platforms, build-macos-intel]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -805,6 +825,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - *refuse-partial-rerun
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -850,19 +871,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       build-date: ${{ steps.plan.outputs.build-date }}
     steps:
-      # Artifact names end in the attempt number and the signer reads one attempt. "Re-run failed jobs"
-      # keeps the outputs of the jobs that succeeded. Every build job needs git-sources and
-      # select-platforms, so all of them run again when either of those two does.
-      - &refuse-partial-linux-rerun
-        name: Refuse a rerun of only some build jobs
-        env:
-          SOURCES_ATTEMPT: ${{ needs.git-sources.outputs.run-attempt }}
-          PLATFORMS_ATTEMPT: ${{ needs.select-platforms.outputs.run-attempt }}
-        run: |
-          if [[ "$GITHUB_RUN_ATTEMPT" != "$SOURCES_ATTEMPT" && "$GITHUB_RUN_ATTEMPT" != "$PLATFORMS_ATTEMPT" ]]; then
-            echo "::error::attempt $GITHUB_RUN_ATTEMPT reruns only some build jobs, and the artifacts of one nightly must all come from one attempt; use \"Re-run all jobs\""
-            exit 1
-          fi
+      - *refuse-partial-rerun
       - *build-macos-select-python-for-nightly-helpers
       - *build-macos-harden-runner
       - *build-macos-checkout
@@ -897,7 +906,7 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
     steps:
-      - *refuse-partial-linux-rerun
+      - *refuse-partial-rerun
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1044,7 +1053,7 @@ jobs:
     outputs:
       unsigned-sha256: ${{ steps.subject.outputs.unsigned-sha256 }}
     steps:
-      - *refuse-partial-linux-rerun
+      - *refuse-partial-rerun
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -1108,7 +1117,7 @@ jobs:
       CARGO_INCREMENTAL: 0
       RUST_BACKTRACE: 1
     steps:
-      - *refuse-partial-linux-rerun
+      - *refuse-partial-rerun
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1362,7 +1371,7 @@ jobs:
           - { arch: x86_64, runner: ubuntu-24.04 }
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     steps:
-      - *refuse-partial-linux-rerun
+      - *refuse-partial-rerun
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1438,14 +1447,12 @@ jobs:
           app-name: ${{ inputs.app-name }}
           version: ${{ steps.plan.outputs.version }}
           date: ${{ steps.plan.outputs.build-date }}
-      - name: Configure apt mirrors
-        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
       - name: Install flatpak-builder
         run: |
-          sudo apt-get update
           # elfutils is only a Recommends of flatpak-builder, but flatpak-builder runs its eu-strip
           # on every module it builds with debuginfo, such as the apps' cups-client.
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils librsvg2-common skopeo
+          .nightly-tools/actions/install-apt-packages/install.sh \
+            flatpak flatpak-builder elfutils librsvg2-common skopeo
           if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -1545,7 +1552,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - *refuse-partial-linux-rerun
+      - *refuse-partial-rerun
       - &build-linux-arch-harden-runner
         name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -1631,7 +1638,7 @@ jobs:
     env:
       APP_NAME: ${{ inputs.app-name }}
     steps:
-      - *refuse-partial-linux-rerun
+      - *refuse-partial-rerun
       - *build-linux-arch-harden-runner
       - *build-macos-checkout
       - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
@@ -1752,7 +1759,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - *refuse-partial-linux-rerun
+      - *refuse-partial-rerun
       - *build-macos-harden-runner
       - *build-macos-checkout
       - *build-macos-bind-immutable-defining-workflow-before-any-shared-code
@@ -1832,7 +1839,7 @@ jobs:
     steps:
       # A partial rerun of build-freebsd-packages is refused here: a job that calls a reusable
       # workflow has no steps of its own.
-      - *refuse-partial-linux-rerun
+      - *refuse-partial-rerun
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:

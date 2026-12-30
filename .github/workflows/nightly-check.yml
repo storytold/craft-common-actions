@@ -92,14 +92,21 @@ jobs:
           for script in $SCRIPTS; do
             bash -n "$script"
           done
+      - name: Install shellcheck
+        if: inputs.shellcheck-scripts != ''
+        uses: $/actions/install-apt-packages
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
+        with:
+          cache: false
+          packages: shellcheck
       - name: Shellcheck
         if: inputs.shellcheck-scripts != ''
         env:
           SCRIPTS: ${{ inputs.shellcheck-scripts }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq shellcheck
           # Unquoted on purpose: one argument per script.
           # shellcheck disable=SC2086
           shellcheck -x -P packaging $SCRIPTS

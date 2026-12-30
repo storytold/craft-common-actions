@@ -163,6 +163,28 @@ class AccessibilityBlockTests(unittest.TestCase):
             self.write()
         self.assertEqual(outside.read_text(encoding="utf-8"), "keep me\n")
 
+    def test_a_file_that_cannot_be_read_could_not_be_checked_or_written(self):
+        # Exit 2 ("could not check"), not a traceback, so a caller can tell it from a failed check.
+        def run(mode):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = block.main([mode, "--directory", str(self.app), "--source", str(self.source)])
+            return code, out.getvalue()
+
+        self.target.write_bytes(b"\xff\xfe not UTF-8\n")
+        for mode in ("check", "write"):
+            with self.subTest(case="not UTF-8", mode=mode):
+                code, out = run(mode)
+                self.assertEqual(code, 2)
+                self.assertIn("ACCESSIBILITY.md", out)
+        self.assertEqual(self.target.read_bytes(), b"\xff\xfe not UTF-8\n")
+        self.target.unlink()
+        self.target.mkdir()
+        for mode in ("check", "write"):
+            with self.subTest(case="directory", mode=mode):
+                code, _ = run(mode)
+                # check: a directory is not an ACCESSIBILITY.md file, so there is nothing to check.
+                self.assertEqual(code, 0 if mode == "check" else 2)
+
     def test_a_repository_without_the_file_has_nothing_to_check(self):
         self.assertEqual(block.main(["check", "--directory", str(self.app), "--source", str(self.source)]), 0)
 

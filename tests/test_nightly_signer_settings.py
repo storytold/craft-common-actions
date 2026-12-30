@@ -304,6 +304,8 @@ class SettingsTests(unittest.TestCase):
             "unguarded gate.yml": ({}, "gate.yml@main job t binds environment"),
             "nested unguarded": ({}, "inner.yml@main job i binds environment"),
             "nested outside": ({}, "outside storytold/craft-common-actions"),
+            "nested unguarded by $/": ({}, "inner.yml@main job i binds environment"),
+            "widened guard": ({}, "binds environment .* without the stable-only guard"),
             "malformed policy": ({".github/nightly-signing-policy.json": "[]"}, "is not an object"),
             "policy not json": ({".github/nightly-signing-policy.json": "{"}, "is not JSON"),
             "bad yaml": ({".github/workflows/x.yml": "jobs: [\n"}, "not valid YAML"),
@@ -312,7 +314,13 @@ class SettingsTests(unittest.TestCase):
                "unguarded gate.yml": {".github/workflows/gate.yml": "jobs:\n  t:\n    environment:\n      name: release\n"},
                "nested unguarded": {".github/workflows/gate.yml": "jobs:\n  t:\n    uses: ./.github/workflows/inner.yml\n",
                                     ".github/workflows/inner.yml": "jobs:\n  i:\n    environment: release\n"},
-               "nested outside": {".github/workflows/gate.yml": "jobs:\n  t:\n    uses: evil/x/.github/workflows/y.yml@main\n"}}
+               "nested outside": {".github/workflows/gate.yml": "jobs:\n  t:\n    uses: evil/x/.github/workflows/y.yml@main\n"},
+               # A `$/` call stays in craft-common-actions, so its callee is read and checked like a `./` one.
+               "nested unguarded by $/": {".github/workflows/gate.yml": "jobs:\n  t:\n    uses: $/.github/workflows/inner.yml\n",
+                                          ".github/workflows/inner.yml": "jobs:\n  i:\n    environment: release\n"},
+               # Only the exact stable guard passes: replacing `&&` with `||` admits more, and refuses.
+               "widened guard": {".github/workflows/release.yml": GUARDED.replace(
+                   s.GUARD.replace("'", "''"), s.GUARD.replace("&& 'release'", "|| 'release'").replace("'", "''"))}}
         for label, (change, message) in cases.items():
             fake = FakeGitHub()
             fake.cca.update(cca.get(label, {}))
@@ -338,6 +346,15 @@ class SettingsTests(unittest.TestCase):
         # Each craft-common-actions callee was read at the ref the app calls.
         self.assertIn(f"repos/{CCA}/contents/.github/workflows/gate.yml?ref=main", fake.reads)
         self.assertIn(f"repos/{CCA}/contents/.github/workflows/release.yml?ref=main", fake.reads)
+
+    def test_a_same_repository_call_passes(self):
+        fake = FakeGitHub()
+        fake.cca[".github/workflows/release.yml"] = (
+            GUARDED + "  freebsd:\n    uses: $/.github/workflows/inner.yml\n"
+        )
+        fake.cca[".github/workflows/inner.yml"] = "jobs:\n  i:\n    runs-on: x\n    steps: []\n"
+        self.assertIn("trust closure clean", self.closure(fake))
+        self.assertIn(f"repos/{CCA}/contents/.github/workflows/inner.yml?ref=main", fake.reads)
 
     def test_unpinned_release_yml_warns_by_default_and_refuses_with_the_flag(self):
         out = self.closure(FakeGitHub())

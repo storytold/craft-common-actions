@@ -74,6 +74,9 @@ jobs:
           echo 'deb [arch=amd64] file:/unavailable-feed noble main' | sudo tee /etc/apt/sources.list.d/unrelated.list
       - name: Install the riscv64 cross toolchain
         uses: $/actions/install-riscv64-cross
+        env:
+          APT_NETWORK_TIMEOUT: 90
+          APT_NETWORK_LAST_TIMEOUT: 180
       - name: Check the cross toolchain and the sources it used
         run: |
           set -euo pipefail
