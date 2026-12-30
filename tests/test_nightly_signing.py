@@ -463,9 +463,12 @@ class SigningTests(unittest.TestCase):
              patch.object(s.subprocess,'run',side_effect=system):
             self.assertEqual(s.mac_verify(self.archive,'v',{},{'NIGHTLY_APPLE_TEAM_ID':'ABCDE12345'},output),'ABCDE12345')
         self.assertTrue((output/'PhotoCraft Nightly.app/Contents/Frameworks/Fixture.framework/Versions/Current').is_symlink())
+        # Every GUI check main required still runs, with the two nested CLI codesign calls between them.
+        self.assertEqual([Path(call[0]).name for call in calls],['ditto','lipo','codesign','codesign','codesign','codesign','xcrun','spctl'])
+        app = str(output/'PhotoCraft Nightly.app')
         cli = str(output/'PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli')
-        self.assertIn(['/usr/bin/codesign', '--verify', '--strict', cli], calls)
-        self.assertIn(['/usr/bin/codesign', '-d', '--verbose=4', cli], calls)
+        self.assertEqual(calls[2:6],[['/usr/bin/codesign', '--verify', '--strict', '--deep', app],['/usr/bin/codesign', '-d', '--verbose=4', app],
+                                     ['/usr/bin/codesign', '--verify', '--strict', cli],['/usr/bin/codesign', '-d', '--verbose=4', cli]])
         link=self.root/'mac-link'; link.symlink_to(self.root,target_is_directory=True)
         with patch.object(s.u,'verify_archive',return_value={}),patch.object(s,'command',side_effect=AssertionError('no tool')),\
              self.assertRaises(ValueError):

@@ -293,6 +293,10 @@ class UnixProducerTests(unittest.TestCase):
                           ('CFBundleExecutable','photocraft'),('CFBundleURLTypes',[{'CFBundleURLSchemes':['photocraft']}])]:
             with self.subTest(key=key),self.assertRaises(n.InvalidNightly): u.verify_archive(self.pending,'macos-aarch64',self.mac({key:value}),self.version)
 
+    def test_mac_empty_association_arrays_stay_accepted(self):
+        # Existing GUI-only nightlies declare the keys with empty arrays; only declared associations are refused.
+        u.verify_archive(self.pending,'macos-aarch64',self.mac({'CFBundleDocumentTypes':[],'CFBundleURLTypes':[]}),self.version)
+
     def test_ordinary_unix_archive_extracts_the_matching_executable_cli(self):
         linux_cli = 'photocraft-cli'
         mac_cli = 'PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli'
