@@ -8,7 +8,7 @@ disagree, so the lockfile has to be regenerated whenever a workflow changes.
 
 ## After editing a workflow
 
-Run, from the repository root:
+When every workflow is covered, run these commands from the repository root.
 
 ```sh
 gh extension install github/gh-actions-lock --pin v0.5.1   # once
@@ -20,10 +20,17 @@ reproduces the CI check locally and exits non-zero when the lockfile is stale.
 
 A workflow that runs `storytold/craft-common-actions/actions/<name>@main` steps stays out of the
 lockfile, because an entry would hold those steps at one commit instead of `main`. Do not onboard
-it: pass the other workflows to `gh actions-lock` by path, and pin that workflow's other actions
+it. Pass the other workflows to `gh actions-lock` by path and pin that workflow's other actions
 inline to full commit SHAs. `storytold/craft-common-actions` must never appear in the lockfile.
 
-Rules for pins:
+When a workflow is renamed, deleted, or starts using shared action steps, a scoped update can
+leave stale workflow entries and unused dependencies. In a clean checkout, remove the generated
+`.github/workflows/actions.lock` and run the command printed by the verifier for the remaining
+workflows. Review every regenerated pin against the previous file and verify the same paths
+with `gh actions-lock --verify` before committing.
+
+### Rules for pins
+
 - In a workflow outside the lockfile (one with `storytold/craft-common-actions/actions/<name>@main`
   steps), every other action from another repository carries an inline commit SHA.
 - In workflows covered by the lockfile, use full version tags (`actions/checkout@v7.0.1`). The run
@@ -55,8 +62,8 @@ the caller's `.github/workflows/actions.lock`, with the caller's read-only `GITH
 token reads public actions and the caller's own repository; an app whose workflows use private
 actions from another repository needs a different token, which this workflow does not take.
 
-Onboard the app once by running `gh actions-lock` in its checkout, and commit the lockfile with
-the call; that run onboards the calling workflow too.
+Onboard the calling workflow and the other covered workflows by passing their paths to
+`gh actions-lock` in the app checkout. Commit the lockfile with the workflow call.
 
 ## What the check runs
 
