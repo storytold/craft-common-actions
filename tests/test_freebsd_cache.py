@@ -423,9 +423,10 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                 self.assertEqual((self.root / "outputs").read_text(), f"prefix={expected}\n")
 
     def test_cache_save_input_does_not_change_the_key(self):
-        # toJSON(inputs) as the Actions log shows it: two-space indent, inputs in declared order.
+        # The configuration as the workflow's jq step writes it: two-space indent, inputs in declared
+        # order, non-ASCII text literal and U+007F escaped as \u007f.
         before = ('{\n  "architectures": "",\n  "build-jobs": 4,\n  "skip-tests": false,\n'
-                  '  "custom-test-command": "export A=0\\nrun \\"$x\\" /tmp \u00e9"\n}')
+                  '  "custom-test-command": "export A=0\\nrun \\"$x\\" /tmp \u00e9\\u007f"\n}')
         with_input = before[:-2] + ',\n  "cache-save": %s\n}'
         key = self.identity(CACHE_CONFIGURATION=before)["key"]
         for value in ("true", "false"):

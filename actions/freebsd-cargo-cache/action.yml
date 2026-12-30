@@ -123,18 +123,12 @@ runs:
         fi
         # freebsd.yml passes toJSON(inputs), which includes its cache-save input. Whether a run saves
         # does not change what it builds, so leave that input out: a run that only restores must find
-        # the entries a saving run wrote. The rest is re-serialised as toJSON writes it (two-space
-        # indent, input order), so the keys of callers from before cache-save existed do not change.
+        # the entries a saving run wrote. The rest is re-serialised by jq, the same serialiser as the
+        # workflow's cache-config step (two-space indent, input order, the same escapes), so the keys
+        # of callers from before cache-save existed do not change.
         configuration=$CACHE_CONFIGURATION
         case "$configuration" in
-          *'"cache-save"'*)
-            configuration=$(printf '%s' "$configuration" | python3 -c '
-        import json, sys
-        data = json.loads(sys.stdin.read())
-        data.pop("cache-save", None)
-        sys.stdout.write(json.dumps(data, indent=2, ensure_ascii=False))
-        ')
-            ;;
+          *'"cache-save"'*) configuration=$(jq 'del(."cache-save")' <<< "$configuration") ;;
         esac
         # The prefix of entries keyed on the installed packages, as package-fallback false keys
         # them and as every entry was keyed before package-fallback existed.
