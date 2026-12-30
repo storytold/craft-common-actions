@@ -1994,6 +1994,7 @@ save. A job that is canceled at its limit does not run the step. The step asks t
 the job's start once, or up to three times when a request fails. It then warns and passes if it
 still has no answer, also with `fail: true`. It needs Python 3.7 or newer in the job, access to
 `api.github.com:443`, and `actions: read` in a private repository. An invalid input fails the step.
+The `minutes` output holds the time the job has run, and is empty when the time was not checked.
 
 The gate commands, the caller's `setup-command` and the `check-git-sources` action run with
 `HTTP_TIMEOUT=60` unless the caller's `env` sets another value. Cargo's default transport for git

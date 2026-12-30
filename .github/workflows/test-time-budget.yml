@@ -23,8 +23,7 @@ env:
   GIT_CONFIG_VALUE_0: main
 
 # tests/test_time_budget.py covers the comparison and the errors. These jobs read their own start
-# from GitHub on each system. The step over its share must fail, which it does only when it could
-# read the start.
+# from GitHub on each system. The minutes output is empty when a step could not read the start.
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -48,16 +47,21 @@ jobs:
           limit-minutes: 0.01
           fail: true
       - name: Within the share
+        id: within
         uses: ./actions/time-budget
         with:
           limit-minutes: 10
           percent: 99
           fail: true
-      - name: The step over its share failed
+      - name: Both steps read the time and only the first failed
         shell: bash
         env:
           OVER: ${{ steps.over.outcome }}
-        run: '[ "$OVER" = failure ]'
+          OVER_MINUTES: ${{ steps.over.outputs.minutes }}
+          WITHIN_MINUTES: ${{ steps.within.outputs.minutes }}
+        run: |
+          echo "over: $OVER after '$OVER_MINUTES' minutes; within: '$WITHIN_MINUTES' minutes"
+          [ "$OVER" = failure ] && [ -n "$OVER_MINUTES" ] && [ -n "$WITHIN_MINUTES" ]
 
   other-systems:
     name: ${{ matrix.os }}
@@ -83,13 +87,18 @@ jobs:
           limit-minutes: 0.01
           fail: true
       - name: Within the share
+        id: within
         uses: ./actions/time-budget
         with:
           limit-minutes: 10
           percent: 99
           fail: true
-      - name: The step over its share failed
+      - name: Both steps read the time and only the first failed
         shell: bash
         env:
           OVER: ${{ steps.over.outcome }}
-        run: '[ "$OVER" = failure ]'
+          OVER_MINUTES: ${{ steps.over.outputs.minutes }}
+          WITHIN_MINUTES: ${{ steps.within.outputs.minutes }}
+        run: |
+          echo "over: $OVER after '$OVER_MINUTES' minutes; within: '$WITHIN_MINUTES' minutes"
+          [ "$OVER" = failure ] && [ -n "$OVER_MINUTES" ] && [ -n "$WITHIN_MINUTES" ]

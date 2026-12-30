@@ -9,10 +9,10 @@ description: >-
 
 inputs:
   limit-minutes:
-    description: "The job's timeout-minutes, which no context gives to a step. A number above 0"
+    description: "The job's timeout-minutes, which no context gives to a step. A decimal number above 0 and below 1000000, such as 45 or 0.5"
     required: true
   percent:
-    description: "Share of the limit, in percent, that the job may use. A number above 0 and below 100"
+    description: "Share of the limit, in percent, that the job may use. A decimal number above 0 and below 100, such as 50 or 0.5"
     required: false
     default: "50"
   fail:
@@ -24,10 +24,16 @@ inputs:
     required: false
     default: ${{ github.token }}
 
+outputs:
+  minutes:
+    description: "Minutes the job has run, with one decimal; empty when they were not checked"
+    value: ${{ steps.budget.outputs.minutes }}
+
 runs:
   using: "composite"
   steps:
     - name: Compare the job's time with its limit
+      id: budget
       shell: bash
       env:
         LIMIT_MINUTES: ${{ inputs.limit-minutes }}

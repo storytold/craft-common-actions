@@ -71,6 +71,8 @@ def read_elapsed(env):
 
 
 def main(env):
+    """The exit code: 1 for an invalid input, or for a job over its share when `fail` is set. 0 for
+    every other result, also when the job's time could not be read."""
     try:
         limit, percent, fail = read_inputs(env)
     except ValueError as error:
@@ -79,7 +81,9 @@ def main(env):
     elapsed = read_elapsed(env)
     if elapsed is None:
         return 0
-    used = f'This job has run for {elapsed:.1f} of its {limit:g} minutes ({100 * elapsed / limit:.0f}%)'
+    with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+        output.write(f'minutes={elapsed:.1f}\n')
+    used =f'This job has run for {elapsed:.1f} of its {limit:g} minutes ({100 * elapsed / limit:.0f}%)'
     if elapsed <= limit * percent / 100:
         print(f'{used}, within {percent:g}% of the limit')
         return 0
