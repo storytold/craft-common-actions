@@ -1,6 +1,6 @@
 """actions/build-stage-handover: a second job that restores the target folder of the first one
 compiles no crate again, although its checkout and its Cargo home are new. The restore fails when
-the inputs of the two jobs differ."""
+the inputs of the two jobs differ. The first job can continue a build from a cache."""
 import os
 from pathlib import Path
 import shutil
@@ -9,12 +9,23 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "actions/build-stage-handover/handover.sh"
+# The full path: Windows looks in its system folder first, which can hold the bash of WSL.
+BASH = shutil.which("bash")
 BUILD_SCRIPT = 'fn main() { println!("cargo::rerun-if-changed=data"); }\n'
+OLD = 978307200  # 2001-01-01
 
 
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_bytes(text.encode())
+
+
+def remove(folder):
+    # Windows does not delete the read-only files of a Git repository.
+    for path in folder.rglob("*") if os.name == "nt" else ():
+        path.chmod(0o700)
+    if folder.exists():
+        shutil.rmtree(folder)
 
 
 class BuildStageHandoverTests(unittest.TestCase):
@@ -24,6 +35,8 @@ class BuildStageHandoverTests(unittest.TestCase):
         # Cargo and git print resolved paths, and macOS's temporary folder is a symbolic link.
         self.root = Path(directory.name).resolve()
         self.cargo_home = self.root / "cargo-home"
+        self.origin = self.root / "origin"
+        self.checkout = self.root / "work" / "app"
         self.target = self.root / "work" / "target"
         self.archive = self.root / "artifact" / "target.tar.zst"
         self.inputs = self.root / "inputs.txt"
@@ -40,7 +53,7 @@ class BuildStageHandoverTests(unittest.TestCase):
         return result
 
     def handover(self, *arguments, cwd=None, check=True):
-        return self.run_command("bash", SCRIPT, *arguments, cwd=cwd, check=check)
+        return self.run_command(BASH, SCRIPT, *arguments, cwd=cwd, check=check)
 
     def git(self, cwd, *arguments):
         return self.run_command("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
@@ -52,44 +65,116 @@ class BuildStageHandoverTests(unittest.TestCase):
         self.git(folder, "commit", "-qm", "all")
         return self.git(folder, "rev-parse", "HEAD")
 
-    @unittest.skipUnless(shutil.which("cargo") and shutil.which("zstd"), "needs cargo and zstd")
-    def test_second_job_compiles_no_crate_again(self):
+    def make_origin(self):
+        """A repository with the crates app and member, and a Git dependency."""
         dependency = self.root / "dependency"
         write(dependency / "Cargo.toml", '[package]\nname = "dependency"\nversion = "0.1.0"\nedition = "2021"\n')
         write(dependency / "src/lib.rs", "")
         write(dependency / "build.rs", BUILD_SCRIPT)
         write(dependency / "data/file", "")
         revision = self.commit_all(dependency)
-        origin = self.root / "origin"
-        write(origin / "Cargo.toml",
+        write(self.origin / "Cargo.toml",
               '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\n'
-              f'dependency = {{ git = "{dependency.as_uri()}", rev = "{revision}" }}\n')
-        write(origin / "src/main.rs", "fn main() {}\n")
-        write(origin / "build.rs", BUILD_SCRIPT)
-        write(origin / "data/file", "")
-        self.run_command("cargo", "generate-lockfile", cwd=origin)
-        self.commit_all(origin)
+              f'member = {{ path = "member" }}\ndependency = {{ git = "{dependency.as_uri()}", rev = "{revision}" }}\n')
+        for source in ("src/main.rs", "examples/late.rs"):
+            write(self.origin / source, 'fn main() { println!("first"); }\n')
+        write(self.origin / "build.rs", BUILD_SCRIPT)
+        write(self.origin / "data/file", "")
+        write(self.origin / "member/Cargo.toml", '[package]\nname = "member"\nversion = "0.1.0"\nedition = "2021"\n')
+        write(self.origin / "member/src/lib.rs", "")
+        self.run_command("cargo", "generate-lockfile", cwd=self.origin)
+        self.commit_all(self.origin)
 
-        checkout = self.root / "work" / "app"
+    def start_job(self):
+        """A new checkout and Cargo home, and no target folder, as on a new runner."""
+        for folder in (self.target, self.checkout, self.cargo_home):
+            remove(folder)
+        self.git(self.root, "clone", "-q", self.origin, self.checkout)
 
-        def start_job():
-            for folder in (checkout, self.cargo_home, self.target):
-                shutil.rmtree(folder, ignore_errors=True)
-            self.git(self.root, "clone", "-q", origin, checkout)
-            self.handover("prepare", self.inputs, cwd=checkout)
+    def build(self, *arguments):
+        return self.run_command("cargo", "build", "--locked", "-v", *arguments, cwd=self.checkout).stderr
 
-        start_job()
-        first = self.run_command("cargo", "build", "--locked", "-v", cwd=checkout).stderr
-        self.assertIn("Compiling dependency", first)
+    def run_program(self, name):
+        return self.run_command(self.target / "debug" / (f"{name}.exe" if os.name == "nt" else name)).stdout.strip()
+
+    @unittest.skipUnless(shutil.which("cargo") and shutil.which("zstd"), "needs cargo and zstd")
+    def test_second_job_compiles_no_crate_again(self):
+        self.make_origin()
+        self.start_job()
+        self.handover("prepare", self.inputs, cwd=self.checkout)
+        first = self.build()
+        for crate in ("dependency", "member", "app"):
+            self.assertIn(f"Compiling {crate}", first)
+        self.handover("pack", self.target, self.archive, self.inputs)
+
+        self.start_job()
+        self.handover("prepare", self.inputs, cwd=self.checkout)
+        self.handover("unpack", self.target, self.archive, self.inputs)
+        second = self.build()
+        for crate in ("dependency", "member", "app"):
+            self.assertIn(f"Fresh {crate}", second)
+        self.assertEqual(self.run_program("app"), "first")
+
+    @unittest.skipUnless(shutil.which("cargo") and shutil.which("zstd"), "needs cargo and zstd")
+    def test_first_job_continues_a_build_from_a_cache(self):
+        # In the checkout, as most callers have it.
+        self.target = self.checkout / "target"
+        self.env["CARGO_TARGET_DIR"] = str(self.target)
+        self.make_origin()
+        self.start_job()
+        self.build("--examples", "--bins")
+        # Build scripts can clone repositories into the target folder. The second job has none of
+        # them when it records its inputs.
+        write(self.target / "clone/file", "")
+        self.commit_all(self.target / "clone")
+        cache = self.root / "cache"
+        self.target.rename(cache)
+        for source in ("src/main.rs", "examples/late.rs"):
+            write(self.origin / source, 'fn main() { println!("changed"); }\n')
+        self.git(self.origin, "commit", "-qam", "changed")
+
+        # The first job: actions/restore-mtimes gives only the changed files a new time.
+        self.start_job()
+        for path in [self.checkout, *self.checkout.rglob("*")]:
+            os.utime(path, (OLD, OLD))
+        for source in ("src/main.rs", "examples/late.rs"):
+            os.utime(self.checkout / source)
+        cache.rename(self.target)
+        self.handover("prepare", self.inputs, "", "true", cwd=self.checkout)
+        first = self.build()
+        self.assertIn("Fresh dependency", first)
+        self.assertIn("Fresh member", first)
         self.assertIn("Compiling app", first)
         self.handover("pack", self.target, self.archive, self.inputs)
 
-        start_job()
-        self.handover("unpack", self.target, self.archive, self.inputs)
-        second = self.run_command("cargo", "build", "--locked", "-v", cwd=checkout).stderr
-        self.assertIn("Fresh dependency", second)
-        self.assertIn("Fresh app", second)
-        self.assertTrue(os.access(self.target / "debug" / "app", os.X_OK))
+        # The second job. Its sources need the old time, so prepare must not get restored-build.
+        self.start_job()
+        self.handover("prepare", self.inputs, "", "true", cwd=self.checkout)
+        refused = self.handover("unpack", self.target, self.archive, self.inputs, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("without restored-build", refused.stderr)
+        self.assertFalse(self.target.exists())
+        self.handover("prepare", self.inputs, cwd=self.checkout)
+        self.handover("unpack", self.target, self.archive, self.inputs, cwd=self.checkout)
+        self.assertNotIn("Compiling", self.build())
+        self.assertEqual(self.run_program("app"), "changed")
+        # The next artifact that this job restores may have no recorded times.
+        self.assertFalse((self.archive.parent / "times.json").exists())
+        self.handover("pack", self.target, self.archive, self.inputs)
+
+        # A third job builds the example, which only the cache has built. Its source changed since.
+        self.start_job()
+        self.handover("prepare", self.inputs, cwd=self.checkout)
+        self.handover("unpack", self.target, self.archive, self.inputs, cwd=self.checkout)
+        self.assertIn("Fresh member", self.build("--examples"))
+        self.assertEqual(self.run_program("examples/late"), "changed")
+
+    def test_prepare_refuses_another_value_of_restored_build(self):
+        for value in ("yes", ""):
+            refused = self.handover("prepare", self.inputs, "", value, check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("restored-build must be true or false", refused.stderr)
+            self.assertFalse(self.inputs.exists())
 
     @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
     def test_unpack_does_not_mix_two_builds(self):

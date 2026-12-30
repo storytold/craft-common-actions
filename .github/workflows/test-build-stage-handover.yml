@@ -1,0 +1,129 @@
+name: Build stage handover test
+
+# Runs the tests of actions/build-stage-handover on Windows and macOS, where the shell, tar, find and
+# file times differ (test-freebsd.yml runs them on Linux), and hands a small build from one job to
+# another with the action itself.
+on:
+  pull_request:
+    paths:
+      - actions/build-stage-handover/**
+      - tests/test_build_stage_handover.py
+      - .github/workflows/test-build-stage-handover.yml
+  push:
+    branches: [main]
+    paths:
+      - actions/build-stage-handover/**
+      - tests/test_build_stage_handover.py
+      - .github/workflows/test-build-stage-handover.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Cargo ends a download that receives under 10 bytes a second for this long, and retries it.
+  HTTP_TIMEOUT: 60
+  # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint. Without autocrlf, Git keeps
+  # the line endings of handover.sh on Windows, as in the archive that callers download.
+  GIT_CONFIG_COUNT: 2
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+  GIT_CONFIG_KEY_1: core.autocrlf
+  GIT_CONFIG_VALUE_1: "false"
+  # One fixed release: both jobs must record the same compiler.
+  RUSTUP_TOOLCHAIN: 1.95.0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  first:
+    name: tests and first stage (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    outputs:
+      # Each leg sets the one of its own system.
+      Windows: ${{ steps.artifact.outputs.Windows }}
+      macOS: ${{ steps.artifact.outputs.macOS }}
+    steps:
+      - &harden-runner
+        name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &toolchain
+        name: Install the toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo --version
+          zstd --version
+      - name: Test the action's script
+        shell: bash
+        run: $(command -v python3 || command -v python) -m unittest discover -s tests -p test_build_stage_handover.py -v
+      - &fixture
+        name: Write a small workspace
+        shell: bash
+        run: |
+          mkdir src data
+          printf '%s\n' '[package]' 'name = "handover-fixture"' 'version = "0.1.0"' 'edition = "2021"' >Cargo.toml
+          echo 'fn main() { println!("cargo::rerun-if-changed=data"); }' >build.rs
+          echo 'fn main() {}' >src/main.rs
+          cargo generate-lockfile
+      - &prepare
+        name: Prepare the sources
+        uses: ./actions/build-stage-handover
+        with:
+          mode: prepare
+      - name: Build
+        shell: bash
+        run: cargo build --locked -v
+      - name: Save the target folder
+        id: save
+        uses: ./actions/build-stage-handover
+        with:
+          mode: save
+          name: handover-fixture-${{ matrix.os }}
+          path: ${{ github.workspace }}/target
+      - name: Name the artifact ID after the system
+        id: artifact
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.save.outputs.artifact-id }}
+        run: echo "$RUNNER_OS=$ARTIFACT_ID" >>"$GITHUB_OUTPUT"
+
+  second:
+    name: second stage (${{ matrix.os }})
+    needs: first
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    steps:
+      - *harden-runner
+      - *checkout
+      - *toolchain
+      - *fixture
+      - *prepare
+      - name: Restore the target folder
+        uses: ./actions/build-stage-handover
+        with:
+          mode: restore
+          artifact-id: ${{ needs.first.outputs[runner.os] }}
+          path: ${{ github.workspace }}/target
+      - name: Build again without compiling
+        shell: bash
+        run: |
+          cargo build --locked -v 2>&1 | tee "$RUNNER_TEMP/build.log"
+          grep -q 'Fresh handover-fixture' "$RUNNER_TEMP/build.log"
