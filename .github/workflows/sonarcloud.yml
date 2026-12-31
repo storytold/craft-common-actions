@@ -27,6 +27,13 @@ on:
         type: string
         required: false
         default: ""
+      mysql-test-url-env:
+        description: >-
+          Opt in to an isolated socket-only MySQL on hosted Ubuntu coverage runners and
+          export its test URL under this environment variable name
+        type: string
+        required: false
+        default: ""
       pdf-test-fonts:
         description: "Provision the caller's pinned PDF test fonts with scripts/fetch-pdf-test-fonts.py"
         type: boolean
@@ -86,6 +93,13 @@ on:
         type: boolean
         required: false
         default: false
+      cargo-git-fetch-with-cli:
+        description: >-
+          Fetch git dependencies with the git command instead of cargo's own transport, for a
+          repository that needs git's credentials or configuration. Sets CARGO_NET_GIT_FETCH_WITH_CLI.
+        type: boolean
+        required: false
+        default: false
       build-cache:
         description: >-
           Restore and save the instrumented archive build's dependency cache (about 1.3 GB, saved on
@@ -109,6 +123,17 @@ on:
         type: number
         required: false
         default: 2
+      archive-build-env:
+        description: >-
+          Newline-separated NAME=value environment variables for the instrumented coverage build
+          (the sharded test archive, or the single-job cargo llvm-cov build), e.g.
+          VECTORCRAFT_EMBED_FONTS=1 to compile fonts into the test binaries. Each name must be a
+          shell identifier outside the reserved names the workflow itself uses; a malformed line
+          or a reserved name fails the build. Empty sets none. Test shards do not receive these
+          variables; the single-job build also runs its tests with them set.
+        type: string
+        required: false
+        default: ""
       sonar-required:
         description: >-
           Migration flag, false by default. true means the token must be present on trusted runs
@@ -121,21 +146,9 @@ on:
           request with no head repository, and unrecognised events) are summary-only whether or not a
           token is present, so they are never failed by it. Dependabot runs never receive Actions
           secrets, so they are never failed by it either.
-          In secretless mode a trusted run that cannot authenticate fails the job when this is true. When it is false,
-          the failure is an error annotation and a summary saying analysis did not run, and the job succeeds.
         type: boolean
         required: false
         default: false
-      auth-mode:
-        description: >-
-          How trusted runs authenticate to SonarCloud. token (default) uses the stored SONAR_CLOUD_PAT or SONAR_TOKEN
-          secret. secretless exchanges the run's GitHub OIDC identity for a short-lived, project-scoped token with
-          SonarSource/sonarqube-auth-action, after coverage and before the scan; the calling job must grant
-          id-token: write, and the caller passes no secrets. Any other value fails the job. Untrusted runs are
-          summary-only in both modes.
-        type: string
-        required: false
-        default: token
     secrets:
       SONAR_TOKEN:
         description: "Legacy or repository-level SonarCloud analysis token"
@@ -157,8 +170,13 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
   # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
   HTTP_TIMEOUT: 60
+  # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+  CARGO_NET_GIT_FETCH_WITH_CLI: ${{ inputs.cargo-git-fetch-with-cli }}
 
 jobs:
   plan:
@@ -224,17 +242,11 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
           SHARDS: ${{ inputs.shards }}
-          AUTH_MODE: ${{ inputs.auth-mode }}
-          ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           # Only a pull_request event has a head repository; push and the other events leave it empty.
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REPOSITORY: ${{ github.repository }}
         run: |
-          case "$AUTH_MODE" in
-            token|secretless) ;;
-            *) echo "::error::auth-mode must be token or secretless; the value given is not one of them"; exit 1 ;;
-          esac
           # The matrix caps at 256 jobs, and nextest partitions need whole numbers.
           case "$SHARDS" in
             ''|*[!0-9]*) echo "::error::shards must be a whole number, got '$SHARDS'"; exit 1 ;;
@@ -253,17 +265,9 @@ jobs:
               if [ -n "$HEAD_REPOSITORY" ] && [ "$HEAD_REPOSITORY" = "$BASE_REPOSITORY" ]; then trusted_origin=true; fi ;;
           esac
           # END trusted-origin
-          # Same gate as the scan job: an untrusted origin, no credential or no Rust workspace means no
-          # coverage to shard. A token on an untrusted run is not even checked for. Secretless mode needs no
-          # stored token here: the scan job authenticates after coverage. Dependabot runs get no credential
-          # in either mode, as in the scan job.
-          credential=false
-          if [ "$AUTH_MODE" = secretless ]; then
-            if [ "$ACTOR" != "dependabot[bot]" ]; then credential=true; fi
-          elif [ -n "$SONAR_TOKEN" ]; then
-            credential=true
-          fi
-          if [ "$trusted_origin" = true ] && [ "$credential" = true ] && [ -f Cargo.toml ]; then
+          # Same gate as the scan job: an untrusted origin, no token or no Rust workspace means no
+          # coverage to shard. A token on an untrusted run is not even checked for.
+          if [ "$trusted_origin" = true ] && [ -n "$SONAR_TOKEN" ] && [ -f Cargo.toml ]; then
             echo "matrix={\"shard\":[$(seq -s, 1 "$SHARDS")]}" >>"$GITHUB_OUTPUT"
           else
             echo 'matrix={"shard":[]}' >>"$GITHUB_OUTPUT"
@@ -404,6 +408,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
           SQLX_OFFLINE_INPUT: ${{ inputs.sqlx-offline }}
           CARGO_FEATURES: ${{ inputs.cargo-features }}
+          ARCHIVE_BUILD_ENV: ${{ inputs.archive-build-env }}
         run: |
           # Opt-in build settings; validated because they reach the cargo command line.
           if [[ ! "$CARGO_FEATURES" =~ ^[A-Za-z0-9_/,-]*$ ]]; then
@@ -411,8 +416,32 @@ jobs:
             exit 1
           fi
           if [ "$SQLX_OFFLINE_INPUT" = true ]; then export SQLX_OFFLINE=true; fi
-          features=()
-          if [ -n "$CARGO_FEATURES" ]; then features=(--features "$CARGO_FEATURES"); fi
+          # archive-build-env: NAME=value lines, split on the first '='. Validated because the names
+          # reach every cargo and rustc process; blank lines are skipped. Lines are collected first and
+          # exported only after the working variables below exist. Those variables use the reserved
+          # __craft_archive_ prefix, and names with that prefix are rejected, so no accepted NAME can
+          # collide with a working variable and lose or change its value during export. Names the
+          # runner or this step itself relies on after export (GITHUB_*, RUNNER_*, PATH and the
+          # step's own variables) are likewise rejected, so an accepted line cannot redirect the
+          # step's bookkeeping or be silently overwritten by a later assignment.
+          unset __craft_archive_pairs __craft_archive_line
+          __craft_archive_pairs=()
+          while IFS= read -r __craft_archive_line; do
+            if [[ -z "${__craft_archive_line//[[:space:]]/}" ]]; then continue; fi
+            if [[ ! "$__craft_archive_line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+              echo "::error::archive-build-env lines must be NAME=value, got '$__craft_archive_line'"
+              exit 1
+            fi
+            case "${BASH_REMATCH[1]}" in
+              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|ARCHIVE_BUILD_ENV|CARGO_FEATURES|SQLX_OFFLINE|RANDOM|SECONDS|LINENO|HISTCMD|PIPESTATUS|FUNCNAME|BASHOPTS|BASH_VERSINFO|BASH_SOURCE|BASH_LINENO|SHELLOPTS|EUID|UID|PPID|GROUPS|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|CARGO_BUILD_JOBS|RUST_TEST_THREADS|CRAFT_HOSTILE_DIVISOR|PROPTEST_CASES|PROPTEST_RNG_SEED|HTTP_TIMEOUT|GIT_HTTP_LOW_SPEED_LIMIT|GIT_HTTP_LOW_SPEED_TIME|CARGO_NET_GIT_FETCH_WITH_CLI|GIT_CONFIG_*|nextest_config|test_status)
+                echo "::error::archive-build-env name '${BASH_REMATCH[1]}' is reserved for the workflow's own bookkeeping"
+                exit 1 ;;
+            esac
+            __craft_archive_pairs+=("$__craft_archive_line")
+          done <<< "$ARCHIVE_BUILD_ENV"
+          # Feature flags live in positional parameters, which no NAME=value line can set.
+          if [ -n "$CARGO_FEATURES" ]; then set -- --features "$CARGO_FEATURES"; else set --; fi
+          for __craft_archive_line in "${__craft_archive_pairs[@]}"; do export "$__craft_archive_line"; done
           # show-env sets the instrumentation flags the same way the unsharded run gets them.
           # shellcheck disable=SC1090 # generated by cargo-llvm-cov at runtime
           source <(cargo llvm-cov show-env --sh)
@@ -427,13 +456,13 @@ jobs:
           # written there.
           # A `profile.default.archive.include` in the caller's own nextest config replaces this list.
           nextest_config="$RUNNER_TEMP/nextest-out-dirs.toml"
-          cargo nextest list --workspace "${features[@]}" --list-type binaries-only --message-format json > "$RUNNER_TEMP/test-binaries.json"
+          cargo nextest list --workspace "$@" --list-type binaries-only --message-format json > "$RUNNER_TEMP/test-binaries.json"
           jq -r '"[profile.default]", "archive.include = [",
             ((."rust-build-meta"."build-script-out-dirs" // {}) | [.[]] | unique[] |
               "  { path = \(tojson), relative-to = \"target\", depth = \"infinite\", on-missing = \"error\" },"),
             "]"' "$RUNNER_TEMP/test-binaries.json" > "$nextest_config"
           cat "$nextest_config"
-          cargo nextest archive --workspace "${features[@]}" --archive-file nextest-archive.tar.zst \
+          cargo nextest archive --workspace "$@" --archive-file nextest-archive.tar.zst \
             --tool-config-file "craft-sonarcloud:$nextest_config"
       - name: Record the toolchain that built the archive
         run: |
@@ -538,6 +567,23 @@ jobs:
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
+      - name: Start socket-only test MySQL
+        if: inputs.mysql-test-url-env != ''
+        uses: storytold/craft-common-actions/actions/mysql-test-fixture@main
+      - name: Export socket-only test MySQL URL
+        if: inputs.mysql-test-url-env != ''
+        shell: bash
+        env:
+          MYSQL_TEST_URL_ENV: ${{ inputs.mysql-test-url-env }}
+        run: |
+          if [[ ! "$MYSQL_TEST_URL_ENV" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+            echo "::error::mysql-test-url-env must be an uppercase environment variable name, got '$MYSQL_TEST_URL_ENV'"
+            exit 1
+          fi
+          test -S /tmp/mysql.sock
+          printf '%s=%s\n' "$MYSQL_TEST_URL_ENV" \
+            'mysql://root@localhost/coverage_test?socket=/tmp/mysql.sock&ssl-mode=DISABLED' \
+            >> "$GITHUB_ENV"
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.150
@@ -590,6 +636,8 @@ jobs:
           NEXTEST_EXTRACT_DIR: ${{ runner.temp }}/nextest-archive
         run: |
           mkdir -p profraw
+          # The same property test cases on every run, so a random case fails no unrelated change.
+          export PROPTEST_RNG_SEED=1592629887
           if [ "${SAMPLED_RUST_TESTS:-false}" = true ]; then
             export CRAFT_HOSTILE_DIVISOR=8 PROPTEST_CASES=64
             echo 'Rust coverage uses the Workspace gate case budgets (hostile divisor 8, proptest cases 64).'
@@ -745,17 +793,12 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
           SONAR_REQUIRED: ${{ inputs.sonar-required }}
-          AUTH_MODE: ${{ inputs.auth-mode }}
           EVENT_NAME: ${{ github.event_name }}
           ACTOR: ${{ github.actor }}
           # Only a pull_request event has a head repository; push and the other events leave it empty.
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REPOSITORY: ${{ github.repository }}
         run: |
-          case "$AUTH_MODE" in
-            token|secretless) ;;
-            *) echo "::error::auth-mode must be token or secretless; the value given is not one of them"; exit 1 ;;
-          esac
           # BEGIN trusted-origin
           # Default-deny: only events that run trusted code, or a pull request from this repository,
           # are trusted. This block is identical in the plan and scan jobs; a test requires that.
@@ -778,15 +821,7 @@ jobs:
             } >>"$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # Secretless mode has no stored token to check: the auth step after coverage exchanges the
-          # run's OIDC identity for one. A Dependabot run gets no OIDC credential either, so it falls
-          # through to the Dependabot path below.
-          if [ "$AUTH_MODE" = secretless ]; then
-            if [ "$ACTOR" != "dependabot[bot]" ]; then
-              echo "available=true" >>"$GITHUB_OUTPUT"
-              exit 0
-            fi
-          elif [ -n "$SONAR_TOKEN" ]; then
+          if [ -n "$SONAR_TOKEN" ]; then
             echo "available=true" >>"$GITHUB_OUTPUT"
             exit 0
           fi
@@ -899,6 +934,23 @@ jobs:
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
+      - name: Start socket-only test MySQL
+        if: steps.token.outputs.available == 'true' && inputs.mysql-test-url-env != '' && (inputs.shards <= 1 || inputs.python-coverage-source != '' || inputs.python-coverage-script != '' || inputs.node-coverage-script != '')
+        uses: storytold/craft-common-actions/actions/mysql-test-fixture@main
+      - name: Export socket-only test MySQL URL
+        if: steps.token.outputs.available == 'true' && inputs.mysql-test-url-env != '' && (inputs.shards <= 1 || inputs.python-coverage-source != '' || inputs.python-coverage-script != '' || inputs.node-coverage-script != '')
+        shell: bash
+        env:
+          MYSQL_TEST_URL_ENV: ${{ inputs.mysql-test-url-env }}
+        run: |
+          if [[ ! "$MYSQL_TEST_URL_ENV" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+            echo "::error::mysql-test-url-env must be an uppercase environment variable name, got '$MYSQL_TEST_URL_ENV'"
+            exit 1
+          fi
+          test -S /tmp/mysql.sock
+          printf '%s=%s\n' "$MYSQL_TEST_URL_ENV" \
+            'mysql://root@localhost/coverage_test?socket=/tmp/mysql.sock&ssl-mode=DISABLED' \
+            >> "$GITHUB_ENV"
       - name: Install Rust and cargo-llvm-cov
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         run: |
@@ -943,6 +995,7 @@ jobs:
           SQLX_OFFLINE_INPUT: ${{ inputs.sqlx-offline }}
           CARGO_FEATURES: ${{ inputs.cargo-features }}
           RUST_TEST_THREADS_INPUT: ${{ inputs.rust-test-threads }}
+          ARCHIVE_BUILD_ENV: ${{ inputs.archive-build-env }}
           SAMPLED_RUST_TESTS: ${{ inputs.sampled-rust-tests }}
         run: |
           # Opt-in build settings; validated because they reach the cargo command line.
@@ -955,17 +1008,43 @@ jobs:
             exit 1
           fi
           if [ "$SQLX_OFFLINE_INPUT" = true ]; then export SQLX_OFFLINE=true; fi
+          # archive-build-env: NAME=value lines, split on the first '='. Validated because the names
+          # reach every cargo and rustc process; blank lines are skipped. Lines are collected first and
+          # exported only after the working variables below exist. Those variables use the reserved
+          # __craft_archive_ prefix, and names with that prefix are rejected, so no accepted NAME can
+          # collide with a working variable and lose or change its value during export. Names the
+          # runner or this step itself relies on after export (GITHUB_*, RUNNER_*, PATH and the
+          # step's own variables) are likewise rejected, so an accepted line cannot redirect the
+          # step's bookkeeping or be silently overwritten by a later assignment.
+          unset __craft_archive_pairs __craft_archive_line
+          __craft_archive_pairs=()
+          while IFS= read -r __craft_archive_line; do
+            if [[ -z "${__craft_archive_line//[[:space:]]/}" ]]; then continue; fi
+            if [[ ! "$__craft_archive_line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+              echo "::error::archive-build-env lines must be NAME=value, got '$__craft_archive_line'"
+              exit 1
+            fi
+            case "${BASH_REMATCH[1]}" in
+              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|ARCHIVE_BUILD_ENV|CARGO_FEATURES|SQLX_OFFLINE|RANDOM|SECONDS|LINENO|HISTCMD|PIPESTATUS|FUNCNAME|BASHOPTS|BASH_VERSINFO|BASH_SOURCE|BASH_LINENO|SHELLOPTS|EUID|UID|PPID|GROUPS|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|CARGO_BUILD_JOBS|RUST_TEST_THREADS|CRAFT_HOSTILE_DIVISOR|PROPTEST_CASES|PROPTEST_RNG_SEED|HTTP_TIMEOUT|GIT_HTTP_LOW_SPEED_LIMIT|GIT_HTTP_LOW_SPEED_TIME|CARGO_NET_GIT_FETCH_WITH_CLI|GIT_CONFIG_*|nextest_config|test_status)
+                echo "::error::archive-build-env name '${BASH_REMATCH[1]}' is reserved for the workflow's own bookkeeping"
+                exit 1 ;;
+            esac
+            __craft_archive_pairs+=("$__craft_archive_line")
+          done <<< "$ARCHIVE_BUILD_ENV"
+          # Feature flags live in positional parameters, which no NAME=value line can set.
+          if [ -n "$CARGO_FEATURES" ]; then set -- --features "$CARGO_FEATURES"; else set --; fi
+          for __craft_archive_line in "${__craft_archive_pairs[@]}"; do export "$__craft_archive_line"; done
           if [ -n "$RUST_TEST_THREADS_INPUT" ]; then export RUST_TEST_THREADS="$RUST_TEST_THREADS_INPUT"; fi
+          # The same property test cases on every run, so a random case fails no unrelated change.
+          export PROPTEST_RNG_SEED=1592629887
           if [ "${SAMPLED_RUST_TESTS:-false}" = true ]; then
             export CRAFT_HOSTILE_DIVISOR=8 PROPTEST_CASES=64
             echo 'Rust coverage uses the Workspace gate case budgets (hostile divisor 8, proptest cases 64).'
           fi
-          features=()
-          if [ -n "$CARGO_FEATURES" ]; then features=(--features "$CARGO_FEATURES"); fi
           # Run every instrumented test and remember failures, but still create coverage so
           # SonarCloud can publish diagnostics before this workflow reports a red result.
           set +e
-          cargo llvm-cov --workspace "${features[@]}" --no-report --no-fail-fast \
+          cargo llvm-cov --workspace "$@" --no-report --no-fail-fast \
             --ignore-filename-regex "$COVERAGE_IGNORE"
           test_status=$?
           set -e
@@ -1133,43 +1212,11 @@ jobs:
           set -euo pipefail
           destination="$(mktemp -d "$RUNNER_TEMP/craft-i18n.XXXXXX")"
           mv -- "$GITHUB_WORKSPACE/craft-i18n" "$destination/checkout"
-      # Secretless mode only. Runs after coverage, so the short-lived token has to last only for the
-      # scan and the quality-gate wait. With sonar-required: false a failed exchange does not fail the
-      # job here; the report step after the scan says so loudly.
-      - name: Authenticate with SonarCloud
-        id: sonar-auth
-        if: steps.token.outputs.available == 'true' && inputs.auth-mode == 'secretless'
-        continue-on-error: ${{ inputs.sonar-required != true }}
-        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2.0
-        with:
-          project-key: ${{ steps.project.outputs.key }}
-      - name: Check the bound SonarCloud project
-        id: binding
-        if: steps.sonar-auth.outcome == 'success'
-        shell: bash
-        env:
-          EXPECTED_KEY: ${{ steps.project.outputs.key }}
-          EXPECTED_ORGANIZATION: storytold
-          BOUND_KEY: ${{ steps.sonar-auth.outputs.project-key }}
-          BOUND_ORGANIZATION: ${{ steps.sonar-auth.outputs.organization }}
-        run: |
-          # The token is scoped to the project the action was asked for, so these agree unless the
-          # action or its outputs change. A mismatch fails the job whatever sonar-required is: a scan
-          # of the wrong project is never acceptable.
-          if [ "$BOUND_KEY" != "$EXPECTED_KEY" ]; then
-            echo "::error::The SonarCloud token is bound to project '$BOUND_KEY', but this workflow scans '$EXPECTED_KEY'. Nothing was scanned; bind this repository to '$EXPECTED_KEY' or fix the project key."
-            exit 1
-          fi
-          if [ "$BOUND_ORGANIZATION" != "$EXPECTED_ORGANIZATION" ]; then
-            echo "::error::The SonarCloud token belongs to organization '$BOUND_ORGANIZATION', but this workflow scans organization '$EXPECTED_ORGANIZATION'. Nothing was scanned."
-            exit 1
-          fi
       - name: SonarCloud Scan
-        if: steps.token.outputs.available == 'true' && steps.sonar-auth.outcome != 'failure' && steps.binding.outcome != 'failure'
+        if: steps.token.outputs.available == 'true'
         uses: step-security/sonarqube-scan-action@c2312f8888f2bff4220bd815febb9d4a7cb32433 # v8.2.1
         env:
-          # Secretless runs take the token the auth step exported; token mode keeps the stored secret.
-          SONAR_TOKEN: ${{ inputs.auth-mode == 'secretless' && steps.sonar-auth.outputs.sonar-token || secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io
         with:
           args: >
@@ -1178,23 +1225,6 @@ jobs:
             -Dsonar.rust.lcov.reportPaths=lcov.info
             "-Dsonar.cpd.exclusions=${{ steps.project.outputs.cpd }}"
             ${{ inputs.sonar-required && '-Dsonar.qualitygate.wait=true' || '' }}
-      # A failed authentication is reported here whatever sonar-required is, and the scan did not run.
-      - name: Report SonarCloud authentication failure
-        if: ${{ !cancelled() && steps.sonar-auth.outcome == 'failure' }}
-        shell: bash
-        env:
-          SONAR_REQUIRED: ${{ inputs.sonar-required }}
-        run: |
-          {
-            echo "### SonarCloud did not run"
-            echo
-            echo "SonarCloud authentication failed for this run, so the scan did not run and nothing was analysed. This check is not evidence of a scan. The authentication error is in this job's log."
-          } >>"$GITHUB_STEP_SUMMARY"
-          if [ "$SONAR_REQUIRED" = true ]; then
-            echo "::error::SonarCloud authentication failed. sonar-required is true, so the job fails."
-            exit 1
-          fi
-          echo "::error::SonarCloud authentication failed, so analysis did not run. sonar-required is false, so the job succeeds; set it to true to fail the job."
       # Report recorded failures after the scan, including when the scanner itself fails.
       - name: Fail on Rust coverage generation failure
         if: ${{ !cancelled() && steps.coverage.outcome == 'failure' }}

@@ -69,16 +69,13 @@ class SonarCloudTests(unittest.TestCase):
         )
         self.assertLess(self.steps.index(self.validation), self.steps.index(self.scan))
         self.assertEqual(self.validation['if'], "steps.token.outputs.available == 'true'")
-        # The scan keeps the validation step's token gate; the auth and binding clauses only add to it.
-        self.assertTrue(self.scan['if'].startswith(self.validation['if']))
+        self.assertEqual(self.scan['if'], self.validation['if'])
         self.assertEqual(self.scan['env']['SONAR_HOST_URL'], 'https://sonarcloud.io')
         # The scan consumes whatever the validation step accepted: the SonarCloud PAT when the
-        # repo has one, otherwise the plain project token. Secretless runs take the token the auth
-        # step produced instead; token mode falls through to the stored secrets.
+        # repo has one, otherwise the plain project token.
         self.assertEqual(
             self.scan['env']['SONAR_TOKEN'],
-            "${{ inputs.auth-mode == 'secretless' && steps.sonar-auth.outputs.sonar-token || "
-            "secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}",
+            '${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}',
         )
         self.assertEqual(
             self.scan['with']['args'].strip(),
@@ -180,7 +177,7 @@ class SonarCloudTests(unittest.TestCase):
                 env={**os.environ, **coverage.get('env', {}), 'PATH': f'{bin_dir}:{os.environ["PATH"]}',
                      'CARGO_CALLS': str(calls), 'GITHUB_OUTPUT': str(output),
                      'CARGO_FEATURES': '', 'SQLX_OFFLINE_INPUT': 'false',
-                     'RUST_TEST_THREADS_INPUT': '', 'COVERAGE_IGNORE': ''},
+                     'RUST_TEST_THREADS_INPUT': '', 'COVERAGE_IGNORE': '', 'ARCHIVE_BUILD_ENV': ''},
                 capture_output=True,
                 text=True,
             )
@@ -213,7 +210,7 @@ class SonarCloudTests(unittest.TestCase):
                 env={**os.environ, **coverage.get('env', {}), 'PATH': f'{bin_dir}:{os.environ["PATH"]}',
                      'THREADS_CALLS': str(calls), 'GITHUB_OUTPUT': str(root / 'output'),
                      'CARGO_FEATURES': '', 'SQLX_OFFLINE_INPUT': 'false',
-                     'RUST_TEST_THREADS_INPUT': '1', 'COVERAGE_IGNORE': ''},
+                     'RUST_TEST_THREADS_INPUT': '1', 'COVERAGE_IGNORE': '', 'ARCHIVE_BUILD_ENV': ''},
                 capture_output=True,
                 text=True,
             )
@@ -236,7 +233,7 @@ class SonarCloudTests(unittest.TestCase):
                 env={**os.environ, **coverage.get('env', {}), 'PATH': f'{bin_dir}:{os.environ["PATH"]}',
                      'CARGO_CALLS': str(calls), 'GITHUB_OUTPUT': str(root / 'output'),
                      'CARGO_FEATURES': '', 'SQLX_OFFLINE_INPUT': 'false',
-                     'RUST_TEST_THREADS_INPUT': '0', 'COVERAGE_IGNORE': ''},
+                     'RUST_TEST_THREADS_INPUT': '0', 'COVERAGE_IGNORE': '', 'ARCHIVE_BUILD_ENV': ''},
                 capture_output=True,
                 text=True,
             )
@@ -396,6 +393,58 @@ class SonarCloudTests(unittest.TestCase):
                         self.assertEqual(env_file.read_text(),
                                          f'CRAFT_PDF_TEST_FONT_DIR={runner_temp}/craft-pdf-test-fonts\n')
 
+    def test_mysql_fixture_exports_the_callers_test_url_variable(self):
+        workflow = yaml.load(
+            (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
+        inputs = workflow['on']['workflow_call']['inputs']
+        self.assertEqual(inputs['mysql-test-url-env']['default'], '')
+        self.assertNotIn('linux-test-mysql', inputs)
+        for job, runner_name in [('coverage', "Run this shard's tests"),
+                                 ('sonarcloud', 'Generate Rust coverage')]:
+            steps = workflow['jobs'][job]['steps']
+            start = next(step for step in steps
+                         if step.get('name') == 'Start socket-only test MySQL')
+            export = next(step for step in steps
+                          if step.get('name') == 'Export socket-only test MySQL URL')
+            runner = next(step for step in steps if step.get('name') == runner_name)
+            self.assertLess(steps.index(start), steps.index(export))
+            self.assertLess(steps.index(export), steps.index(runner))
+            self.assertIn("inputs.mysql-test-url-env != ''", start['if'])
+            self.assertIn("inputs.mysql-test-url-env != ''", export['if'])
+            self.assertEqual(start['if'], export['if'])
+            if job == 'sonarcloud':
+                # Python and Node coverage run in this job at any shard count, so the
+                # fixture must start for them too, not only for unsharded Rust.
+                for enabled in ('inputs.shards <= 1', "inputs.python-coverage-source != ''",
+                                "inputs.python-coverage-script != ''",
+                                "inputs.node-coverage-script != ''"):
+                    self.assertIn(enabled, start['if'])
+            self.assertIn('socket=/tmp/mysql.sock', export['run'])
+            self.assertIn('>> "$GITHUB_ENV"', export['run'])
+            # The variable name reaches GITHUB_ENV, so anything that is not a plain
+            # uppercase name must fail before it can inject another variable.
+            for name in ('lowercase', 'HAS-DASH', 'INJECTED=value', 'A\nINJECTED=value'):
+                with tempfile.TemporaryDirectory() as temp:
+                    env_file = Path(temp) / 'env'
+                    result = subprocess.run(
+                        ['bash', '-e', '-o', 'pipefail', '-c', export['run']], cwd=temp,
+                        env={**os.environ, 'MYSQL_TEST_URL_ENV': name,
+                             'GITHUB_ENV': str(env_file)},
+                        capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('mysql-test-url-env must be an uppercase', result.stdout)
+                    self.assertFalse(env_file.exists())
+
+    def test_the_fixture_creates_the_database_the_exported_url_selects(self):
+        workflow = yaml.load(
+            (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
+        export = next(step for step in workflow['jobs']['coverage']['steps']
+                      if step.get('name') == 'Export socket-only test MySQL URL')
+        database = re.search(r'mysql://root@localhost/(\w+)\?', export['run']).group(1)
+        start = (ROOT / 'actions/mysql-test-fixture/start.sh').read_text()
+        # A caller that opens the advertised URL needs this database to exist.
+        self.assertRegex(start, rf"CREATE DATABASE IF NOT EXISTS {database}'")
+
     def test_sharding_defaults_to_four_and_keeps_the_unsharded_path(self):
         workflow = yaml.load(
             (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
@@ -441,13 +490,13 @@ class SonarCloudTests(unittest.TestCase):
         workflow = yaml.load(
             (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
         plan = next(step for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'matrix')
-        result, output = self.run_step(plan, SHARDS='2.5', SONAR_TOKEN='t', AUTH_MODE='token', ACTOR='octocat')
+        result, output = self.run_step(plan, SHARDS='2.5', SONAR_TOKEN='t')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('whole number', result.stdout)
-        result, output = self.run_step(plan, SHARDS='257', SONAR_TOKEN='t', AUTH_MODE='token', ACTOR='octocat')
+        result, output = self.run_step(plan, SHARDS='257', SONAR_TOKEN='t')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('256', result.stdout)
-        result, output = self.run_step(plan, SHARDS='3', SONAR_TOKEN='t', AUTH_MODE='token', ACTOR='octocat')
+        result, output = self.run_step(plan, SHARDS='3', SONAR_TOKEN='t')
         # The step runs without a Cargo.toml, so there is no workspace to shard.
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output, 'matrix={"shard":[]}\n')
@@ -508,7 +557,7 @@ class SonarCloudTests(unittest.TestCase):
         token_step = next(step for step in self.steps if step.get('id') == 'token')
         defaults = {'SONAR_TOKEN': '', 'SONAR_REQUIRED': 'false', 'EVENT_NAME': 'push',
                     'HEAD_REPOSITORY': '', 'BASE_REPOSITORY': 'storytold/craft-common-actions',
-                    'ACTOR': 'octocat', 'AUTH_MODE': 'token'}
+                    'ACTOR': 'octocat'}
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / 'output'
             summary = Path(temp) / 'summary'
@@ -637,13 +686,7 @@ class SonarCloudTests(unittest.TestCase):
         # The scan must not run after a fatal LCOV preparation failure: its only condition is the
         # token gate, so the default success() check skips it when an earlier step fails.
         condition = self.scan.get('if', '')
-        # The token gate comes first; the auth and binding clauses only stop a scan after a failed
-        # SonarCloud authentication or project check, and neither clause is a status function.
-        self.assertEqual(
-            condition,
-            "steps.token.outputs.available == 'true' && steps.sonar-auth.outcome != 'failure' "
-            "&& steps.binding.outcome != 'failure'",
-        )
+        self.assertEqual(condition, "steps.token.outputs.available == 'true'")
         self.assertNotIn('cancelled', condition)
         self.assertNotIn('always', condition)
         prepare = next(step for step in self.steps if step.get('name') == 'Prepare Rust LCOV for the sensor')
@@ -676,8 +719,8 @@ class SonarCloudTests(unittest.TestCase):
 
     def run_matrix_step(self, **env):
         # A Rust workspace is present, so only the origin and the token decide whether to shard.
-        defaults = {'SONAR_TOKEN': '', 'SHARDS': '4', 'EVENT_NAME': 'push', 'AUTH_MODE': 'token',
-                    'ACTOR': 'octocat', 'HEAD_REPOSITORY': '', 'BASE_REPOSITORY': 'storytold/craft-common-actions'}
+        defaults = {'SONAR_TOKEN': '', 'SHARDS': '4', 'EVENT_NAME': 'push',
+                    'HEAD_REPOSITORY': '', 'BASE_REPOSITORY': 'storytold/craft-common-actions'}
         with tempfile.TemporaryDirectory() as temp:
             (Path(temp) / 'Cargo.toml').write_text('[package]\nname = "app"\n')
             output = Path(temp) / 'output'
@@ -772,159 +815,6 @@ class SonarCloudTests(unittest.TestCase):
         caller = yaml.load((ROOT / '.github/workflows/sonar-scan.yml').read_text(), Loader=yaml.BaseLoader)
         # A job-level if would skip fork pull requests before the reusable workflow writes its summary.
         self.assertNotIn('if', caller['jobs']['sonarcloud'])
-
-
-    def named(self, name):
-        return next(step for step in self.steps if step.get('name') == name)
-
-    def run_named(self, step, **env):
-        # Runs one step's script with the given environment and returns its output and summary.
-        with tempfile.TemporaryDirectory() as temp:
-            output = Path(temp) / 'output'
-            summary = Path(temp) / 'summary'
-            summary.touch()
-            result = subprocess.run(
-                ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', step['run']],
-                cwd=temp,
-                env={**os.environ, **env, 'GITHUB_OUTPUT': str(output), 'GITHUB_STEP_SUMMARY': str(summary)},
-                capture_output=True,
-                text=True,
-            )
-            return result, output.read_text() if output.exists() else '', summary.read_text()
-
-    def test_auth_mode_must_be_token_or_secretless(self):
-        for mode in ('', 'Secretless', 'oidc', 'token ', 'secretless-ish'):
-            with self.subTest(mode=mode):
-                for event, head in (('push', ''), ('pull_request', 'someone/fork')):
-                    result, output, summary = self.run_token_step(
-                        AUTH_MODE=mode, SONAR_TOKEN='synthetic-token', EVENT_NAME=event, HEAD_REPOSITORY=head)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn('::error::auth-mode must be token or secretless', result.stdout)
-                    self.assertEqual(output, '')
-                result, output = self.run_matrix_step(
-                    AUTH_MODE=mode, SONAR_TOKEN='synthetic-token')
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('::error::auth-mode must be token or secretless', result.stdout)
-                self.assertEqual(output, '')
-
-    def test_token_mode_still_needs_the_stored_token_on_trusted_runs(self):
-        result, output = self.run_matrix_step(AUTH_MODE='token', SONAR_TOKEN='', EVENT_NAME='push')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(output, 'matrix={"shard":[]}\n')
-        result, output, summary = self.run_token_step(
-            AUTH_MODE='token', SONAR_TOKEN='', EVENT_NAME='push', SONAR_REQUIRED='false')
-        self.assertEqual(output, 'available=false\n')
-        self.assertIn('did not run', summary)
-
-    def test_secretless_trusted_origin_shards_without_a_stored_token(self):
-        for event, head in self.TRUSTED_RUNS:
-            with self.subTest(event=event, head=head):
-                result, output = self.run_matrix_step(
-                    AUTH_MODE='secretless', SONAR_TOKEN='', EVENT_NAME=event, HEAD_REPOSITORY=head)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue(output.startswith('matrix={"shard":[1,'), output)
-
-    def test_secretless_trusted_origin_reaches_the_auth_step_without_a_stored_token(self):
-        for event, head in self.TRUSTED_RUNS:
-            for required in ('false', 'true'):
-                with self.subTest(event=event, head=head, required=required):
-                    result, output, summary = self.run_token_step(
-                        AUTH_MODE='secretless', SONAR_TOKEN='', EVENT_NAME=event,
-                        HEAD_REPOSITORY=head, SONAR_REQUIRED=required)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output, 'available=true\n')
-                    self.assertEqual(summary, '')
-
-    def test_secretless_untrusted_runs_are_summary_only_and_never_authenticate(self):
-        for event, head in self.UNTRUSTED_RUNS:
-            for required in ('false', 'true'):
-                with self.subTest(event=event, head=head, required=required):
-                    result, output = self.run_matrix_step(
-                        AUTH_MODE='secretless', SONAR_TOKEN='', EVENT_NAME=event, HEAD_REPOSITORY=head)
-                    self.assertEqual(output, 'matrix={"shard":[]}\n')
-                    result, output, summary = self.run_token_step(
-                        AUTH_MODE='secretless', SONAR_TOKEN='', EVENT_NAME=event,
-                        HEAD_REPOSITORY=head, SONAR_REQUIRED=required)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output, 'available=false\n')
-                    self.assertIn('not from a trusted origin', summary)
-                    self.assertNotIn('::error::', result.stdout)
-        auth = self.named('Authenticate with SonarCloud')
-        self.assertIn("steps.token.outputs.available == 'true'", auth['if'])
-
-    def test_secretless_dependabot_runs_take_the_dependabot_path(self):
-        for event, head in (('pull_request', 'storytold/craft-common-actions'), ('push', '')):
-            with self.subTest(event=event):
-                result, output = self.run_matrix_step(
-                    AUTH_MODE='secretless', ACTOR='dependabot[bot]', EVENT_NAME=event, HEAD_REPOSITORY=head)
-                self.assertEqual(output, 'matrix={"shard":[]}\n')
-                result, output, summary = self.run_token_step(
-                    AUTH_MODE='secretless', ACTOR='dependabot[bot]', EVENT_NAME=event,
-                    HEAD_REPOSITORY=head, SONAR_REQUIRED='true')
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(output, 'available=false\n')
-                self.assertNotIn('::error::', result.stdout)
-                self.assertIn('Dependabot', summary)
-
-    def test_auth_step_is_secretless_only_pinned_and_directly_before_the_scan(self):
-        auth = self.named('Authenticate with SonarCloud')
-        self.assertEqual(auth['id'], 'sonar-auth')
-        self.assertIn("inputs.auth-mode == 'secretless'", auth['if'])
-        self.assertIn("steps.token.outputs.available == 'true'", auth['if'])
-        self.assertRegex(auth['uses'], r'^SonarSource/sonarqube-auth-action@[0-9a-f]{40}$')
-        raw = (ROOT / '.github/workflows/sonarcloud.yml').read_text()
-        self.assertRegex(raw, r'sonarqube-auth-action@[0-9a-f]{40} # v\d+\.\d+\.\d+\n')
-        self.assertEqual(auth['with']['project-key'], '${{ steps.project.outputs.key }}')
-        self.assertEqual(
-            auth['continue-on-error'], '${{ inputs.sonar-required != true }}')
-        # It runs after the coverage it must not outlive, and the scan follows the binding check.
-        coverage = next(step for step in self.steps if step.get('id') == 'coverage')
-        self.assertGreater(self.steps.index(auth), self.steps.index(coverage))
-        index = self.steps.index(auth)
-        self.assertEqual(self.steps[index + 1].get('id'), 'binding')
-        self.assertEqual(self.steps[index + 2], self.scan)
-        self.assertEqual(sum('sonarqube-auth-action' in step.get('uses', '') for step in self.steps), 1)
-
-    def test_auth_failure_is_loud_and_does_not_fail_the_job_when_not_required(self):
-        report = self.named('Report SonarCloud authentication failure')
-        result, output, summary = self.run_named(report, SONAR_REQUIRED='false')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('::error::', result.stdout)
-        self.assertIn('did not run', summary)
-        self.assertIn('not evidence of a scan', summary)
-
-    def test_auth_failure_fails_the_job_when_required(self):
-        report = self.named('Report SonarCloud authentication failure')
-        result, output, summary = self.run_named(report, SONAR_REQUIRED='true')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('::error::', result.stdout)
-        self.assertIn('did not run', summary)
-
-    def test_bound_project_mismatch_fails_before_the_scan(self):
-        binding = self.named('Check the bound SonarCloud project')
-        result, output, summary = self.run_named(
-            binding, EXPECTED_KEY='storytold_x', EXPECTED_ORGANIZATION='storytold',
-            BOUND_KEY='storytold_other', BOUND_ORGANIZATION='storytold')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('::error::', result.stdout)
-        self.assertIn('storytold_other', result.stdout)
-        self.assertIn('Nothing was scanned', result.stdout)
-        result, output, summary = self.run_named(
-            binding, EXPECTED_KEY='storytold_x', EXPECTED_ORGANIZATION='storytold',
-            BOUND_KEY='storytold_x', BOUND_ORGANIZATION='someone-else')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('::error::', result.stdout)
-        result, output, summary = self.run_named(
-            binding, EXPECTED_KEY='storytold_x', EXPECTED_ORGANIZATION='storytold',
-            BOUND_KEY='storytold_x', BOUND_ORGANIZATION='storytold')
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_auth_mode_is_a_string_input_defaulting_to_token(self):
-        # Existing callers pass nothing, so the default must keep them on the stored-token path.
-        workflow = yaml.load((ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
-        flag = workflow['on']['workflow_call']['inputs']['auth-mode']
-        self.assertEqual(flag['type'], 'string')
-        self.assertEqual(flag['default'], 'token')
 
 
 if __name__ == '__main__':
