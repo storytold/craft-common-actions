@@ -62,7 +62,9 @@ class WindowsCrossBuildTests(unittest.TestCase):
         self.assertEqual(root(temp='/one/_temp'), root(temp='/two/_temp'))
         for temp in ('/one/_temp', '/two/_temp'):
             self.assertEqual(Path(root(environment='self-hosted', temp=temp)).parent, Path(temp))
-        for temp in ('/my runner/_temp', '/my;runner/_temp'):
+        # The other steps take the folder from the first one.
+        self.assertNotIn('/var/tmp', str([step for step in STEPS if step.get('id') != 'sdk']))
+        for temp in ('/my runner/_temp', '/my;runner/_temp', '/runner[1]/_temp'):
             with self.subTest(temp=temp):
                 result, outputs = self.check_runner(environment='self-hosted', temp=temp)
                 self.assertNotEqual(result.returncode, 0)

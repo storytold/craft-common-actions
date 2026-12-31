@@ -28,11 +28,12 @@ runs:
         # which the runner empties for every job.
         root=/var/tmp/craft-windows
         if [ "$ENVIRONMENT" != github-hosted ]; then
-          root=$RUNNER_TEMP/craft-windows
+          root=${RUNNER_TEMP:?}/craft-windows
         fi
-        # The flags are split at white space, and LIB at semicolons.
-        if [[ $root == *[[:space:]\;]* ]]; then
-          echo "::error::windows-cross-build needs a runner folder without white space or semicolons, not $RUNNER_TEMP"
+        # The flags are split at white space, LIB is split at semicolons, and the cache reads its path as a
+        # glob pattern.
+        if [[ $root =~ [^A-Za-z0-9/._@+-] ]]; then
+          echo "::error::windows-cross-build needs a runner folder with only letters, digits and /._@+- in its path, not $RUNNER_TEMP"
           exit 1
         fi
         echo "root=$root" >> "$GITHUB_OUTPUT"
