@@ -332,7 +332,7 @@ def restore():
         # No line starts with a name, or with the rest of one after a line break: the runner would
         # run a name that starts with `::` as a command.
         print('-', path if path.isprintable() else ascii(path))
-    folders =[name for name in found if os.path.isdir(name)]
+    folders = [name for name in found if os.path.isdir(name)]
     if not folders:
         print('external checkouts: none')
         return
