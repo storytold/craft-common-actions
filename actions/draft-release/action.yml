@@ -137,6 +137,73 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
         GH_REPO: ${{ github.repository }}
       run: |
+        # Whether commit $1 (JSON) only sets version $2 of the repository's own packages, compared with its parent.
+        # Comments and formatting are not compared. Returns 0 for yes, 1 for no, and another status when a file could not be read.
+        sets_version() {
+          local dir file parent sha
+          jq -e '(.parents | length) == 1 and all(.files[]; .status == "modified")
+            and ([.files[].filename] | index("Cargo.toml") != null and . - ["Cargo.toml", "Cargo.lock"] == [])' <<<"$1" >/dev/null || return 1
+          parent="$(jq -r '.parents[0]' <<<"$1")"
+          sha="$(jq -r .sha <<<"$1")"
+          dir="$(mktemp -d)" || return 2
+          mkdir "$dir/old" "$dir/new" || return 2
+          for file in $(jq -r '.files[].filename' <<<"$1"); do
+            gh api "repos/$GH_REPO/contents/$file?ref=$parent" -H "Accept: application/vnd.github.raw+json" >"$dir/old/$file" || return 2
+            gh api "repos/$GH_REPO/contents/$file?ref=$sha" -H "Accept: application/vnd.github.raw+json" >"$dir/new/$file" || return 2
+          done
+          python3 -I - "$2" "$dir" <<'PY'
+        import sys, tomllib
+        from pathlib import Path
+
+        version, root = sys.argv[1], Path(sys.argv[2])
+
+        def read(side, name):
+            path = root / side / name
+            return tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+        def packages(manifest):
+            """The [package] and [workspace.package] tables that set a version."""
+            tables = {"package": manifest.get("package", {}), "workspace": manifest.get("workspace", {}).get("package", {})}
+            return {place: table for place, table in tables.items() if isinstance(table.get("version"), str)}
+
+        def own(manifest):
+            """The tables that name a version of the repository's own packages: its packages and its path dependencies."""
+            found = packages(manifest)
+            parents = {"": manifest, "workspace": manifest.get("workspace", {}), **manifest.get("target", {})}
+            for place, parent in parents.items():
+                for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    for name, table in parent.get(kind, {}).items():
+                        if isinstance(table, dict) and "path" in table and isinstance(table.get("version"), str):
+                            found[place, kind, name] = table
+            return found
+
+        def lock_entries(lock):
+            """The lock file with its lists in an order that does not depend on the versions."""
+            entries = [{**entry, "dependencies": sorted(entry.get("dependencies", []))} for entry in lock.get("package", [])]
+            return {**lock, "package": sorted(entries, key=lambda entry: sorted(map(str, entry.items())))}
+
+        old, new = read("old", "Cargo.toml"), read("new", "Cargo.toml")
+        before = {table["version"] for table in packages(old).values()}
+        if {table["version"] for table in packages(new).values()} != {version} or before == {version}:
+            sys.exit(1)
+        earlier = own(old)
+        for place, table in own(new).items():
+            if place in earlier and table["version"] == version:
+                earlier[place]["version"] = version
+
+        old_lock, new_lock = read("old", "Cargo.lock"), read("new", "Cargo.lock")
+        # A package from a registry or from git has a source. The repository's own packages had the version in Cargo.toml.
+        released = {entry["name"] for entry in new_lock.get("package", []) if "source" not in entry and entry["version"] == version}
+        renamed = {}
+        for entry in old_lock.get("package", []):
+            if "source" not in entry and entry["name"] in released and entry["version"] in before:
+                renamed[f"{entry['name']} {entry['version']}"] = f"{entry['name']} {version}"
+                entry["version"] = version
+        for entry in old_lock.get("package", []):
+            entry["dependencies"] = [renamed.get(name, name) for name in entry.get("dependencies", [])]
+        sys.exit(old != new or lock_entries(old_lock) != lock_entries(new_lock))
+        PY
+        }
         target="${TAG_COMMIT:-$GITHUB_SHA}"
         if [[ -n "${TAG_COMMIT:-}" && ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
           echo "::error::tag-commit '$target' is not a full commit SHA"
@@ -146,30 +213,9 @@ runs:
         title="$APP_TITLE v$VERSION"
         if [ "$target" != "$GITHUB_SHA" ]; then
           if ! commit="$(gh api "repos/$GH_REPO/commits/$target" \
-            --jq '{sha, parents: [.parents[].sha], files: [.files[] | {filename, patch}]}')" \
-            || ! jq -e --arg version "$VERSION" --arg parent "$GITHUB_SHA" '
-              def sets_version($version):
-                "^\\s*version\\s*=\\s*\"(?<value>[^\"]*)\"\\s*(#.*)?$" as $assignment
-                | (.parents | length) == 1
-                  and ([.files[].filename] | index("Cargo.toml") != null and . - ["Cargo.toml", "Cargo.lock"] == [])
-                  and all(.files[];
-                    ((.patch // "") | split("\n") | map(sub("\r$"; ""))) as $lines
-                    | ($lines | map(select(startswith("-")) | .[1:])) as $removed
-                    | ($lines | map(select(startswith("+")) | .[1:])) as $added
-                    | ($added | length) > 0 and ($added | length) == ($removed | length)
-                      and all($removed[]; test($assignment))
-                      and all($added[]; [capture($assignment).value] == [$version]));
-              sets_version($version) and .parents[0] == $parent
-            ' <<<"$commit" >/dev/null; then
+            --jq '{sha, parents: [.parents[].sha], files: [.files[] | {filename, status}]}')" \
+            || [ "$(jq -r '.parents[0]' <<<"$commit")" != "$GITHUB_SHA" ] || ! sets_version "$commit" "$VERSION"; then
             echo "::error::tag-commit $target must be a child of $GITHUB_SHA that only sets version $VERSION in the Cargo files."
-            exit 1
-          fi
-          # The changed lines alone can also belong to a dependency.
-          manifest="$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GH_REPO/contents/Cargo.toml?ref=$target")"
-          versions="$(awk '/^[ \t]*\[/ { table = $0; gsub(/[ \t]/, "", table) }
-            table ~ /^\[(workspace\.)?package\]/ && /^[ \t]*version[ \t]*=[ \t]*"/ { split($0, part, "\""); print part[2] }' <<<"$manifest")"
-          if [ "$(sort -u <<<"$versions")" != "$VERSION" ]; then
-            echo "::error::tag-commit $target does not set the package version in Cargo.toml to $VERSION."
             exit 1
           fi
         fi

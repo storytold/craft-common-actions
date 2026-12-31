@@ -8,7 +8,6 @@ import stat
 import subprocess
 import tarfile
 import tempfile
-import textwrap
 import unittest
 
 import yaml
@@ -20,9 +19,62 @@ PUSH = next(s for s in WORKFLOW["jobs"]["push"]["steps"] if s.get("name") == "Pu
 BASH = shutil.which("bash")
 SHA = "a" * 40
 PARENT = "c" * 40
-# A commit that sets the version 1.2.0, as GitHub's API gives its changes.
-VERSION_PATCH = '@@ -1,3 +1,3 @@\n [workspace.package]\n-version = "1.2.0-dev"\n+version = "1.2.0"\n edition = "2024"'
-VERSION_FILES = {"Cargo.toml": VERSION_PATCH, "Cargo.lock": VERSION_PATCH}
+# The Cargo files of the parent, and those of a commit that only sets the version 1.2.0.
+PARENT_FILES = {"Cargo.toml": """[package]
+name = "app"
+version.workspace = true
+
+[workspace.package]
+version = "1.2.0-dev"  # next
+edition = "2024"
+
+[workspace.dependencies]
+geom = { path = "crates/geom", version = "1.2.0-dev" }
+serde = { version = "1.1.0", features = ["derive"] }
+
+[dependencies.image]
+version = "1.1.0"
+
+[target.'cfg(unix)'.dependencies.unix]
+path = "crates/unix"
+version = "1.2.0-dev"
+""", "Cargo.lock": """version = 4
+
+[[package]]
+name = "app"
+version = "1.2.0-dev"
+dependencies = [
+ "geom 1.2.0-dev",
+ "serde",
+]
+
+[[package]]
+name = "geom"
+version = "1.1.0"
+source = "git+https://example.com/geom#1"
+
+[[package]]
+name = "geom"
+version = "1.2.0-dev"
+
+[[package]]
+name = "helper"
+version = "0.3.0"
+
+[[package]]
+name = "serde"
+version = "1.1.0"
+source = "registry+https://example.com/index"
+"""}
+VERSION_FILES = {name: text.replace("1.2.0-dev", "1.2.0") for name, text in PARENT_FILES.items()}
+
+
+def changed(name, old, new, files=VERSION_FILES):
+    """The files with another text in one place of one of them."""
+    assert files[name].count(old) == 1, old
+    return {**files, name: files[name].replace(old, new)}
+
+
 MANIFEST = '{"schemaVersion":2,"config":{}}'
 
 # Answers the calls the locate step makes, after its --jq, from FAKE_* variables.
@@ -35,6 +87,7 @@ case "$1 $2" in
     [[ "$url" == --paginate ]] && url="$3"
     case "$url" in
       */commits/*) jq -r "$4" <<<"$FAKE_TAG_COMMIT" ;;
+      */contents/*) [[ "$url" == *"${FAKE_CONTENTS_FAIL:-none}"* ]] && exit 1; jq -je --arg file "${url#*/contents/}" '.[$file]' <<<"$FAKE_CONTENTS" ;;
       */workflows/*)
         if [[ -n "${FAKE_RUNS_FAIL_AT:-}" && "$url" == *"&head_sha=$FAKE_RUNS_FAIL_AT&"*status=* ]]; then
           exit 1
@@ -103,11 +156,13 @@ class PublishFlatpakOciTests(unittest.TestCase):
         return result, outputs
 
     def locate(self, tag="v1.2.0", draft=False, prerelease=False, run=None, run_id="", runs="42", staged_runs="42",
-               files=VERSION_FILES, parents=(PARENT,), built=SHA, **fake):
+               files=VERSION_FILES, before=PARENT_FILES, parents=(PARENT,), built=SHA, **fake):
         run = run or {"sha": built, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"}
         commit = {"sha": SHA, "parents": [{"sha": sha} for sha in parents],
-                  "files": [{"filename": name, "patch": patch} for name, patch in files.items()]}
-        return self.run_step(LOCATE, TAG=tag, RUN_ID=run_id, RELEASE_WORKFLOW="release.yml",
+                  "files": [{"filename": name, "status": "modified" if name in before else "added"}
+                            for name, text in files.items() if before.get(name) != text]}
+        contents = {f"{name}?ref={sha}": text for sha, side in ((PARENT, before), (SHA, files)) for name, text in side.items()}
+        return self.run_step(LOCATE, TAG=tag, RUN_ID=run_id, RELEASE_WORKFLOW="release.yml", FAKE_CONTENTS=json.dumps(contents),
                              FAKE_TAG_COMMIT=json.dumps(commit), FAKE_BUILT_SHA=built,
                              FAKE_RUN_IDS=runs, FAKE_STAGED_RUNS=staged_runs, FAKE_RUN=json.dumps(run),
                              FAKE_RELEASE=json.dumps({"isDraft": draft, "isPrerelease": prerelease}),
@@ -134,21 +189,37 @@ class PublishFlatpakOciTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(outputs["run-id"], "42")
 
-    def test_both_version_lines_can_have_other_spaces_and_comments(self):
-        patch = VERSION_PATCH.replace('-version = "1.2.0-dev"', '-  version="1.2.0-dev"  # next')
-        patch = patch.replace('+version = "1.2.0"', '+\tversion  =\t"1.2.0"# release')
-        result, outputs = self.locate(built=PARENT, files={**VERSION_FILES, "Cargo.toml": patch})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(outputs["run-id"], "42")
+    def test_the_version_of_the_tag_commit_can_be_written_in_any_way(self):
+        line = 'version = "1.2.0"  # next'
+        for kwargs in ({"files": changed("Cargo.toml", line, "\tversion  =\t'1.2.0'# release")},
+                       {"files": {name: text.replace("\n", "\r\n") for name, text in VERSION_FILES.items()}},
+                       # The crate at the root can have the only version.
+                       {"before": {"Cargo.toml": "[package]\nname = 'app'\nversion = '1.2.0-dev'\n"},
+                        "files": {"Cargo.toml": "[package]\nname = 'app'\nversion = '1.2.0'\n"}},
+                       # A path dependency can stay at a version of its own, and the lock file can be sorted again.
+                       {"files": changed("Cargo.toml", '"crates/geom", version = "1.2.0"', '"crates/geom", version = "1.2.0-dev"')},
+                       {"files": changed("Cargo.lock", ' "geom 1.2.0",\n "serde",', ' "serde",\n "geom 1.2.0",')}):
+            with self.subTest(**kwargs):
+                result, outputs = self.locate(built=PARENT, **kwargs)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(outputs["run-id"], "42")
+
+    def test_a_failed_read_of_the_cargo_files_stops_the_step(self):
+        for file in (f"Cargo.toml?ref={PARENT}", f"Cargo.lock?ref={SHA}"):
+            with self.subTest(file=file):
+                result, outputs = self.locate(FAKE_CONTENTS_FAIL=file)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not compare the Cargo files of v1.2.0", result.stdout)
+                self.assertNotIn("run-id", outputs)
 
     def test_the_draft_and_flatpak_checks_use_the_same_version_filter(self):
         action = yaml.load((ROOT / "actions/draft-release/action.yml").read_text(), Loader=yaml.BaseLoader)
         draft = next(s for s in action["runs"]["steps"] if s["name"] == "Create or update draft release")
         definitions = []
         for step in (draft, LOCATE):
-            match = re.search(r"^ +def sets_version\(\$version\):.*?== \[\$version\]\)\);$", step["run"], re.MULTILINE | re.DOTALL)
+            match = re.search(r"^sets_version\(\) \{$.*?^PY$\n^\}$", step["run"], re.MULTILINE | re.DOTALL)
             self.assertIsNotNone(match)
-            definitions.append(textwrap.dedent(match[0]))
+            definitions.append(match[0])
         self.assertEqual(*definitions)
 
     def test_the_newest_run_of_both_commits_is_used(self):
@@ -172,13 +243,28 @@ class PublishFlatpakOciTests(unittest.TestCase):
         self.assertIn("Waiting for the active release.yml run", result.stdout)
 
     def test_a_run_at_the_parent_of_any_other_tag_commit_is_refused(self):
-        dependency = VERSION_PATCH + '\n-serde = "1"\n+serde = "2"'
-        for kwargs in ({"files": {**VERSION_FILES, "src/main.rs": VERSION_PATCH}}, {"files": {}},
-                       {"files": {**VERSION_FILES, "Cargo.toml": dependency}}, {"files": {**VERSION_FILES, "Cargo.lock": None}},
-                       {"files": {"Cargo.lock": VERSION_PATCH}},
-                       {"files": {**VERSION_FILES, "Cargo.toml": VERSION_PATCH.replace('+version = "1.2.0"\n', "")}},
-                       {"files": {"Cargo.toml": VERSION_PATCH.replace('"1.2.0"', '"1.3.0"')}},
-                       {"files": {"Cargo.toml": VERSION_PATCH.replace('"1.2.0"', '"1x2x0"')}},
+        package = 'version = "1.2.0"  # next'
+        # A crate at the root with a version of its own, which the tag commit does not set.
+        root = {"before": changed("Cargo.toml", "version.workspace = true", "version = '1.1.0'", PARENT_FILES),
+                "files": changed("Cargo.toml", "version.workspace = true", "version = '1.1.0'")}
+        for kwargs in ({"files": {**VERSION_FILES, "src/main.rs": ""}}, {"files": PARENT_FILES}, root,
+                       {"files": {**PARENT_FILES, "Cargo.lock": VERSION_FILES["Cargo.lock"]}},
+                       {"files": {"Cargo.toml": VERSION_FILES["Cargo.toml"]}, "before": {}},
+                       {"files": changed("Cargo.toml", package + "\n", "")},
+                       {"files": changed("Cargo.toml", package, 'version = "1.3.0"')},
+                       {"files": changed("Cargo.toml", package, 'version = "1x2x0"')},
+                       {"files": changed("Cargo.toml", package, 'version = "1.2.0-dev"')},
+                       {"files": changed("Cargo.toml", 'edition = "2024"', 'edition = "2021"')},
+                       # Dependencies that are not in the repository, in both ways to write them.
+                       {"files": changed("Cargo.toml", 'serde = { version = "1.1.0"', 'serde = { version = "1.2.0"')},
+                       {"files": changed("Cargo.toml", '[dependencies.image]\nversion = "1.1.0"', '[dependencies.image]\nversion = "1.2.0"')},
+                       {"files": changed("Cargo.toml", '"crates/geom", version = "1.2.0"', '"crates/geom", version = "1.3.0"')},
+                       # Packages of the lock file from a registry or git, and one that did not have the version of Cargo.toml.
+                       {"files": changed("Cargo.lock", 'version = "1.1.0"\nsource = "reg', 'version = "1.2.0"\nsource = "reg')},
+                       {"files": changed("Cargo.lock", 'version = "1.1.0"\nsource = "git', 'version = "1.2.0"\nsource = "git')},
+                       {"files": changed("Cargo.lock", "geom#1", "geom#2")},
+                       {"files": changed("Cargo.lock", 'version = "0.3.0"', 'version = "1.2.0"')},
+                       {"files": changed("Cargo.lock", ' "serde",\n', "")},
                        {"parents": (PARENT, "d" * 40)}):
             for run_id in ("", "42"):
                 with self.subTest(run_id=run_id, **kwargs):
