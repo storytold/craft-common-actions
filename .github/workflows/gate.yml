@@ -1504,6 +1504,18 @@ jobs:
               out.write(f'pattern={prefix}+([0-9])\n')
           PY
 
+      # The merge leg's checkout does not show a tracked file that this leg's command modified.
+      - name: Record the modified files
+        if: inputs.cache-workspace-crates
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: record
+
+      - name: Add the list of modified files
+        if: inputs.cache-workspace-crates
+        shell: bash
+        run: cp .ci-cache-meta/modified "$RUNNER_TEMP/gate-warm-out/modified"
+
       - name: Upload the build's files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1616,6 +1628,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/restore-mtimes@main
         with:
           mode: record
+          modified-lists: ${{ runner.temp }}/gate-warm-in
 
       - name: Trim the cache entry to this build
         if: env.CRAFT_CACHE_UNITS != '' && steps.unpack.outputs.skip == 'false'
