@@ -20,7 +20,7 @@ inputs:
     description: >-
       record: a directory with one folder for each other job that built a part of the entry, each with
       that job's .ci-cache-meta/modified as `modified`, or with the only such file directly in it.
-      Their paths join the recorded list, and a folder without a readable list fails the step
+      Their paths join the recorded list. Mixing these layouts or missing a readable list fails the step.
     required: false
     default: ""
 

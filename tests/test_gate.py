@@ -1193,7 +1193,9 @@ class WarmSplitTests(unittest.TestCase):
         merge = leg(legs, 'cache warm (ubuntu-24.04)')
         self.assertEqual(ran(merge, 'Record the cache commit')[0]['modified-lists'],
                          ran(merge, "Download the warm legs' files")[0]['path'])
-        self.assertIsNone(ran(leg(graph(**SPLIT), 'cache warm 1/3 (ubuntu-24.04)'), 'Record the modified files'))
+        warm = leg(graph(**SPLIT), 'cache warm 1/3 (ubuntu-24.04)')
+        self.assertIsNone(ran(warm, 'Record the modified files'))
+        self.assertIsNone(ran(warm, 'Add the list of modified files'))
 
     def test_the_merge_leg_saves_in_an_explicit_step_only_after_a_merge(self):
         steps = JOBS['warm-merge']['steps']

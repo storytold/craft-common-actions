@@ -17,6 +17,7 @@ OLD = 978307200  # 2001-01-01; cached outputs carry their 2026 mtimes through th
 EXTERNAL = ('craft-i18n', 'craft-fonts')
 LISTED = 50
 MARKER_LIMIT = 64 * 1024
+MODIFIED_LIMIT = 16 * 1024 * 1024
 
 
 def git_paths(*args):
@@ -45,19 +46,21 @@ def pin_text(found):
 
 
 def read_marker(name):
-    """Read a small marker: an empty string if there is none, and None after a warning if it is unreadable."""
+    """Read a marker, returning an empty string if absent or None if unreadable."""
     path = META / name
     if not os.path.lexists(path):
         return ''
+    limit = MODIFIED_LIMIT if name == 'modified' else MARKER_LIMIT
     reason = 'cannot be read'
     # Opening a named pipe would wait for a writer.
     if path.is_file():
         try:
             with path.open('rb') as marker:
-                data = marker.read(MARKER_LIMIT + 1)
-            if len(data) <= MARKER_LIMIT:
-                return data.decode('utf-8', 'surrogateescape').rstrip('\n')
-            reason = 'exceeds 64 KiB'
+                data = marker.read(limit + 1)
+            if len(data) <= limit:
+                text = data.decode('utf-8', 'surrogateescape')
+                return text if name == 'modified' else text.rstrip('\n')
+            reason = 'exceeds 16 MiB' if name == 'modified' else 'exceeds 64 KiB'
         except OSError:
             pass
     print(f'::warning::cache marker {path} {reason}')
@@ -90,15 +93,22 @@ def modified_in_other_jobs(directory):
     fails, because the entry would otherwise be saved without a trace of those files."""
     paths = []
     folders = []
-    if os.path.isfile(os.path.join(directory, 'modified')):
-        folders = [Path(directory)]
-    elif os.path.isdir(directory):
-        folders = sorted(Path(directory).iterdir())
+    directory = Path(directory)
+    if directory.is_dir():
+        folders = sorted(directory.iterdir())
+        flat = directory / 'modified'
+        if os.path.lexists(flat) and not flat.is_dir():
+            if any(folder.is_dir() and os.path.lexists(folder / 'modified') for folder in folders):
+                sys.exit(f'::error::ambiguous lists of modified files in {directory}')
+            folders = [directory]
     if not folders:
         sys.exit(f'::error::no lists of modified files in {directory}')
     for folder in folders:
+        marker = folder / 'modified'
         try:
-            found = parse_modified((folder / 'modified').read_bytes().decode('utf-8', 'surrogateescape'))
+            found = None
+            if marker.is_file():
+                found = parse_modified(marker.read_bytes().decode('utf-8', 'surrogateescape'))
         except OSError:
             found = None
         if found is None:
