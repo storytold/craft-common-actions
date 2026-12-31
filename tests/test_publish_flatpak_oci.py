@@ -38,6 +38,9 @@ version = "1.1.0"
 [target.'cfg(unix)'.dependencies.unix]
 path = "crates/unix"
 version = "1.2.0-dev"
+
+[profile.release]
+debug = true
 """, "Cargo.lock": """version = 4
 
 [[package]]
@@ -215,6 +218,14 @@ class PublishFlatpakOciTests(unittest.TestCase):
                 self.assertIn("could not compare the Cargo files of v1.2.0", result.stdout)
                 self.assertNotIn("run-id", outputs)
 
+    def test_a_cargo_file_that_is_not_toml_stops_the_step(self):
+        for name in VERSION_FILES:
+            with self.subTest(name=name):
+                result, outputs = self.locate(before={**PARENT_FILES, name: "[package\n"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not compare the Cargo files of v1.2.0", result.stdout)
+                self.assertNotIn("run-id", outputs)
+
     def test_the_draft_and_flatpak_checks_use_the_same_version_filter(self):
         action = yaml.load((ROOT / "actions/draft-release/action.yml").read_text(), Loader=yaml.BaseLoader)
         draft = next(s for s in action["runs"]["steps"] if s["name"] == "Create or update draft release")
@@ -254,6 +265,10 @@ class PublishFlatpakOciTests(unittest.TestCase):
                        {"files": {**PARENT_FILES, "Cargo.lock": VERSION_FILES["Cargo.lock"]}},
                        # The lock file still has the earlier version.
                        {"files": {**VERSION_FILES, "Cargo.lock": PARENT_FILES["Cargo.lock"]}},
+                       # Only one of the packages has the new version in the lock file.
+                       {"files": changed("Cargo.lock", 'name = "app"\nversion = "1.2.0"', 'name = "app"\nversion = "1.2.0-dev"')},
+                       {"files": changed("Cargo.lock", 'version = "1.2.0"\n\n', 'version = "1.2.0-dev"\n\n')},
+                       {"files": changed("Cargo.toml", "debug = true", "debug = 1")},
                        {"files": {"Cargo.toml": VERSION_FILES["Cargo.toml"]}, "before": {}},
                        {"files": changed("Cargo.toml", package + "\n", "")},
                        {"files": changed("Cargo.toml", package, 'version = "1.3.0"')},

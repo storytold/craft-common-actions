@@ -191,7 +191,7 @@ class ReleaseTagPrefixTests(unittest.TestCase):
               f'elif "/commits/tags/" in url: print({tagged!r})\n'
               f'elif "/commits/" in url: print({commit!r})\n'
               'elif "/contents/?ref=" in url: print("Cargo.toml")\n'
-              f'elif "/contents/" in url: print("[package]\\nversion = \\"0.42.0" + ("-dev" if {built!r} in url else "") + "\\"")\n')
+              f'elif "/contents/" in url: print("[package]\\nname = \\"app\\"\\nversion =\\"0.42.0" + ("-dev" if {built!r} in url else "") + "\\"")\n')
         # Without tag-commit, a later run adds assets to the release.
         result, calls = self.release_step(gh, ALLOW_PUBLISHED="true", RETAIN="true")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
