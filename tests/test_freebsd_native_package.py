@@ -145,6 +145,9 @@ class NativePackageTests(unittest.TestCase):
             self.assertEqual(manifest['shlibs_required'], ['libstudio.so.1'])
             self.assertEqual(manifest['abi'], 'FreeBSD:15:amd64')
             self.assertEqual(manifest['name'], package)
+            self.assertEqual(manifest['categories'], ['local'])
+            self.assertEqual(manifest['messages'], [{'type': 'install', 'message': pkg.PORTAL_MESSAGE}])
+            self.assertNotIn('licenses', manifest)
             root = Path(command[command.index('-r') + 1])
             self.assertEqual({p: (root / p.lstrip('/')).read_bytes() for p in manifest['files']},
                              {'/usr/local/' + p: data for p, data in contents.items()})
@@ -154,3 +157,52 @@ class NativePackageTests(unittest.TestCase):
             pkg.build(self.archive, 'x86_64', 'storytold/studio', {'server'}, None)
         self.assertEqual(self.archive.read_bytes(), original)
         self.assertEqual(self.work.joinpath(f'studio-{version}-freebsd-x86_64.pkg').read_bytes(), b'package')
+
+    def capture_manifest(self, contents):
+        archive = self.work / 'studio-1.2.3-freebsd-x86_64.tar.gz'
+        with tarfile.open(archive, 'w:gz') as tar:
+            for path, data in contents.items():
+                entry = tarfile.TarInfo(f'studio-1.2.3-freebsd-x86_64/{path}')
+                entry.size = len(data)
+                tar.addfile(entry, io.BytesIO(data))
+        captured = {}
+
+        def read(*args):
+            if args[0] == 'readelf':
+                return ''
+            if '-F' in args:
+                return 'studio 1.2.3 FreeBSD:15:amd64\n'
+            return ''
+
+        def create(command, check):
+            captured.update(json.loads(Path(command[command.index('-M') + 1]).read_text()))
+            (Path(command[-1]) / 'studio-1.2.3.pkg').write_bytes(b'package')
+
+        with patch.object(pkg, 'output', side_effect=read), patch.object(pkg.subprocess, 'run', side_effect=create):
+            pkg.build(archive, 'x86_64', 'storytold/studio', set(), None)
+        return captured
+
+    def test_desktop_package_manifest_populates_licenses_and_portal_message(self):
+        elf = b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\0'
+        manifest = self.capture_manifest({
+            'bin/studio': elf,
+            'share/applications/studio.desktop': b'[Desktop Entry]\n',
+            'share/doc/studio/LICENSE-MIT': b'MIT',
+            'share/doc/studio/LICENSE-APACHE': b'Apache-2.0',
+            'share/doc/studio/OFL-font.txt': b'OFL',
+        })
+        self.assertEqual(manifest['categories'], ['local'])
+        self.assertEqual(manifest['licenses'], ['APACHE20', 'MIT'])
+        self.assertEqual(manifest['licenselogic'], 'or')
+        self.assertEqual(manifest['messages'], [{'type': 'install', 'message': pkg.PORTAL_MESSAGE}])
+
+    def test_single_license_uses_single_logic_and_cli_only_omits_portal_message(self):
+        elf = b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\0'
+        manifest = self.capture_manifest({
+            'bin/studio-cli': elf,
+            'share/doc/studio/LICENSE-MIT.txt': b'MIT',
+        })
+        self.assertEqual(manifest['categories'], ['local'])
+        self.assertEqual(manifest['licenses'], ['MIT'])
+        self.assertEqual(manifest['licenselogic'], 'single')
+        self.assertNotIn('messages', manifest)
