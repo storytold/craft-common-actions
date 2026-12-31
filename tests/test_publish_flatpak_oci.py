@@ -34,7 +34,9 @@ case "$1 $2" in
     url="$2"
     [[ "$url" == --paginate ]] && url="$3"
     case "$url" in
-      */commits/*) jq -r "$4" <<<"$FAKE_TAG_COMMIT" ;;
+      */commits/refs/tags/"$TAG") jq -r "$4" <<<"$FAKE_TAG_COMMIT" ;;
+      # A branch with the tag's name is on another commit.
+      */commits/"$TAG") jq -r "$4" <<<'{"sha":"dddddddddddddddddddddddddddddddddddddddd","parents":[],"files":[]}' ;;
       */workflows/*)
         if [[ -n "${FAKE_RUNS_FAIL_AT:-}" && "$url" == *"&head_sha=$FAKE_RUNS_FAIL_AT&"*status=* ]]; then
           exit 1

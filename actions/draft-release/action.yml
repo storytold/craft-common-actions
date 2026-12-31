@@ -205,7 +205,8 @@ runs:
           tag_path="${tag_path//\{/%7B}"
           exists="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag_path" --jq '.[].ref')"
           if grep -qxF "refs/tags/$tag" <<<"$exists"; then
-            tagged="$(gh api "repos/$GH_REPO/commits/tags/$tag_path" --jq .sha)"
+            # GitHub can find no commit for the short form tags/<name> when a branch has the tag's name.
+            tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$tag_path" --jq .sha)"
             if [ "$tagged" != "$target" ]; then
               echo "::error::The tag $tag is on $tagged, not on $target, the commit of this release. Delete the tag, or release another version."
               exit 1

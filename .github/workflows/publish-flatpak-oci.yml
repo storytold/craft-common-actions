@@ -84,7 +84,8 @@ jobs:
             echo "::error::$TAG is still a draft: its Flatpak OCI images are pushed only once it is published"
             exit 1
           fi
-          commit="$(gh api "repos/$GH_REPO/commits/$TAG" --jq '{sha, parents: [.parents[].sha], files: [.files[] | {filename, patch}]}')"
+          # For a bare name, GitHub answers with the branch when a branch and a tag share it.
+          commit="$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq '{sha, parents: [.parents[].sha], files: [.files[] | {filename, patch}]}')"
           sha="$(jq -r .sha <<<"$commit")"
           # Use the tagged commit or its parent if the commit only sets the release version.
           commits="$(jq -r --arg version "$version" '
