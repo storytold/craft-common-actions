@@ -138,7 +138,7 @@ runs:
         GH_REPO: ${{ github.repository }}
       run: |
         target="${TAG_COMMIT:-$GITHUB_SHA}"
-        if [[ ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
+        if [[ -n "${TAG_COMMIT:-}" && ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
           echo "::error::tag-commit '$target' is not a full commit SHA"
           exit 1
         fi
