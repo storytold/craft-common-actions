@@ -26,7 +26,9 @@ from pathlib import Path
 with Path("calls").open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["release", "view"]:
-    print("true" if "isDraft" in sys.argv else "Windows.exe\\nmacOS.dmg")
+    print("Windows.exe\\nmacOS.dmg")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("true")
 ''')
                 gh.chmod(0o755)
                 (root / "SHA256SUMS.txt").write_text("checksum  Linux.deb\n")
@@ -53,7 +55,9 @@ if sys.argv[1:3] == ["release", "view"]:
             gh.write_text('''#!/usr/bin/env python3
 import sys
 if sys.argv[1:3] == ["release", "view"]:
-    print("false" if "isDraft" in sys.argv else "Windows.exe\\nmacOS.dmg")
+    print("Windows.exe\\nmacOS.dmg")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("false")
 ''')
             gh.chmod(0o755)
             (root / "SHA256SUMS.txt").write_text("checksum  Linux.deb\n")
@@ -79,7 +83,9 @@ from pathlib import Path
 with Path("calls").open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["release", "view"]:
-    print("false" if "isDraft" in sys.argv else "Windows.exe\\nmacOS.dmg")
+    print("Windows.exe\\nmacOS.dmg")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("false")
 ''')
             gh.chmod(0o755)
             (root / "SHA256SUMS.txt").write_text("checksum  Linux.deb\n")
@@ -120,7 +126,9 @@ from pathlib import Path
 with Path({str(calls_log)!r}).open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["release", "view"]:
-    print("true" if "isDraft" in sys.argv else "Linux.deb\\nSHA256SUMS.txt\\nSHA256SUMS.txt.asc")
+    print("Linux.deb\\nSHA256SUMS.txt\\nSHA256SUMS.txt.asc")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("true")
 ''')
             gh.chmod(0o755)
             (artifacts / "ArtCraft_0.43.0_aarch64.dmg").write_bytes(b"arm64")
@@ -128,7 +136,7 @@ if sys.argv[1:3] == ["release", "view"]:
             env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}",
                        CHECKSUMS="false", SIGNING_ENABLED="false", TESTED_CANDIDATE="",
                        TAG_PREFIX="artcraft-v", RETAIN="true", ALLOW_PUBLISHED="false",
-                       VERSION="0.43.0", APP_TITLE="ArtCraft", PRERELEASE="false",
+                       GH_REPO="o/r", VERSION="0.43.0", APP_TITLE="ArtCraft", PRERELEASE="false",
                        GITHUB_SHA="a" * 40, GITHUB_STEP_SUMMARY=str(summary))
             subprocess.run(["bash", "-euo", "pipefail", "-c", checksum_step["run"]],
                            cwd=artifacts, check=True, capture_output=True, text=True, env=env)
@@ -170,14 +178,16 @@ from pathlib import Path
 with Path({str(calls_log)!r}).open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["release", "view"]:
-    print("true" if "isDraft" in sys.argv else "Linux.deb")
+    print("Linux.deb")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("true")
 ''')
             gh.chmod(0o755)
             (artifacts / "ArtCraft_0.43.0_aarch64.dmg").write_bytes(b"arm64")
             env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}",
                    "CHECKSUMS": "true", "SIGNING_ENABLED": "false", "TESTED_CANDIDATE": "",
                    "TAG_PREFIX": "artcraft-v", "RETAIN": "true", "ALLOW_PUBLISHED": "false",
-                   "VERSION": "0.43.0", "APP_TITLE": "ArtCraft", "PRERELEASE": "false",
+                   "GH_REPO": "o/r", "VERSION": "0.43.0", "APP_TITLE": "ArtCraft", "PRERELEASE": "false",
                    "GITHUB_SHA": "a" * 40, "GITHUB_STEP_SUMMARY": str(summary)}
             subprocess.run(["bash", "-euo", "pipefail", "-c", checksum_step["run"]],
                            cwd=artifacts, check=True, capture_output=True, text=True, env=env)
@@ -232,7 +242,9 @@ from pathlib import Path
 with Path({str(calls_log)!r}).open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["release", "view"]:
-    print("false" if "isDraft" in sys.argv else "Windows.exe\\nmacOS.dmg")
+    print("Windows.exe\\nmacOS.dmg")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("false")
 ''')
             gh.chmod(0o755)
             res = subprocess.run(["bash", "-e", "-c", release_step["run"]], cwd=root,

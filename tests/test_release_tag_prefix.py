@@ -21,7 +21,7 @@ class ReleaseTagPrefixTests(unittest.TestCase):
             with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 gh = root / "gh"
-                gh.write_text('#!/usr/bin/env python3\nimport json,sys\nfrom pathlib import Path\nwith Path("calls").open("a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\nsys.exit(1 if sys.argv[1:3] == ["release", "view"] else 0)\n')
+                gh.write_text('#!/usr/bin/env python3\nimport json,sys\nfrom pathlib import Path\nwith Path("calls").open("a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\nif sys.argv[1:3] == ["api", "graphql"]: print("none")\n')
                 gh.chmod(0o755)
                 (root / "SHA256SUMS.txt").write_text("checksum  package.deb\n")
                 subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True,
@@ -29,9 +29,11 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                                TAG_PREFIX=prefix, VERSION="0.42.0", APP_TITLE="Studio", PRERELEASE="false",
                                GITHUB_SHA="a" * 40, GITHUB_STEP_SUMMARY=str(root / "summary"), RUNNER_TEMP=tmp))
                 calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
-                self.assertEqual(calls[0][:3], ["release", "view", prefix + "0.42.0"])
-                self.assertEqual(calls[1][:2], ["api", "repos//releases/generate-notes"])
-                self.assertEqual(calls[2][:3], ["release", "create", prefix + "0.42.0"])
+                self.assertEqual(calls[0][:2], ["api", "graphql"])
+                self.assertIn(f"tag={prefix}0.42.0", calls[0])
+                self.assertIn(f"repos//git/matching-refs/tags/{prefix}0.42.0", calls[1])
+                self.assertEqual(calls[2][:2], ["api", "repos//releases/generate-notes"])
+                self.assertEqual(calls[3][:3], ["release", "create", prefix + "0.42.0"])
 
     def test_the_draft_targets_the_tag_commit_or_the_commit_of_the_run(self):
         root = Path(__file__).resolve().parents[1]
@@ -56,7 +58,9 @@ class ReleaseTagPrefixTests(unittest.TestCase):
         invalid = f"must be a child of {built} that only sets version 0.42.0"
         # Each case lists the input, existing tag commit, parents, files of the tag commit, and expected target or error.
         # An empty existing tag commit means the tag lookup fails.
-        cases = (("", None, (), {}, built), (built, None, (), {}, built),
+        cases = (("", None, (), {}, built), (built, None, (), {}, built), ("", built, (), {}, built),
+                 ("", tagged, (), {}, "The tag v0.42.0 is on"), (built, tagged, (), {}, "The tag v0.42.0 is on"),
+                 ("", "", (), {}, ""),
                  (tagged, None, (built,), cargo, tagged), (tagged, tagged, (built,), cargo, tagged),
                  (tagged, None, (built,), manifest('version = "0.42.0" # next', "\tversion  =\t'0.42.0'# release"), tagged),
                  (tagged, built, (built,), cargo, "The tag v0.42.0 is on"), (tagged, "", (built,), cargo, ""),
@@ -87,9 +91,8 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                                   'with Path("calls").open("a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
                                   f'exists, tag, commit = {exists!r}, {tag!r}, {json.dumps(commit)!r}\n'
                                   'url = next((a for a in sys.argv if a.startswith("repos/")), "")\n'
-                                  'if sys.argv[1:3] == ["release", "view"]:\n'
-                                  '    if not exists: sys.exit(1)\n'
-                                  '    if "isDraft" in sys.argv: print("true")\n'
+                                  'if sys.argv[1:3] == ["api", "graphql"]:\n'
+                                  '    print("true" if exists else "none")\n'
                                   'elif "/git/matching-refs/" in url:\n'
                                   '    if tag == "": sys.exit(1)\n'
                                   '    print("refs/tags/v0.42.0-rc.1" + ("\\nrefs/tags/v0.42.0" if tag else ""))\n'
@@ -120,6 +123,96 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                     self.assertEqual(call[call.index("--target") + 1], target)
                     self.assertIn(f"v0.42.0** at `{target[:9]}`:", (work / "summary").read_text())
 
+    def release_step(self, gh_script, **env):
+        """Run the step in a bash like the one of the runner, and return its result and its calls of `gh`."""
+        action = yaml.load(
+            (Path(__file__).resolve().parents[1] / "actions/draft-release/action.yml").read_text(),
+            Loader=yaml.BaseLoader,
+        )
+        step = next(s for s in action["runs"]["steps"] if s["name"] == "Create or update draft release")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gh = root / "gh"
+            gh.write_text('#!/usr/bin/env python3\nimport json,sys\nfrom pathlib import Path\n'
+                          'with Path("calls").open("a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n' + gh_script)
+            gh.chmod(0o755)
+            (root / "SHA256SUMS.txt").write_text("checksum  package.deb\n")
+            result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], cwd=root, capture_output=True, text=True,
+                                    env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "GH_REPO": "o/r", "TAG_PREFIX": "v",
+                                         "VERSION": "0.42.0", "APP_TITLE": "Studio", "PRERELEASE": "false", "GITHUB_SHA": "a" * 40,
+                                         "GITHUB_STEP_SUMMARY": str(root / "summary"), "RUNNER_TEMP": tmp, **env})
+            return result, [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+
+    def test_a_failed_lookup_of_the_release_stops_the_step(self):
+        for name, answer in (("network", 'print("error connecting to api.github.com", file=sys.stderr)\n    sys.exit(1)'),
+                             ("error with a body", 'print(\'{"data":{"repository":null},"errors":[{}]}\')\n    sys.exit(1)'),
+                             ("empty answer", "pass")):
+            with self.subTest(name=name):
+                result, calls = self.release_step(f'if sys.argv[1:3] == ["api", "graphql"]:\n    {answer}\n')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::Could not look up release v0.42.0", result.stdout)
+                self.assertEqual([c[:2] for c in calls], [["api", "graphql"]], "nothing was changed")
+
+    def test_the_answer_to_the_lookup_of_the_release(self):
+        for answer, error, change in (({"release": None}, None, "create"), ({"release": {"isDraft": True}}, None, "edit"),
+                                      ({"release": {"isDraft": False}}, "already published", None),
+                                      ({"release": {"isDraft": "none"}}, "Could not look up release", None),
+                                      ({"release": False}, "Could not look up release", None),
+                                      ({}, "Could not look up release", None), (None, "Could not look up release", None)):
+            with self.subTest(answer=answer):
+                result, calls = self.release_step(
+                    'import subprocess\nif sys.argv[1:3] == ["api", "graphql"]:\n'
+                    '    sys.exit(subprocess.run(["jq", "-r", sys.argv[sys.argv.index("--jq") + 1]], text=True,\n'
+                    f'                            input={json.dumps({"data": {"repository": answer}})!r}).returncode)\n')
+                changes = [c[1] for c in calls if c[0] == "release"]
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stdout)
+                    self.assertEqual(changes, [], "nothing was changed")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(change, changes)
+
+    def test_a_failed_lookup_of_the_commit_of_the_tag_stops_the_step(self):
+        result, calls = self.release_step(
+            'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
+            'elif "/git/matching-refs/" in "".join(sys.argv): print("refs/tags/v0.42.0")\n'
+            'elif "/commits/tags/" in sys.argv[2]: sys.exit(1)\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("repos/o/r/commits/tags/v0.42.0", calls[-1])
+        self.assertFalse([c for c in calls if c[0] == "release"], "nothing was changed")
+
+    def test_the_tag_of_a_published_release_is_only_compared_with_tag_commit(self):
+        built, tagged, tag_commit = "a" * 40, "b" * 40, "c" * 40
+        commit = json.dumps({"sha": tag_commit, "parents": [built], "files": [{"filename": "Cargo.toml", "status": "modified"}]})
+        gh = ('url = "".join(a for a in sys.argv if a.startswith("repos/"))\n'
+              'if sys.argv[1:3] == ["api", "graphql"]: print("false")\n'
+              'elif "/git/matching-refs/" in url: print("refs/tags/v0.42.0")\n'
+              f'elif "/commits/tags/" in url: print({tagged!r})\n'
+              f'elif "/commits/" in url: print({commit!r})\n'
+              'elif "/contents/?ref=" in url: print("Cargo.toml")\n'
+              f'elif "/contents/" in url: print("[package]\\nname = \\"app\\"\\nversion =\\"0.42.0" + ("-dev" if {built!r} in url else "") + "\\"")\n')
+        # Without tag-commit, a later run adds assets to the release.
+        result, calls = self.release_step(gh, ALLOW_PUBLISHED="true", RETAIN="true")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([c[:3] for c in calls if c[0] == "release"], [["release", "upload", "v0.42.0"]])
+        result, calls = self.release_step(gh, ALLOW_PUBLISHED="true", RETAIN="true", TAG_COMMIT=tag_commit)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"::error::The tag v0.42.0 is on {tagged}, not on {tag_commit}", result.stdout)
+        self.assertFalse([c for c in calls if c[0] == "release"], "nothing was changed")
+
+    def test_the_lookup_of_the_tag_encodes_the_prefix(self):
+        result, calls = self.release_step(
+            'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
+            'elif "/git/matching-refs/" in "".join(sys.argv): print("refs/tags/linux/a#%{owner}0.42.0")\n'
+            f'elif "/commits/tags/" in sys.argv[2]: print({"b" * 40!r})\n',
+            TAG_PREFIX="linux/a#%{owner}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::The tag linux/a#%{owner}0.42.0 is on", result.stdout)
+        self.assertIn("repos/o/r/git/matching-refs/tags/linux/a%23%25%7Bowner}0.42.0", calls[1])
+        self.assertIn("repos/o/r/commits/tags/linux/a%23%25%7Bowner}0.42.0", calls[2])
+        self.assertFalse([c for c in calls if c[0] == "release"], "nothing was changed")
+
     def test_long_notes_are_cut_between_line_items(self):
         action = yaml.load(
             (Path(__file__).resolve().parents[1] / "actions/draft-release/action.yml").read_text(),
@@ -133,8 +226,8 @@ class ReleaseTagPrefixTests(unittest.TestCase):
             (root / "body").write_text(body)
             gh = root / "gh"
             gh.write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n'
-                          'if sys.argv[1:3] == ["release", "view"]: sys.exit(1)\n'
-                          'if sys.argv[1] == "api": print(Path("body").read_text(), end="")\n')
+                          'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
+                          'elif sys.argv[2].endswith("/releases/generate-notes"): print(Path("body").read_text(), end="")\n')
             gh.chmod(0o755)
             (root / "SHA256SUMS.txt").write_text("checksum  package.deb\n")
             subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True, capture_output=True,

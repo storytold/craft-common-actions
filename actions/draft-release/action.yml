@@ -155,7 +155,7 @@ runs:
             gh api "repos/$GH_REPO/contents/$file?ref=$sha" -H "Accept: application/vnd.github.raw+json" >"$dir/new/$file" || return 2
           done
           python3 -I - "$2" "$dir" <<'PY'
-        import json, sys, tomllib
+        import sys, tomllib
         from pathlib import Path
 
         version, root = sys.argv[1], Path(sys.argv[2])
@@ -169,8 +169,14 @@ runs:
                 sys.exit(2)
 
         def same(left, right):
-            """Whether two files have the same values. In Python, true is equal to 1; in the text of JSON it is not."""
-            return json.dumps(left, sort_keys=True, default=repr) == json.dumps(right, sort_keys=True, default=repr)
+            """Whether two values have the same types and content. In Python, true is equal to 1."""
+            if type(left) is not type(right):
+                return False
+            if isinstance(left, dict):
+                return left.keys() == right.keys() and all(same(left[key], right[key]) for key in left)
+            if isinstance(left, list):
+                return len(left) == len(right) and all(map(same, left, right))
+            return repr(left) == repr(right)
 
         def packages(manifest):
             """The [package] and [workspace.package] tables that set a version."""
@@ -197,14 +203,15 @@ runs:
         before = {table["version"] for table in packages(old).values()}
         if {table["version"] for table in packages(new).values()} != {version} or before == {version}:
             sys.exit(1)
-        # The packages that must have the version in the lock file: the root package and each path dependency that was changed.
-        required = {new["package"]["name"]} if new.get("package", {}).get("version") else set()
+        # The packages that must have the version in the lock file, with their earlier versions: the root package and each path
+        # dependency that was changed.
+        required = {new["package"]["name"]: set(before)} if new.get("package", {}).get("version") else {}
         earlier = own(old)
         for place, table in own(new).items():
             if place in earlier and table["version"] == version != earlier[place]["version"]:
-                earlier[place]["version"] = version
                 if isinstance(place, tuple):
-                    required.add(table.get("package", place[-1]))
+                    required.setdefault(table.get("package", place[-1]), set(before)).add(earlier[place]["version"])
+                earlier[place]["version"] = version
 
         old_lock, new_lock = read("old", "Cargo.lock"), read("new", "Cargo.lock")
         # A package from a registry or from git has a source. The repository's own packages had the version in Cargo.toml.
@@ -215,8 +222,11 @@ runs:
             if entry["name"] in released:
                 renamed[f"{entry['name']} {entry['version']}"] = f"{entry['name']} {version}"
                 entry["version"] = version
-        outdated = {entry["name"] for entry in new_lock.get("package", []) if "source" not in entry and entry["version"] != version}
-        if members and not renamed or required & outdated:
+        # Another package of the repository can have the name of a required one and keep a version of its own.
+        outdated = any("source" not in entry and entry["version"] != version and entry["name"] in required
+                       and (entry["name"] not in released or entry["version"] in required[entry["name"]])
+                       for entry in new_lock.get("package", []))
+        if members and not renamed or outdated:
             sys.exit(1)
         for entry in old_lock.get("package", []):
             entry["dependencies"] = [renamed.get(name, name) for name in entry.get("dependencies", [])]
@@ -237,28 +247,49 @@ runs:
             echo "::error::tag-commit $target must be a child of $GITHUB_SHA that only sets version $VERSION in the Cargo files."
             exit 1
           fi
-          # GitHub leaves an existing tag where it is, whatever the target of the draft is.
-          exists="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
+        fi
+        # One query finds drafts and published releases. `gh release view` can answer "release not found" when its lookup of the draft failed.
+        draft="$(gh api graphql -f owner="${GH_REPO%%/*}" -f name="${GH_REPO#*/}" -f tag="$tag" \
+          -f query='query($owner: String!, $name: String!, $tag: String!) {
+            repository(owner: $owner, name: $name) { release(tagName: $tag) { isDraft } } }' \
+          --jq '.data.repository | if has("release") | not then "failed" elif .release == null then "none" else .release.isDraft | select(type == "boolean") end')" || draft=failed
+        case "$draft" in
+          true|none) ;;
+          false)
+            if [ "$ALLOW_PUBLISHED" != "true" ]; then
+              echo "::error::Release $tag is already published. Bump the version (cargo xtask version set) before pushing to release."
+              exit 1
+            fi
+            # A published release keeps its assets: updating one without retain would delete them first.
+            if [ "$RETAIN" != "true" ]; then
+              echo "::error::Release $tag is published: updating it needs retain: 'true', so its assets are not deleted."
+              exit 1
+            fi
+            ;;
+          *)
+            echo "::error::Could not look up release $tag, so nothing was created or changed. Run this job again."
+            exit 1
+            ;;
+        esac
+        # GitHub leaves an existing tag where it is, whatever the target of the draft is.
+        # Another run may add assets to a published release, whose tag stays on the commit it was published from.
+        if [ "$draft" != "false" ] || [ "$target" != "$GITHUB_SHA" ]; then
+          # Encode '%' and '#' for the URL and '{' to prevent gh api placeholder expansion.
+          tag_path="${tag//%/%25}"
+          tag_path="${tag_path//\#/%23}"
+          tag_path="${tag_path//\{/%7B}"
+          exists="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag_path" --jq '.[].ref')"
           if grep -qxF "refs/tags/$tag" <<<"$exists"; then
-            tagged="$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)"
+            tagged="$(gh api "repos/$GH_REPO/commits/tags/$tag_path" --jq .sha)"
             if [ "$tagged" != "$target" ]; then
-              echo "::error::The tag $tag is on $tagged, not on tag-commit $target. Delete the tag, or release another version."
+              echo "::error::The tag $tag is on $tagged, not on $target, the commit of this release. Delete the tag, or release another version."
               exit 1
             fi
           fi
         fi
         pre=()
         if [ "$PRERELEASE" = "true" ]; then pre=(--prerelease); fi
-        if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
-          if [ "$draft" != "true" ] && [ "$ALLOW_PUBLISHED" != "true" ]; then
-            echo "::error::Release $tag is already published. Bump the version (cargo xtask version set) before pushing to release."
-            exit 1
-          fi
-          # A published release keeps its assets: updating one without retain would delete them first.
-          if [ "$draft" != "true" ] && [ "$RETAIN" != "true" ]; then
-            echo "::error::Release $tag is published: updating it needs retain: 'true', so its assets are not deleted."
-            exit 1
-          fi
+        if [ "$draft" != "none" ]; then
           # Separate platform workflows share a draft; only remove all assets when this run owns them all.
           if [ "$RETAIN" != "true" ]; then
             echo "Updating draft $tag: replacing its assets"
@@ -286,7 +317,7 @@ runs:
           gh release create "$tag" --draft --title "$title" --target "$target" --notes-file "$notes" "${pre[@]}" -- *
         fi
         {
-          if [ "$draft" = "true" ] || [ -z "$draft" ]; then
+          if [ "$draft" != "false" ]; then
             echo "Draft release **$title** at \`${target::9}\`:"
           else
             echo "Release **$title** at \`${GITHUB_SHA::9}\`:"

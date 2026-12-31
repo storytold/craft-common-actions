@@ -204,7 +204,13 @@ class PublishFlatpakOciTests(unittest.TestCase):
                         "files": {"Cargo.toml": "[package]\nname = 'app'\nversion = '1.2.0'\n"}},
                        # A path dependency can stay at a version of its own, and the lock file can be sorted again.
                        {"files": changed("Cargo.toml", '"crates/geom", version = "1.2.0"', '"crates/geom", version = "1.2.0-dev"')},
-                       {"files": changed("Cargo.lock", ' "geom 1.2.0",\n "serde",', ' "serde",\n "geom 1.2.0",')}):
+                       {"files": changed("Cargo.lock", ' "geom 1.2.0",\n "serde",', ' "serde",\n "geom 1.2.0",')},
+                       # Another package of the repository has the name of a changed one and stays at its version.
+                       *({"before": changed("Cargo.lock", 'name = "helper"', f'name = "{name}"', PARENT_FILES),
+                          "files": changed("Cargo.lock", 'name = "helper"', f'name = "{name}"')} for name in ("app", "geom")),
+                       # A date that stays the same.
+                       {"before": changed("Cargo.toml", "debug = true", "debug = 2026-12-31", PARENT_FILES),
+                        "files": changed("Cargo.toml", "debug = true", "debug = 2026-12-31")}):
             with self.subTest(**kwargs):
                 result, outputs = self.locate(built=PARENT, **kwargs)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -261,6 +267,16 @@ class PublishFlatpakOciTests(unittest.TestCase):
         # A crate at the root with a version of its own, which the tag commit does not set.
         root = {"before": changed("Cargo.toml", "version.workspace = true", "version = '1.1.0'", PARENT_FILES),
                 "files": changed("Cargo.toml", "version.workspace = true", "version = '1.1.0'")}
+
+        # The lock file keeps the earlier version of a path dependency, beside another package with its name.
+        def two(files, was):
+            geoms = 'name = "geom"\nversion = "1.1.5"\n\n[[package]]\nname = "geom"\nversion = "1.2.0"\n\n'
+            lock = changed("Cargo.lock", f'name = "geom"\nversion = "{was}"\n\n', geoms, files)
+            return changed("Cargo.lock", f'"geom {was}"', '"geom 1.1.5"', lock)
+
+        geom = '"crates/geom", version = '
+        stale = {"before": changed("Cargo.toml", f'{geom}"1.2.0-dev"', f'{geom}"1.1.5"', two(PARENT_FILES, "1.2.0-dev")),
+                 "files": two(VERSION_FILES, "1.2.0")}
         for kwargs in ({"files": {**VERSION_FILES, "src/main.rs": ""}}, {"files": PARENT_FILES}, root,
                        {"files": {**PARENT_FILES, "Cargo.lock": VERSION_FILES["Cargo.lock"]}},
                        # The lock file still has the earlier version.
@@ -268,7 +284,11 @@ class PublishFlatpakOciTests(unittest.TestCase):
                        # Only one of the packages has the new version in the lock file.
                        {"files": changed("Cargo.lock", 'name = "app"\nversion = "1.2.0"', 'name = "app"\nversion = "1.2.0-dev"')},
                        {"files": changed("Cargo.lock", 'version = "1.2.0"\n\n', 'version = "1.2.0-dev"\n\n')},
+                       stale,
                        {"files": changed("Cargo.toml", "debug = true", "debug = 1")},
+                       # A date that becomes a string with the text that Python shows for it.
+                       {"before": changed("Cargo.toml", "debug = true", "debug = 2026-12-31", PARENT_FILES),
+                        "files": changed("Cargo.toml", "debug = true", 'debug = "datetime.date(2026, 12, 31)"')},
                        {"files": {"Cargo.toml": VERSION_FILES["Cargo.toml"]}, "before": {}},
                        {"files": changed("Cargo.toml", package + "\n", "")},
                        {"files": changed("Cargo.toml", package, 'version = "1.3.0"')},
