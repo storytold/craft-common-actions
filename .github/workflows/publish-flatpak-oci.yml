@@ -19,7 +19,7 @@ on:
         required: false
         default: release.yml
       run-id:
-        description: "Run that staged the layouts (empty: the newest successful run of release-workflow on the release branch at the tag's commit)"
+        description: "Run that staged the layouts (empty: the newest successful run of release-workflow on the release branch at the tag's commit, or at its parent when the tag's commit only sets the version)"
         type: string
         required: false
         default: ""
@@ -84,7 +84,23 @@ jobs:
             echo "::error::$TAG is still a draft: its Flatpak OCI images are pushed only once it is published"
             exit 1
           fi
-          sha="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
+          commit="$(gh api "repos/$GH_REPO/commits/$TAG" --jq '{sha, parents: [.parents[].sha], files: [.files[] | {filename, patch}]}')"
+          sha="$(jq -r .sha <<<"$commit")"
+          # Use the tagged commit or its parent if the commit only sets the release version.
+          commits="$(jq -r --arg version "$version" '
+            def sets_version($version):
+              "^\\s*version\\s*=\\s*\"(?<value>[^\"]*)\"\\s*(#.*)?$" as $assignment
+              | (.parents | length) == 1
+                and ([.files[].filename] | index("Cargo.toml") != null and . - ["Cargo.toml", "Cargo.lock"] == [])
+                and all(.files[];
+                  ((.patch // "") | split("\n") | map(sub("\r$"; ""))) as $lines
+                  | ($lines | map(select(startswith("-")) | .[1:])) as $removed
+                  | ($lines | map(select(startswith("+")) | .[1:])) as $added
+                  | ($added | length) > 0 and ($added | length) == ($removed | length)
+                    and all($removed[]; test($assignment))
+                    and all($added[]; [capture($assignment).value] == [$version]));
+            .sha, (select(sets_version($version)) | .parents[0])
+          ' <<<"$commit")"
           # Prints the artifact prefix run $1 staged this version under: staged-flatpak-oci-<version>
           # (release.yml names it by version, so a version-override build at the same commit is
           # never mistaken for this one), or the older unversioned staged-flatpak-oci, whose layout
@@ -101,15 +117,22 @@ jobs:
               fi
             done
           }
+          # The newest run of all the commits comes first: a later run has a higher id.
           runs() {
-            gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$sha&per_page=100&$1" \
-              --jq '.workflow_runs[].id'
+            local commit
+            for commit in $commits; do
+              gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$commit&per_page=100&$1" \
+                --jq '.workflow_runs[].id' || return
+            done | sort -rn
           }
           # Every run not yet completed, whatever its status (requested, queued, waiting, in_progress),
           # in one listing, so a run moving between those states between two queries is not missed.
           active_runs() {
-            gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$sha&per_page=100" \
-              --jq '.workflow_runs[] | select(.status != "completed") | .id'
+            local commit
+            for commit in $commits; do
+              gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$commit&per_page=100" \
+                --jq '.workflow_runs[] | select(.status != "completed") | .id' || return
+            done
           }
           artifact=""
           if [ -z "$RUN_ID" ]; then
@@ -145,8 +168,9 @@ jobs:
             exit 1
           fi
           run="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '{sha: .head_sha, branch: .head_branch, conclusion, path}')"
-          # The staged layouts must come from the release build of exactly the tagged commit.
-          if [ "$(jq -r .sha <<<"$run")" != "$sha" ] || [ "$(jq -r .branch <<<"$run")" != release ] \
+          # The staged layouts must come from the release build of exactly the tagged commit, or of its
+          # parent as above.
+          if ! grep -qxF "$(jq -r .sha <<<"$run")" <<<"$commits" || [ "$(jq -r .branch <<<"$run")" != release ] \
             || [ "$(jq -r .conclusion <<<"$run")" != success ] \
             || [ "$(jq -r .path <<<"$run")" != ".github/workflows/$RELEASE_WORKFLOW" ]; then
             echo "::error::run $RUN_ID is not a successful $RELEASE_WORKFLOW run on the release branch at $sha: $run"

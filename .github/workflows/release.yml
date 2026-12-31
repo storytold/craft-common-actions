@@ -66,7 +66,16 @@ on:
         required: false
         default: true
       version:
-        description: "Version override for a test run (empty: read from Cargo.toml)"
+        description: "Version to build in place of the one in Cargo.toml (empty: read from Cargo.toml)"
+        type: string
+        required: false
+        default: ""
+      tag-commit:
+        description: >-
+          Full SHA of the commit that publishing the draft tags (empty: the commit that was built).
+          For a `version` that Cargo.toml does not have: a commit on top of the one that was built,
+          which sets that version in Cargo.toml and Cargo.lock and changes nothing else, so that the
+          tag's source has the release's version. publish-flatpak-oci.yml finds the build through it
         type: string
         required: false
         default: ""
@@ -2437,6 +2446,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           signing-key: ${{ github.ref == 'refs/heads/release' && secrets.LINUX_SIGNING_KEY || '' }}
           tested-candidate: ${{ needs.macos.outputs.approved-regression-candidate }}
+          tag-commit: ${{ inputs.tag-commit }}
       - name: Publish the release
         if: inputs.publish && !inputs.dry-run && github.ref == 'refs/heads/release'
         env:

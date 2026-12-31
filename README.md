@@ -208,8 +208,12 @@ jobs:
 ```
 
 It refuses a draft, takes the layouts from the newest successful release-workflow run on the
-`release` branch at the tag's commit that staged them for that version (or the `run-id` input),
-waiting up to 40 minutes for a release run still building that commit, refuses a layout whose
+`release` branch at the tag's commit that staged them for that version (or the `run-id` input).
+When the tag's commit does nothing but set the release's version in `Cargo.toml` and `Cargo.lock`,
+the run can also be at the parent commit. That is the case for a release run with the `tag-commit` input:
+the full SHA of a commit on top of the built one, which sets the release's version, and which
+publishing the draft tags. The workflow waits up to 40 minutes for a release run still building that
+commit, refuses a layout whose
 manifest is not the one the release signed, and pushes with `--preserve-digests`; only a published
 stable version that is the repository's latest release moves `stable-<arch>`, so retrying an older
 release never moves it back. A release published with the workflow's `GITHUB_TOKEN` (the `publish` input)

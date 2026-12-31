@@ -2,11 +2,13 @@
 from pathlib import Path
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import tarfile
 import tempfile
+import textwrap
 import unittest
 
 import yaml
@@ -17,6 +19,10 @@ LOCATE = next(s for s in WORKFLOW["jobs"]["locate"]["steps"] if s.get("id") == "
 PUSH = next(s for s in WORKFLOW["jobs"]["push"]["steps"] if s.get("name") == "Push the layout the release signed")
 BASH = shutil.which("bash")
 SHA = "a" * 40
+PARENT = "c" * 40
+# A commit that sets the version 1.2.0, as GitHub's API gives its changes.
+VERSION_PATCH = '@@ -1,3 +1,3 @@\n [workspace.package]\n-version = "1.2.0-dev"\n+version = "1.2.0"\n edition = "2024"'
+VERSION_FILES = {"Cargo.toml": VERSION_PATCH, "Cargo.lock": VERSION_PATCH}
 MANIFEST = '{"schemaVersion":2,"config":{}}'
 
 # Answers the calls the locate step makes, after its --jq, from FAKE_* variables.
@@ -28,9 +34,11 @@ case "$1 $2" in
     url="$2"
     [[ "$url" == --paginate ]] && url="$3"
     case "$url" in
-      */commits/*) echo "$FAKE_TAG_SHA" ;;
+      */commits/*) jq -r "$4" <<<"$FAKE_TAG_COMMIT" ;;
       */workflows/*)
-        if [[ "$url" != *status=* ]]; then
+        if [[ "$url" != *"&head_sha=${FAKE_BUILT_SHA:+$FAKE_BUILT_SHA&}"* ]]; then
+          :
+        elif [[ "$url" != *status=* ]]; then
           printf '%s\\n' ${FAKE_ACTIVE_RUN_IDS:-}
         elif [[ "$url" == *status=success* ]]; then
           # FAKE_SUCCESS_AFTER: how many lookups find no successful run yet (one still building).
@@ -92,9 +100,13 @@ class PublishFlatpakOciTests(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
         return result, outputs
 
-    def locate(self, tag="v1.2.0", draft=False, prerelease=False, run=None, run_id="", runs="42", staged_runs="42", **fake):
-        run = run or {"sha": SHA, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"}
-        return self.run_step(LOCATE, TAG=tag, RUN_ID=run_id, RELEASE_WORKFLOW="release.yml", FAKE_TAG_SHA=SHA,
+    def locate(self, tag="v1.2.0", draft=False, prerelease=False, run=None, run_id="", runs="42", staged_runs="42",
+               files=VERSION_FILES, parents=(PARENT,), built=SHA, **fake):
+        run = run or {"sha": built, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"}
+        commit = {"sha": SHA, "parents": [{"sha": sha} for sha in parents],
+                  "files": [{"filename": name, "patch": patch} for name, patch in files.items()]}
+        return self.run_step(LOCATE, TAG=tag, RUN_ID=run_id, RELEASE_WORKFLOW="release.yml",
+                             FAKE_TAG_COMMIT=json.dumps(commit), FAKE_BUILT_SHA=built,
                              FAKE_RUN_IDS=runs, FAKE_STAGED_RUNS=staged_runs, FAKE_RUN=json.dumps(run),
                              FAKE_RELEASE=json.dumps({"isDraft": draft, "isPrerelease": prerelease}),
                              PRODUCER_POLL_SECONDS="0", **fake)
@@ -112,6 +124,53 @@ class PublishFlatpakOciTests(unittest.TestCase):
                                    "stable": "true", "skip": "false"})
         self.assertIn(f"head_sha={SHA}", self.log.read_text())
         self.assertIn("api --paginate", self.log.read_text())
+
+    def test_a_tag_commit_that_only_sets_the_version_uses_the_run_at_its_parent(self):
+        for run_id in ("", "42"):
+            with self.subTest(run_id=run_id):
+                result, outputs = self.locate(built=PARENT, run_id=run_id)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(outputs["run-id"], "42")
+
+    def test_both_version_lines_can_have_other_spaces_and_comments(self):
+        patch = VERSION_PATCH.replace('-version = "1.2.0-dev"', '-  version="1.2.0-dev"  # next')
+        patch = patch.replace('+version = "1.2.0"', '+\tversion  =\t"1.2.0"# release')
+        result, outputs = self.locate(built=PARENT, files={**VERSION_FILES, "Cargo.toml": patch})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["run-id"], "42")
+
+    def test_the_draft_and_flatpak_checks_use_the_same_version_filter(self):
+        action = yaml.load((ROOT / "actions/draft-release/action.yml").read_text(), Loader=yaml.BaseLoader)
+        draft = next(s for s in action["runs"]["steps"] if s["name"] == "Create or update draft release")
+        definitions = []
+        for step in (draft, LOCATE):
+            match = re.search(r"^ +def sets_version\(\$version\):.*?;$", step["run"], re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(match)
+            definitions.append(textwrap.dedent(match[0]))
+        self.assertEqual(*definitions)
+
+    def test_the_newest_run_of_both_commits_is_used(self):
+        # FAKE_BUILT_SHA="" stands for runs at both commits: 41 and 43 are listed for each.
+        result, outputs = self.locate(built="", runs="41 43", staged_runs="41 43",
+                                      run={"sha": PARENT, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["run-id"], "43")
+
+    def test_a_run_at_the_parent_of_any_other_tag_commit_is_refused(self):
+        dependency = VERSION_PATCH + '\n-serde = "1"\n+serde = "2"'
+        for kwargs in ({"files": {**VERSION_FILES, "src/main.rs": VERSION_PATCH}}, {"files": {}},
+                       {"files": {**VERSION_FILES, "Cargo.toml": dependency}}, {"files": {**VERSION_FILES, "Cargo.lock": None}},
+                       {"files": {"Cargo.lock": VERSION_PATCH}},
+                       {"files": {**VERSION_FILES, "Cargo.toml": VERSION_PATCH.replace('+version = "1.2.0"\n', "")}},
+                       {"files": {"Cargo.toml": VERSION_PATCH.replace('"1.2.0"', '"1.3.0"')}},
+                       {"files": {"Cargo.toml": VERSION_PATCH.replace('"1.2.0"', '"1x2x0"')}},
+                       {"parents": (PARENT, "d" * 40)}):
+            for run_id in ("", "42"):
+                with self.subTest(run_id=run_id, **kwargs):
+                    result, outputs = self.locate(built=PARENT, run_id=run_id, **kwargs)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"on the release branch at {SHA}", result.stdout)
+                    self.assertNotIn("run-id", outputs)
 
     def test_a_build_of_another_version_at_the_same_commit_is_passed_over(self):
         result, outputs = self.locate(runs="50 42", staged_runs="50 42",
