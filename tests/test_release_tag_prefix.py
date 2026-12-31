@@ -42,40 +42,39 @@ class ReleaseTagPrefixTests(unittest.TestCase):
         draft = next(s for s in workflow["jobs"]["release"]["steps"] if s.get("uses") == "$/actions/draft-release")
         self.assertEqual(draft["with"]["tag-commit"], "${{ inputs.tag-commit }}")
         built, tagged = "a" * 40, "b" * 40
-        patch = '@@ -1 +1 @@\n-version = "0.42.0-dev"\n+version = "0.42.0"'
-        spaced = '@@ -1 +1 @@\n-  version="0.42.0-dev" # next\n+\tversion  =\t"0.42.0"# release'
-        dependency = patch + '\n-serde = "1"\n+serde = "2"'
-        other_table = '@@ -9 +9 @@ [dependencies.helper]\n-version = "0.41.0"\n+version = "0.42.0"'
-        workspace_only = patch.replace("@@ -1 +1 @@", "@@ -5 +5 @@ [workspace.package]")
-        cargo = {"Cargo.toml": patch, "Cargo.lock": patch}
-        not_the_package = "does not set the package version in Cargo.toml to 0.42.0"
+        before = {"Cargo.toml": "[package]\nname = 'app'\nversion = '0.42.0-dev'\n\n"
+                                '[ workspace . package ] # shared\nversion = "0.42.0-dev" # next\n\n'
+                                '[dependencies]\ngeom = { path = "geom", version = "0.42.0-dev" }\nserde = "1"\n\n'
+                                '[dependencies.helper]\nversion = "0.41.0"\n',
+                  "Cargo.lock": 'version = 4\n\n[[package]]\nname = "app"\nversion = "0.42.0-dev"\n'}
+        cargo = {name: text.replace("0.42.0-dev", "0.42.0") for name, text in before.items()}
+
+        def manifest(old, new):
+            self.assertEqual(cargo["Cargo.toml"].count(old), 1, old)
+            return {**cargo, "Cargo.toml": cargo["Cargo.toml"].replace(old, new)}
+
         invalid = f"must be a child of {built} that only sets version 0.42.0"
-        # Each case lists the input, existing tag commit, parents, patches, and expected target or error.
+        # Each case lists the input, existing tag commit, parents, files of the tag commit, and expected target or error.
         # An empty existing tag commit means the tag lookup fails.
         cases = (("", None, (), {}, built), (built, None, (), {}, built),
                  (tagged, None, (built,), cargo, tagged), (tagged, tagged, (built,), cargo, tagged),
-                 (tagged, None, (built,), {**cargo, "Cargo.toml": spaced}, tagged),
+                 (tagged, None, (built,), manifest('version = "0.42.0" # next', "\tversion  =\t'0.42.0'# release"), tagged),
                  (tagged, built, (built,), cargo, "The tag v0.42.0 is on"), (tagged, "", (built,), cargo, ""),
                  (tagged, None, ("c" * 40,), cargo, invalid), (tagged, None, (built, "c" * 40), cargo, invalid),
-                 (tagged, None, (built,), {**cargo, "src/main.rs": patch}, invalid),
-                 (tagged, None, (built,), {**cargo, "Cargo.toml": dependency}, invalid),
-                 (tagged, None, (built,), {**cargo, "Cargo.toml": patch.replace('"0.42.0"', '"0.43.0"')}, invalid),
-                 (tagged, None, (built,), {**cargo, "Cargo.lock": None}, invalid),
-                 (tagged, None, (built,), {"Cargo.toml": other_table}, not_the_package),
-                 (tagged, None, (built,), {"Cargo.toml": workspace_only}, not_the_package),
+                 (tagged, None, (built,), {**cargo, "src/main.rs": ""}, invalid),
+                 (tagged, None, (built,), manifest('serde = "1"', 'serde = "2"'), invalid),
+                 (tagged, None, (built,), manifest('version = "0.41.0"', 'version = "0.42.0"'), invalid),
+                 # Each of the two package versions is another one than the release's.
+                 (tagged, None, (built,), manifest("version = '0.42.0'", "version = '0.42.0-dev'"), invalid),
+                 (tagged, None, (built,), manifest('version = "0.42.0" # next', 'version = "0.43.0"'), invalid),
                  (tagged, None, None, {}, invalid),
                  ("release", None, (), {}, "is not a full commit SHA"), (tagged[:9], None, (), {}, "is not a full commit SHA"))
         for exists in (False, True):
             for tag_commit, tag, parents, files, target in cases:
                 # Without parents (None) the answer has no commit, and the lookup of the commit fails.
                 commit = {} if parents is None else {"sha": tag_commit, "parents": [{"sha": sha} for sha in parents],
-                          "files": [{"filename": name, "patch": patch} if patch is not None else {"filename": name}
-                                    for name, patch in files.items()]}
-                own = "0.42.0-dev" if files.get("Cargo.toml") == other_table else "0.42.0"
-                table = "[ workspace . package ] # shared" if files.get("Cargo.toml") == spaced else "[workspace.package]"
-                manifest = f'{table}\nedition = "2024"\nversion = "{own}"\n\n[dependencies.helper]\nversion = "0.42.0"\n'
-                if files.get("Cargo.toml") == workspace_only:
-                    manifest = '[package]\nversion = "0.41.0"\n\n' + manifest
+                          "files": [{"filename": name, "status": "modified" if name in before else "added"} for name in files]}
+                contents = {f"{name}?ref={sha}": text for sha, side in ((built, before), (tagged, files)) for name, text in side.items()}
                 with self.subTest(exists=exists, tag_commit=tag_commit, tag=tag, parents=parents, files=files), \
                         tempfile.TemporaryDirectory() as tmp:
                     work = Path(tmp)
@@ -90,8 +89,8 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                                   'elif "/git/matching-refs/" in url:\n'
                                   '    if tag == "": sys.exit(1)\n'
                                   '    print("refs/tags/v0.42.0-rc.1" + ("\\nrefs/tags/v0.42.0" if tag else ""))\n'
-                                  'elif "/contents/Cargo.toml?ref=" in url:\n'
-                                  f'    print({manifest!r}, end="")\n'
+                                  'elif "/contents/" in url:\n'
+                                  f'    print({contents!r}[url.split("/contents/")[1]], end="")\n'
                                   'elif "/commits/tags/" in url:\n'
                                   '    print(tag)\n'
                                   'elif "/commits/" in url:\n'
