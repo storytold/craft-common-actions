@@ -217,23 +217,28 @@ class ReleaseTagPrefixTests(unittest.TestCase):
         )
         step = next(s for s in action["runs"]["steps"] if s["name"] == "Create or update draft release")
         items = "".join(f"* Change {i} by @someone in https://github.com/o/r/pull/{i}\n" for i in range(3000))
-        body = f"## What's Changed\n{items}\n## New Contributors\n{items}\n**Full Changelog**: https://github.com/o/r/compare/v1...v2\n"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "body").write_text(body)
-            gh = root / "gh"
-            gh.write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n'
-                          'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
-                          'elif sys.argv[2].endswith("/releases/generate-notes"): print(Path("body").read_text(), end="")\n')
-            gh.chmod(0o755)
-            (root / "SHA256SUMS.txt").write_text("checksum  package.deb\n")
-            subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True, capture_output=True,
-                           env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", TAG_PREFIX="v", VERSION="2",
-                                    APP_TITLE="Studio", PRERELEASE="false", GITHUB_SHA="a" * 40,
-                                    GITHUB_STEP_SUMMARY=str(root / "summary"), RUNNER_TEMP=tmp))
-            notes = (root / "release-notes.md").read_text()
-        self.assertLessEqual(len(notes), 125000)
-        lines = notes.splitlines()
-        self.assertEqual(lines[-1], "**Full Changelog**: https://github.com/o/r/compare/v1...v2")
-        self.assertRegex(lines[-5], r"^\* Change \d+ by @someone in https://github.com/o/r/pull/\d+$")
-        self.assertIn(lines[-5] + "\n", body)
+        compare = "**Full Changelog**: https://github.com/o/r/compare/v1...v2"
+        # Notes without a compare link get a link to the commits of the tag, also when a branch has the tag's name.
+        commits = "**Full Changelog**: https://github.com/o/r/commits/refs/tags/a%232"
+        for end, link in ((compare, compare), ("", commits)):
+            with self.subTest(link=link), tempfile.TemporaryDirectory() as tmp:
+                body = f"## What's Changed\n{items}\n## New Contributors\n{items}\n{end}\n"
+                root = Path(tmp)
+                (root / "body").write_text(body)
+                gh = root / "gh"
+                gh.write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n'
+                              'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
+                              'elif sys.argv[2].endswith("/releases/generate-notes"): print(Path("body").read_text(), end="")\n')
+                gh.chmod(0o755)
+                (root / "SHA256SUMS.txt").write_text("checksum  package.deb\n")
+                subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True, capture_output=True,
+                               env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", TAG_PREFIX="a#", VERSION="2",
+                                        APP_TITLE="Studio", PRERELEASE="false", GITHUB_SHA="a" * 40, GH_REPO="o/r",
+                                        GITHUB_SERVER_URL="https://github.com",
+                                        GITHUB_STEP_SUMMARY=str(root / "summary"), RUNNER_TEMP=tmp))
+                notes = (root / "release-notes.md").read_text()
+                self.assertLessEqual(len(notes), 125000)
+                lines = notes.splitlines()
+                self.assertEqual(lines[-1], link)
+                self.assertRegex(lines[-5], r"^\* Change \d+ by @someone in https://github.com/o/r/pull/\d+$")
+                self.assertIn(lines[-5] + "\n", body)

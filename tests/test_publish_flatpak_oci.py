@@ -34,7 +34,7 @@ case "$1 $2" in
     url="$2"
     [[ "$url" == --paginate ]] && url="$3"
     case "$url" in
-      */commits/refs/tags/"$TAG") jq -r "$4" <<<"$FAKE_TAG_COMMIT" ;;
+      */commits/refs/tags/"$TAG") [[ -n "${FAKE_TAG_FAIL:-}" ]] && exit 1; jq -r "$4" <<<"$FAKE_TAG_COMMIT" ;;
       # A branch with the tag's name is on another commit.
       */commits/"$TAG") jq -r "$4" <<<'{"sha":"dddddddddddddddddddddddddddddddddddddddd","parents":[],"files":[]}' ;;
       */workflows/*)
@@ -159,6 +159,13 @@ class PublishFlatpakOciTests(unittest.TestCase):
                                       run={"sha": PARENT, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["run-id"], "43")
+
+    def test_a_failed_lookup_of_the_commit_of_the_tag_stops_the_step(self):
+        for run_id in ("", "42"):
+            with self.subTest(run_id=run_id):
+                result, outputs = self.locate(run_id=run_id, FAKE_TAG_FAIL="1")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("run-id", outputs)
 
     def test_a_failed_list_of_the_runs_at_one_commit_stops_the_step(self):
         for commit in (SHA, PARENT):

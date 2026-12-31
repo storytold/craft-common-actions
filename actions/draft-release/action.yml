@@ -233,7 +233,7 @@ runs:
           gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" --jq .body >"$notes"
           # GitHub rejects a body over 125000 characters: keep whole lines of the head and the compare link it ends with.
           if [ "$(wc -c <"$notes")" -gt 120000 ]; then
-            full="$(grep -m1 '^\*\*Full Changelog\*\*' "$notes" || echo "**Full Changelog**: $GITHUB_SERVER_URL/$GH_REPO/commits/$tag")"
+            full="$(grep -m1 '^\*\*Full Changelog\*\*' "$notes" || echo "**Full Changelog**: $GITHUB_SERVER_URL/$GH_REPO/commits/refs/tags/$tag_path")"
             # Keep whole line items that fit, then drop a heading or blank line left hanging at the cut.
             { awk -v max=120000 '{ n += length($0) + 1; if (n > max) exit; line[++c] = $0 }
                 END { while (c > 0 && line[c] ~ /^(#.*)?$/) c--; for (i = 1; i <= c; i++) print line[i] }' "$notes"
