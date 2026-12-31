@@ -105,7 +105,7 @@ def collect_packaged_release_evidence():
     if legacy_macos:
         targets.append("macos-arm64")
     if not targets:
-        return 0
+        return
 
     for target in targets:
         artifact = RELEASE_PACKAGES[target][2]
@@ -125,7 +125,6 @@ def collect_packaged_release_evidence():
 
     candidate = {"version": 1, "app": app, "revision": source, "artifacts": artifacts}
     append_github_file("GITHUB_OUTPUT", ["approved-candidate=" + json.dumps(candidate, separators=(",", ":"))])
-    return 0
 
 
 def matrix_outputs(plan, root):
@@ -303,7 +302,8 @@ def main():
     if action == "check-packaged-release":
         return check_packaged_release()
     if action == "collect-packaged-release-evidence":
-        return collect_packaged_release_evidence()
+        collect_packaged_release_evidence()
+        return 0
     if action == "prepare":
         directory = tempfile.mkdtemp(prefix="craft-regression-", dir=os.environ["RUNNER_TEMP"])
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
