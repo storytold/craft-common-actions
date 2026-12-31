@@ -23,7 +23,9 @@ Fails when:
     or a macro, or is under a #[cfg] that is not known to hold in a test build on Linux (a feature, say);
   - the revision or its hold file cannot be read: a hold nobody could read is not a lifted one.
 
-The check sees that the test exists. The app's own test run shows that it passes.
+The check reads the test in the app's code. It does not see the test run: a file that no module reaches,
+or a #[cfg] on the `mod` line in another file, leaves the test out and still lifts the hold. So the review
+of the app's pull request must ask for the line of the Linux gate's log in which the test passed.
 
 Usage: check_repin_holds.py [--directory DIR] [--app NAME]
 The app is the repository name in $GITHUB_REPOSITORY unless --app names it. $GITHUB_TOKEN, when set,
@@ -45,7 +47,8 @@ from check_pins import (  # noqa: E402
 LIBRARY = "craft-libs"
 HOLD_FILE = "repin-holds.toml"
 LIFTED = "workspace.metadata.craft-libs.lifted-holds"
-LIBRARY_URL = re.compile(rf"[/:]{LIBRARY}(?:\.git)?(?![\w.-])", re.I)
+# A git URL whose repository, the last part of its path, is craft-libs; an owner of that name is not it.
+LIBRARY_URL = re.compile(rf"://[^\s?#]*/{LIBRARY}(?:\.git)?/*(?=[\s?#]|\Z)", re.I)
 HOLD_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 APP_NAME = re.compile(r"[a-z0-9._-]+")  # A repository name without its owner, in lowercase.
 TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -292,7 +295,8 @@ def check(root, app, api):
             if problem:
                 problems.append(problem)
             else:
-                notes.append(f'Hold {hold["id"]} is lifted by the test {lifted[hold["id"]]}')
+                notes.append(f'Hold {hold["id"]} is lifted by naming the test {lifted[hold["id"]]}. This check does not run it: '
+                             "the review must see it pass in the log of the Linux gate")
         if not holds:
             notes.append(f"{repo}@{rev[:10]} has no hold for {app}")
     return problems, notes

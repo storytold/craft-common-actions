@@ -245,6 +245,8 @@ class CheckRepinHoldsTests(unittest.TestCase):
             "another host name": source(HELD).replace("github.com", "www.github.com"),
             "another host name and .git": source(HELD, "storytold/craft-libs.git").replace("github.com", "www.github.com"),
             "a short commit": source(HELD[:10]),
+            "an owner of the same name": source(HELD, "craft-libs/craft-libs").replace("github.com", "www.github.com"),
+            "a slash at the end": source(HELD, "storytold/craft-libs/").replace("github.com", "www.github.com"),
         }.items():
             with self.subTest(name):
                 self.pin(broken)
@@ -253,7 +255,8 @@ class CheckRepinHoldsTests(unittest.TestCase):
                 self.assertIn("Cargo.lock", output)
 
     def test_a_source_of_another_library_that_cannot_be_read_passes(self):
-        self.pin(f"git+https://example.org/someone/other?rev={HELD}#{HELD}", f"git+https://example.org/someone/craft-libs-old#{HELD}")
+        self.pin(f"git+https://example.org/someone/other?rev={HELD}#{HELD}", f"git+https://example.org/someone/craft-libs-old#{HELD}",
+                 f"git+https://example.org/craft-libs/other?rev={HELD}#{HELD}", f"git+https://example.org/craft-libs/deep/other.git#{HELD}")
         self.assertEqual(self.run_check()[0], 0)
 
     def test_a_checkout_without_craft_libs_asks_github_nothing(self):
