@@ -84,7 +84,8 @@ jobs:
             echo "::error::$TAG is still a draft: its Flatpak OCI images are pushed only once it is published"
             exit 1
           fi
-          commit="$(gh api "repos/$GH_REPO/commits/$TAG" --jq '{sha, parents: [.parents[].sha], files: [.files[] | {filename, status}]}')"
+          # For a bare name, GitHub answers with the branch when a branch and a tag share it.
+          commit="$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq '{sha, parents: [.parents[].sha], files: [.files[] | {filename, status}]}')"
           sha="$(jq -r .sha <<<"$commit")"
           # Whether commit $1 (JSON) only sets version $2 of the repository's own packages, compared with its parent.
           # Comments and formatting are not compared. Returns 0 for yes, 1 for no, and another status when a file could not be read.

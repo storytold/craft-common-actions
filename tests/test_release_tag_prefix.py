@@ -98,7 +98,7 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                                   '    print("refs/tags/v0.42.0-rc.1" + ("\\nrefs/tags/v0.42.0" if tag else ""))\n'
                                   'elif "/contents/" in url:\n'
                                   f'    print({contents!r}[url.split("/contents/")[1]], end="")\n'
-                                  'elif "/commits/tags/" in url:\n'
+                                  'elif "/commits/refs/tags/" in url:\n'
                                   '    print(tag)\n'
                                   'elif "/commits/" in url:\n'
                                   '    subprocess.run(["jq", "-r", sys.argv[sys.argv.index("--jq") + 1]], input=commit, text=True, check=True)\n')
@@ -177,9 +177,9 @@ class ReleaseTagPrefixTests(unittest.TestCase):
         result, calls = self.release_step(
             'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
             'elif "/git/matching-refs/" in "".join(sys.argv): print("refs/tags/v0.42.0")\n'
-            'elif "/commits/tags/" in sys.argv[2]: sys.exit(1)\n')
+            'elif "/commits/refs/tags/" in sys.argv[2]: sys.exit(1)\n')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("repos/o/r/commits/tags/v0.42.0", calls[-1])
+        self.assertIn("repos/o/r/commits/refs/tags/v0.42.0", calls[-1])
         self.assertFalse([c for c in calls if c[0] == "release"], "nothing was changed")
 
     def test_the_tag_of_a_published_release_is_only_compared_with_tag_commit(self):
@@ -188,7 +188,7 @@ class ReleaseTagPrefixTests(unittest.TestCase):
         gh = ('url = "".join(a for a in sys.argv if a.startswith("repos/"))\n'
               'if sys.argv[1:3] == ["api", "graphql"]: print("false")\n'
               'elif "/git/matching-refs/" in url: print("refs/tags/v0.42.0")\n'
-              f'elif "/commits/tags/" in url: print({tagged!r})\n'
+              f'elif "/commits/refs/tags/" in url: print({tagged!r})\n'
               f'elif "/commits/" in url: print({commit!r})\n'
               'elif "/contents/?ref=" in url: print("Cargo.toml")\n'
               f'elif "/contents/" in url: print("[package]\\nname = \\"app\\"\\nversion =\\"0.42.0" + ("-dev" if {built!r} in url else "") + "\\"")\n')
@@ -205,12 +205,12 @@ class ReleaseTagPrefixTests(unittest.TestCase):
         result, calls = self.release_step(
             'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
             'elif "/git/matching-refs/" in "".join(sys.argv): print("refs/tags/linux/a#%{owner}0.42.0")\n'
-            f'elif "/commits/tags/" in sys.argv[2]: print({"b" * 40!r})\n',
+            f'elif "/commits/refs/tags/" in sys.argv[2]: print({"b" * 40!r})\n',
             TAG_PREFIX="linux/a#%{owner}")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("::error::The tag linux/a#%{owner}0.42.0 is on", result.stdout)
         self.assertIn("repos/o/r/git/matching-refs/tags/linux/a%23%25%7Bowner}0.42.0", calls[1])
-        self.assertIn("repos/o/r/commits/tags/linux/a%23%25%7Bowner}0.42.0", calls[2])
+        self.assertIn("repos/o/r/commits/refs/tags/linux/a%23%25%7Bowner}0.42.0", calls[2])
         self.assertFalse([c for c in calls if c[0] == "release"], "nothing was changed")
 
     def test_long_notes_are_cut_between_line_items(self):
@@ -220,23 +220,28 @@ class ReleaseTagPrefixTests(unittest.TestCase):
         )
         step = next(s for s in action["runs"]["steps"] if s["name"] == "Create or update draft release")
         items = "".join(f"* Change {i} by @someone in https://github.com/o/r/pull/{i}\n" for i in range(3000))
-        body = f"## What's Changed\n{items}\n## New Contributors\n{items}\n**Full Changelog**: https://github.com/o/r/compare/v1...v2\n"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "body").write_text(body)
-            gh = root / "gh"
-            gh.write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n'
-                          'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
-                          'elif sys.argv[2].endswith("/releases/generate-notes"): print(Path("body").read_text(), end="")\n')
-            gh.chmod(0o755)
-            (root / "SHA256SUMS.txt").write_text("checksum  package.deb\n")
-            subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True, capture_output=True,
-                           env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", TAG_PREFIX="v", VERSION="2",
-                                    APP_TITLE="Studio", PRERELEASE="false", GITHUB_SHA="a" * 40,
-                                    GITHUB_STEP_SUMMARY=str(root / "summary"), RUNNER_TEMP=tmp))
-            notes = (root / "release-notes.md").read_text()
-        self.assertLessEqual(len(notes), 125000)
-        lines = notes.splitlines()
-        self.assertEqual(lines[-1], "**Full Changelog**: https://github.com/o/r/compare/v1...v2")
-        self.assertRegex(lines[-5], r"^\* Change \d+ by @someone in https://github.com/o/r/pull/\d+$")
-        self.assertIn(lines[-5] + "\n", body)
+        compare = "**Full Changelog**: https://github.com/o/r/compare/v1...v2"
+        # Notes without a compare link get a link to the commits of the tag, also when a branch has the tag's name.
+        commits = "**Full Changelog**: https://github.com/o/r/commits/refs/tags/a%232"
+        for end, link in ((compare, compare), ("", commits)):
+            with self.subTest(link=link), tempfile.TemporaryDirectory() as tmp:
+                body = f"## What's Changed\n{items}\n## New Contributors\n{items}\n{end}\n"
+                root = Path(tmp)
+                (root / "body").write_text(body)
+                gh = root / "gh"
+                gh.write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n'
+                              'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
+                              'elif sys.argv[2].endswith("/releases/generate-notes"): print(Path("body").read_text(), end="")\n')
+                gh.chmod(0o755)
+                (root / "SHA256SUMS.txt").write_text("checksum  package.deb\n")
+                subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True, capture_output=True,
+                               env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", TAG_PREFIX="a#", VERSION="2",
+                                        APP_TITLE="Studio", PRERELEASE="false", GITHUB_SHA="a" * 40, GH_REPO="o/r",
+                                        GITHUB_SERVER_URL="https://github.com",
+                                        GITHUB_STEP_SUMMARY=str(root / "summary"), RUNNER_TEMP=tmp))
+                notes = (root / "release-notes.md").read_text()
+                self.assertLessEqual(len(notes), 125000)
+                lines = notes.splitlines()
+                self.assertEqual(lines[-1], link)
+                self.assertRegex(lines[-5], r"^\* Change \d+ by @someone in https://github.com/o/r/pull/\d+$")
+                self.assertIn(lines[-5] + "\n", body)
