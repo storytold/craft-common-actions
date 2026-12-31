@@ -70,7 +70,8 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                           "files": [{"filename": name, "patch": patch} if patch is not None else {"filename": name}
                                     for name, patch in files.items()]}
                 own = "0.42.0-dev" if files.get("Cargo.toml") == other_table else "0.42.0"
-                manifest = f'[workspace.package]\nedition = "2024"\nversion = "{own}"\n\n[dependencies.helper]\nversion = "0.42.0"\n'
+                table = "[ workspace . package ] # shared" if files.get("Cargo.toml") == spaced else "[workspace.package]"
+                manifest = f'{table}\nedition = "2024"\nversion = "{own}"\n\n[dependencies.helper]\nversion = "0.42.0"\n'
                 with self.subTest(exists=exists, tag_commit=tag_commit, tag=tag, parents=parents, files=files), \
                         tempfile.TemporaryDirectory() as tmp:
                     work = Path(tmp)
