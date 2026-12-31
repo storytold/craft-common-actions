@@ -1,0 +1,115 @@
+name: install-linux-deps test
+
+on:
+  pull_request:
+    paths:
+      - actions/install-linux-deps/**
+      - actions/install-apt-packages/**
+      - actions/configure-apt-mirrors/**
+      - .github/workflows/test-install-linux-deps.yml
+  push:
+    branches: [main]
+    paths:
+      - actions/install-linux-deps/**
+      - actions/install-apt-packages/**
+      - actions/configure-apt-mirrors/**
+      - .github/workflows/test-install-linux-deps.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Sets init.defaultBranch for every git command in the jobs, so the `git init` that
+  # actions/checkout runs does not print the default branch name hint.
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: init.defaultBranch
+  GIT_CONFIG_VALUE_0: main
+
+jobs:
+  install:
+    name: install (${{ matrix.runner }})
+    # The images of release.yml's Linux jobs.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, deb: amd64 }
+          - { runner: ubuntu-22.04-arm, deb: arm64 }
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Remove the image's own copies
+        # Some images have these packages, and the check below would pass without the action's.
+        run: |
+          set -euo pipefail
+          mapfile -t installed < <(dpkg-query -W -f '${db:Status-Status} ${Package}\n' \
+            xvfb libxcursor1 libxkbcommon-x11-0 2> /dev/null | sed -n 's/^installed //p')
+          if [ "${#installed[@]}" -gt 0 ]; then
+            sudo apt-get remove -y "${installed[@]}"
+          fi
+          if command -v Xvfb; then
+            exit 1
+          fi
+      - name: Install the Linux dependencies
+        uses: ./actions/install-linux-deps
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
+        with:
+          deb-arch: ${{ matrix.deb }}
+      - name: Start a virtual display and load the X11 libraries a window needs
+        shell: python3 -I {0}
+        run: |
+          import ctypes
+          import os
+          import select
+          import subprocess
+
+          # winit and glutin load these by name when an app opens its window.
+          for name in ("libX11.so.6", "libX11-xcb.so.1", "libXcursor.so.1", "libXi.so.6", "libXrandr.so.2",
+                       "libxkbcommon-x11.so.0", "libGL.so.1", "libEGL.so.1"):
+              ctypes.CDLL(name)
+
+          read, write = os.pipe()
+          server = subprocess.Popen(["Xvfb", "-displayfd", str(write), "-nolisten", "tcp"], pass_fds=[write])
+          os.close(write)
+          try:
+              ready, _, _ = select.select([read], [], [], 60)
+              number = os.read(read, 16).decode().strip() if ready else ""
+              if not number:
+                  raise SystemExit("Xvfb did not start")
+              x11 = ctypes.CDLL("libX11.so.6")
+              x11.XOpenDisplay.restype = ctypes.c_void_p
+              if not x11.XOpenDisplay(f":{number}".encode()):
+                  raise SystemExit(f"display :{number} does not answer")
+          finally:
+              server.terminate()
+              server.wait(timeout=30)
