@@ -117,6 +117,55 @@ class CheckRepinHoldsTests(unittest.TestCase):
                 self.write("crates/ui/src/theme.rs", code)
                 self.assertEqual(self.run_check()[0], 1)
 
+    def assert_lifts(self, expected, sources):
+        """Each source, the only Rust file of the app, lifts the hold or does not."""
+        self.pin(source(HELD))
+        self.write("Cargo.toml", LIFT)
+        for name, code in sources.items():
+            with self.subTest(name):
+                self.write("crates/ui/src/theme.rs", code)
+                self.assertEqual(self.run_check()[0], 0 if expected else 1)
+
+    def test_the_layout_of_a_test_does_not_matter(self):
+        self.assert_lifts(True, {
+            "on one line": TEST.replace("#[test]\n    fn", "#[test] fn"),
+            "a blank line between": TEST.replace("#[test]\n", "#[test]\n\n"),
+            "a comment between": TEST.replace("#[test]\n", "#[test]\n    /* why: ] */\n"),
+            "an attribute over several lines": TEST.replace(
+                "#[test]\n", "#[test]\n    #[should_panic(\n        expected = \"]\"\n    )]\n"),
+            "an attribute of another crate": TEST.replace(
+                "#[test]\n    fn", "#[tokio::test(\n        flavor = \"multi_thread\"\n    )]\n    pub(crate) async fn"),
+            "after a brace in a character": TEST.replace("mod tests {\n", "mod tests {\n    const OPEN: char = '{';\n"),
+        })
+
+    def test_a_test_that_is_not_compiled_lifts_nothing(self):
+        off = {
+            "in a block comment": f"/*\n/* nested */\n{TEST}*/\n",
+            "in a raw string": f'const CODE: &str = r#"\n{TEST}"#;\n',
+            "in a module that is off": TEST.replace("#[cfg(test)]", "#[cfg(any())]"),
+            "in a module inside one that is off": f"#[cfg(windows)]\nmod windows {{\n{TEST}}}\n",
+            "in a file that is off": f"#![cfg(windows)]\n{TEST}",
+            "a condition over several lines": TEST.replace("#[test]\n", "#[test]\n    #[cfg(\n        windows\n    )]\n"),
+            "a condition that cfg_attr adds": TEST.replace("#[test]\n", "#[test]\n    #[cfg_attr(unix, cfg(windows))]\n"),
+        }
+        for condition in ("any()", "windows", "not(test)", 'target_os = "macos"', "all(test, windows)", "not(any(unix, windows))",
+                          'feature = "slow"', 'not(feature = "slow")'):
+            off[condition] = TEST.replace("#[test]\n", f"#[test]\n    #[cfg({condition})]\n")
+        self.assert_lifts(False, off)
+
+    def test_a_condition_that_holds_in_the_linux_test_build_lifts_the_hold(self):
+        conditions = ("all()", "unix", 'target_os = "linux"', 'all(test, not(target_arch = "wasm32"))', "any(windows, test)",
+                      'any(test, feature = "slow")')
+        lifted = {each: TEST.replace("#[cfg(test)]", f"#[cfg({each})]") for each in conditions}
+        lifted["after an item that is off"] = f"#[cfg(windows)]\nmod windows {{}}\n#[cfg(windows)]\nuse a::b;\n{TEST}"
+        self.assert_lifts(True, lifted)
+
+    def test_the_word_ignore_in_a_text_ignores_nothing(self):
+        self.assert_lifts(True, {
+            "the text of a panic": TEST.replace("#[test]\n", '#[test]\n    #[should_panic(expected = "ignore")]\n'),
+            "a comment in an attribute": TEST.replace("#[test]\n", "#[test]\n    #[should_panic /* ignore */]\n"),
+        })
+
     def test_lifting_another_hold_lifts_nothing(self):
         self.pin(source(HELD))
         self.write("Cargo.toml", LIFT.replace("theme-id", "other-hold"))
