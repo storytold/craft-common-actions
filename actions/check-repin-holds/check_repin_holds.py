@@ -19,8 +19,8 @@ app ready, by naming the test that shows it:
 
 Fails when:
   - the root Cargo.lock has a craft-libs revision with a hold for this app that the app has not
-    lifted, or has lifted with a test that is not in its Rust files, is ignored, or is under a #[cfg]
-    that is not known to hold in a test build on Linux (a feature, say);
+    lifted, or has lifted with a test that is not in its Rust files, is ignored, is inside a function
+    or a macro, or is under a #[cfg] that is not known to hold in a test build on Linux (a feature, say);
   - the revision or its hold file cannot be read: a hold nobody could read is not a lifted one.
 
 The check sees that the test exists. The app's own test run shows that it passes.
@@ -39,7 +39,8 @@ import sys
 import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "check-pins"))
-from check_pins import CHAR_LITERAL, ApiError, GitHub, blank_code, escape, lock_pins  # noqa: E402
+from check_pins import (  # noqa: E402
+    CHAR_LITERAL, ApiError, FileTooLarge, GitHub, OutsideCheckout, blank_code, escape, lock_pins, read_file)
 
 LIBRARY = "craft-libs"
 HOLD_FILE = "repin-holds.toml"
@@ -55,6 +56,8 @@ TEST_ATTRIBUTE = re.compile(r"\s*(?:::\s*)?(?:\w+\s*::\s*)*test\b")
 IGNORE_ATTRIBUTE = re.compile(r"\s*(?:ignore\b|cfg_attr\b.*\bignore\b)", re.S)
 CFG_ATTRIBUTE = re.compile(r"\s*cfg\s*\((.*)\)\s*", re.S)
 ADDED_CFG = re.compile(r"\s*cfg_attr\b.*\bcfg\s*\(", re.S)
+MODULE_START = re.compile(r"(?<![\w$#])mod\s+(?:r#)?\w+\s*\Z")  # What stands before the brace of a module.
+PLAIN_STRING = re.compile(r'"[^"\\]*"')
 # The conditions that are known in a test build on Linux, where gate-run runs this check.
 KNOWN_CFG = {"test": True, "unix": True, "windows": False, "true": True, "false": False}
 
@@ -107,11 +110,15 @@ def parse_holds(document):
     holds = document.get("hold", [])
     if set(document) - {"hold"} or not isinstance(holds, list):
         raise ValueError("it may only have [[hold]] tables")
+    ids = set()
     for hold in holds:
         if not isinstance(hold, dict) or set(hold) != {"id", "pr", "apps", "reason"}:
             raise ValueError("a [[hold]] has exactly id, pr, apps and reason")
         if not isinstance(hold["id"], str) or not HOLD_ID.fullmatch(hold["id"]):
             raise ValueError("a hold's id is lowercase words joined by hyphens")
+        if hold["id"] in ids:  # An app lifts a hold by its id, so it would lift both.
+            raise ValueError(f"two holds have the id {hold['id']}")
+        ids.add(hold["id"])
         if type(hold["pr"]) is not int or not isinstance(hold["reason"], str):
             raise ValueError(f"hold {hold['id']}: pr is a number and reason is text")
         apps = hold["apps"]
@@ -131,11 +138,11 @@ def lifted_holds(root):
 
 
 def test_state(root, name):
-    """"runs", "ignored", "off" (under a #[cfg]) or "missing": what the app's Rust files say of the test
-    called name."""
+    """"runs", "ignored", "off" (under a #[cfg]), "nested" (not directly in a module) or "missing": what
+    the app's Rust files say of the test called name."""
     # shortcut: reads each file on its own, not the crate, so it does not see a #[cfg] on the `mod` line
-    # of another file, a file no module reaches, or whether a macro_rules! template is used. Upgrade when
-    # an app needs one; its test run and the unreached-rs check cover the second.
+    # of another file or a file no module reaches. Upgrade when an app needs one; its test run and the
+    # unreached-rs check cover the second.
     mentioned = re.compile(rf"\bfn\s+(?:r#)?{name}\b")  # blank_code is slow, so only for a file with the name.
     state = "missing"
     for directory, folders, files in os.walk(root):
@@ -144,9 +151,9 @@ def test_state(root, name):
             if not file.endswith(".rs"):
                 continue
             try:
-                text = Path(directory, file).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue  # A dangling link in a fixture folder is no test.
+                text = read_file(root, Path(directory, file).relative_to(root))
+            except (OSError, OutsideCheckout, FileTooLarge, UnicodeDecodeError):
+                continue  # A dangling link in a fixture folder is no test, and a file from elsewhere is not the app's.
             for found in test_states(text, name) if mentioned.search(text) else ():
                 if found == "runs":
                     return found
@@ -157,28 +164,34 @@ def test_state(root, name):
 class Group:
     """An open bracket of Rust code, or the file itself."""
 
-    def __init__(self, opening=None, off=False):
+    def __init__(self, opening=None, off=False, nested=False):
         self.opening = opening  # The RUST_TOKEN match of the bracket; None for the file.
         self.off = off  # A #[cfg] here or further out leaves the code out, or may do so.
+        self.nested = nested  # A bracket here or further out is not a module's, so rustc lists no test in it.
         self.attributes = []  # (code, code without the text of strings) of each one on the next item.
 
 
 def test_states(text, name):
-    """"runs", "ignored" or "off" for each test called name in a Rust file."""
+    """"runs", "ignored", "off" or "nested" for each test called name in a Rust file."""
     code, bare = blank_code(text), blank_code(text, strings=True)  # Both as long as text.
     groups = [Group()]
+    end = 0  # Of the token before.
     for token in RUST_TOKEN.finditer(bare):
         group = groups[-1]
+        between, end = bare[end:token.start()], token.end()
         if token["name"]:
             if token["name"] == name and any(TEST_ATTRIBUTE.match(words) for _, words in group.attributes):
-                if group.off or any(leaves_out(*attribute) for attribute in group.attributes):
+                if group.nested:
+                    yield "nested"
+                elif group.off or any(leaves_out(*attribute) for attribute in group.attributes):
                     yield "off"
                 else:
                     yield "ignored" if any(IGNORE_ATTRIBUTE.match(words) for _, words in group.attributes) else "runs"
         elif token[0] == ";":
             group.attributes.clear()
         elif token[0][-1] in "([{":
-            groups.append(Group(token, group.off or any(leaves_out(*attribute) for attribute in group.attributes)))
+            groups.append(Group(token, group.off or any(leaves_out(*attribute) for attribute in group.attributes),
+                                group.nested or token[0] != "{" or not MODULE_START.search(between)))
         elif token[0] in ")]}" and len(groups) > 1:
             opening = groups.pop().opening
             group = groups[-1]
@@ -196,15 +209,16 @@ def leaves_out(attribute, words):
     condition = CFG_ATTRIBUTE.fullmatch(attribute)
     if not condition:
         return bool(ADDED_CFG.match(words))
+    rest = re.findall(r'\w+|"[^"]*"|\S', condition[1])
     try:
-        return cfg_value(re.findall(r'\w+|"[^"]*"|\S', condition[1])) is not True
+        return cfg_value(rest) is not True or bool(rest)
     except IndexError:
         return True  # Not a condition that Rust accepts.
 
 
 def cfg_value(words):
     """True, False or, when this check cannot know it, None: the condition at the front of words, which
-    it takes off."""
+    it takes off. Words that it cannot read stay behind, and every condition around them is not known."""
     name = words.pop(0)
     if words[:1] == ["("]:
         words.pop(0)
@@ -213,6 +227,8 @@ def cfg_value(words):
             values.append(cfg_value(words))
             if words[0] == ",":
                 words.pop(0)
+            elif words[0] != ")":
+                return None
         words.pop(0)
         if name == "not":
             return None if values[0] is None else not values[0]
@@ -222,8 +238,11 @@ def cfg_value(words):
         return decisive if decisive in values else None if None in values else not decisive
     if words[:1] != ["="]:
         return KNOWN_CFG.get(name)
-    value = words[1].strip('"')
+    value = words[1]
     del words[:2]
+    if not PLAIN_STRING.fullmatch(value):
+        return None  # A raw string or one with an escape: not decoded, so not known.
+    value = value[1:-1]
     if name in ("target_os", "target_family"):
         return value == ("linux" if name == "target_os" else "unix")
     return False if (name, value) == ("target_arch", "wasm32") else None
@@ -243,6 +262,9 @@ def problem_of(root, app, repo, rev, hold, lifted):
         return f"{start} Cargo.toml lifts it with the test {test}, which is not in the app's Rust files."
     if state == "ignored":
         return f"{start} Cargo.toml lifts it with the test {test}, which is ignored, so nothing runs it."
+    if state == "nested":
+        return (f"{start} Cargo.toml lifts it with the test {test}, which is inside a function, a macro or another block. "
+                "Put it directly in a module, so that the test build lists it.")
     if state == "off":
         return (f"{start} Cargo.toml lifts it with the test {test}, which is under a #[cfg] that is not known to hold in a "
                 "test build on Linux, so the gate may not run it.")

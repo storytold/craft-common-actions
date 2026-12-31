@@ -146,10 +146,14 @@ class CheckRepinHoldsTests(unittest.TestCase):
             "in a module inside one that is off": f"#[cfg(windows)]\nmod windows {{\n{TEST}}}\n",
             "in a file that is off": f"#![cfg(windows)]\n{TEST}",
             "a condition over several lines": TEST.replace("#[test]\n", "#[test]\n    #[cfg(\n        windows\n    )]\n"),
+            "in a function": f"fn outer() {{\n{TEST}}}\n",
+            "in a function of a module": TEST.replace("#[test]", "fn outer() { #[test]").replace("() {}\n", "() {} }\n"),
+            "in a macro": f"macro_rules! tests {{\n    () => {{\n{TEST}}};\n}}\n",
             "a condition that cfg_attr adds": TEST.replace("#[test]\n", "#[test]\n    #[cfg_attr(unix, cfg(windows))]\n"),
         }
         for condition in ("any()", "windows", "not(test)", 'target_os = "macos"', "all(test, windows)", "not(any(unix, windows))",
-                          'feature = "slow"', 'not(feature = "slow")'):
+                          'feature = "slow"', 'not(feature = "slow")', 'target_os = r"linux"', 'not(target_os = r"linux")',
+                          'not(target_os = r#"linux"#)', 'not(target_os = "lin\\x75x")', 'not(all(target_os = r"linux"))'):
             off[condition] = TEST.replace("#[test]\n", f"#[test]\n    #[cfg({condition})]\n")
         self.assert_lifts(False, off)
 
@@ -157,6 +161,7 @@ class CheckRepinHoldsTests(unittest.TestCase):
         conditions = ("all()", "unix", 'target_os = "linux"', 'all(test, not(target_arch = "wasm32"))', "any(windows, test)",
                       'any(test, feature = "slow")')
         lifted = {each: TEST.replace("#[cfg(test)]", f"#[cfg({each})]") for each in conditions}
+        lifted["in modules inside each other"] = f"pub(crate) mod outer {{\nfn before() {{}}\npub mod r#inner\n{{\n{TEST}}}\n}}\n"
         lifted["after an item that is off"] = f"#[cfg(windows)]\nmod windows {{}}\n#[cfg(windows)]\nuse a::b;\n{TEST}"
         self.assert_lifts(True, lifted)
 
@@ -165,6 +170,29 @@ class CheckRepinHoldsTests(unittest.TestCase):
             "the text of a panic": TEST.replace("#[test]\n", '#[test]\n    #[should_panic(expected = "ignore")]\n'),
             "a comment in an attribute": TEST.replace("#[test]\n", "#[test]\n    #[should_panic /* ignore */]\n"),
         })
+
+    def test_a_file_that_is_not_the_apps_own_lifts_nothing(self):
+        self.pin(source(HELD))
+        self.write("Cargo.toml", LIFT)
+        with tempfile.TemporaryDirectory() as elsewhere:
+            target = Path(elsewhere, "theme.rs")
+            target.write_text(TEST, encoding="utf-8")
+            link = self.root / "theme.rs"
+            try:
+                link.symlink_to(target)
+            except OSError:
+                self.skipTest("this system lets the user make no symbolic link")
+            self.assertEqual(self.run_check()[0], 1)
+
+    def test_a_file_that_cannot_be_read_is_passed_over(self):
+        self.pin(source(HELD))
+        self.write("Cargo.toml", LIFT)
+        self.write("a_large.rs", TEST + "//" + "x" * 4096)
+        (self.root / "b_latin.rs").write_bytes(TEST.encode() + b"// \xe9\n")
+        with patch("check_pins.MAX_FILE_BYTES", 4096):
+            self.assertEqual(self.run_check()[0], 1)
+            self.write("c_theme.rs", TEST)
+            self.assertEqual(self.run_check()[0], 0)
 
     def test_lifting_another_hold_lifts_nothing(self):
         self.pin(source(HELD))
@@ -200,6 +228,7 @@ class CheckRepinHoldsTests(unittest.TestCase):
             "an app in capitals": HOLDS.replace("photocraft", "PhotoCraft"),
             "an app with a space": HOLDS.replace("photocraft", "photocraft "),
             "an app with its owner": HOLDS.replace("photocraft", "storytold/photocraft"),
+            "two holds with one id": HOLDS + HOLDS.replace("9481", "9482"),
             "apps as text": HOLDS.replace('["photocraft"]', '"photocraft"'),
         }.items():
             with self.subTest(name):
