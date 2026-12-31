@@ -144,7 +144,8 @@ jobs:
               # below, so an empty list here means nothing was still building.
               active="$(active_runs)"
               # Newest first; a publish-only run (this workflow's own retry) staged nothing, so skip it.
-              for id in $(runs status=success); do
+              succeeded="$(runs status=success)"
+              for id in $succeeded; do
                 if ! artifact="$(staged "$id")"; then
                   echo "::error::could not list the artifacts of run $id"
                   exit 1

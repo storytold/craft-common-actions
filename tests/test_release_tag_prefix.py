@@ -58,10 +58,12 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                  (tagged, None, (built,), {**cargo, "Cargo.toml": dependency}, invalid),
                  (tagged, None, (built,), {**cargo, "Cargo.toml": patch.replace('"0.42.0"', '"0.43.0"')}, invalid),
                  (tagged, None, (built,), {**cargo, "Cargo.lock": None}, invalid),
+                 (tagged, None, None, {}, invalid),
                  ("release", None, (), {}, "is not a full commit SHA"), (tagged[:9], None, (), {}, "is not a full commit SHA"))
         for exists in (False, True):
             for tag_commit, tag, parents, files, target in cases:
-                commit = {"sha": tag_commit, "parents": [{"sha": sha} for sha in parents],
+                # Without parents (None) the answer has no commit, and the lookup of the commit fails.
+                commit = {} if parents is None else {"sha": tag_commit, "parents": [{"sha": sha} for sha in parents],
                           "files": [{"filename": name, "patch": patch} if patch is not None else {"filename": name}
                                     for name, patch in files.items()]}
                 with self.subTest(exists=exists, tag_commit=tag_commit, tag=tag, parents=parents, files=files), \
@@ -101,6 +103,7 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     call = next(c for c in calls if c[:2] == ["release", "edit" if exists else "create"])
                     self.assertEqual(call[call.index("--target") + 1], target)
+                    self.assertIn(f"v0.42.0** at `{target[:9]}`:", (work / "summary").read_text())
 
     def test_long_notes_are_cut_between_line_items(self):
         action = yaml.load(

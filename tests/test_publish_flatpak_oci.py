@@ -36,7 +36,9 @@ case "$1 $2" in
     case "$url" in
       */commits/*) jq -r "$4" <<<"$FAKE_TAG_COMMIT" ;;
       */workflows/*)
-        if [[ "$url" != *"&head_sha=${FAKE_BUILT_SHA:+$FAKE_BUILT_SHA&}"* ]]; then
+        if [[ -n "${FAKE_RUNS_FAIL_AT:-}" && "$url" == *"&head_sha=$FAKE_RUNS_FAIL_AT&"*status=* ]]; then
+          exit 1
+        elif [[ "$url" != *"&head_sha=${FAKE_BUILT_SHA:+$FAKE_BUILT_SHA&}"* ]]; then
           :
         elif [[ "$url" != *status=* ]]; then
           printf '%s\\n' ${FAKE_ACTIVE_RUN_IDS:-}
@@ -144,7 +146,7 @@ class PublishFlatpakOciTests(unittest.TestCase):
         draft = next(s for s in action["runs"]["steps"] if s["name"] == "Create or update draft release")
         definitions = []
         for step in (draft, LOCATE):
-            match = re.search(r"^ +def sets_version\(\$version\):.*?;$", step["run"], re.MULTILINE | re.DOTALL)
+            match = re.search(r"^ +def sets_version\(\$version\):.*?== \[\$version\]\)\);$", step["run"], re.MULTILINE | re.DOTALL)
             self.assertIsNotNone(match)
             definitions.append(textwrap.dedent(match[0]))
         self.assertEqual(*definitions)
@@ -155,6 +157,19 @@ class PublishFlatpakOciTests(unittest.TestCase):
                                       run={"sha": PARENT, "branch": "release", "conclusion": "success", "path": ".github/workflows/release.yml"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["run-id"], "43")
+
+    def test_a_failed_list_of_the_runs_at_one_commit_stops_the_step(self):
+        for commit in (SHA, PARENT):
+            with self.subTest(commit=commit):
+                result, outputs = self.locate(built="", FAKE_RUNS_FAIL_AT=commit)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("run-id", outputs)
+
+    def test_a_release_run_still_building_the_parent_is_waited_for(self):
+        result, outputs = self.locate(built=PARENT, FAKE_SUCCESS_AFTER="1", FAKE_ACTIVE_RUN_IDS="42")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["run-id"], "42")
+        self.assertIn("Waiting for the active release.yml run", result.stdout)
 
     def test_a_run_at_the_parent_of_any_other_tag_commit_is_refused(self):
         dependency = VERSION_PATCH + '\n-serde = "1"\n+serde = "2"'
