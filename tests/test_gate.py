@@ -1183,6 +1183,20 @@ class WarmSplitTests(unittest.TestCase):
         self.assertEqual(trim['if'], "env.CRAFT_CACHE_UNITS != '' && steps.unpack.outputs.skip == 'false'")
         self.assertEqual(trim['continue-on-error'], 'true')
 
+    def test_the_merge_leg_records_the_files_that_the_warm_legs_modified(self):
+        legs = graph(cache_workspace_crates=True, **SPLIT)
+        warm = leg(legs, 'cache warm 1/3 (ubuntu-24.04)')
+        names = [name for name, _, _ in warm]
+        order = [names.index(name) for name in ('Gate', 'Record the modified files', 'Add the list of modified files',
+                                                "Upload the build's files")]
+        self.assertEqual(order, sorted(order))
+        merge = leg(legs, 'cache warm (ubuntu-24.04)')
+        self.assertEqual(ran(merge, 'Record the cache commit')[0]['modified-lists'],
+                         ran(merge, "Download the warm legs' files")[0]['path'])
+        warm = leg(graph(**SPLIT), 'cache warm 1/3 (ubuntu-24.04)')
+        self.assertIsNone(ran(warm, 'Record the modified files'))
+        self.assertIsNone(ran(warm, 'Add the list of modified files'))
+
     def test_the_merge_leg_saves_in_an_explicit_step_only_after_a_merge(self):
         steps = JOBS['warm-merge']['steps']
         names = [s.get('name') for s in steps]
