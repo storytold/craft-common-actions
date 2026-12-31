@@ -198,12 +198,12 @@ on:
         required: false
         default: ""
       egress-policy:
-        description: "Harden-Runner egress policy for this workflow's Linux jobs that build the caller's code. `audit` (default) only reports outbound connections. `block` lets them reach only the shared allow list in this workflow plus `allowed-endpoints`. Windows and macOS legs always audit"
+        description: "Harden-Runner egress policy for this workflow's Linux jobs that build or test the caller's code. `audit` (default) only reports outbound connections. `block` lets them reach only the shared allow list in this workflow plus `allowed-endpoints`. Windows and macOS legs always audit"
         type: string
         required: false
         default: audit
       allowed-endpoints:
-        description: "Extra `host:port` entries, separated by spaces or newlines, that the Linux build jobs may reach under `egress-policy: block`, on top of the shared list. Wildcards only as a leading `*.`"
+        description: "Extra `host:port` entries, separated by spaces or newlines, that the Linux build and test jobs may reach under `egress-policy: block`, on top of the shared list. Wildcards only as a leading `*.`"
         type: string
         required: false
         default: ""
@@ -1056,7 +1056,14 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            codeload.github.com:443
+            *.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}

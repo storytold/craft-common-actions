@@ -26,7 +26,7 @@ RELEASE_PACKAGES = {
     "windows-x64": ("windows-latest", "release-windows-x64", "windows-x64-msi", "*.msi"),
     "windows-arm64": ("windows-11-arm", "release-windows-arm64", "windows-arm64-msi", "*.msi"),
     "linux-x64": ("ubuntu-22.04", "release-linux-x86_64", "linux-x64-appimage", "*.AppImage"),
-    "linux-arm64": ("ubuntu-22.04-arm", "release-linux-aarch64", "linux-arm64-appimage", "*.AppImage"),
+    "linux-arm64": ("ubuntu-24.04-arm", "release-linux-aarch64", "linux-arm64-appimage", "*.AppImage"),
 }
 
 
