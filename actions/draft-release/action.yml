@@ -177,7 +177,7 @@ runs:
         draft="$(gh api graphql -f owner="${GH_REPO%%/*}" -f name="${GH_REPO#*/}" -f tag="$tag" \
           -f query='query($owner: String!, $name: String!, $tag: String!) {
             repository(owner: $owner, name: $name) { release(tagName: $tag) { isDraft } } }' \
-          --jq '.data.repository.release | if . == null then "none" else .isDraft end')" || draft=failed
+          --jq '.data.repository | if has("release") | not then "failed" elif .release == null then "none" else .release.isDraft | select(type == "boolean") end')" || draft=failed
         case "$draft" in
           true|none) ;;
           false)
@@ -199,8 +199,10 @@ runs:
         # GitHub leaves an existing tag where it is, whatever the target of the draft is.
         # Another run may add assets to a published release, whose tag stays on the commit it was published from.
         if [ "$draft" != "false" ] || [ "$target" != "$GITHUB_SHA" ]; then
-          # A tag can have characters that end or change the path of a URL, such as '#' and '%'.
-          tag_path="$(jq -rn --arg tag "$tag" '$tag | split("/") | map(@uri) | join("/")')"
+          # Encode '%' and '#' for the URL and '{' to prevent gh api placeholder expansion.
+          tag_path="${tag//%/%25}"
+          tag_path="${tag_path//\#/%23}"
+          tag_path="${tag_path//\{/%7B}"
           exists="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag_path" --jq '.[].ref')"
           if grep -qxF "refs/tags/$tag" <<<"$exists"; then
             tagged="$(gh api "repos/$GH_REPO/commits/tags/$tag_path" --jq .sha)"

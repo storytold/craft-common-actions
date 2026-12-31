@@ -145,25 +145,63 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                 self.assertIn("::error::Could not look up release v0.42.0", result.stdout)
                 self.assertEqual([c[:2] for c in calls], [["api", "graphql"]], "nothing was changed")
 
-    def test_a_published_release_takes_assets_of_a_later_commit(self):
+    def test_the_answer_to_the_lookup_of_the_release(self):
+        for answer, error, change in (({"release": None}, None, "create"), ({"release": {"isDraft": True}}, None, "edit"),
+                                      ({"release": {"isDraft": False}}, "already published", None),
+                                      ({"release": False}, "Could not look up release", None),
+                                      ({}, "Could not look up release", None), (None, "Could not look up release", None)):
+            with self.subTest(answer=answer):
+                result, calls = self.release_step(
+                    'import subprocess\nif sys.argv[1:3] == ["api", "graphql"]:\n'
+                    '    sys.exit(subprocess.run(["jq", "-r", sys.argv[sys.argv.index("--jq") + 1]], text=True,\n'
+                    f'                            input={json.dumps({"data": {"repository": answer}})!r}).returncode)\n')
+                changes = [c[1] for c in calls if c[0] == "release"]
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stdout)
+                    self.assertEqual(changes, [], "nothing was changed")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(change, changes)
+
+    def test_a_failed_lookup_of_the_commit_of_the_tag_stops_the_step(self):
         result, calls = self.release_step(
-            'if sys.argv[1:3] == ["api", "graphql"]: print("false")\n'
+            'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
             'elif "/git/matching-refs/" in "".join(sys.argv): print("refs/tags/v0.42.0")\n'
-            f'elif "/commits/tags/" in sys.argv[2]: print({"b" * 40!r})\n',
-            ALLOW_PUBLISHED="true", RETAIN="true")
+            'elif "/commits/tags/" in sys.argv[2]: sys.exit(1)\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("repos/o/r/commits/tags/v0.42.0", calls[-1])
+        self.assertFalse([c for c in calls if c[0] == "release"], "nothing was changed")
+
+    def test_the_tag_of_a_published_release_is_only_compared_with_tag_commit(self):
+        built, tagged, tag_commit = "a" * 40, "b" * 40, "c" * 40
+        patch = '@@ -1 +1 @@\n-version = "0.42.0-dev"\n+version = "0.42.0"'
+        commit = json.dumps({"sha": tag_commit, "parents": [built], "files": [{"filename": "Cargo.toml", "patch": patch}]})
+        gh = ('url = "".join(a for a in sys.argv if a.startswith("repos/"))\n'
+              'if sys.argv[1:3] == ["api", "graphql"]: print("false")\n'
+              'elif "/git/matching-refs/" in url: print("refs/tags/v0.42.0")\n'
+              f'elif "/commits/tags/" in url: print({tagged!r})\n'
+              f'elif "/commits/" in url: print({commit!r})\n'
+              'elif "/contents/" in url: print("[package]\\nversion = \\"0.42.0\\"")\n')
+        # Without tag-commit, a later run adds assets to the release.
+        result, calls = self.release_step(gh, ALLOW_PUBLISHED="true", RETAIN="true")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual([c[:3] for c in calls if c[0] == "release"], [["release", "upload", "v0.42.0"]])
+        result, calls = self.release_step(gh, ALLOW_PUBLISHED="true", RETAIN="true", TAG_COMMIT=tag_commit)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"::error::The tag v0.42.0 is on {tagged}, not on {tag_commit}", result.stdout)
+        self.assertFalse([c for c in calls if c[0] == "release"], "nothing was changed")
 
     def test_the_lookup_of_the_tag_encodes_the_prefix(self):
         result, calls = self.release_step(
             'if sys.argv[1:3] == ["api", "graphql"]: print("none")\n'
-            'elif "/git/matching-refs/" in "".join(sys.argv): print("refs/tags/linux/a#%0.42.0")\n'
+            'elif "/git/matching-refs/" in "".join(sys.argv): print("refs/tags/linux/a#%{owner}0.42.0")\n'
             f'elif "/commits/tags/" in sys.argv[2]: print({"b" * 40!r})\n',
-            TAG_PREFIX="linux/a#%")
+            TAG_PREFIX="linux/a#%{owner}")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("::error::The tag linux/a#%0.42.0 is on", result.stdout)
-        self.assertIn("repos/o/r/git/matching-refs/tags/linux/a%23%250.42.0", calls[1])
-        self.assertIn("repos/o/r/commits/tags/linux/a%23%250.42.0", calls[2])
+        self.assertIn("::error::The tag linux/a#%{owner}0.42.0 is on", result.stdout)
+        self.assertIn("repos/o/r/git/matching-refs/tags/linux/a%23%25%7Bowner}0.42.0", calls[1])
+        self.assertIn("repos/o/r/commits/tags/linux/a%23%25%7Bowner}0.42.0", calls[2])
         self.assertFalse([c for c in calls if c[0] == "release"], "nothing was changed")
 
     def test_long_notes_are_cut_between_line_items(self):
