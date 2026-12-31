@@ -1,6 +1,7 @@
 """Set the source times that Cargo compares with a restored cache, or record what the cache was built from.
 
-usage: restore_mtimes.py restore|record    (in the root of the checkout; action.yml describes both modes)
+usage: restore_mtimes.py restore | record [<modified-lists>]
+(in the root of the checkout; action.yml describes both modes)
 
 The times are set with os.utime, because the options of `touch` differ between GNU and BSD.
 """
@@ -44,7 +45,7 @@ def pin_text(found):
 
 
 def read_marker(name):
-    """Read a small marker, or return an empty string if it is unavailable."""
+    """Read a small marker: an empty string if there is none, and None after a warning if it is unreadable."""
     path = META / name
     if not os.path.lexists(path):
         return ''
@@ -60,7 +61,50 @@ def read_marker(name):
         except OSError:
             pass
     print(f'::warning::cache marker {path} {reason}')
-    return ''
+    return None
+
+
+def read_modified():
+    """The tracked paths that were modified when the cache was recorded, or None if that is unknown: the
+    marker is damaged, or an earlier version saved the entry without one."""
+    text = read_marker('modified')
+    if text is None or not os.path.exists(META / 'modified'):
+        return None
+    paths = parse_modified(text)
+    if paths is None:
+        print(f'::warning::cache marker {META / "modified"} is damaged')
+    return paths
+
+
+def parse_modified(text):
+    """The paths in a list of modified files, each ended by a NUL character, or None if it is damaged."""
+    *paths, rest = text.split('\0')
+    if rest or any(not path or Path(path).anchor or '..' in Path(path).parts for path in paths):
+        return None
+    return paths
+
+
+def modified_in_other_jobs(directory):
+    """The paths in the `modified` marker that each folder of a directory holds, or the directory itself
+    when it holds the only one, as after the download of a single artifact. A missing or damaged one
+    fails, because the entry would otherwise be saved without a trace of those files."""
+    paths = []
+    folders = []
+    if os.path.isfile(os.path.join(directory, 'modified')):
+        folders = [Path(directory)]
+    elif os.path.isdir(directory):
+        folders = sorted(Path(directory).iterdir())
+    if not folders:
+        sys.exit(f'::error::no lists of modified files in {directory}')
+    for folder in folders:
+        try:
+            found = parse_modified((folder / 'modified').read_bytes().decode('utf-8', 'surrogateescape'))
+        except OSError:
+            found = None
+        if found is None:
+            sys.exit(f'::error::the list of modified files in {folder} is missing or damaged')
+        paths += found
+    return paths
 
 
 def write_marker(name, text):
@@ -155,7 +199,22 @@ def restore_tracked_times(paths, *, best_effort=False):
 def changed_since(commit, *options):
     """The tracked paths whose committed, staged or edited state differs from a commit.
     --no-renames lists a moved file's old path too."""
-    return git_paths(*options, 'diff', '--no-renames', '--name-only', '-z', commit)
+    return git_paths(*options, 'diff', '--no-renames', '--name-only', '-z', commit, '--')
+
+
+def external_changes(name):
+    """The edited tracked paths of an external checkout, named from the root of this one."""
+    return [f'{name}/{path}' for path in changed_since('HEAD', '-C', name)]
+
+
+def under_changed_attributes(changed, paths):
+    """The paths at or below the folder of a changed .gitattributes. Git can check such a file out with
+    other bytes (line endings, encoding, filters) while its blob, and so the diff, stays the same.
+    Symbolic links are left out: attributes do not convert them."""
+    folders = tuple({path[:-len('.gitattributes')] for path in changed
+                     if ('/' + path).endswith('/.gitattributes')})
+    known = set(changed)
+    return [path for path in paths if path.startswith(folders) and path not in known and not os.path.islink(path)]
 
 
 def refresh(paths):
@@ -168,33 +227,48 @@ def refresh(paths):
         make_new(folder)
 
 
-def make_external_old(name):
-    """Return whether the external checkout could be processed."""
-    if through_link(name):
+def make_external_old(name, modified):
+    """Return whether the external checkout could be processed. `modified` holds the paths that were
+    modified when the cache was recorded; the name of the checkout itself stands for all of it."""
+    if through_link(name) or name in modified:
         return False
     try:
-        paths, edited = tracked('-C', name), changed_since('HEAD', '-C', name)
+        paths, edited = tracked('-C', name), external_changes(name)
     except subprocess.CalledProcessError:
         print(f'::warning::cannot list tracked paths in {name}')
         return False
-    paths = [name, *(os.path.join(name, path) for path in paths)]
+    paths = [name, *(f'{name}/{path}' for path in paths)]
+    edited += [path for path in modified if path.startswith(f'{name}/')]
     failed = restore_tracked_times(paths, best_effort=True)
-    refresh([os.path.join(name, path) for path in edited])
+    refresh(edited + under_changed_attributes(edited, paths))
     if failed:
         print(f'external checkouts: {name} has {failed} paths left as checked out')
     return True
 
 
-def record():
-    """Record the cache commit, checkout path, and external commits."""
+def record(other_jobs=None):
+    """Record the cache commit, checkout path, external commits, and the tracked paths that differ from
+    them, here and in the other jobs that built a part of the cache."""
     META.mkdir(exist_ok=True)
     commit = subprocess.run(['git', 'rev-parse', 'HEAD'], check=True, stdout=subprocess.PIPE,
                             universal_newlines=True).stdout.strip()
     checkout = os.path.realpath('.')
+    found, modified = pins(), changed_since('HEAD')
+    for name in found:
+        # A restore leaves a checkout behind a link alone.
+        if found[name] and not through_link(name):
+            try:
+                modified += external_changes(name)
+            except subprocess.CalledProcessError:
+                print(f'::warning::cannot list modified paths in {name}: all of it counts as modified')
+                modified.append(name)
+    if other_jobs is not None:
+        modified = list(dict.fromkeys(modified + modified_in_other_jobs(other_jobs)))
     write_marker('commit', commit + '\n')
-    write_marker('pins', pin_text(pins()))
+    write_marker('pins', pin_text(found))
     write_marker('checkout', checkout + '\n')
-    print(f'recorded cache commit {commit} in {checkout}')
+    write_marker('modified', ''.join(path + '\0' for path in modified))
+    print(f'recorded cache commit {commit} in {checkout}, {len(modified)} modified files')
 
 
 def restore():
@@ -217,6 +291,10 @@ def restore():
         print(f'cache built in {built_in or "an unrecorded checkout"}, not {checkout}: '
               'Cargo rebuilds the workspace crates')
         return
+    modified = read_modified()
+    if modified is None:
+        print('the files modified before the cache was saved are unknown: Cargo rebuilds the workspace crates')
+        return
     # git waits on a stalled connection without a limit of its own: end a transfer that stays
     # under 10 bytes/s for 60 s. git prefers GIT_HTTP_LOW_SPEED_* when the job sets them, as
     # gate.yml does.
@@ -226,18 +304,24 @@ def restore():
     if fetch.returncode != 0 or subprocess.run(['git', 'cat-file', '-e', base + '^{commit}']).returncode != 0:
         print(f'::warning::cache commit {base} cannot be fetched: Cargo builds everything')
         return
-    changed = changed_since(base)
+    # The outputs hold the modified text of a file that was edited before they were built, whatever
+    # the commits say about it.
+    found = pins()
+    external = tuple(f'{name}/' for name, commit in found.items() if commit)
+    changed = list(dict.fromkeys(changed_since(base) + [path for path in modified if not path.startswith(external)]))
     # Directories get an old mtime too: Cargo reads a directory's own mtime when a build script
     # watches it (cargo::rerun-if-changed=<dir>), and the checkout gave every directory a new one.
-    restore_tracked_times(tracked())
-    refresh(changed)
-    print(f'cache commit {base}, {len(changed)} changed files touched')
+    paths = tracked()
+    restore_tracked_times(paths)
+    converted = under_changed_attributes(changed, paths)
+    refresh(changed + converted)
+    print(f'cache commit {base}, {len(changed)} changed files touched'
+          + (f', and {len(converted)} paths below a changed .gitattributes' if converted else ''))
     for path in changed[:LISTED]:
         # No line starts with a name, or with the rest of one after a line break: the runner would
         # run a name that starts with `::` as a command.
         print('-', path if path.isprintable() else ascii(path))
-    found = pins()
-    folders = [name for name in found if os.path.isdir(name)]
+    folders =[name for name in found if os.path.isdir(name)]
     if not folders:
         print('external checkouts: none')
         return
@@ -246,7 +330,7 @@ def restore():
         return
     restored, skipped = [], []
     for name in folders:
-        if found[name] and make_external_old(name):
+        if found[name] and make_external_old(name, modified):
             restored.append(name)
         else:
             skipped.append(name)
@@ -263,8 +347,8 @@ def main():
     # File names go to the log, and Windows would encode them in its own code page. Each line is
     # written at once, so that it stays in order with git's messages.
     sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace', line_buffering=True)
-    if sys.argv[1:] == ['record']:
-        record()
+    if sys.argv[1:2] == ['record'] and len(sys.argv) <= 3:
+        record(*sys.argv[2:])
     elif sys.argv[1:] == ['restore']:
         restore()
     else:
