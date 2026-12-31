@@ -107,7 +107,9 @@ case "$1 $2" in
         # FAKE_RUN_ARTIFACTS: "id=artifact-name" pairs; a staged run without one staged under every name.
         want=""
         for pair in ${FAKE_RUN_ARTIFACTS:-}; do [[ "${pair%%=*}" == "$id" ]] && want="${pair#*=}"; done
-        if [[ " $FAKE_STAGED_RUNS " == *" $id "* ]] && [[ -z "$want" || "$want" == "$name" ]]; then echo 1; else echo 0; fi ;;
+        if [[ " $FAKE_STAGED_RUNS " == *" $id "* ]] && [[ -z "$want" || "$want" == "$name" ]]; then
+          jq -r "$4" <<<"{\\"total_count\\":1,\\"artifacts\\":[{\\"workflow_run\\":{\\"head_sha\\":\\"$FAKE_BUILT_SHA\\"}}]}"
+        else jq -r "$4" <<<'{"total_count":0,"artifacts":[]}'; fi ;;
       */releases/latest) [[ -n "${FAKE_LATEST_FAIL:-}" ]] && exit 1; echo "${FAKE_LATEST-$TAG}" ;;
       */actions/runs/*) printf '%s' "$FAKE_RUN" ;;
     esac ;;
@@ -162,6 +164,7 @@ class PublishFlatpakOciTests(unittest.TestCase):
                   "files": [{"filename": name, "status": "modified" if name in before else "added"}
                             for name, text in files.items() if before.get(name) != text]}
         contents = {f"{name}?ref={sha}": text for sha, side in ((PARENT, before), (SHA, files)) for name, text in side.items()}
+        contents[f"?ref={SHA}"] = "\n".join(files)
         return self.run_step(LOCATE, TAG=tag, RUN_ID=run_id, RELEASE_WORKFLOW="release.yml", FAKE_CONTENTS=json.dumps(contents),
                              FAKE_TAG_COMMIT=json.dumps(commit), FAKE_BUILT_SHA=built,
                              FAKE_RUN_IDS=runs, FAKE_STAGED_RUNS=staged_runs, FAKE_RUN=json.dumps(run),
@@ -205,7 +208,7 @@ class PublishFlatpakOciTests(unittest.TestCase):
                 self.assertEqual(outputs["run-id"], "42")
 
     def test_a_failed_read_of_the_cargo_files_stops_the_step(self):
-        for file in (f"Cargo.toml?ref={PARENT}", f"Cargo.lock?ref={SHA}"):
+        for file in ("contents/?ref=", f"Cargo.toml?ref={PARENT}", f"Cargo.lock?ref={SHA}"):
             with self.subTest(file=file):
                 result, outputs = self.locate(FAKE_CONTENTS_FAIL=file)
                 self.assertNotEqual(result.returncode, 0)
@@ -249,6 +252,8 @@ class PublishFlatpakOciTests(unittest.TestCase):
                 "files": changed("Cargo.toml", "version.workspace = true", "version = '1.1.0'")}
         for kwargs in ({"files": {**VERSION_FILES, "src/main.rs": ""}}, {"files": PARENT_FILES}, root,
                        {"files": {**PARENT_FILES, "Cargo.lock": VERSION_FILES["Cargo.lock"]}},
+                       # The lock file still has the earlier version.
+                       {"files": {**VERSION_FILES, "Cargo.lock": PARENT_FILES["Cargo.lock"]}},
                        {"files": {"Cargo.toml": VERSION_FILES["Cargo.toml"]}, "before": {}},
                        {"files": changed("Cargo.toml", package + "\n", "")},
                        {"files": changed("Cargo.toml", package, 'version = "1.3.0"')},
@@ -283,6 +288,14 @@ class PublishFlatpakOciTests(unittest.TestCase):
         result, outputs = self.locate(FAKE_RUN_ARTIFACTS="42=staged-flatpak-oci-x86_64")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["artifact"], "staged-flatpak-oci")
+
+    def test_a_layout_without_a_version_in_its_name_is_not_taken_from_a_run_at_the_parent(self):
+        for run_id in ("", "42"):
+            with self.subTest(run_id=run_id):
+                result, outputs = self.locate(built=PARENT, run_id=run_id, FAKE_RUN_ARTIFACTS="42=staged-flatpak-oci-x86_64")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("staged", result.stdout)
+                self.assertNotIn("run-id", outputs)
 
     def test_a_release_run_still_building_the_commit_is_waited_for(self):
         result, outputs = self.locate(FAKE_SUCCESS_AFTER="1", FAKE_ACTIVE_RUN_IDS="42")

@@ -64,6 +64,8 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                  (tagged, None, (built,), {**cargo, "src/main.rs": ""}, invalid),
                  (tagged, None, (built,), manifest('serde = "1"', 'serde = "2"'), invalid),
                  (tagged, None, (built,), manifest('version = "0.41.0"', 'version = "0.42.0"'), invalid),
+                 # The lock file still has the earlier version.
+                 (tagged, None, (built,), {**cargo, "Cargo.lock": before["Cargo.lock"]}, invalid),
                  # Each of the two package versions is another one than the release's.
                  (tagged, None, (built,), manifest("version = '0.42.0'", "version = '0.42.0-dev'"), invalid),
                  (tagged, None, (built,), manifest('version = "0.42.0" # next', 'version = "0.43.0"'), invalid),
@@ -73,8 +75,10 @@ class ReleaseTagPrefixTests(unittest.TestCase):
             for tag_commit, tag, parents, files, target in cases:
                 # Without parents (None) the answer has no commit, and the lookup of the commit fails.
                 commit = {} if parents is None else {"sha": tag_commit, "parents": [{"sha": sha} for sha in parents],
-                          "files": [{"filename": name, "status": "modified" if name in before else "added"} for name in files]}
+                          "files": [{"filename": name, "status": "modified" if name in before else "added"}
+                                    for name, text in files.items() if before.get(name) != text]}
                 contents = {f"{name}?ref={sha}": text for sha, side in ((built, before), (tagged, files)) for name, text in side.items()}
+                contents[f"?ref={tagged}"] = "\n".join(files)
                 with self.subTest(exists=exists, tag_commit=tag_commit, tag=tag, parents=parents, files=files), \
                         tempfile.TemporaryDirectory() as tmp:
                     work = Path(tmp)
