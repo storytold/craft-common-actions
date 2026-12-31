@@ -148,6 +148,7 @@ class ReleaseTagPrefixTests(unittest.TestCase):
     def test_the_answer_to_the_lookup_of_the_release(self):
         for answer, error, change in (({"release": None}, None, "create"), ({"release": {"isDraft": True}}, None, "edit"),
                                       ({"release": {"isDraft": False}}, "already published", None),
+                                      ({"release": {"isDraft": "none"}}, "Could not look up release", None),
                                       ({"release": False}, "Could not look up release", None),
                                       ({}, "Could not look up release", None), (None, "Could not look up release", None)):
             with self.subTest(answer=answer):
