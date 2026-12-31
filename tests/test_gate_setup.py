@@ -64,5 +64,15 @@ class CacheTests(unittest.TestCase):
         self.assertGreater(STEPS.index(restore), next(i for i, s in enumerate(STEPS) if s.get('uses') == CACHE))
 
 
+class CallerEnvironmentTests(unittest.TestCase):
+    def test_dev_codegen_units_are_validated_and_exported(self):
+        caller_env = next(s for s in STEPS if s.get('name') == 'Caller environment')
+        self.assertIn("inputs.dev-codegen-units != ''", caller_env['if'])
+        self.assertEqual(caller_env['env']['DEV_CGU'], '${{ inputs.dev-codegen-units }}')
+        self.assertIn('CARGO_PROFILE_DEV_CODEGEN_UNITS=$DEV_CGU', caller_env['run'])
+        # Fail closed on a typo instead of exporting a value Cargo would reject.
+        self.assertIn('^[1-9][0-9]*$', caller_env['run'])
+
+
 if __name__ == '__main__':
     unittest.main()

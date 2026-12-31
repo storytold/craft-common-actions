@@ -20,6 +20,9 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
 
 jobs:
   lint:
@@ -62,6 +65,9 @@ jobs:
           persist-credentials: false
       - name: Run packaging lint
         uses: $/actions/packaging-lint
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
         with:
           actionlint-version: ${{ inputs.actionlint-version }}
       - name: App-specific packaging checks

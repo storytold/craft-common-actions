@@ -27,8 +27,13 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
   # Ends a stalled cargo git fetch after this many seconds, as actions/gate-run explains.
   HTTP_TIMEOUT: 60
+  # The git command, cargo's default from Rust 1.101, ignores HTTP_TIMEOUT.
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
 
 jobs:
   diagnose:
@@ -44,6 +49,10 @@ jobs:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.repository }}

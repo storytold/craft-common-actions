@@ -16,6 +16,12 @@ inputs:
   nightly-date:
     description: Prepared build date
     default: ""
+  nightly-compile:
+    description: With nightly-app, only compile the program on this Linux runner, after actions/freebsd-host-build, and write it to .craft-nightly/output/, with a tar archive of its font folder, font licenses and their SHA-256 list when the app has one (true or false)
+    default: "false"
+  nightly-program:
+    description: Folder outside the checkout with the files that nightly-compile wrote in another job for the same version and architecture; the guest packages it instead of compiling one
+    default: ""
 runs:
   using: composite
   steps:
@@ -26,11 +32,20 @@ runs:
         VERSION: ${{ inputs.nightly-version }}
         BUILD_DATE: ${{ inputs.nightly-date }}
         ARCH: ${{ inputs.arch }}
+        COMPILE: ${{ inputs.nightly-compile }}
+        PROGRAM: ${{ inputs.nightly-program }}
       run: |
         set -euo pipefail
         [[ "$ARCH" == x86_64 || "$ARCH" == aarch64 ]]
         [[ "$GITHUB_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
         [[ "$GITHUB_WORKSPACE" =~ ^/[a-zA-Z0-9_./-]+$ ]]
+        case "$COMPILE:${PROGRAM:+program}:${APP:+nightly}" in
+          false::* | false:program:nightly | true::nightly) ;;
+          *)
+            echo "::error::nightly-compile must be true or false; it and nightly-program need nightly-app and exclude each other"
+            exit 1
+            ;;
+        esac
         if [[ -n "$APP" ]]; then
           [[ "$GITHUB_REPOSITORY" == "storytold/$APP" && "$APP" =~ ^[a-z0-9-]+$ ]]
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+\.[0-9]+\.g[0-9a-f]{12}$ ]]
@@ -43,8 +58,32 @@ runs:
           identity=$(sed -n 's/^identity=//p' .craft-nightly/admission)
           [[ "$identity" =~ ^[a-zA-Z0-9.-]+\.nightly$ ]]
           [[ "$display" =~ ^[a-zA-Z0-9\ -]+$ ]]
-          printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' SOURCE_COMMIT='%s'\n" \
-            "$APP" "$ARCH" "$VERSION" "$display" "$GITHUB_SHA" >> .craft-nightly/env
+          printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' IDENTITY='%s' SOURCE_COMMIT='%s'\n" \
+            "$APP" "$ARCH" "$VERSION" "$display" "$identity" "$GITHUB_SHA" >> .craft-nightly/env
+          cp "$GITHUB_ACTION_PATH/nightly-compile.sh" .craft-nightly/compile.sh
+          cp "$GITHUB_ACTION_PATH/font_folder.py" .craft-nightly/
+          # The name keeps the program of another version or architecture out of the package.
+          program="$APP-$VERSION-freebsd-$ARCH"
+          if [[ "$COMPILE" == true ]]; then
+            if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" || "$CARGO_BUILD_TARGET" != "$ARCH-unknown-freebsd" ]]; then
+              echo "::error::nightly-compile needs a checkout of $GITHUB_SHA and the Cargo target $ARCH-unknown-freebsd"
+              exit 1
+            fi
+            export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+            sh .craft-nightly/compile.sh
+            mkdir .craft-nightly/output
+            cp "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/$APP" ".craft-nightly/output/$program"
+            if [[ -d .craft-nightly/fonts ]]; then tar -C .craft-nightly/fonts -cf ".craft-nightly/output/$program-fonts.tar" .; fi
+            exit 0
+          fi
+          if [[ -n "$PROGRAM" ]]; then
+            cp "$PROGRAM/$program" .craft-nightly/program
+            if [[ -f "$PROGRAM/$program-fonts.tar" ]]; then
+              mkdir .craft-nightly/fonts
+              tar -C .craft-nightly/fonts -xf "$PROGRAM/$program-fonts.tar"
+            fi
+          fi
+          cp "$GITHUB_ACTION_PATH/nightly-desktop.sh" .craft-nightly/desktop.sh
           sed -e "s|@BINARY@|../libexec/$APP-nightly/gui|" -e "s|@APP_ID@|$identity|" \
             "$tools/nightly-launcher.sh.in" > .craft-nightly/launcher
           scp -rq .craft-nightly "freebsd:$GITHUB_WORKSPACE/"
@@ -54,8 +93,9 @@ runs:
         if [[ "$PACKAGE_CHECK" == true && -z "$APP" ]]; then mode=check; fi
         ssh freebsd "cd '$GITHUB_WORKSPACE' && python3 - '$ARCH' '$GITHUB_REPOSITORY' /var/tmp/craft-cross '$mode'" < "$GITHUB_ACTION_PATH/package.py"
         if [[ -n "$APP" ]]; then
-          mkdir .craft-nightly/output
           stem="$APP-$VERSION-freebsd-$ARCH"
+          ssh freebsd "cd '$GITHUB_WORKSPACE' && python3 -I -B .craft-nightly/font_folder.py packages '$APP' .craft-nightly/font-folder-id .craft-nightly/fonts/files.sha256 'dist/release/$stem.tar.gz' 'dist/release/$stem.pkg'"
+          mkdir .craft-nightly/output
           for ext in tar.gz pkg; do
             scp -q "freebsd:$GITHUB_WORKSPACE/dist/release/$stem.$ext" .craft-nightly/output/
           done

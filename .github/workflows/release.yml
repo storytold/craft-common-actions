@@ -3,14 +3,6 @@ name: "Release"
 on:
   workflow_call:
     inputs:
-      photocraft-024-draft-id:
-        description: "Nonempty only for frozen PhotoCraft 0.24.0 Flatpak promotion."
-        type: string
-        default: ""
-      photocraft-024-publish:
-        description: "Explicitly publish the frozen PhotoCraft Flatpak images after verification."
-        type: boolean
-        default: false
       app-name:
         description: "Application repository name (e.g. photocraft, cadcraft)"
         type: string
@@ -130,6 +122,11 @@ on:
         type: string
         required: false
         default: '["x86_64","aarch64"]'
+      freebsd-host-build:
+        description: "Compile the FreeBSD programs on a Linux runner and only package them in the VM; requires packaging/freebsd/package.sh --skip-build and app/app-cli Cargo packages that need no extra Cargo features"
+        type: boolean
+        required: false
+        default: false
       has-server:
         description: "Whether to build and release the headless Linux server"
         type: boolean
@@ -184,6 +181,16 @@ on:
           setting. Empty keeps the app's own setting, except on FreeBSD, which builds with 16 unless
           this is set; a value here replaces that 16. Anything other than a whole number from 1 to
           4294967295 fails the build jobs.
+        type: string
+        required: false
+        default: ""
+      egress-policy:
+        description: "Harden-Runner egress policy for this workflow's Linux jobs that build the caller's code. `audit` (default) only reports outbound connections. `block` lets them reach only the shared allow list in this workflow plus `allowed-endpoints`. Windows and macOS legs always audit"
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra `host:port` entries, separated by spaces or newlines, that the Linux build jobs may reach under `egress-policy: block`, on top of the shared list. Wildcards only as a leading `*.`"
         type: string
         required: false
         default: ""
@@ -269,7 +276,16 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            crates.io:443
+            index.crates.io:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -324,14 +340,18 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       # The `release` environment holds the signing keys and also trusts refs/heads/nightly-signer (the
       # nightly signer's branch). A stable build binds it only on refs/heads/release (see each job's
       # `environment:`), and a real (non-dry) stable run anywhere else stops here, before any build.
-      - name: Refuse publication or frozen promotion in staging mode
-        if: inputs.stage-flatpak-oci && (inputs.publish || inputs.photocraft-024-draft-id != '' || inputs.photocraft-024-publish)
+      - name: Refuse publication in staging mode
+        if: inputs.stage-flatpak-oci && inputs.publish
         run: |
-          echo "::error::staging the OCI layout is incompatible with automatic publication or the frozen PhotoCraft release path"
+          echo "::error::staging the OCI layout is incompatible with automatic publication"
           exit 1
       - name: Stable releases run only on refs/heads/release
         # Expression `==` ignores case, so the exact ref check is done in the shell, for every real run.
@@ -346,24 +366,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Validate frozen PhotoCraft promotion before protected jobs
-        if: inputs.photocraft-024-draft-id != ''
-        env:
-          DRAFT_ID: ${{ inputs.photocraft-024-draft-id }}
-          REQUEST_REPOSITORY: ${{ github.repository }}
-          REQUEST_REF: ${{ github.ref }}
-          REQUEST_EVENT: ${{ github.event_name }}
-          REQUEST_WORKFLOW: ${{ github.workflow_ref }}
-          REQUEST_ACTOR: ${{ github.actor }}
-          REQUEST_TRIGGER: ${{ github.triggering_actor }}
-        run: |
-          set -euo pipefail
-          [[ "$DRAFT_ID" =~ ^[1-9][0-9]{0,15}$ ]]
-          [[ "$REQUEST_REPOSITORY" == 'storytold/photocraft' ]]
-          [[ "$REQUEST_REF" == 'refs/heads/release' ]]
-          [[ "$REQUEST_EVENT" == 'workflow_dispatch' ]]
-          [[ "$REQUEST_WORKFLOW" == 'storytold/photocraft/.github/workflows/release.yml@refs/heads/release' ]]
-          [[ "$REQUEST_ACTOR" == 'FredApps' && "$REQUEST_TRIGGER" == 'FredApps' ]]
       - name: Validate macos-architectures
         env:
           MACOS_ARCHITECTURES: ${{ inputs.macos-architectures }}
@@ -398,7 +400,7 @@ jobs:
               sys.exit(1)
           PY
       - name: Check out release regression preflight
-        if: inputs.macos-regression-manifest != '' && inputs.photocraft-024-draft-id == ''
+        if: inputs.macos-regression-manifest != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -407,7 +409,7 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
       - name: Validate macOS regression catalog
-        if: inputs.macos-regression-manifest != '' && inputs.photocraft-024-draft-id == ''
+        if: inputs.macos-regression-manifest != ''
         env:
           APP_NAME: ${{ inputs.app-name }}
           REGRESSION_MANIFEST: ${{ inputs.macos-regression-manifest }}
@@ -427,7 +429,7 @@ jobs:
 
   macos-build:
     name: macOS compile (${{ matrix.target }})
-    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && inputs.macos-split-build) }}
+    if: ${{ !inputs.dry-run && inputs.macos-split-build }}
     needs: [version]
     runs-on: ${{ inputs.macos-runner }}
     timeout-minutes: 300
@@ -507,7 +509,7 @@ jobs:
     # Builds each architecture listed in macos-architectures (default: ["universal"]) before notarization.
     timeout-minutes: 300
     name: macOS ${{ matrix.arch }}
-    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && inputs.photocraft-024-draft-id == '' }}
+    if: ${{ !cancelled() && !inputs.dry-run && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') }}
     needs: [version, macos-build]
     runs-on: ${{ inputs.macos-runner }}
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
@@ -750,7 +752,6 @@ jobs:
           overwrite: ${{ github.run_attempt > 1 && matrix.arch == 'universal' && steps.macos-regression.outputs.approved-candidate != '' }}
 
   windows:
-    if: inputs.photocraft-024-draft-id == ''
     # VectorCraft 0.25.1 took 81 minutes; 0.25.2 hit the previous 90-minute cap twice.
     timeout-minutes: 180
     name: Windows ${{ matrix.arch }}
@@ -884,7 +885,6 @@ jobs:
           if-no-files-found: error
 
   linux:
-    if: inputs.photocraft-024-draft-id == ''
     timeout-minutes: 90
     name: Linux ${{ matrix.arch }}
     needs: [version]
@@ -910,7 +910,33 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -992,20 +1018,21 @@ jobs:
           if-no-files-found: error
 
   flatpak:
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.version.result == 'success' && (needs.linux.result == 'success' || (inputs.photocraft-024-draft-id != '' && needs.linux.result == 'skipped')) }}
     timeout-minutes: 90
     name: Flatpak ${{ matrix.arch }}
     needs: [version, linux]
     runs-on: ${{ matrix.runner }}
     # LINUX_SIGNING_KEY comes from the repo's release environment, as the macOS secrets do.
-    environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && (inputs.photocraft-024-draft-id == '' || inputs.photocraft-024-publish) && 'release' || '' }}
+    environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     permissions:
       contents: read
       packages: write
     strategy:
       fail-fast: false
-      matrix: >-
-        ${{ fromJSON(inputs.photocraft-024-draft-id != '' && '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04"}]}' || '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04"},{"arch":"aarch64","runner":"ubuntu-24.04-arm"}]}') }}
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -1018,12 +1045,38 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            ghcr.io:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            auth.docker.io:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            dl.flathub.org:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            getartcraft.com:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            raw.githubusercontent.com:443
+            registry-1.docker.io:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Export the app's build variables
-        if: inputs.photocraft-024-draft-id == ''
         id: app-env
         # <PREFIX>_VERSION, _BUILD_DATE and _BUILD_SHA, with the prefix the app's packaging/env.sh
         # reads, so this workflow lists no apps and a new app needs no change here.
@@ -1032,48 +1085,26 @@ jobs:
           app-name: ${{ inputs.app-name }}
           version: ${{ needs.version.outputs.version }}
           date: ${{ needs.version.outputs.date }}
-      - name: Load frozen OCI inputs staged in this run
-        if: inputs.photocraft-024-draft-id != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: photocraft-024-frozen-oci-input
-          path: frozen-oci
-      - name: Install tools for frozen OCI promotion
-        if: inputs.photocraft-024-draft-id != ''
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends skopeo gnupg
-      - name: Verify the signed draft and exact producer, then promote verified layouts
-        if: inputs.photocraft-024-draft-id != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT_ID: ${{ inputs.photocraft-024-draft-id }}
-          PUBLISH: ${{ !inputs.dry-run && inputs.photocraft-024-publish }}
-        run: python3 packaging/linux/promote-024-oci.py
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: inputs.photocraft-024-draft-id == ''
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/linux
-      - name: Configure apt mirrors
-        if: inputs.photocraft-024-draft-id == ''
-        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
       - name: Install flatpak-builder
-        if: inputs.photocraft-024-draft-id == ''
-        run: |
-          sudo apt-get update
+        uses: $/actions/install-apt-packages
+        with:
+          cache: false
           # elfutils is only a Recommends of flatpak-builder, but flatpak-builder runs its eu-strip
           # on every module it builds with debuginfo, such as the apps' cups-client.
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils librsvg2-common skopeo
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          packages: flatpak flatpak-builder elfutils librsvg2-common skopeo
+      - name: Allow unprivileged user namespaces for the Flatpak sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Import the Linux signing key
-        if: ${{ inputs.photocraft-024-draft-id == '' && (github.ref == 'refs/heads/release') }}
+        if: github.ref == 'refs/heads/release'
         # flatpak-bundle.sh signs the commit and embeds the public key when SIGNING_FPR is set.
         uses: storytold/craft-common-actions/actions/import-signing-key@main
         with:
           key: ${{ secrets.LINUX_SIGNING_KEY }}
       - name: Build the Flatpak bundle
-        if: inputs.photocraft-024-draft-id == ''
         id: flatpak_bundle
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
@@ -1095,7 +1126,7 @@ jobs:
           packaging/linux/flatpak-bundle.sh "$tarball"
           printf 'tarball=%s\n' "$tarball" >> "$GITHUB_OUTPUT"
       - name: Stage Flatpak OCI layout without registry access
-        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci) }}
+        if: github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci
         env:
           TARBALL: ${{ steps.flatpak_bundle.outputs.tarball }}
         run: |
@@ -1111,7 +1142,7 @@ jobs:
           test -s "dist/release/$base.oci-manifest.json"
           tar -C dist/release -cf "dist/release/$base.oci-layout.tar" "$base-oci"
       - name: Upload staged Flatpak OCI layout
-        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci) }}
+        if: github.event_name != 'pull_request' && !inputs.dry-run && inputs.stage-flatpak-oci
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # Keep the layout out of the release-* collection; the manifest is signed below.
@@ -1121,7 +1152,7 @@ jobs:
           path: dist/release/*.oci-layout.tar
           if-no-files-found: error
       - name: Publish Flatpak OCI layout to GHCR and Docker Hub
-        if: ${{ inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run && !inputs.stage-flatpak-oci) }}
+        if: github.event_name != 'pull_request' && !inputs.dry-run && !inputs.stage-flatpak-oci
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
           ARCH: ${{ matrix.arch }}
@@ -1181,7 +1212,6 @@ jobs:
             fi
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.photocraft-024-draft-id == ''
         with:
           name: release-flatpak-${{ matrix.arch }}
           path: |
@@ -1191,7 +1221,7 @@ jobs:
 
   arch:
     name: Arch Linux ${{ matrix.arch }}
-    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-arch) }}
+    if: inputs.has-arch
     needs: [version, linux]
     runs-on: ubuntu-24.04
     strategy:
@@ -1202,7 +1232,15 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            auth.docker.io:443
+            production.cloudfront.docker.com:443
+            registry-1.docker.io:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1240,10 +1278,155 @@ jobs:
           path: dist/release/*.pkg.tar.zst
           if-no-files-found: error
 
+  # With freebsd-host-build, a Linux runner compiles the programs and the freebsd job packages them.
+  freebsd-build:
+    name: FreeBSD compile (${{ matrix.arch }})
+    if: ${{ inputs.has-freebsd && inputs.freebsd-host-build }}
+    needs: [version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.freebsd-architectures) }}
+    env:
+      APP_NAME: ${{ inputs.app-name }}
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      VERSION: ${{ needs.version.outputs.version }}
+      BUILD_DATE: ${{ needs.version.outputs.date }}
+      BUILD_SHA: ${{ github.sha }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.freebsd.org:443
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            download.freebsd.org:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            pkg.freebsd.org:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
+      - uses: storytold/craft-common-actions/actions/release-codegen-units@main
+        with:
+          codegen-units: ${{ inputs.codegen-units }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load refreshed contributor credits
+        if: inputs.contributors-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.contributors-artifact }}
+          path: contributors
+      - name: Export the app's build variables
+        id: app-env
+        uses: storytold/craft-common-actions/actions/export-app-build-env@main
+        with:
+          app-name: ${{ inputs.app-name }}
+          version: ${{ needs.version.outputs.version }}
+          date: ${{ needs.version.outputs.date }}
+      - name: Check the FreeBSD host build inputs
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            x86_64 | aarch64) ;;
+            *)
+              echo "::error::unsupported FreeBSD architecture '$ARCH' in freebsd-architectures; use x86_64 or aarch64"
+              exit 1
+              ;;
+          esac
+          if ! grep -qs -e --skip-build packaging/freebsd/package.sh; then
+            echo "::error::freebsd-host-build needs a packaging/freebsd/package.sh that accepts --skip-build"
+            exit 1
+          fi
+      - name: Check out craft-fonts
+        if: inputs.craft-fonts-ref != ''
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: ${{ inputs.craft-fonts-ref }}
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - name: Reclaim unused hosted toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / "$GITHUB_WORKSPACE"
+      - name: Add compressed swap
+        uses: $/actions/add-swap
+      - name: Set up the FreeBSD cross toolchain
+        timeout-minutes: 30
+        uses: $/actions/freebsd-host-build
+        env:
+          APT_NETWORK_TIMEOUT: 90
+          APT_NETWORK_LAST_TIMEOUT: 180
+        with:
+          arch: ${{ matrix.arch }}
+          release: ${{ inputs.freebsd-release }}
+          # The libraries the VM's prepare step installs, and xorgproto for GTK's .pc files.
+          packages: libxkbcommon wayland libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib xorgproto
+      - name: Apply version override
+        if: inputs.version != ''
+        shell: bash
+        # The step above set CARGO_BUILD_TARGET, and xtask has to run on this machine.
+        run: |
+          env -u CARGO_BUILD_TARGET cargo xtask version set "$VERSION" ||
+            env -u CARGO_BUILD_TARGET cargo run --locked -q -p xtask -- version set "$VERSION"
+      - name: Build the FreeBSD programs
+        shell: bash
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          set -euo pipefail
+          # The same 16 codegen units as the build in the VM when the input is empty.
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+          # The upload reads this folder, also when the app's Cargo configuration names another one.
+          cargo build --release --locked --target "$CARGO_BUILD_TARGET" --target-dir target -p "$APP_NAME" -p "$APP_NAME-cli"
+          # The upload fails only when both programs are missing.
+          ls -l "target/$CARGO_BUILD_TARGET/release/$APP_NAME" "target/$CARGO_BUILD_TARGET/release/$APP_NAME-cli"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freebsd-binaries-${{ matrix.arch }}
+          path: |
+            target/${{ matrix.arch }}-unknown-freebsd/release/${{ inputs.app-name }}
+            target/${{ matrix.arch }}-unknown-freebsd/release/${{ inputs.app-name }}-cli
+          if-no-files-found: error
+          # A second attempt of this job replaces the programs of the first.
+          overwrite: true
+
   freebsd:
     name: FreeBSD ${{ matrix.arch }}
-    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-freebsd) }}
-    needs: [version]
+    # A skipped freebsd-build is the build in the VM; a failed or canceled one stops this job.
+    if: ${{ !cancelled() && inputs.has-freebsd && needs.version.result == 'success' && needs.freebsd-build.result == (inputs.freebsd-host-build && 'success' || 'skipped') }}
+    needs: [version, freebsd-build]
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
@@ -1269,11 +1452,46 @@ jobs:
       BUILD_DATE: ${{ needs.version.outputs.date }}
       BUILD_SHA: ${{ github.sha }}
       INPUT_VERSION: ${{ inputs.version }}
+      HOST_BUILD: ${{ inputs.freebsd-host-build }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            0.freebsd.pool.ntp.org:123
+            2.freebsd.pool.ntp.org:123
+            *.amazontrust.com:80
+            archive.freebsd.org:443
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            cloudfront.aws.pkgbase.freebsd.org:443
+            crates.io:443
+            download.freebsd.org:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            hpiers.obspm.fr:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            pkg.freebsd.org:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            vuxml.freebsd.org:443
+            ${{ inputs.allowed-endpoints }}
       - name: Check the FreeBSD architecture
         env:
           ARCH: ${{ matrix.arch }}
@@ -1343,6 +1561,13 @@ jobs:
           sudo swapon /craft-vm-swap
           swapon --show
           free -b
+      # Downloaded before the VM starts, and outside ~/work, which every guest step copies to the VM.
+      - name: Download the programs compiled on Linux
+        if: inputs.freebsd-host-build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: freebsd-binaries-${{ matrix.arch }}
+          path: ~/craft-freebsd-binaries
       # The VM action runs every ssh command with UserKnownHostsFile=/dev/null, so ssh prints
       # "Permanently added '[127.0.0.1]:10022'" on each connection. The action appends its own
       # entries to ~/.ssh/config after this one, and ssh keeps the first value it reads.
@@ -1367,7 +1592,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "HTTP_TIMEOUT APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_PROFILE_RELEASE_CODEGEN_UNITS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION ARCH ${{ steps.app-env.outputs.names }}"
+          envs: "HTTP_TIMEOUT APP_NAME CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_PROFILE_RELEASE_CODEGEN_UNITS VERSION BUILD_DATE BUILD_SHA INPUT_VERSION HOST_BUILD ARCH ${{ steps.app-env.outputs.names }}"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR
@@ -1521,8 +1746,42 @@ jobs:
           # Compile and link a program against the installed standard library.
           printf 'fn main() {}\n' > "$X/std-check.rs"
           rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
+      # The paths are the ones package.sh reads a native and a cross build from.
+      - name: Copy the programs compiled on Linux to the guest
+        if: inputs.freebsd-host-build
+        timeout-minutes: 15
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          release=/var/tmp/craft-target/release
+          if [ "$ARCH" = aarch64 ]; then release=/var/tmp/craft-target/aarch64-unknown-freebsd/release; fi
+          # An artifact does not keep the executable bit.
+          chmod 755 ~/craft-freebsd-binaries/*
+          # shellcheck disable=SC2029
+          tar -C ~/craft-freebsd-binaries -cf - . |
+            ssh freebsd "mkdir -p $release && tar -xf - -C $release"
+          rm -rf ~/craft-freebsd-binaries
+      - name: Start the programs compiled on Linux
+        if: inputs.freebsd-host-build && matrix.arch == 'x86_64'
+        timeout-minutes: 5
+        shell: freebsd {0}
+        run: |
+          set -eu
+          for program in "$APP_NAME" "$APP_NAME-cli"; do
+            if ! libraries=$(ldd "/var/tmp/craft-target/release/$program") ||
+              printf '%s\n' "$libraries" | grep -q 'not found'; then
+              printf '%s\n' "$libraries"
+              echo "error: $program does not find its libraries on FreeBSD" >&2
+              exit 1
+            fi
+          done
+          "/var/tmp/craft-target/release/$APP_NAME-cli" --version
       - name: Restore FreeBSD release Cargo cache
         id: cargo-cache
+        # The programs compiled on Linux need no Cargo cache; without a restore, none is saved.
+        if: ${{ !inputs.freebsd-host-build }}
         continue-on-error: true
         timeout-minutes: 10
         uses: storytold/craft-common-actions/actions/freebsd-cargo-cache@main
@@ -1566,7 +1825,15 @@ jobs:
           rel="${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
           export CRAFT_FONTS_DIR="$PWD/craft-fonts" CRAFT_FONTS_REQUIRED=1
           if [ -f craft-i18n.rev ]; then export CRAFT_I18N_DIR="$PWD/craft-i18n" CRAFT_I18N_REQUIRED=1; fi
-          if [ -f packaging/freebsd/package.sh ]; then
+          if [ "$HOST_BUILD" = true ]; then
+            # A script that compiles or links again would package other programs than the checked ones.
+            compiled=$(cksum "$CARGO_TARGET_DIR/$rel/$APP_NAME" "$CARGO_TARGET_DIR/$rel/$APP_NAME-cli")
+            bash packaging/freebsd/package.sh --skip-build
+            if [ "$(cksum "$CARGO_TARGET_DIR/$rel/$APP_NAME" "$CARGO_TARGET_DIR/$rel/$APP_NAME-cli")" != "$compiled" ]; then
+              echo "error: packaging/freebsd/package.sh --skip-build changed the programs compiled on Linux" >&2
+              exit 1
+            fi
+          elif [ -f packaging/freebsd/package.sh ]; then
             bash packaging/freebsd/package.sh
           else
             set -- -p "$APP_NAME"
@@ -1698,7 +1965,7 @@ jobs:
     # disk, which it still does where the runner's kernel has no zswap.
     timeout-minutes: 120
     name: Web (wasm)
-    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-web) }}
+    if: inputs.has-web
     needs: [version]
     runs-on: ubuntu-latest
     outputs:
@@ -1716,7 +1983,18 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            crates.io:443
+            index.crates.io:443
+            release-assets.githubusercontent.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1818,7 +2096,7 @@ jobs:
     # VectorCraft: 14 minutes, 13 of them wasm-opt.
     timeout-minutes: 45
     name: Web (wasm) optimize
-    if: ${{ inputs.photocraft-024-draft-id == '' && needs.web.outputs.deferred == 'true' }}
+    if: needs.web.outputs.deferred == 'true'
     needs: [version, web]
     runs-on: ubuntu-latest
     env:
@@ -1830,7 +2108,13 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            release-assets.githubusercontent.com:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1877,7 +2161,7 @@ jobs:
   linux-riscv64:
     timeout-minutes: 90
     name: Linux riscv64
-    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-riscv64) }}
+    if: inputs.has-riscv64
     needs: [version]
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     # Not 22.04 like the other Linux jobs: Ubuntu never built jammy's ncurses security update for
@@ -1898,7 +2182,33 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1989,7 +2299,7 @@ jobs:
   server:
     timeout-minutes: 90
     name: Server Linux ${{ matrix.arch }}
-    if: ${{ inputs.photocraft-024-draft-id == '' && (inputs.has-server) }}
+    if: inputs.has-server
     needs: [version]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -2009,7 +2319,17 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Linux callers can opt into blocking and extend this list. Other runners always audit.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            crates.io:443
+            index.crates.io:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -2048,7 +2368,7 @@ jobs:
           save-if: ${{ inputs.save-cargo-cache && !inputs.dry-run }}
       - name: Apply version override
         if: inputs.version != ''
-        run: cargo xtask version set "$VERSION" || cargo run --locked -q -p xtask -- version set "$VERSION" || true
+        run: cargo xtask version set "$VERSION" || cargo run --locked -q -p xtask -- version set "$VERSION"
       - name: Build and package (tar.gz)
         run: packaging/server/package.sh
       - name: Check the archive
@@ -2056,18 +2376,18 @@ jobs:
         env:
           APP_NAME: ${{ inputs.app-name }}
         run: |
-          tar -tzf "dist/release/$APP_NAME-server-$VERSION-linux-${{ matrix.arch }}.tar.gz" || true
+          tar -tzf "dist/release/$APP_NAME-server-$VERSION-linux-${{ matrix.arch }}.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-server-linux-${{ matrix.arch }}
-          path: dist/release/*.tar.gz
+          path: dist/release/${{ inputs.app-name }}-server-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   release:
-    timeout-minutes: 10
+    timeout-minutes: 30
     name: Draft GitHub Release
-    if: ${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}
-    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd, web, web-optimize, server]
+    if: ${{ !inputs.dry-run && !cancelled() && !contains(needs.*.result, 'failure') && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}
+    needs: [version, macos-build, macos, windows, linux, linux-riscv64, flatpak, arch, freebsd-build, freebsd, web, web-optimize, server]
     runs-on: ubuntu-24.04
     environment: ${{ !inputs.dry-run && github.ref == 'refs/heads/release' && 'release' || '' }}
     permissions:
@@ -2076,7 +2396,27 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            uploads.github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
       - name: Require approved regression evidence
         if: inputs.macos-regression-manifest != ''
         env:
@@ -2087,6 +2427,9 @@ jobs:
             exit 1
           fi
       - uses: $/actions/draft-release
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
         with:
           version: ${{ needs.version.outputs.version }}
           app-title: ${{ inputs.app-title }}

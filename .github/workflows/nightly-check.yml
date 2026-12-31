@@ -13,6 +13,16 @@ name: "Nightly check"
 on:
   workflow_call:
     inputs:
+      egress-policy:
+        description: "Harden-Runner policy for the Linux job running the caller's command. Set to block to restrict egress to the shared list and allowed-endpoints."
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra host:port entries for the caller's command in block mode, separated by spaces or newlines."
+        type: string
+        required: false
+        default: ""
       python-command:
         description: "The synthetic suites; empty: none"
         type: string
@@ -46,7 +56,27 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # The caller's command may need hosts outside the shared list.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -62,14 +92,21 @@ jobs:
           for script in $SCRIPTS; do
             bash -n "$script"
           done
+      - name: Install shellcheck
+        if: inputs.shellcheck-scripts != ''
+        uses: $/actions/install-apt-packages
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
+        with:
+          cache: false
+          packages: shellcheck
       - name: Shellcheck
         if: inputs.shellcheck-scripts != ''
         env:
           SCRIPTS: ${{ inputs.shellcheck-scripts }}
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq shellcheck
           # Unquoted on purpose: one argument per script.
           # shellcheck disable=SC2086
           shellcheck -x -P packaging $SCRIPTS

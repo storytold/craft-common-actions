@@ -26,6 +26,16 @@ name: "Pull request lint"
 on:
   workflow_call:
     inputs:
+      egress-policy:
+        description: "Harden-Runner policy for the Linux job running the caller's command. Set to block to restrict egress to the shared list and allowed-endpoints."
+        type: string
+        required: false
+        default: audit
+      allowed-endpoints:
+        description: "Extra host:port entries for the caller's command in block mode, separated by spaces or newlines."
+        type: string
+        required: false
+        default: ""
       pr:
         description: "Pull request number"
         type: string
@@ -87,6 +97,9 @@ env:
   GIT_CONFIG_COUNT: 1
   GIT_CONFIG_KEY_0: init.defaultBranch
   GIT_CONFIG_VALUE_0: main
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
 
 jobs:
   # Picks the head once; the lint job checks it and the status is written to it. The lint job picks
@@ -105,7 +118,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Pick the head
         id: pull
         shell: bash
@@ -146,7 +163,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Set the status to pending
         shell: bash
         env:
@@ -183,7 +204,33 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # The caller's command may need hosts outside the shared list.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.head }}
@@ -206,8 +253,19 @@ jobs:
         run: |
           set -euo pipefail
           # The merge needs the history of both sides, without the contents of old files.
-          git fetch --no-tags --filter=blob:none --unshallow origin \
-            "$HEAD_SHA" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+          for attempt in 1 2 3; do
+            # A failed fetch can leave a complete repository, and git refuses to unshallow that.
+            unshallow=()
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then unshallow=(--unshallow); fi
+            if git fetch --no-tags --filter=blob:none "${unshallow[@]}" origin \
+              "$HEAD_SHA" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then break; fi
+            if [ "$attempt" = 3 ]; then
+              echo "::error::the history of the two branches could not be fetched"
+              exit 1
+            fi
+            echo "::warning::fetch attempt $attempt failed; trying again"
+            sleep $((attempt * 10))
+          done
           base=$(git rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")
           conflict=0
           merged=$(git merge-tree --write-tree --name-only --no-messages "$base" "$HEAD_SHA") || conflict=$?
@@ -265,7 +323,7 @@ jobs:
 
       - name: Lockfile unchanged
         shell: bash
-        run: git diff --exit-code -- Cargo.lock
+        run: git diff --exit-code HEAD -- Cargo.lock
 
   # Runs after a failure and a cancellation too, so no status stays pending.
   report:
@@ -280,7 +338,11 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
       - name: Set the status to the result
         shell: bash
         env:
