@@ -46,6 +46,7 @@ class ReleaseTagPrefixTests(unittest.TestCase):
         spaced = '@@ -1 +1 @@\n-  version="0.42.0-dev" # next\n+\tversion  =\t"0.42.0"# release'
         dependency = patch + '\n-serde = "1"\n+serde = "2"'
         other_table = '@@ -9 +9 @@ [dependencies.helper]\n-version = "0.41.0"\n+version = "0.42.0"'
+        workspace_only = patch.replace("@@ -1 +1 @@", "@@ -5 +5 @@ [workspace.package]")
         cargo = {"Cargo.toml": patch, "Cargo.lock": patch}
         not_the_package = "does not set the package version in Cargo.toml to 0.42.0"
         invalid = f"must be a child of {built} that only sets version 0.42.0"
@@ -61,6 +62,7 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                  (tagged, None, (built,), {**cargo, "Cargo.toml": patch.replace('"0.42.0"', '"0.43.0"')}, invalid),
                  (tagged, None, (built,), {**cargo, "Cargo.lock": None}, invalid),
                  (tagged, None, (built,), {"Cargo.toml": other_table}, not_the_package),
+                 (tagged, None, (built,), {"Cargo.toml": workspace_only}, not_the_package),
                  (tagged, None, None, {}, invalid),
                  ("release", None, (), {}, "is not a full commit SHA"), (tagged[:9], None, (), {}, "is not a full commit SHA"))
         for exists in (False, True):
@@ -72,6 +74,8 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                 own = "0.42.0-dev" if files.get("Cargo.toml") == other_table else "0.42.0"
                 table = "[ workspace . package ] # shared" if files.get("Cargo.toml") == spaced else "[workspace.package]"
                 manifest = f'{table}\nedition = "2024"\nversion = "{own}"\n\n[dependencies.helper]\nversion = "0.42.0"\n'
+                if files.get("Cargo.toml") == workspace_only:
+                    manifest = '[package]\nversion = "0.41.0"\n\n' + manifest
                 with self.subTest(exists=exists, tag_commit=tag_commit, tag=tag, parents=parents, files=files), \
                         tempfile.TemporaryDirectory() as tmp:
                     work = Path(tmp)

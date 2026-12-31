@@ -168,7 +168,7 @@ runs:
           manifest="$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GH_REPO/contents/Cargo.toml?ref=$target")"
           versions="$(awk '/^[ \t]*\[/ { table = $0; gsub(/[ \t]/, "", table) }
             table ~ /^\[(workspace\.)?package\]/ && /^[ \t]*version[ \t]*=[ \t]*"/ { split($0, part, "\""); print part[2] }' <<<"$manifest")"
-          if ! grep -qxF "$VERSION" <<<"$versions"; then
+          if [ "$(sort -u <<<"$versions")" != "$VERSION" ]; then
             echo "::error::tag-commit $target does not set the package version in Cargo.toml to $VERSION."
             exit 1
           fi
