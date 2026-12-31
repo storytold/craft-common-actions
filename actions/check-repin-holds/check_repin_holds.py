@@ -45,6 +45,7 @@ from check_pins import (  # noqa: E402
 LIBRARY = "craft-libs"
 HOLD_FILE = "repin-holds.toml"
 LIFTED = "workspace.metadata.craft-libs.lifted-holds"
+LIBRARY_URL = re.compile(rf"[/:]{LIBRARY}(?:\.git)?(?![\w.-])", re.I)
 HOLD_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 APP_NAME = re.compile(r"[a-z0-9._-]+")  # A repository name without its owner, in lowercase.
 TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -56,7 +57,8 @@ TEST_ATTRIBUTE = re.compile(r"\s*(?:::\s*)?(?:\w+\s*::\s*)*test\b")
 IGNORE_ATTRIBUTE = re.compile(r"\s*(?:ignore\b|cfg_attr\b.*\bignore\b)", re.S)
 CFG_ATTRIBUTE = re.compile(r"\s*cfg\s*\((.*)\)\s*", re.S)
 ADDED_CFG = re.compile(r"\s*cfg_attr\b.*\bcfg\s*\(", re.S)
-MODULE_START = re.compile(r"(?<![\w$#])mod\s+(?:r#)?\w+\s*\Z")  # What stands before the brace of a module.
+# What stands before the brace of a module. Its name is any word: \w lacks marks that Rust allows in one.
+MODULE_START = re.compile(r"(?<![\w$#])mod\s+[^\s()\[\]{};]+\s*\Z")
 PLAIN_STRING = re.compile(r'"[^"\\]*"')
 # The conditions that are known in a test build on Linux, where gate-run runs this check.
 KNOWN_CFG = {"test": True, "unix": True, "windows": False, "true": True, "false": False}
@@ -80,7 +82,10 @@ def library_pins(root):
     if not path.is_file():
         return []
     read_toml(path)  # lock_pins returns a broken file as a problem without pins; here it must fail.
-    pins, _ = lock_pins("Cargo.lock", path.read_text(encoding="utf-8-sig"))
+    pins, problems = lock_pins("Cargo.lock", path.read_text(encoding="utf-8-sig"))
+    for *_, problem in problems:  # Of any git source; one of craft-libs may have a hold that nobody read.
+        if LIBRARY_URL.search(problem):
+            raise CheckError(problem)
     return sorted({(pin.repo, pin.rev) for pin in pins if pin.repo.split("/")[1] == LIBRARY})
 
 

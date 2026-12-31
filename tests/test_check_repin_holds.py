@@ -162,6 +162,7 @@ class CheckRepinHoldsTests(unittest.TestCase):
                       'any(test, feature = "slow")')
         lifted = {each: TEST.replace("#[cfg(test)]", f"#[cfg({each})]") for each in conditions}
         lifted["in modules inside each other"] = f"pub(crate) mod outer {{\nfn before() {{}}\npub mod r#inner\n{{\n{TEST}}}\n}}\n"
+        lifted["in a module with a combining mark in its name"] = TEST.replace("mod tests", "mod cafe\u0301")
         lifted["after an item that is off"] = f"#[cfg(windows)]\nmod windows {{}}\n#[cfg(windows)]\nuse a::b;\n{TEST}"
         self.assert_lifts(True, lifted)
 
@@ -238,6 +239,22 @@ class CheckRepinHoldsTests(unittest.TestCase):
     def test_a_broken_lock_file_fails(self):
         self.write("Cargo.lock", "[[package")
         self.assertEqual(self.run_check()[0], 1)
+
+    def test_a_craft_libs_source_that_names_no_known_commit_fails(self):
+        for name, broken in {
+            "another host name": source(HELD).replace("github.com", "www.github.com"),
+            "another host name and .git": source(HELD, "storytold/craft-libs.git").replace("github.com", "www.github.com"),
+            "a short commit": source(HELD[:10]),
+        }.items():
+            with self.subTest(name):
+                self.pin(broken)
+                code, output = self.run_check()
+                self.assertEqual(code, 1)
+                self.assertIn("Cargo.lock", output)
+
+    def test_a_source_of_another_library_that_cannot_be_read_passes(self):
+        self.pin(f"git+https://example.org/someone/other?rev={HELD}#{HELD}", f"git+https://example.org/someone/craft-libs-old#{HELD}")
+        self.assertEqual(self.run_check()[0], 0)
 
     def test_a_checkout_without_craft_libs_asks_github_nothing(self):
         self.assertEqual(self.run_check()[0], 0)
