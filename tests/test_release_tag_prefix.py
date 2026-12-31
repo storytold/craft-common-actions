@@ -45,7 +45,9 @@ class ReleaseTagPrefixTests(unittest.TestCase):
         patch = '@@ -1 +1 @@\n-version = "0.42.0-dev"\n+version = "0.42.0"'
         spaced = '@@ -1 +1 @@\n-  version="0.42.0-dev" # next\n+\tversion  =\t"0.42.0"# release'
         dependency = patch + '\n-serde = "1"\n+serde = "2"'
+        other_table = '@@ -9 +9 @@ [dependencies.helper]\n-version = "0.41.0"\n+version = "0.42.0"'
         cargo = {"Cargo.toml": patch, "Cargo.lock": patch}
+        not_the_package = "does not set the package version in Cargo.toml to 0.42.0"
         invalid = f"must be a child of {built} that only sets version 0.42.0"
         # Each case lists the input, existing tag commit, parents, patches, and expected target or error.
         # An empty existing tag commit means the tag lookup fails.
@@ -58,6 +60,7 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                  (tagged, None, (built,), {**cargo, "Cargo.toml": dependency}, invalid),
                  (tagged, None, (built,), {**cargo, "Cargo.toml": patch.replace('"0.42.0"', '"0.43.0"')}, invalid),
                  (tagged, None, (built,), {**cargo, "Cargo.lock": None}, invalid),
+                 (tagged, None, (built,), {"Cargo.toml": other_table}, not_the_package),
                  (tagged, None, None, {}, invalid),
                  ("release", None, (), {}, "is not a full commit SHA"), (tagged[:9], None, (), {}, "is not a full commit SHA"))
         for exists in (False, True):
@@ -66,6 +69,8 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                 commit = {} if parents is None else {"sha": tag_commit, "parents": [{"sha": sha} for sha in parents],
                           "files": [{"filename": name, "patch": patch} if patch is not None else {"filename": name}
                                     for name, patch in files.items()]}
+                own = "0.42.0-dev" if files.get("Cargo.toml") == other_table else "0.42.0"
+                manifest = f'[workspace.package]\nedition = "2024"\nversion = "{own}"\n\n[dependencies.helper]\nversion = "0.42.0"\n'
                 with self.subTest(exists=exists, tag_commit=tag_commit, tag=tag, parents=parents, files=files), \
                         tempfile.TemporaryDirectory() as tmp:
                     work = Path(tmp)
@@ -80,6 +85,8 @@ class ReleaseTagPrefixTests(unittest.TestCase):
                                   'elif "/git/matching-refs/" in url:\n'
                                   '    if tag == "": sys.exit(1)\n'
                                   '    print("refs/tags/v0.42.0-rc.1" + ("\\nrefs/tags/v0.42.0" if tag else ""))\n'
+                                  'elif "/contents/Cargo.toml?ref=" in url:\n'
+                                  f'    print({manifest!r}, end="")\n'
                                   'elif "/commits/tags/" in url:\n'
                                   '    print(tag)\n'
                                   'elif "/commits/" in url:\n'

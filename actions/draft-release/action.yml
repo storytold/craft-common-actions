@@ -164,6 +164,14 @@ runs:
             echo "::error::tag-commit $target must be a child of $GITHUB_SHA that only sets version $VERSION in the Cargo files."
             exit 1
           fi
+          # The changed lines alone can also belong to a dependency.
+          manifest="$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$GH_REPO/contents/Cargo.toml?ref=$target")"
+          versions="$(awk '/^[ \t]*\[/ { table = $1 }
+            table ~ /^\[(workspace\.)?package\]/ && /^[ \t]*version[ \t]*=[ \t]*"/ { split($0, part, "\""); print part[2] }' <<<"$manifest")"
+          if ! grep -qxF "$VERSION" <<<"$versions"; then
+            echo "::error::tag-commit $target does not set the package version in Cargo.toml to $VERSION."
+            exit 1
+          fi
           # GitHub leaves an existing tag where it is, whatever the target of the draft is.
           exists="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
           if grep -qxF "refs/tags/$tag" <<<"$exists"; then
