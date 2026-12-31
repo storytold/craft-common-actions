@@ -1,4 +1,4 @@
-"""actions/windows-cross-build: what it refuses, and which LLVM tools it uses.
+"""actions/windows-cross-build: what it refuses, its folder, which runs save the SDK, and which LLVM tools it uses.
 
 test-windows-cross-build.yml runs the action, compiles a crate with it and runs the tests on Windows."""
 from pathlib import Path
@@ -12,6 +12,7 @@ import unittest
 import yaml
 
 ACTION = Path(__file__).resolve().parents[1] / 'actions/windows-cross-build'
+STEPS = yaml.safe_load((ACTION / 'action.yml').read_text(encoding='utf-8'))['runs']['steps']
 BASH = shutil.which('bash')
 
 
@@ -35,15 +36,59 @@ class WindowsCrossBuildTests(unittest.TestCase):
         return subprocess.run([BASH, *map(str, args)], env=dict(self.env, **env), text=True, capture_output=True,
                               check=False)
 
+    def check_runner(self, system='Linux', arch='X64', environment='github-hosted', temp='/runner/_temp'):
+        """The result of the action's first step and its outputs."""
+        script = next(step['run'] for step in STEPS if step.get('id') == 'sdk')
+        self.output.write_text('', encoding='utf-8')
+        result = self.run_bash('-c', script, RUNNER_OS=system, RUNNER_ARCH=arch, ENVIRONMENT=environment,
+                               RUNNER_TEMP=temp)
+        lines = self.output.read_text(encoding='utf-8').splitlines()
+        return result, dict(line.split('=', 1) for line in lines)
+
     def test_only_an_x86_64_linux_runner_is_accepted(self):
-        steps = yaml.safe_load((ACTION / 'action.yml').read_text(encoding='utf-8'))['runs']['steps']
-        script = next(step['run'] for step in steps if step.get('id') == 'sdk')
         for system, arch, accepted in (('Linux', 'X64', True), ('Linux', 'ARM64', False), ('Windows', 'X64', False)):
             with self.subTest(system=system, arch=arch):
-                self.output.write_text('', encoding='utf-8')
-                result = self.run_bash('-c', script, RUNNER_OS=system, RUNNER_ARCH=arch)
+                result, outputs = self.check_runner(system, arch)
                 self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
-                self.assertEqual(self.output.read_text(encoding='utf-8').startswith('key='), accepted)
+                self.assertEqual('key' in outputs, accepted)
+
+    def test_runners_that_share_a_machine_use_separate_folders(self):
+        def root(**runner):
+            result, outputs = self.check_runner(**runner)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return outputs['root']
+
+        # Jobs on GitHub-hosted runners pass builds to each other, and those hold the path.
+        self.assertEqual(root(temp='/one/_temp'), root(temp='/two/_temp'))
+        for temp in ('/one/_temp', '/two/_temp'):
+            self.assertEqual(Path(root(environment='self-hosted', temp=temp)).parent, Path(temp))
+        for temp in ('/my runner/_temp', '/my;runner/_temp'):
+            with self.subTest(temp=temp):
+                result, outputs = self.check_runner(environment='self-hosted', temp=temp)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('::error::windows-cross-build needs a runner folder', result.stdout)
+                self.assertEqual(outputs, {})
+
+    def test_runs_on_the_default_branch_save_the_sdk(self):
+        condition = next(step['if'] for step in STEPS if step.get('uses', '').startswith('actions/cache/save@'))
+        source = re.sub(r"'[^']*'|[a-z_]+(?:\.[a-z_-]+)+",
+                        lambda match: match[0] if match[0][0] == "'" else f'value[{match[0]!r}]', condition)
+        source = source.replace('&&', ' and ').replace('||', ' or ')
+
+        def saves(event, ref='refs/heads/main', hit=''):
+            value = {'steps.restore.outputs.cache-hit': hit, 'github.event_name': event, 'github.ref': ref,
+                     'github.event.repository.default_branch': 'main'}
+            return eval(source, {'__builtins__': {}}, {'value': value, 'format': str.format})
+
+        for event in ('push', 'schedule', 'workflow_dispatch'):
+            with self.subTest(event=event):
+                self.assertTrue(saves(event))
+                self.assertFalse(saves(event, hit='true'))
+        for event, ref in (('push', 'refs/heads/release'), ('workflow_dispatch', 'refs/heads/release'),
+                           ('workflow_dispatch', 'refs/tags/main'), ('pull_request', 'refs/pull/1/merge'),
+                           ('pull_request_target', 'refs/heads/main')):
+            with self.subTest(event=event, ref=ref):
+                self.assertFalse(saves(event, ref))
 
     def test_a_failed_download_or_unpacking_leaves_the_folder_as_it_was(self):
         self.program(self.bin / 'curl', 'while [ "$1" != -o ]; do shift; done; echo other > "$2"')

@@ -2,23 +2,40 @@ name: Set up a Windows build on a Linux runner
 description: >-
   Prepares an x86-64 Ubuntu runner to compile Rust programs, tests and C code for
   x86_64-pc-windows-msvc, and to run Clippy for that target. Installs clang, lld and nasm, puts the
-  pinned Windows SDK and C runtime in /var/tmp/craft-windows, adds the target and Clippy to the workspace's
-  Rust toolchain, and sets the linker and C compiler variables for the later steps. Run it in the checkout,
-  so that rust-toolchain.toml selects the toolchain, and pass --target x86_64-pc-windows-msvc to Cargo.
+  pinned Windows SDK and C runtime in /var/tmp/craft-windows, or in the job's temporary folder on a
+  self-hosted runner, adds the target and Clippy to the workspace's Rust toolchain, and sets the linker and
+  C compiler variables for the later steps. Run it in the checkout, so that rust-toolchain.toml selects the
+  toolchain, and pass --target x86_64-pc-windows-msvc to Cargo.
   It accepts the license of the Microsoft SDK and C runtime (https://go.microsoft.com/fwlink/?LinkId=2086102).
 
 runs:
   using: composite
   steps:
-    - name: Check the runner and name the cache entry
+    - name: Check the runner, choose the folder and name the cache entry
       id: sdk
       shell: bash
+      env:
+        ENVIRONMENT: ${{ runner.environment }}
       run: |
         set -euo pipefail
         if [ "$RUNNER_OS-$RUNNER_ARCH" != Linux-X64 ]; then
           echo "::error::windows-cross-build needs an x86-64 Linux runner, not $RUNNER_OS $RUNNER_ARCH"
           exit 1
         fi
+        # The compiler flags name the folder, and Cargo compiles C and C++ code again when they change. A
+        # job can continue the build of another job only if both use the same path. Each GitHub-hosted job
+        # has a machine of its own. Runners that share a machine each have their own temporary folder,
+        # which the runner empties for every job.
+        root=/var/tmp/craft-windows
+        if [ "$ENVIRONMENT" != github-hosted ]; then
+          root=$RUNNER_TEMP/craft-windows
+        fi
+        # The flags are split at white space, and LIB at semicolons.
+        if [[ $root == *[[:space:]\;]* ]]; then
+          echo "::error::windows-cross-build needs a runner folder without white space or semicolons, not $RUNNER_TEMP"
+          exit 1
+        fi
+        echo "root=$root" >> "$GITHUB_OUTPUT"
         # sdk.sh holds the SDK's pinned versions and checksums, so a new pin gets a new entry. The entry
         # stores the folder relative to the workspace, so it only fits runners with the same workspace path.
         hash=$({ cat "$GITHUB_ACTION_PATH/sdk.sh"; echo "$GITHUB_WORKSPACE"; } | sha256sum)
@@ -31,12 +48,14 @@ runs:
       continue-on-error: true
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
-        path: /var/tmp/craft-windows/sdk
+        path: ${{ steps.sdk.outputs.root }}/sdk
         key: ${{ steps.sdk.outputs.key }}
     - name: Download the Windows SDK and C runtime
       if: steps.restore.outputs.cache-hit != 'true'
       shell: bash
-      run: bash "$GITHUB_ACTION_PATH/sdk.sh" /var/tmp/craft-windows/sdk
+      env:
+        ROOT: ${{ steps.sdk.outputs.root }}
+      run: bash "$GITHUB_ACTION_PATH/sdk.sh" "$ROOT/sdk"
     - name: Add the Windows target and Clippy to the Rust toolchain
       shell: bash
       run: |
@@ -50,7 +69,9 @@ runs:
         rustc --version
     - name: Set the compiler and linker variables
       shell: bash
-      run: bash "$GITHUB_ACTION_PATH/environment.sh" /usr/bin/clang /var/tmp/craft-windows
+      env:
+        ROOT: ${{ steps.sdk.outputs.root }}
+      run: bash "$GITHUB_ACTION_PATH/environment.sh" /usr/bin/clang "$ROOT"
     - name: Compile and link a program
       shell: bash
       # Before the long build starts, and before the SDK is saved.
@@ -64,13 +85,15 @@ runs:
         rustc --edition 2021 --target x86_64-pc-windows-msvc -C "linker=$CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER" \
           -C "link-arg=$check/width.obj" -C link-arg=user32.lib -o "$check/check.exe" "$check/check.rs"
         rm -r "$check"
+    # Scheduled runs are always on the default branch, and every branch can restore the entries saved there.
     - name: Save the Windows SDK and C runtime
       if: >-
         steps.restore.outputs.cache-hit != 'true'
-        && github.event_name == 'push'
-        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        && (github.event_name == 'schedule'
+            || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+                && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
       continue-on-error: true
       uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
-        path: /var/tmp/craft-windows/sdk
+        path: ${{ steps.sdk.outputs.root }}/sdk
         key: ${{ steps.sdk.outputs.key }}
