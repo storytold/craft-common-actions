@@ -140,14 +140,17 @@ runs:
         # Whether commit $1 (JSON) only sets version $2 of the repository's own packages, compared with its parent.
         # Comments and formatting are not compared. Returns 0 for yes, 1 for no, and another status when a file could not be read.
         sets_version() {
-          local dir file parent sha
+          local dir file names parent sha
           jq -e '(.parents | length) == 1 and all(.files[]; .status == "modified")
             and ([.files[].filename] | index("Cargo.toml") != null and . - ["Cargo.toml", "Cargo.lock"] == [])' <<<"$1" >/dev/null || return 1
           parent="$(jq -r '.parents[0]' <<<"$1")"
           sha="$(jq -r .sha <<<"$1")"
           dir="$(mktemp -d)" || return 2
           mkdir "$dir/old" "$dir/new" || return 2
-          for file in $(jq -r '.files[].filename' <<<"$1"); do
+          # A lock file that the commit left as it was is compared too: it can still have the earlier version.
+          names="$(gh api "repos/$GH_REPO/contents/?ref=$sha" --jq '.[].name')" || return 2
+          for file in Cargo.toml Cargo.lock; do
+            grep -qxF "$file" <<<"$names" || continue
             gh api "repos/$GH_REPO/contents/$file?ref=$parent" -H "Accept: application/vnd.github.raw+json" >"$dir/old/$file" || return 2
             gh api "repos/$GH_REPO/contents/$file?ref=$sha" -H "Accept: application/vnd.github.raw+json" >"$dir/new/$file" || return 2
           done
@@ -194,11 +197,14 @@ runs:
         old_lock, new_lock = read("old", "Cargo.lock"), read("new", "Cargo.lock")
         # A package from a registry or from git has a source. The repository's own packages had the version in Cargo.toml.
         released = {entry["name"] for entry in new_lock.get("package", []) if "source" not in entry and entry["version"] == version}
+        members = [entry for entry in old_lock.get("package", []) if "source" not in entry and entry["version"] in before]
         renamed = {}
-        for entry in old_lock.get("package", []):
-            if "source" not in entry and entry["name"] in released and entry["version"] in before:
+        for entry in members:
+            if entry["name"] in released:
                 renamed[f"{entry['name']} {entry['version']}"] = f"{entry['name']} {version}"
                 entry["version"] = version
+        if members and not renamed:
+            sys.exit(1)
         for entry in old_lock.get("package", []):
             entry["dependencies"] = [renamed.get(name, name) for name in entry.get("dependencies", [])]
         sys.exit(old != new or lock_entries(old_lock) != lock_entries(new_lock))
