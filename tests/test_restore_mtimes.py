@@ -395,7 +395,7 @@ class RestoreMtimesTests(unittest.TestCase):
             before = (app / 'kept.rs').stat().st_mtime_ns
             self.run_step(app, 'restore')
             self.assertEqual((app / 'kept.rs').stat().st_mtime_ns, before)
-            for damaged in (b'\n', b'edited.rs\0edi', b'edited.rs\0\0', b'../outside\0',
+            for damaged in (b'\n', b'edited.rs\0edi', b'edited.rs\0\0', b'.\0', b'./\0', b'../outside\0',
                             os.fsencode(app / 'kept.rs') + b'\0'):
                 with self.subTest(damaged=damaged):
                     modified.write_bytes(damaged)

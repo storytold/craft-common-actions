@@ -82,7 +82,8 @@ def read_modified():
 def parse_modified(text):
     """The paths in a list of modified files, each ended by a NUL character, or None if it is damaged."""
     *paths, rest = text.split('\0')
-    if rest or any(not path or Path(path).anchor or '..' in Path(path).parts for path in paths):
+    # `.` and an empty path have no parts.
+    if rest or any(not Path(path).parts or Path(path).anchor or '..' in Path(path).parts for path in paths):
         return None
     return paths
 
