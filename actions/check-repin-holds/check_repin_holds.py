@@ -42,7 +42,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "check-pins"))
 from check_pins import (  # noqa: E402
-    CHAR_LITERAL, ApiError, FileTooLarge, GitHub, OutsideCheckout, blank_code, escape, lock_pins, read_file)
+    CHAR_LITERAL, MAX_FILE_BYTES, ApiError, FileTooLarge, GitHub, OutsideCheckout, blank_code, escape, lock_pins, read_file)
 
 LIBRARY = "craft-libs"
 HOLD_FILE = "repin-holds.toml"
@@ -59,6 +59,8 @@ RUST_TOKEN = re.compile(rf"{CHAR_LITERAL.pattern}|#\s*(?P<inner>!)?\s*\[|[()\[\]
 TEST_ATTRIBUTE = re.compile(r"\s*(?:::\s*)?(?:\w+\s*::\s*)*test\b")
 IGNORE_ATTRIBUTE = re.compile(r"\s*(?:ignore\b|cfg_attr\b.*\bignore\b)", re.S)
 CFG_ATTRIBUTE = re.compile(r"\s*cfg\s*\((.*)\)\s*", re.S)
+# An attribute that adds the ones after its first comma when the condition before it holds.
+CFG_ATTR = re.compile(r"\s*cfg_attr\s*\((.*)\)\s*", re.S)
 ADDED_CFG = re.compile(r"\s*cfg_attr\b.*\bcfg\s*\(", re.S)
 # What stands before the brace of a module. Its name is any word: \w lacks marks that Rust allows in one.
 MODULE_START = re.compile(r"(?<![\w$#])mod\s+[^\s()\[\]{};]+\s*\Z")
@@ -71,21 +73,26 @@ class CheckError(Exception):
     """The check cannot tell whether the app is on hold; the message says why."""
 
 
-def read_toml(path):
+def read_toml(root, name):
+    """(text, document) of a TOML file in root, read with the limits of read_file."""
     try:
-        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        text = read_file(root, Path(name))
+        return text, tomllib.loads(text)
+    except OutsideCheckout as error:
+        raise CheckError(f"cannot read {name}: it leads outside the checkout") from error
+    except FileTooLarge as error:
+        raise CheckError(f"cannot read {name}: it is larger than {MAX_FILE_BYTES // (1024 * 1024)} MiB") from error
     except (OSError, ValueError) as error:
-        raise CheckError(f"cannot read {path.name}: {error}") from error
+        raise CheckError(f"cannot read {name}: {error}") from error
 
 
 def library_pins(root):
     """[(owner/craft-libs, commit)] of the root Cargo.lock, each once. A fork of craft-libs counts:
     it can hold the same change."""
-    path = root / "Cargo.lock"
-    if not path.is_file():
+    if not os.path.lexists(root / "Cargo.lock"):  # A link that leads nowhere is not a missing file: it fails below.
         return []
-    read_toml(path)  # lock_pins returns a broken file as a problem without pins; here it must fail.
-    pins, problems = lock_pins("Cargo.lock", path.read_text(encoding="utf-8-sig"))
+    text, _ = read_toml(root, "Cargo.lock")  # lock_pins returns a broken file as a problem without pins; here it must fail.
+    pins, problems = lock_pins("Cargo.lock", text)
     for *_, problem in problems:  # Of any git source; one of craft-libs may have a hold that nobody read.
         if LIBRARY_URL.search(problem):
             raise CheckError(problem)
@@ -137,7 +144,7 @@ def parse_holds(document):
 
 def lifted_holds(root):
     """{hold id: test name} of the root Cargo.toml."""
-    table = read_toml(root / "Cargo.toml")
+    _, table = read_toml(root, "Cargo.toml")
     for key in LIFTED.split("."):
         table = table.get(key, {})
         if not isinstance(table, dict):
@@ -146,7 +153,7 @@ def lifted_holds(root):
 
 
 def test_state(root, name):
-    """"runs", "ignored", "off" (under a #[cfg]), "nested" (not directly in a module) or "missing": what
+    """"runs", "ignored", "off" (left out by a condition), "nested" (not directly in a module) or "missing": what
     the app's Rust files say of the test called name."""
     # shortcut: reads each file on its own, not the crate, so it does not see a #[cfg] on the `mod` line
     # of another file or a file no module reaches. Upgrade when an app needs one; its test run and the
@@ -188,10 +195,11 @@ def test_states(text, name):
         group = groups[-1]
         between, end = bare[end:token.start()], token.end()
         if token["name"]:
-            if token["name"] == name and any(TEST_ATTRIBUTE.match(words) for _, words in group.attributes):
+            made = [makes_test(*attribute) for attribute in group.attributes] if token["name"] == name else []
+            if True in made or None in made:
                 if group.nested:
                     yield "nested"
-                elif group.off or any(leaves_out(*attribute) for attribute in group.attributes):
+                elif True not in made or group.off or any(leaves_out(*attribute) for attribute in group.attributes):
                     yield "off"
                 else:
                     yield "ignored" if any(IGNORE_ATTRIBUTE.match(words) for _, words in group.attributes) else "runs"
@@ -212,16 +220,48 @@ def test_states(text, name):
                 group.attributes.clear()
 
 
+def makes_test(attribute, words):
+    """Whether an attribute makes a function a test in a test build on Linux: True, False, or None for a
+    #[cfg_attr] that adds a test attribute under a condition that is not known to hold there."""
+    if TEST_ATTRIBUTE.match(words):
+        return True
+    added = CFG_ATTR.fullmatch(words)
+    if not added:
+        return False
+    condition, *attributes = split_arguments(words, *added.span(1))
+    made = [makes_test(attribute[part], words[part]) for part in attributes]
+    if True in made and holds(attribute[condition]):
+        return True
+    return None if True in made or None in made else False
+
+
+def split_arguments(words, start, end):
+    """The slices of words[start:end] between the commas that are in no bracket."""
+    parts, depth = [], 0
+    for at in range(start, end):
+        if words[at] in "([{":
+            depth += 1
+        elif words[at] in ")]}":
+            depth -= 1
+        elif words[at] == "," and not depth:
+            parts.append(slice(start, at))
+            start = at + 1
+    return [*parts, slice(start, end)]
+
+
 def leaves_out(attribute, words):
     """Whether an attribute is a #[cfg] that is not known to hold in a test build on Linux."""
     condition = CFG_ATTRIBUTE.fullmatch(attribute)
-    if not condition:
-        return bool(ADDED_CFG.match(words))
-    rest = re.findall(r'\w+|"[^"]*"|\S', condition[1])
+    return not holds(condition[1]) if condition else bool(ADDED_CFG.match(words))
+
+
+def holds(condition):
+    """Whether a #[cfg] condition is known to hold in a test build on Linux."""
+    rest = re.findall(r'\w+|"[^"]*"|\S', condition)
     try:
-        return cfg_value(rest) is not True or bool(rest)
+        return cfg_value(rest) is True and not rest
     except IndexError:
-        return True  # Not a condition that Rust accepts.
+        return False  # Not a condition that Rust accepts.
 
 
 def cfg_value(words):
@@ -274,8 +314,8 @@ def problem_of(root, app, repo, rev, hold, lifted):
         return (f"{start} Cargo.toml lifts it with the test {test}, which is inside a function, a macro or another block. "
                 "Put it directly in a module, so that the test build lists it.")
     if state == "off":
-        return (f"{start} Cargo.toml lifts it with the test {test}, which is under a #[cfg] that is not known to hold in a "
-                "test build on Linux, so the gate may not run it.")
+        return (f"{start} Cargo.toml lifts it with the test {test}, which is under a #[cfg] or #[cfg_attr] that is not known "
+                "to hold in a test build on Linux, so the gate may not run it.")
     return None
 
 

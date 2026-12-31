@@ -155,12 +155,20 @@ class CheckRepinHoldsTests(unittest.TestCase):
                           'feature = "slow"', 'not(feature = "slow")', 'target_os = r"linux"', 'not(target_os = r"linux")',
                           'not(target_os = r#"linux"#)', 'not(target_os = "lin\\x75x")', 'not(all(target_os = r"linux"))'):
             off[condition] = TEST.replace("#[test]\n", f"#[test]\n    #[cfg({condition})]\n")
+        for each in ("windows, test", 'feature = "slow", test', "windows, cfg_attr(unix, test)", "unix, cfg_attr(windows, test)",
+                     "unix, test, ignore", "unix, test, cfg(windows)", "unix, must_use", "test"):
+            off[f"cfg_attr({each})"] = TEST.replace("#[test]", f"#[cfg_attr({each})]")
         self.assert_lifts(False, off)
 
     def test_a_condition_that_holds_in_the_linux_test_build_lifts_the_hold(self):
         conditions = ("all()", "unix", 'target_os = "linux"', 'all(test, not(target_arch = "wasm32"))', "any(windows, test)",
                       'any(test, feature = "slow")')
         lifted = {each: TEST.replace("#[cfg(test)]", f"#[cfg({each})]") for each in conditions}
+        for condition in ('not(target_arch = "wasm32")', "all(unix, test)"):
+            for added in ("test", "tokio::test", "must_use, test", "cfg_attr(unix, test)"):
+                lifted[f"cfg_attr({condition}, {added})"] = TEST.replace("#[test]", f"#[cfg_attr({condition}, {added})]")
+        lifted["cfg_attr with another runner on wasm32"] = TEST.replace(
+            "#[test]", '#[cfg_attr(target_arch = "wasm32", other::other_test)]\n    #[cfg_attr(not(target_arch = "wasm32"), test)]')
         lifted["in modules inside each other"] = f"pub(crate) mod outer {{\nfn before() {{}}\npub mod r#inner\n{{\n{TEST}}}\n}}\n"
         lifted["in a module with a combining mark in its name"] = TEST.replace("mod tests", "mod cafe\u0301")
         lifted["after an item that is off"] = f"#[cfg(windows)]\nmod windows {{}}\n#[cfg(windows)]\nuse a::b;\n{TEST}"
@@ -239,6 +247,38 @@ class CheckRepinHoldsTests(unittest.TestCase):
     def test_a_broken_lock_file_fails(self):
         self.write("Cargo.lock", "[[package")
         self.assertEqual(self.run_check()[0], 1)
+
+    def test_a_cargo_file_over_the_size_limit_fails(self):
+        self.write("src/lib.rs", TEST)
+        for name in ("Cargo.lock", "Cargo.toml"):
+            with self.subTest(name):
+                self.pin(source(HELD))
+                self.write("Cargo.toml", f"[workspace]\n{LIFT}")
+                self.assertEqual(self.run_check()[0], 0)
+                with (self.root / name).open("a", encoding="utf-8") as file:
+                    file.write("#" * check_repin_holds.MAX_FILE_BYTES)
+                code, output = self.run_check()
+                self.assertEqual(code, 1)
+                self.assertIn(f"cannot read {name}", output)
+
+    def test_a_cargo_file_from_outside_the_checkout_fails(self):
+        with tempfile.TemporaryDirectory() as elsewhere:
+            for name, text in {"Cargo.lock": "version = 4\n", "Cargo.toml": f"[workspace]\n{LIFT}"}.items():
+                with self.subTest(name):
+                    self.write("src/lib.rs", TEST)
+                    self.pin(source(HELD))
+                    self.write("Cargo.toml", f"[workspace]\n{LIFT}")
+                    target = Path(elsewhere, name)
+                    target.write_text(text, encoding="utf-8")
+                    (self.root / name).unlink()
+                    try:
+                        (self.root / name).symlink_to(target)
+                    except OSError:
+                        self.skipTest("this account may not make links")
+                    self.assertEqual(self.run_check()[0], 1)
+                    target.unlink()  # Now the link leads nowhere, which is not the same as no file.
+                    self.assertEqual(self.run_check()[0], 1)
+                    (self.root / name).unlink()
 
     def test_a_craft_libs_source_that_names_no_known_commit_fails(self):
         for name, broken in {
