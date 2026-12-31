@@ -121,9 +121,21 @@ on:
           request with no head repository, and unrecognised events) are summary-only whether or not a
           token is present, so they are never failed by it. Dependabot runs never receive Actions
           secrets, so they are never failed by it either.
+          In secretless mode a trusted run that cannot authenticate fails the job when this is true. When it is false,
+          the failure is an error annotation and a summary saying analysis did not run, and the job succeeds.
         type: boolean
         required: false
         default: false
+      auth-mode:
+        description: >-
+          How trusted runs authenticate to SonarCloud. token (default) uses the stored SONAR_CLOUD_PAT or SONAR_TOKEN
+          secret. secretless exchanges the run's GitHub OIDC identity for a short-lived, project-scoped token with
+          SonarSource/sonarqube-auth-action, after coverage and before the scan; the calling job must grant
+          id-token: write, and the caller passes no secrets. Any other value fails the job. Untrusted runs are
+          summary-only in both modes.
+        type: string
+        required: false
+        default: token
     secrets:
       SONAR_TOKEN:
         description: "Legacy or repository-level SonarCloud analysis token"
@@ -212,11 +224,17 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
           SHARDS: ${{ inputs.shards }}
+          AUTH_MODE: ${{ inputs.auth-mode }}
+          ACTOR: ${{ github.actor }}
           EVENT_NAME: ${{ github.event_name }}
           # Only a pull_request event has a head repository; push and the other events leave it empty.
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REPOSITORY: ${{ github.repository }}
         run: |
+          case "$AUTH_MODE" in
+            token|secretless) ;;
+            *) echo "::error::auth-mode must be token or secretless; the value given is not one of them"; exit 1 ;;
+          esac
           # The matrix caps at 256 jobs, and nextest partitions need whole numbers.
           case "$SHARDS" in
             ''|*[!0-9]*) echo "::error::shards must be a whole number, got '$SHARDS'"; exit 1 ;;
@@ -235,9 +253,17 @@ jobs:
               if [ -n "$HEAD_REPOSITORY" ] && [ "$HEAD_REPOSITORY" = "$BASE_REPOSITORY" ]; then trusted_origin=true; fi ;;
           esac
           # END trusted-origin
-          # Same gate as the scan job: an untrusted origin, no token or no Rust workspace means no
-          # coverage to shard. A token on an untrusted run is not even checked for.
-          if [ "$trusted_origin" = true ] && [ -n "$SONAR_TOKEN" ] && [ -f Cargo.toml ]; then
+          # Same gate as the scan job: an untrusted origin, no credential or no Rust workspace means no
+          # coverage to shard. A token on an untrusted run is not even checked for. Secretless mode needs no
+          # stored token here: the scan job authenticates after coverage. Dependabot runs get no credential
+          # in either mode, as in the scan job.
+          credential=false
+          if [ "$AUTH_MODE" = secretless ]; then
+            if [ "$ACTOR" != "dependabot[bot]" ]; then credential=true; fi
+          elif [ -n "$SONAR_TOKEN" ]; then
+            credential=true
+          fi
+          if [ "$trusted_origin" = true ] && [ "$credential" = true ] && [ -f Cargo.toml ]; then
             echo "matrix={\"shard\":[$(seq -s, 1 "$SHARDS")]}" >>"$GITHUB_OUTPUT"
           else
             echo 'matrix={"shard":[]}' >>"$GITHUB_OUTPUT"
@@ -719,12 +745,17 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
           SONAR_REQUIRED: ${{ inputs.sonar-required }}
+          AUTH_MODE: ${{ inputs.auth-mode }}
           EVENT_NAME: ${{ github.event_name }}
           ACTOR: ${{ github.actor }}
           # Only a pull_request event has a head repository; push and the other events leave it empty.
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           BASE_REPOSITORY: ${{ github.repository }}
         run: |
+          case "$AUTH_MODE" in
+            token|secretless) ;;
+            *) echo "::error::auth-mode must be token or secretless; the value given is not one of them"; exit 1 ;;
+          esac
           # BEGIN trusted-origin
           # Default-deny: only events that run trusted code, or a pull request from this repository,
           # are trusted. This block is identical in the plan and scan jobs; a test requires that.
@@ -747,7 +778,15 @@ jobs:
             } >>"$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [ -n "$SONAR_TOKEN" ]; then
+          # Secretless mode has no stored token to check: the auth step after coverage exchanges the
+          # run's OIDC identity for one. A Dependabot run gets no OIDC credential either, so it falls
+          # through to the Dependabot path below.
+          if [ "$AUTH_MODE" = secretless ]; then
+            if [ "$ACTOR" != "dependabot[bot]" ]; then
+              echo "available=true" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ -n "$SONAR_TOKEN" ]; then
             echo "available=true" >>"$GITHUB_OUTPUT"
             exit 0
           fi
@@ -1094,11 +1133,43 @@ jobs:
           set -euo pipefail
           destination="$(mktemp -d "$RUNNER_TEMP/craft-i18n.XXXXXX")"
           mv -- "$GITHUB_WORKSPACE/craft-i18n" "$destination/checkout"
+      # Secretless mode only. Runs after coverage, so the short-lived token has to last only for the
+      # scan and the quality-gate wait. With sonar-required: false a failed exchange does not fail the
+      # job here; the report step after the scan says so loudly.
+      - name: Authenticate with SonarCloud
+        id: sonar-auth
+        if: steps.token.outputs.available == 'true' && inputs.auth-mode == 'secretless'
+        continue-on-error: ${{ inputs.sonar-required != true }}
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2.0
+        with:
+          project-key: ${{ steps.project.outputs.key }}
+      - name: Check the bound SonarCloud project
+        id: binding
+        if: steps.sonar-auth.outcome == 'success'
+        shell: bash
+        env:
+          EXPECTED_KEY: ${{ steps.project.outputs.key }}
+          EXPECTED_ORGANIZATION: storytold
+          BOUND_KEY: ${{ steps.sonar-auth.outputs.project-key }}
+          BOUND_ORGANIZATION: ${{ steps.sonar-auth.outputs.organization }}
+        run: |
+          # The token is scoped to the project the action was asked for, so these agree unless the
+          # action or its outputs change. A mismatch fails the job whatever sonar-required is: a scan
+          # of the wrong project is never acceptable.
+          if [ "$BOUND_KEY" != "$EXPECTED_KEY" ]; then
+            echo "::error::The SonarCloud token is bound to project '$BOUND_KEY', but this workflow scans '$EXPECTED_KEY'. Nothing was scanned; bind this repository to '$EXPECTED_KEY' or fix the project key."
+            exit 1
+          fi
+          if [ "$BOUND_ORGANIZATION" != "$EXPECTED_ORGANIZATION" ]; then
+            echo "::error::The SonarCloud token belongs to organization '$BOUND_ORGANIZATION', but this workflow scans organization '$EXPECTED_ORGANIZATION'. Nothing was scanned."
+            exit 1
+          fi
       - name: SonarCloud Scan
-        if: steps.token.outputs.available == 'true'
+        if: steps.token.outputs.available == 'true' && steps.sonar-auth.outcome != 'failure' && steps.binding.outcome != 'failure'
         uses: step-security/sonarqube-scan-action@c2312f8888f2bff4220bd815febb9d4a7cb32433 # v8.2.1
         env:
-          SONAR_TOKEN: ${{ secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
+          # Secretless runs take the token the auth step exported; token mode keeps the stored secret.
+          SONAR_TOKEN: ${{ inputs.auth-mode == 'secretless' && steps.sonar-auth.outputs.sonar-token || secrets.SONAR_CLOUD_PAT || secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io
         with:
           args: >
@@ -1107,6 +1178,23 @@ jobs:
             -Dsonar.rust.lcov.reportPaths=lcov.info
             "-Dsonar.cpd.exclusions=${{ steps.project.outputs.cpd }}"
             ${{ inputs.sonar-required && '-Dsonar.qualitygate.wait=true' || '' }}
+      # A failed authentication is reported here whatever sonar-required is, and the scan did not run.
+      - name: Report SonarCloud authentication failure
+        if: ${{ !cancelled() && steps.sonar-auth.outcome == 'failure' }}
+        shell: bash
+        env:
+          SONAR_REQUIRED: ${{ inputs.sonar-required }}
+        run: |
+          {
+            echo "### SonarCloud did not run"
+            echo
+            echo "SonarCloud authentication failed for this run, so the scan did not run and nothing was analysed. This check is not evidence of a scan. The authentication error is in this job's log."
+          } >>"$GITHUB_STEP_SUMMARY"
+          if [ "$SONAR_REQUIRED" = true ]; then
+            echo "::error::SonarCloud authentication failed. sonar-required is true, so the job fails."
+            exit 1
+          fi
+          echo "::error::SonarCloud authentication failed, so analysis did not run. sonar-required is false, so the job succeeds; set it to true to fail the job."
       # Report recorded failures after the scan, including when the scanner itself fails.
       - name: Fail on Rust coverage generation failure
         if: ${{ !cancelled() && steps.coverage.outcome == 'failure' }}

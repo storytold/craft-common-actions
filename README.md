@@ -1877,6 +1877,20 @@ it waits for the SonarCloud quality gate and a failed gate fails the scan step, 
 `false` (the default) passes no quality-gate argument, so the gate is not enforced. Both effects
 flip together, per caller, when the caller's token is provisioned.
 
+Callers can instead authenticate secretlessly with `auth-mode: secretless`. The run's GitHub OIDC
+identity is exchanged, after coverage and immediately before the scan, for a short-lived token
+scoped to the SonarCloud project bound to the repository, so no stored secret exists to provision,
+rotate or leak. The calling job must grant `id-token: write` alongside `contents: read`, pass
+`auth-mode: secretless` and `sonar-required: true`, and pass no secrets. Secretless analysis must
+be enabled for the organization in SonarCloud, and the repository must be bound to its project;
+token lifetime is configured per project in SonarCloud (30 to 120 minutes) and only has to cover
+the scan and the quality-gate wait. Trust is per bound repository: any workflow in that repository
+can obtain a token for its bound project. Fork and other untrusted runs stay summary-only in this
+mode too, and a failed authentication on a trusted run fails the job when `sonar-required` is
+true; when it is false the job succeeds with an error annotation and a summary saying analysis
+did not run. If the exchanged token is bound to a different project or organization than this
+workflow scans, the job fails and nothing is scanned.
+
 Rust LCOV preparation is fatal: if `sonar-lcov` cannot rewrite `lcov.info`, the job fails and the
 scan does not run, so no coverage records are silently dropped. This is intended. A caller whose
 current `lcov.info` fails to parse turns red after this change, because the report would otherwise
