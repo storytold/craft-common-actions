@@ -38,6 +38,10 @@ inputs:
     description: "JSON inventory approved by the release regression check. Its assets must match the draft checksums."
     required: false
     default: ""
+  tag-commit:
+    description: "Full SHA of the commit that publishing the draft tags (empty: the commit of the run)"
+    required: false
+    default: ""
 
 runs:
   using: "composite"
@@ -129,11 +133,120 @@ runs:
         VERSION: ${{ inputs.version }}
         APP_TITLE: ${{ inputs.app-title }}
         PRERELEASE: ${{ inputs.prerelease }}
+        TAG_COMMIT: ${{ inputs.tag-commit }}
         GH_TOKEN: ${{ inputs.github-token }}
         GH_REPO: ${{ github.repository }}
       run: |
+        # Whether commit $1 (JSON) only sets version $2 of the repository's own packages, compared with its parent.
+        # Comments and formatting are not compared. Returns 0 for yes, 1 for no, and another status when a file could not be read.
+        sets_version() {
+          local dir file names parent sha
+          jq -e '(.parents | length) == 1 and all(.files[]; .status == "modified")
+            and ([.files[].filename] | index("Cargo.toml") != null and . - ["Cargo.toml", "Cargo.lock"] == [])' <<<"$1" >/dev/null || return 1
+          parent="$(jq -r '.parents[0]' <<<"$1")"
+          sha="$(jq -r .sha <<<"$1")"
+          dir="$(mktemp -d)" || return 2
+          mkdir "$dir/old" "$dir/new" || return 2
+          # A lock file that the commit left as it was is compared too: it can still have the earlier version.
+          names="$(gh api "repos/$GH_REPO/contents/?ref=$sha" --jq '.[].name')" || return 2
+          for file in Cargo.toml Cargo.lock; do
+            grep -qxF "$file" <<<"$names" || continue
+            gh api "repos/$GH_REPO/contents/$file?ref=$parent" -H "Accept: application/vnd.github.raw+json" >"$dir/old/$file" || return 2
+            gh api "repos/$GH_REPO/contents/$file?ref=$sha" -H "Accept: application/vnd.github.raw+json" >"$dir/new/$file" || return 2
+          done
+          python3 -I - "$2" "$dir" <<'PY'
+        import json, sys, tomllib
+        from pathlib import Path
+
+        version, root = sys.argv[1], Path(sys.argv[2])
+
+        def read(side, name):
+            path = root / side / name
+            try:
+                return tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            except (OSError, ValueError) as error:
+                print(f"{side} {name}: {error}", file=sys.stderr)
+                sys.exit(2)
+
+        def same(left, right):
+            """Whether two files have the same values. In Python, true is equal to 1; in the text of JSON it is not."""
+            return json.dumps(left, sort_keys=True, default=repr) == json.dumps(right, sort_keys=True, default=repr)
+
+        def packages(manifest):
+            """The [package] and [workspace.package] tables that set a version."""
+            tables = {"package": manifest.get("package", {}), "workspace": manifest.get("workspace", {}).get("package", {})}
+            return {place: table for place, table in tables.items() if isinstance(table.get("version"), str)}
+
+        def own(manifest):
+            """The tables that name a version of the repository's own packages: its packages and its path dependencies."""
+            found = packages(manifest)
+            parents = {"": manifest, "workspace": manifest.get("workspace", {}), **manifest.get("target", {})}
+            for place, parent in parents.items():
+                for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    for name, table in parent.get(kind, {}).items():
+                        if isinstance(table, dict) and "path" in table and isinstance(table.get("version"), str):
+                            found[place, kind, name] = table
+            return found
+
+        def lock_entries(lock):
+            """The lock file with its lists in an order that does not depend on the versions."""
+            entries = [{**entry, "dependencies": sorted(entry.get("dependencies", []))} for entry in lock.get("package", [])]
+            return {**lock, "package": sorted(entries, key=lambda entry: sorted(map(str, entry.items())))}
+
+        old, new = read("old", "Cargo.toml"), read("new", "Cargo.toml")
+        before = {table["version"] for table in packages(old).values()}
+        if {table["version"] for table in packages(new).values()} != {version} or before == {version}:
+            sys.exit(1)
+        # The packages that must have the version in the lock file: the root package and each path dependency that was changed.
+        required = {new["package"]["name"]} if new.get("package", {}).get("version") else set()
+        earlier = own(old)
+        for place, table in own(new).items():
+            if place in earlier and table["version"] == version != earlier[place]["version"]:
+                earlier[place]["version"] = version
+                if isinstance(place, tuple):
+                    required.add(table.get("package", place[-1]))
+
+        old_lock, new_lock = read("old", "Cargo.lock"), read("new", "Cargo.lock")
+        # A package from a registry or from git has a source. The repository's own packages had the version in Cargo.toml.
+        released = {entry["name"] for entry in new_lock.get("package", []) if "source" not in entry and entry["version"] == version}
+        members = [entry for entry in old_lock.get("package", []) if "source" not in entry and entry["version"] in before]
+        renamed = {}
+        for entry in members:
+            if entry["name"] in released:
+                renamed[f"{entry['name']} {entry['version']}"] = f"{entry['name']} {version}"
+                entry["version"] = version
+        outdated = {entry["name"] for entry in new_lock.get("package", []) if "source" not in entry and entry["version"] != version}
+        if members and not renamed or required & outdated:
+            sys.exit(1)
+        for entry in old_lock.get("package", []):
+            entry["dependencies"] = [renamed.get(name, name) for name in entry.get("dependencies", [])]
+        sys.exit(not (same(old, new) and same(lock_entries(old_lock), lock_entries(new_lock))))
+        PY
+        }
+        target="${TAG_COMMIT:-$GITHUB_SHA}"
+        if [[ -n "${TAG_COMMIT:-}" && ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::tag-commit '$target' is not a full commit SHA"
+          exit 1
+        fi
         tag="${TAG_PREFIX}$VERSION"
         title="$APP_TITLE v$VERSION"
+        if [ "$target" != "$GITHUB_SHA" ]; then
+          if ! commit="$(gh api "repos/$GH_REPO/commits/$target" \
+            --jq '{sha, parents: [.parents[].sha], files: [.files[] | {filename, status}]}')" \
+            || [ "$(jq -r '.parents[0]' <<<"$commit")" != "$GITHUB_SHA" ] || ! sets_version "$commit" "$VERSION"; then
+            echo "::error::tag-commit $target must be a child of $GITHUB_SHA that only sets version $VERSION in the Cargo files."
+            exit 1
+          fi
+          # GitHub leaves an existing tag where it is, whatever the target of the draft is.
+          exists="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
+          if grep -qxF "refs/tags/$tag" <<<"$exists"; then
+            tagged="$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)"
+            if [ "$tagged" != "$target" ]; then
+              echo "::error::The tag $tag is on $tagged, not on tag-commit $target. Delete the tag, or release another version."
+              exit 1
+            fi
+          fi
+        fi
         pre=()
         if [ "$PRERELEASE" = "true" ]; then pre=(--prerelease); fi
         if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
@@ -154,7 +267,7 @@ runs:
             done
           fi
           if [ "$draft" = "true" ]; then
-            gh release edit "$tag" --draft --title "$title" --target "$GITHUB_SHA" --prerelease="$PRERELEASE"
+            gh release edit "$tag" --draft --title "$title" --target "$target" --prerelease="$PRERELEASE"
           fi
           gh release upload "$tag" --clobber -- *
         else
@@ -170,11 +283,11 @@ runs:
               printf '\n_Too many changes to list here; see the full comparison below._\n\n%s\n' "$full"; } >"$notes.cut"
             mv "$notes.cut" "$notes"
           fi
-          gh release create "$tag" --draft --title "$title" --target "$GITHUB_SHA" --notes-file "$notes" "${pre[@]}" -- *
+          gh release create "$tag" --draft --title "$title" --target "$target" --notes-file "$notes" "${pre[@]}" -- *
         fi
         {
           if [ "$draft" = "true" ] || [ -z "$draft" ]; then
-            echo "Draft release **$title** at \`${GITHUB_SHA::9}\`:"
+            echo "Draft release **$title** at \`${target::9}\`:"
           else
             echo "Release **$title** at \`${GITHUB_SHA::9}\`:"
           fi

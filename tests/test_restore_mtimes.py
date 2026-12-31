@@ -24,8 +24,8 @@ def commit(repo, name, text):
 
 
 class RestoreMtimesTests(unittest.TestCase):
-    def run_step(self, cwd, mode):
-        result = subprocess.run([sys.executable, '-I', str(SCRIPT), mode], cwd=cwd, capture_output=True,
+    def run_step(self, cwd, *arguments):
+        result = subprocess.run([sys.executable, '-I', str(SCRIPT), *arguments], cwd=cwd, capture_output=True,
                                 encoding='utf-8', errors='replace')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
@@ -324,6 +324,185 @@ class RestoreMtimesTests(unittest.TestCase):
             self.assertGreater((fonts / 'fonts/family').stat().st_mtime, OLD)
             self.assertEqual((fonts / 'fonts').stat().st_mtime, OLD)
 
+    def test_files_below_a_changed_gitattributes_look_new(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            git(app, 'init', '-q', tmp)
+            git(app, 'remote', 'add', 'origin', '.')
+            for folder in ('one/sub', 'one-more', 'two'):
+                Path(app, folder).mkdir(parents=True)
+            names = ('one/sub/data.txt', 'one-more/data.txt', 'two/data.txt', 'data.txt')
+            for name in names:
+                commit(app, name, 'a')
+            commit(app, 'one/.gitattributes', '*.txt text eol=lf\n')
+            commit(app, 'two/not.gitattributes', 'a')
+            self.run_step(app, 'record')
+
+            commit(app, 'one/.gitattributes', '*.txt text eol=crlf\n')
+            commit(app, 'two/not.gitattributes', 'b')
+            self.run_step(app, 'restore')
+            self.assertGreater((app / 'one/sub/data.txt').stat().st_mtime, OLD)
+            for name in names[1:]:
+                self.assertEqual((app / name).stat().st_mtime, OLD, name)
+
+            # A deleted file has the same effect, and the one in the root covers every folder.
+            self.run_step(app, 'record')
+            git(app, 'rm', '-q', 'one/.gitattributes')
+            git(app, 'commit', '-qm', 'delete')
+            self.run_step(app, 'restore')
+            self.assertGreater((app / 'one/sub/data.txt').stat().st_mtime, OLD)
+            self.assertEqual((app / 'two/data.txt').stat().st_mtime, OLD)
+            self.run_step(app, 'record')
+            commit(app, '.gitattributes', '*.txt -text\n')
+            self.run_step(app, 'restore')
+            for name in names:
+                self.assertGreater((app / name).stat().st_mtime, OLD, name)
+
+    def test_files_modified_when_the_cache_was_recorded_look_new(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            git(app, 'init', '-q', tmp)
+            git(app, 'remote', 'add', 'origin', '.')
+            fonts = app / 'craft-fonts'
+            git(app, 'init', '-q', str(fonts))
+            Path(app, '.git/info/exclude').write_text('craft-fonts\n.ci-cache-meta\n')
+            names = ('kept.rs', 'edited.rs', 'staged \u00e9.rs', 'deleted.rs')
+            for repo in (app, fonts):
+                Path(repo, 'added').mkdir()
+                for name in (*names, 'added/kept.rs'):
+                    commit(repo, name, 'a')
+                Path(repo, 'edited.rs').write_text('modified')
+                Path(repo, 'staged \u00e9.rs').write_text('modified')
+                Path(repo, 'added/new.rs').write_text('n')
+                git(repo, 'add', 'staged \u00e9.rs', 'added/new.rs')
+                Path(repo, 'deleted.rs').unlink()
+            self.assertIn(', 8 modified files', self.run_step(app, 'record'))
+
+            # The next run checks out the same commits without the modifications.
+            for repo in (app, fonts):
+                git(repo, 'reset', '-q', '--hard')
+            self.assertIn('old mtimes set for craft-fonts', self.run_step(app, 'restore'))
+            for repo in (app, fonts):
+                for name in ('kept.rs', 'added/kept.rs'):
+                    self.assertEqual(Path(repo, name).stat().st_mtime, OLD, name)
+                for name in (*names[1:], 'added'):
+                    self.assertGreater(Path(repo, name).stat().st_mtime, OLD, name)
+
+            # An entry without the list, or with a damaged one, leaves every file as checked out.
+            modified = app / '.ci-cache-meta/modified'
+            modified.unlink()
+            os.utime(app / 'kept.rs')
+            before = (app / 'kept.rs').stat().st_mtime_ns
+            self.run_step(app, 'restore')
+            self.assertEqual((app / 'kept.rs').stat().st_mtime_ns, before)
+            for damaged in (b'\n', b'edited.rs\0edi', b'edited.rs\0\0', b'.\0', b'./\0', b'../outside\0',
+                            os.fsencode(app / 'kept.rs') + b'\0'):
+                with self.subTest(damaged=damaged):
+                    modified.write_bytes(damaged)
+                    lines = self.run_step(app, 'restore').splitlines()
+                    self.assertEqual(lines[0], f'::warning::cache marker {modified.relative_to(app)} is damaged')
+                    self.assertEqual((app / 'kept.rs').stat().st_mtime_ns, before)
+            modified.write_bytes(b'a' * (16 * 1024 * 1024 + 1))
+            self.assertIn('exceeds 16 MiB', self.run_step(app, 'restore'))
+            self.assertEqual((app / 'kept.rs').stat().st_mtime_ns, before)
+
+            # A list over 64 KiB is still readable, including the path at the end.
+            modified.write_bytes(b''.join(f'missing-file-{i:05}.rs\0'.encode() for i in range(4096)) + b'edited.rs\0')
+            os.utime(app / 'edited.rs', (OLD, OLD))
+            self.run_step(app, 'restore')
+            self.assertEqual((app / 'kept.rs').stat().st_mtime, OLD)
+            self.assertGreater((app / 'edited.rs').stat().st_mtime, OLD)
+
+    def test_recorded_changes_to_external_gitattributes_make_files_below_it_look_new(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            git(app, 'init', '-q', tmp)
+            git(app, 'remote', 'add', 'origin', '.')
+            commit(app, 'kept.rs', 'a')
+            fonts = app / 'craft-fonts'
+            git(app, 'init', '-q', str(fonts))
+            commit(fonts, 'font.txt', 'f')
+            commit(fonts, '.gitattributes', '*.txt text eol=lf\n')
+            (fonts / '.gitattributes').write_text('*.txt text eol=crlf\n')
+            self.run_step(app, 'record')
+            git(fonts, 'reset', '-q', '--hard')
+            os.utime(fonts / 'font.txt', (OLD, OLD))
+
+            self.run_step(app, 'restore')
+            self.assertGreater((fonts / 'font.txt').stat().st_mtime, OLD)
+            self.assertEqual((app / 'kept.rs').stat().st_mtime, OLD)
+
+    def test_record_adds_the_files_that_other_jobs_modified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, legs = Path(tmp, 'app'), Path(tmp, 'legs')
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', '.')
+            for name in ('kept.rs', 'edited.rs', 'leg-1.rs', 'leg-2.rs'):
+                commit(app, name, 'a')
+            Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n')
+            for leg in ('leg-1', 'leg-2'):
+                Path(app, 'edited.rs').write_text('modified in each job')
+                Path(app, f'{leg}.rs').write_text('modified')
+                self.run_step(app, 'record')
+                Path(legs, leg).mkdir(parents=True)
+                (app / '.ci-cache-meta/modified').rename(legs / leg / 'modified')
+                git(app, 'reset', '-q', '--hard')
+            self.assertIn(', 3 modified files', self.run_step(app, 'record', str(legs)))
+            self.run_step(app, 'restore')
+            self.assertEqual((app / 'kept.rs').stat().st_mtime, OLD)
+            for name in ('edited.rs', 'leg-1.rs', 'leg-2.rs'):
+                self.assertGreater((app / name).stat().st_mtime, OLD, name)
+
+            # A single artifact is downloaded without a folder of its own.
+            (legs / 'leg-2/build.tar').touch()
+            self.run_step(app, 'record', str(legs / 'leg-2'))
+            self.run_step(app, 'restore')
+            self.assertEqual((app / 'leg-1.rs').stat().st_mtime, OLD)
+            self.assertGreater((app / 'leg-2.rs').stat().st_mtime, OLD)
+
+            # Without every list the entry could hold outputs of modified files that nobody recorded.
+            marker = (app / '.ci-cache-meta/modified').read_bytes()
+            Path(legs, 'leg-3').mkdir()
+            cases = [(legs, 'missing or damaged'), (Path(tmp, 'absent'), 'no lists')]
+            if hasattr(os, 'mkfifo'):
+                piped = Path(tmp, 'piped', 'leg-1')
+                piped.mkdir(parents=True)
+                os.mkfifo(piped / 'modified')
+                cases.append((piped.parent, 'missing or damaged'))
+            mixed = Path(legs, 'leg-2', 'leg-3')
+            mixed.mkdir()
+            (mixed / 'modified').write_bytes(marker)
+            cases.append((mixed.parent, 'ambiguous'))
+            for directory, reason in cases:
+                result = subprocess.run([sys.executable, '-I', str(SCRIPT), 'record', str(directory)], cwd=app,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('::error::', result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual((app / '.ci-cache-meta/modified').read_bytes(), marker)
+
+    def test_an_external_checkout_that_could_not_be_compared_stays_new(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            git(app, 'init', '-q', tmp)
+            git(app, 'remote', 'add', 'origin', '.')
+            commit(app, 'kept.rs', 'a')
+            fonts = app / 'craft-fonts'
+            git(app, 'init', '-q', str(fonts))
+            commit(fonts, 'font.ttf', 'a')
+            tree = git(fonts, 'rev-parse', 'HEAD^{tree}')
+            missing = fonts / '.git/objects' / tree[:2] / tree[2:]
+            missing.chmod(0o600)
+            data = missing.read_bytes()
+            missing.unlink()
+
+            self.assertIn('::warning::cannot list modified paths in craft-fonts', self.run_step(app, 'record'))
+            # The next run has a checkout that can be read, at the same commit.
+            missing.write_bytes(data)
+            self.assertIn('left as checked out for craft-fonts', self.run_step(app, 'restore'))
+            self.assertEqual((app / 'kept.rs').stat().st_mtime, OLD)
+            self.assertGreater((fonts / 'font.ttf').stat().st_mtime, OLD)
+
     def test_a_long_list_of_changed_files_is_cut_without_failing_the_step(self):
         # More output than a pipe holds: printing the first lines must not end the step
         # with SIGPIPE under pipefail (a PR far from the cache commit, e.g. one into another branch).
@@ -382,19 +561,24 @@ class RestoreMtimesTests(unittest.TestCase):
     def test_invalid_mode_changes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             git(tmp, 'init', '-q', tmp)
+            git(tmp, 'remote', 'add', 'origin', '.')
             commit(tmp, 'kept.rs', 'a')
             self.run_step(tmp, 'record')
             source, meta = Path(tmp, 'kept.rs'), Path(tmp, '.ci-cache-meta')
-            paths = [source, meta, *meta.iterdir()]
+            source.write_text('edited')
+            os.utime(source, (OLD + 100, OLD + 100))
+            markers = {path: path.read_bytes() for path in meta.iterdir()}
+            paths = [source, meta, *markers]
             before = [path.stat().st_mtime_ns for path in paths]
 
-            for mode in ('invalid', '--help', ''):
-                with self.subTest(mode=mode):
-                    result = subprocess.run([sys.executable, '-I', str(SCRIPT), mode], cwd=tmp,
+            for args in (('invalid',), ('--help',), ('',), ('restore', tmp), ('record', str(meta), tmp)):
+                with self.subTest(args=args):
+                    result = subprocess.run([sys.executable, '-I', str(SCRIPT), *args], cwd=tmp,
                                             capture_output=True, text=True)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('invalid mode', result.stderr)
                     self.assertEqual([path.stat().st_mtime_ns for path in paths], before)
+                    self.assertEqual({path: path.read_bytes() for path in meta.iterdir()}, markers)
 
     def test_corrupt_ci_cache_meta_does_not_fail_restore(self):
         with tempfile.TemporaryDirectory() as tmp:

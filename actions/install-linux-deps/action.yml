@@ -20,7 +20,8 @@ runs:
         "$GITHUB_ACTION_PATH/../install-apt-packages/install.sh" \
           libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev \
           libasound2-dev libdbus-1-dev pkg-config \
-          desktop-file-utils appstream python3-yaml zsync
+          desktop-file-utils appstream python3-yaml zsync \
+          xvfb libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0
 
     - uses: storytold/craft-common-actions/actions/install-nfpm@main
       with:
