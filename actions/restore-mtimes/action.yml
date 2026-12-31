@@ -3,16 +3,26 @@ description: >-
   Makes Cargo's fingerprints match a cache that keeps workspace build artifacts, on Linux, macOS and
   Windows. `restore` reads the cache commit from .ci-cache-meta/commit. It gives old mtimes only to
   tracked paths present in the working tree and touches tracked files there that differ from that
-  commit. A missing tracked path makes the nearest existing directory above it new, up to but excluding
-  the checkout root. Paths behind a symbolic link are left alone. `record` writes the marker for the
-  next run. Without a marker, when the old commit cannot be fetched, or when the entry was built in
-  another checkout path, `restore` does nothing and Cargo rebuilds the workspace crates. Needs
+  commit, those that .ci-cache-meta/modified lists, and everything in the folder of a .gitattributes
+  that changed. A missing tracked path makes the nearest existing directory above it new, up to but
+  excluding the checkout root. Paths behind a symbolic link are left alone. `record` writes the
+  markers for the next run: the commit, the checkout path, and the tracked files that are modified at
+  that time. Without a marker, when the old commit cannot be fetched, when a marker is damaged, or
+  when the entry was built in another checkout path, `restore` does nothing and Cargo rebuilds the
+  workspace crates; a missing or damaged pins marker affects only the external checkouts. Needs
   Python 3.7 or later as `python` or `python3`.
 
 inputs:
   mode:
     description: "restore (before the build) or record (after it, in the job that saves the cache)"
     required: true
+  modified-lists:
+    description: >-
+      record: a directory with one folder for each other job that built a part of the entry, each with
+      that job's .ci-cache-meta/modified as `modified`, or with the only such file directly in it.
+      Their paths join the recorded list. Mixing these layouts or missing a readable list fails the step.
+    required: false
+    default: ""
 
 runs:
   using: "composite"
@@ -21,12 +31,13 @@ runs:
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
+        MODIFIED_LISTS: ${{ inputs.modified-lists }}
       run: |
         set -euo pipefail
         # `python` first, as in rust-cache: on Windows `python3` can be the Store's placeholder.
         for python in python python3; do
           if "$python" -I -c 'import sys; sys.exit(sys.version_info < (3, 7))' 2>/dev/null; then
-            exec "$python" -I "$GITHUB_ACTION_PATH/restore_mtimes.py" "$MODE"
+            exec "$python" -I "$GITHUB_ACTION_PATH/restore_mtimes.py" "$MODE" ${MODIFIED_LISTS:+"$MODIFIED_LISTS"}
           fi
         done
         echo "::error::restore-mtimes needs Python 3.7 or later as python or python3"
