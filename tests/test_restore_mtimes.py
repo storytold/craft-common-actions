@@ -4,13 +4,11 @@ commits."""
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
-import yaml
-
-ROOT = Path(__file__).resolve().parents[1]
-STEP = yaml.load((ROOT / 'actions/restore-mtimes/action.yml').read_text(), Loader=yaml.BaseLoader)['runs']['steps'][0]
+SCRIPT = Path(__file__).resolve().parents[1] / 'actions/restore-mtimes/restore_mtimes.py'
 OLD = 978307200
 
 
@@ -27,10 +25,212 @@ def commit(repo, name, text):
 
 class RestoreMtimesTests(unittest.TestCase):
     def run_step(self, cwd, mode):
-        result = subprocess.run(['bash', '--noprofile', '--norc', '-c', STEP['run']], cwd=cwd,
-                                capture_output=True, text=True, env={**os.environ, 'MODE': mode})
+        result = subprocess.run([sys.executable, '-I', str(SCRIPT), mode], cwd=cwd, capture_output=True,
+                                encoding='utf-8', errors='replace')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
+
+    def test_moved_deleted_and_specially_named_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            Path(app, 'src/gone').mkdir(parents=True)
+            Path(app, 'src/kept').mkdir()
+            commit(app, 'src/kept/lib.rs', 'k')
+            commit(app, 'src/gone/only.rs', 'd')
+            commit(app, 'src/-n \u00e9\u65e5.rs', 'n')
+            commit(app, 'src/from.rs', 'a file long enough for git to detect its move as a rename')
+            Path(app, 'src/unstaged/sub').mkdir(parents=True)
+            commit(app, 'src/unstaged/sub/only.rs', 'u')
+            commit(app, 'unstaged.rs', 'u')
+            Path(app, 'src/staged').mkdir()
+            commit(app, 'src/staged/lib.rs', 's')
+            commit(app, 'src/staged/gone.rs', 's')
+            Path(app, 'src/edited').mkdir()
+            commit(app, 'src/edited/staged.rs', 'before')
+            commit(app, 'src/edited/edited.rs', 'before')
+            Path(app, '.git/info/exclude').write_text('.ci-cache-meta\n')
+            self.run_step(app, 'record')
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+            commit(app, 'src/-n \u00e9\u65e5.rs', 'changed')
+            git(app, 'mv', 'src/from.rs', 'to.rs')
+            git(app, 'rm', '-q', 'src/gone/only.rs')
+            git(app, 'commit', '-qm', 'move and delete')
+            Path(app, 'unstaged.rs').unlink()
+            Path(app, 'src/unstaged/sub/only.rs').unlink()
+            Path(app, 'src/unstaged/sub').rmdir()
+            # Changes that are in no commit.
+            git(app, 'rm', '-q', 'src/staged/gone.rs')
+            Path(app, 'src/staged/added.rs').write_text('a')
+            git(app, 'add', 'src/staged/added.rs')
+            Path(app, 'src/edited/staged.rs').write_text('after, staged')
+            git(app, 'add', 'src/edited/staged.rs')
+            Path(app, 'src/edited/edited.rs').write_text('after, not staged')
+            for path in app.glob('src/**/*'):
+                os.utime(path, (OLD, OLD))
+            os.utime(app, (OLD + 100, OLD + 100))
+            root_mtime = app.stat().st_mtime
+
+            out = self.run_step(app, 'restore')
+            self.assertIn('\n- src/-n \u00e9\u65e5.rs\n', out)
+            # The directory of the deleted file is gone too, so the one above it is the trace.
+            for name in ('src/-n \u00e9\u65e5.rs', 'to.rs', 'src', 'src/unstaged', 'src/staged',
+                         'src/staged/added.rs', 'src/edited/staged.rs', 'src/edited/edited.rs'):
+                self.assertGreater(os.stat(app / name).st_mtime, OLD, name)
+            for name in ('src/kept', 'src/kept/lib.rs'):
+                self.assertEqual(os.stat(app / name).st_mtime, OLD, name)
+            for name in ('src/gone', 'src/from.rs', 'unstaged.rs'):
+                self.assertFalse(Path(app, name).exists(), name)
+            self.assertEqual(app.stat().st_mtime, root_mtime)
+
+    def test_links_do_not_reach_past_themselves_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app, outside = Path(tmp, 'origin.git'), Path(tmp, 'app'), Path(tmp, 'outside')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            outside.write_text('o')
+            try:
+                Path(app, 'link').symlink_to(outside)
+                Path(app, 'dangling').symlink_to('missing')
+            except OSError as error:
+                self.skipTest(f'symbolic links are unsupported: {error}')
+            git(app, 'add', 'link', 'dangling')
+            git(app, 'commit', '-qm', 'links')
+            # A checkout that other jobs share.
+            shared = Path(tmp, 'shared')
+            git(tmp, 'init', '-q', str(shared))
+            commit(shared, 'font.ttf', 'f')
+            commit(shared, 'absent.ttf', 'a')
+            (shared / 'absent.ttf').unlink()
+            os.utime(shared, (OLD, OLD))
+            Path(app, 'craft-fonts').symlink_to(shared, target_is_directory=True)
+            Path(app, '.git/info/exclude').write_text('craft-fonts\n.ci-cache-meta\n')
+            self.run_step(app, 'record')
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+
+            summary = self.run_step(app, 'restore').splitlines()[-1]
+            self.assertEqual(summary, 'external checkouts: left as checked out for craft-fonts')
+            self.assertGreater(outside.stat().st_mtime, OLD)
+            self.assertGreater(os.stat(shared / 'font.ttf').st_mtime, OLD)
+            self.assertEqual(shared.stat().st_mtime, OLD)
+            self.assertFalse(Path(app, 'missing').exists())
+            if os.utime in os.supports_follow_symlinks:
+                self.assertEqual(os.lstat(app / 'link').st_mtime, OLD)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows directory junctions only')
+    def test_external_junction_leaves_shared_checkout_new(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, shared = Path(tmp, 'app'), Path(tmp, 'shared')
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', '.')
+            commit(app, 'kept.rs', 'a')
+            git(tmp, 'init', '-q', str(shared))
+            commit(shared, 'font.ttf', 'f')
+            subprocess.run(['cmd', '/c', 'mklink', '/J', 'craft-fonts', str(shared)],
+                           cwd=app, check=True, capture_output=True)
+            self.run_step(app, 'record')
+
+            summary = self.run_step(app, 'restore').splitlines()[-1]
+            self.assertEqual(summary, 'external checkouts: left as checked out for craft-fonts')
+            self.assertGreater(shared.stat().st_mtime, OLD)
+            self.assertGreater((shared / 'font.ttf').stat().st_mtime, OLD)
+
+    def test_changed_links_look_new_without_creating_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            git(app, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', '.')
+            commit(app, 'before', 'b')
+            commit(app, 'target', 't')
+            link, dangling = app / 'link', app / 'dangling'
+            try:
+                link.symlink_to('before')
+                dangling.symlink_to('missing-before')
+            except OSError as error:
+                self.skipTest(f'symbolic links are unsupported: {error}')
+            git(app, 'add', 'link', 'dangling')
+            git(app, 'commit', '-qm', 'links')
+            self.run_step(app, 'record')
+            for path, target in ((link, 'target'), (dangling, 'missing-after')):
+                path.unlink()
+                path.symlink_to(target)
+                if os.utime in os.supports_follow_symlinks:
+                    os.utime(path, (OLD, OLD), follow_symlinks=False)
+            git(app, 'add', 'link', 'dangling')
+            git(app, 'commit', '-qm', 'change links')
+            os.utime(app / 'target', (OLD, OLD))
+
+            self.run_step(app, 'restore')
+            self.assertGreater((app / 'target').stat().st_mtime, OLD)
+            for path in (link, dangling):
+                self.assertTrue(path.is_symlink())
+                if os.utime in os.supports_follow_symlinks:
+                    self.assertGreater(path.lstat().st_mtime, OLD)
+            for name in ('missing-before', 'missing-after'):
+                self.assertFalse(os.path.lexists(app / name))
+
+    @unittest.skipIf(os.name == 'nt', 'Windows does not allow line breaks in file names')
+    def test_a_line_break_in_a_file_name_is_logged_as_one_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            git(tmp, 'init', '-q', tmp)
+            git(tmp, 'remote', 'add', 'origin', '.')
+            name = 'line\n::error::break.rs'
+            commit(tmp, name, 'before')
+            self.run_step(tmp, 'record')
+            commit(tmp, name, 'after')
+
+            lines = self.run_step(tmp, 'restore').splitlines()
+            self.assertEqual(lines[1:], [f'- {ascii(name)}', 'external checkouts: none'])
+
+    def test_an_external_folder_without_a_commit_stays_new(self):
+        # No recorded commit says that these files are the ones the entry was built from.
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, app = Path(tmp, 'origin.git'), Path(tmp, 'app')
+            git(tmp, 'init', '-q', '--bare', str(origin))
+            git(tmp, 'init', '-q', str(app))
+            git(app, 'remote', 'add', 'origin', str(origin))
+            commit(app, 'kept.rs', 'a')
+            Path(app, '.git/info/exclude').write_text('craft-fonts\n.ci-cache-meta\n')
+            Path(app, 'craft-fonts').mkdir()
+            Path(app, 'craft-fonts/font.ttf').write_text('f')
+            self.run_step(app, 'record')
+            git(app, 'push', '-q', 'origin', 'HEAD:main')
+
+            out = self.run_step(app, 'restore')
+            self.assertEqual(out.splitlines()[-1], 'external checkouts: left as checked out for craft-fonts')
+            self.assertEqual(os.stat(app / 'kept.rs').st_mtime, OLD)
+            self.assertGreater(os.stat(app / 'craft-fonts/font.ttf').st_mtime, OLD)
+
+    def test_an_external_checkout_that_cannot_be_listed_is_left_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            git(app, 'init', '-q', tmp)
+            git(app, 'remote', 'add', 'origin', '.')
+            commit(app, 'kept.rs', 'a')
+            fonts, i18n = app / 'craft-fonts', app / 'craft-i18n'
+            for checkout, name in ((fonts, 'font.ttf'), (i18n, 'strings.txt')):
+                git(app, 'init', '-q', str(checkout))
+                commit(checkout, name, 'a')
+            self.run_step(app, 'record')
+            # The commit can still be read, but its files cannot be listed.
+            tree = git(fonts, 'rev-parse', 'HEAD^{tree}')
+            missing = fonts / '.git/objects' / tree[:2] / tree[2:]
+            missing.chmod(0o600)
+            missing.unlink()
+            paths = [fonts, fonts / 'font.ttf']
+            before = [path.stat().st_mtime_ns for path in paths]
+
+            lines = self.run_step(app, 'restore').splitlines()
+            warnings = [line for line in lines if line.startswith('::warning::')]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn('craft-fonts', warnings[0])
+            self.assertEqual(lines[-1], 'external checkouts: pins unchanged, old mtimes set for craft-i18n, '
+                             'left as checked out for craft-fonts')
+            self.assertEqual([path.stat().st_mtime_ns for path in paths], before)
+            self.assertEqual((i18n / 'strings.txt').stat().st_mtime, OLD)
 
     def test_only_changed_files_look_new(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -43,15 +243,38 @@ class RestoreMtimesTests(unittest.TestCase):
             fonts = app / 'craft-fonts'
             git(tmp, 'init', '-q', str(fonts))
             commit(fonts, 'font.ttf', 'f')
+            git(tmp, 'init', '-q', str(app / 'craft-i18n'))
             Path(app, '.git/info/exclude').write_text('craft-fonts\n.ci-cache-meta\n')
             self.run_step(app, 'record')
             git(app, 'push', '-q', 'origin', 'HEAD:main')
             commit(app, 'changed.rs', 'c')
 
-            self.run_step(app, 'restore')
+            summary = self.run_step(app, 'restore').splitlines()[-1]
+            self.assertIn('old mtimes set for craft-fonts', summary)
+            self.assertIn('left as checked out for craft-i18n', summary)
             self.assertEqual(os.stat(app / 'kept.rs').st_mtime, OLD)
             self.assertGreater(os.stat(app / 'changed.rs').st_mtime, OLD)
             self.assertEqual(os.stat(fonts / 'font.ttf').st_mtime, OLD)
+
+            # A pin marker that cannot be read leaves the checkout new and does not fail the step.
+            pins = app / '.ci-cache-meta/pins'
+            recorded = pins.read_bytes()
+            pins.unlink()
+            pins.mkdir()
+            os.utime(fonts / 'font.ttf')
+            self.assertIn('pins differ or absent', self.run_step(app, 'restore'))
+            self.assertGreater(os.stat(fonts / 'font.ttf').st_mtime, OLD)
+            pins.rmdir()
+            pins.write_bytes(recorded)
+
+            # The commit covers neither an untracked file nor an edit.
+            Path(fonts, 'untracked.ttf').write_text('u')
+            self.run_step(app, 'restore')
+            self.assertEqual(os.stat(fonts / 'font.ttf').st_mtime, OLD)
+            self.assertGreater(os.stat(fonts / 'untracked.ttf').st_mtime, OLD)
+            Path(fonts, 'font.ttf').write_text('edited')
+            self.run_step(app, 'restore')
+            self.assertGreater(os.stat(fonts / 'font.ttf').st_mtime, OLD)
 
             # A new craft-fonts commit under the same pin text leaves its files new.
             commit(fonts, 'font.ttf', 'g')
@@ -94,6 +317,12 @@ class RestoreMtimesTests(unittest.TestCase):
                 self.assertGreater(os.stat(app / d).st_mtime, OLD, d)
             for d in ('', 'fonts', 'fonts/family'):
                 self.assertEqual(os.stat(fonts / d).st_mtime, OLD, f'craft-fonts/{d}')
+
+            (fonts / 'fonts/family/font.ttf').unlink()
+            os.utime(fonts / 'fonts/family', (OLD, OLD))
+            self.assertIn('pins unchanged', self.run_step(app, 'restore'))
+            self.assertGreater((fonts / 'fonts/family').stat().st_mtime, OLD)
+            self.assertEqual((fonts / 'fonts').stat().st_mtime, OLD)
 
     def test_a_long_list_of_changed_files_is_cut_without_failing_the_step(self):
         # More output than a pipe holds: printing the first lines must not end the step
@@ -146,8 +375,26 @@ class RestoreMtimesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             git(tmp, 'init', '-q', tmp)
             commit(tmp, 'kept.rs', 'a')
-            self.assertIn('no cache marker', self.run_step(tmp, 'restore'))
+            self.assertEqual(self.run_step(tmp, 'restore').splitlines(),
+                             ['no cache marker: Cargo builds everything'])
             self.assertGreater(os.stat(Path(tmp, 'kept.rs')).st_mtime, OLD)
+
+    def test_invalid_mode_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            git(tmp, 'init', '-q', tmp)
+            commit(tmp, 'kept.rs', 'a')
+            self.run_step(tmp, 'record')
+            source, meta = Path(tmp, 'kept.rs'), Path(tmp, '.ci-cache-meta')
+            paths = [source, meta, *meta.iterdir()]
+            before = [path.stat().st_mtime_ns for path in paths]
+
+            for mode in ('invalid', '--help', ''):
+                with self.subTest(mode=mode):
+                    result = subprocess.run([sys.executable, '-I', str(SCRIPT), mode], cwd=tmp,
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('invalid mode', result.stderr)
+                    self.assertEqual([path.stat().st_mtime_ns for path in paths], before)
 
     def test_corrupt_ci_cache_meta_does_not_fail_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,18 +407,44 @@ class RestoreMtimesTests(unittest.TestCase):
             self.run_step(app, 'record')
             git(app, 'push', '-q', 'origin', 'HEAD:main')
             # Control: a valid marker with the same local origin succeeds and rewinds kept.rs.
+            checkout = app / '.ci-cache-meta/checkout'
+            checkout.write_bytes(checkout.read_bytes().ljust(64 * 1024, b'\n'))
             control_out = self.run_step(app, 'restore')
             self.assertNotIn('cannot be fetched', control_out)
             self.assertEqual(os.stat(app / 'kept.rs').st_mtime, OLD)
-            # Corrupt marker: leaves current mtime untouched and reports fetch failure.
+            # A corrupt marker leaves the current mtime untouched and prints a warning.
             fresh = Path(app, 'kept.rs').stat().st_mtime + 100
             os.utime(app / 'kept.rs', (fresh, fresh))
             before = os.stat(app / 'kept.rs').st_mtime
-            (app / '.ci-cache-meta' / 'commit').write_text('not-a-valid-sha\ntruncated\n', encoding='utf-8')
-            out = self.run_step(app, 'restore')
-            self.assertEqual(os.stat(app / 'kept.rs').st_mtime, before)
-            self.assertNotIn('no cache marker', out)
-            self.assertIn('cannot be fetched', out)
+            marker = app / '.ci-cache-meta/commit'
+            unknown_commit = '1' * len(marker.read_text().strip())
+            # An existing object that is not a commit, which the origin sends when it is asked for it.
+            git(origin, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+            tree = git(app, 'rev-parse', 'HEAD^{tree}')
+            for corrupt in ('main', 'not-a-valid-sha\ntruncated', 'abc\x00\n::error::injected', unknown_commit, tree):
+                with self.subTest(corrupt=corrupt):
+                    marker.write_bytes((corrupt + '\n').encode())
+                    out = self.run_step(app, 'restore')
+                    self.assertEqual(os.stat(app / 'kept.rs').st_mtime, before)
+                    label = corrupt if corrupt.isprintable() else ascii(corrupt)
+                    self.assertEqual(out.splitlines(), [
+                        f'::warning::cache commit {label} cannot be fetched: Cargo builds everything'
+                    ])
+
+            marker.write_bytes(git(app, 'rev-parse', 'HEAD').encode() + b'\n')
+            checkout.write_bytes(checkout.read_bytes().ljust(64 * 1024 + 1, b'\n'))
+            cases = [('exceeds 64 KiB', None), ('cannot be read', Path.mkdir)]
+            if hasattr(os, 'mkfifo'):
+                cases.insert(1, ('cannot be read', os.mkfifo))
+            for reason, replace in cases:
+                with self.subTest(reason=reason, replace=replace):
+                    if replace:
+                        checkout.unlink()
+                        replace(checkout)
+                    out = self.run_step(app, 'restore')
+                    warnings = [line for line in out.splitlines() if line.startswith('::warning::')]
+                    self.assertEqual(warnings, [f'::warning::cache marker {checkout.relative_to(app)} {reason}'])
+                    self.assertEqual((app / 'kept.rs').stat().st_mtime, before)
 
 
 if __name__ == '__main__':
