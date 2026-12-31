@@ -172,28 +172,47 @@ runs:
             echo "::error::tag-commit $target does not set the package version in Cargo.toml to $VERSION."
             exit 1
           fi
-          # GitHub leaves an existing tag where it is, whatever the target of the draft is.
-          exists="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
+        fi
+        # One query finds drafts and published releases. `gh release view` can answer "release not found" when its lookup of the draft failed.
+        draft="$(gh api graphql -f owner="${GH_REPO%%/*}" -f name="${GH_REPO#*/}" -f tag="$tag" \
+          -f query='query($owner: String!, $name: String!, $tag: String!) {
+            repository(owner: $owner, name: $name) { release(tagName: $tag) { isDraft } } }' \
+          --jq '.data.repository.release | if . == null then "none" else .isDraft end')" || draft=failed
+        case "$draft" in
+          true|none) ;;
+          false)
+            if [ "$ALLOW_PUBLISHED" != "true" ]; then
+              echo "::error::Release $tag is already published. Bump the version (cargo xtask version set) before pushing to release."
+              exit 1
+            fi
+            # A published release keeps its assets: updating one without retain would delete them first.
+            if [ "$RETAIN" != "true" ]; then
+              echo "::error::Release $tag is published: updating it needs retain: 'true', so its assets are not deleted."
+              exit 1
+            fi
+            ;;
+          *)
+            echo "::error::Could not look up release $tag, so nothing was created or changed. Run this job again."
+            exit 1
+            ;;
+        esac
+        # GitHub leaves an existing tag where it is, whatever the target of the draft is.
+        # Another run may add assets to a published release, whose tag stays on the commit it was published from.
+        if [ "$draft" != "false" ] || [ "$target" != "$GITHUB_SHA" ]; then
+          # A tag can have characters that end or change the path of a URL, such as '#' and '%'.
+          tag_path="$(jq -rn --arg tag "$tag" '$tag | split("/") | map(@uri) | join("/")')"
+          exists="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag_path" --jq '.[].ref')"
           if grep -qxF "refs/tags/$tag" <<<"$exists"; then
-            tagged="$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)"
+            tagged="$(gh api "repos/$GH_REPO/commits/tags/$tag_path" --jq .sha)"
             if [ "$tagged" != "$target" ]; then
-              echo "::error::The tag $tag is on $tagged, not on tag-commit $target. Delete the tag, or release another version."
+              echo "::error::The tag $tag is on $tagged, not on $target, the commit of this release. Delete the tag, or release another version."
               exit 1
             fi
           fi
         fi
         pre=()
         if [ "$PRERELEASE" = "true" ]; then pre=(--prerelease); fi
-        if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
-          if [ "$draft" != "true" ] && [ "$ALLOW_PUBLISHED" != "true" ]; then
-            echo "::error::Release $tag is already published. Bump the version (cargo xtask version set) before pushing to release."
-            exit 1
-          fi
-          # A published release keeps its assets: updating one without retain would delete them first.
-          if [ "$draft" != "true" ] && [ "$RETAIN" != "true" ]; then
-            echo "::error::Release $tag is published: updating it needs retain: 'true', so its assets are not deleted."
-            exit 1
-          fi
+        if [ "$draft" != "none" ]; then
           # Separate platform workflows share a draft; only remove all assets when this run owns them all.
           if [ "$RETAIN" != "true" ]; then
             echo "Updating draft $tag: replacing its assets"
@@ -221,7 +240,7 @@ runs:
           gh release create "$tag" --draft --title "$title" --target "$target" --notes-file "$notes" "${pre[@]}" -- *
         fi
         {
-          if [ "$draft" = "true" ] || [ -z "$draft" ]; then
+          if [ "$draft" != "false" ]; then
             echo "Draft release **$title** at \`${target::9}\`:"
           else
             echo "Release **$title** at \`${GITHUB_SHA::9}\`:"
