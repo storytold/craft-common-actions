@@ -8,9 +8,11 @@ description: >-
   the build and uses `save` to upload the target folder, with its permissions and file times, and
   the recorded inputs. The second job runs `restore` with the artifact ID, then builds. `restore`
   fails if the two jobs recorded different inputs. It does not compare files that no commit holds,
-  the environment, or the paths of the checkout, Cargo home, and target folder. Both jobs need the
-  same ones. Every local source file must be inside the workspace. The action leaves out any Cargo
-  build folder (`build.build-dir`) outside `path`.
+  uncommitted changes to tracked files, the environment, or the paths of the checkout, Cargo home,
+  and target folder. Both jobs need the same ones. If only the first job changes a tracked file,
+  Cargo can reuse the output built from that change in the second job. Every local source file must
+  be inside the workspace. The action leaves out any Cargo build folder (`build.build-dir`) outside
+  `path`.
 
   The first job can continue a build from a cache entry. It restores the entry, sets the file times
   (`actions/restore-mtimes`), and runs `prepare` with `restored-build: true`. `prepare` then accepts

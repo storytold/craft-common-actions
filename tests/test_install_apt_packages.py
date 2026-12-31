@@ -347,7 +347,7 @@ class PlainAptTests(unittest.TestCase):
                     called = step.get('uses', '') + step.get('run', '')
                     if not re.search(
                             r'actions/(install-(apt-packages|linux-deps|riscv64-cross)|freebsd-host-build|'
-                            r'packaging-lint|sign-rpms|draft-release)(/install\.sh|@|$)', called):
+                            r'windows-cross-build|packaging-lint|sign-rpms|draft-release)(/install\.sh|@|$)', called):
                         continue
                     timeouts = [int(minutes) for minutes in (job.get('timeout-minutes', ''),
                                                              step.get('timeout-minutes', ''))
