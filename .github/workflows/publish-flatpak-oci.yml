@@ -105,14 +105,22 @@ jobs:
               gh api "repos/$GH_REPO/contents/$file?ref=$sha" -H "Accept: application/vnd.github.raw+json" >"$dir/new/$file" || return 2
             done
             python3 -I - "$2" "$dir" <<'PY'
-          import sys, tomllib
+          import json, sys, tomllib
           from pathlib import Path
 
           version, root = sys.argv[1], Path(sys.argv[2])
 
           def read(side, name):
               path = root / side / name
-              return tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+              try:
+                  return tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+              except (OSError, ValueError) as error:
+                  print(f"{side} {name}: {error}", file=sys.stderr)
+                  sys.exit(2)
+
+          def same(left, right):
+              """Whether two files have the same values. In Python, true is equal to 1; in the text of JSON it is not."""
+              return json.dumps(left, sort_keys=True, default=repr) == json.dumps(right, sort_keys=True, default=repr)
 
           def packages(manifest):
               """The [package] and [workspace.package] tables that set a version."""
@@ -139,10 +147,14 @@ jobs:
           before = {table["version"] for table in packages(old).values()}
           if {table["version"] for table in packages(new).values()} != {version} or before == {version}:
               sys.exit(1)
+          # The packages that must have the version in the lock file: the root package and each path dependency that was changed.
+          required = {new["package"]["name"]} if new.get("package", {}).get("version") else set()
           earlier = own(old)
           for place, table in own(new).items():
-              if place in earlier and table["version"] == version:
+              if place in earlier and table["version"] == version != earlier[place]["version"]:
                   earlier[place]["version"] = version
+                  if isinstance(place, tuple):
+                      required.add(table.get("package", place[-1]))
 
           old_lock, new_lock = read("old", "Cargo.lock"), read("new", "Cargo.lock")
           # A package from a registry or from git has a source. The repository's own packages had the version in Cargo.toml.
@@ -153,11 +165,12 @@ jobs:
               if entry["name"] in released:
                   renamed[f"{entry['name']} {entry['version']}"] = f"{entry['name']} {version}"
                   entry["version"] = version
-          if members and not renamed:
+          outdated = {entry["name"] for entry in new_lock.get("package", []) if "source" not in entry and entry["version"] != version}
+          if members and not renamed or required & outdated:
               sys.exit(1)
           for entry in old_lock.get("package", []):
               entry["dependencies"] = [renamed.get(name, name) for name in entry.get("dependencies", [])]
-          sys.exit(old != new or lock_entries(old_lock) != lock_entries(new_lock))
+          sys.exit(not (same(old, new) and same(lock_entries(old_lock), lock_entries(new_lock))))
           PY
           }
           # Use the tagged commit or its parent if the commit only sets the release version.
