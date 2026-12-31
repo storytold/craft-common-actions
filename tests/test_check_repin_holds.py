@@ -198,6 +198,8 @@ class CheckRepinHoldsTests(unittest.TestCase):
             "a misspelled table": HOLDS.replace("[[hold]]", "[[holds]]"),
             "a misspelled key": HOLDS.replace("apps", "app"),
             "an app in capitals": HOLDS.replace("photocraft", "PhotoCraft"),
+            "an app with a space": HOLDS.replace("photocraft", "photocraft "),
+            "an app with its owner": HOLDS.replace("photocraft", "storytold/photocraft"),
             "apps as text": HOLDS.replace('["photocraft"]', '"photocraft"'),
         }.items():
             with self.subTest(name):

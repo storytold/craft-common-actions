@@ -45,6 +45,7 @@ LIBRARY = "craft-libs"
 HOLD_FILE = "repin-holds.toml"
 LIFTED = "workspace.metadata.craft-libs.lifted-holds"
 HOLD_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+APP_NAME = re.compile(r"[a-z0-9._-]+")  # A repository name without its owner, in lowercase.
 TEST_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SKIP_DIRS = {"target", "node_modules"}
 # What test_states reads of Rust code: an attribute's start, brackets, the end of an item and the name
@@ -114,8 +115,8 @@ def parse_holds(document):
         if type(hold["pr"]) is not int or not isinstance(hold["reason"], str):
             raise ValueError(f"hold {hold['id']}: pr is a number and reason is text")
         apps = hold["apps"]
-        if not isinstance(apps, list) or not all(isinstance(app, str) and app == app.lower() for app in apps):
-            raise ValueError(f"hold {hold['id']}: apps is a list of lowercase repository names")
+        if not isinstance(apps, list) or not all(isinstance(app, str) and APP_NAME.fullmatch(app) for app in apps):
+            raise ValueError(f"hold {hold['id']}: apps is a list of lowercase repository names without the owner")
     return holds
 
 
