@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -420,6 +421,13 @@ class GateWorkflowTests(unittest.TestCase):
                 actual.add(name)
         self.assertEqual(actual, expected)
 
+    def test_lint_checkout_fetches_pr_merge_parent(self):
+        checkout = next(s for s in JOBS['lint']['steps'] if str(s.get('uses', '')).startswith('actions/checkout@'))
+        self.assertEqual(
+            checkout['with'].get('fetch-depth'),
+            "${{ github.event_name == 'pull_request' && 2 || 1 }}",
+        )
+
     def test_manual_branch_saves_require_explicit_opt_in(self):
         # The approved condition token by token, in every job that writes: substrings were the gap,
         # since appending `|| true` keeps every one of them intact. Formatting stays free; a token
@@ -473,6 +481,73 @@ class GateWorkflowTests(unittest.TestCase):
                 with self.subTest(name=name, part=part):
                     actual = Expression({'inputs': {'artifact-name': name}, 'matrix': {'part': part}}).evaluate(condition)
                     self.assertEqual(bool(actual), bool(name) and part == 'test')
+
+
+class LockfileInvariantTests(unittest.TestCase):
+    """The lockfile checks compare with HEAD, so a staged change to Cargo.lock fails them too."""
+    PR_LINT = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(), Loader=yaml.BaseLoader)
+
+    def check_run(self, steps, name):
+        return next(s['run'] for s in steps if s.get('name') == name)
+
+    def test_the_plain_lockfile_checks_compare_with_head(self):
+        for job in ('build', 'gate'):
+            with self.subTest(job=job):
+                steps = [s for s in JOBS[job]['steps'] if s.get('name') == 'Lockfile unchanged']
+                self.assertTrue(steps)
+                for s in steps:
+                    self.assertEqual(s['run'], 'git diff --exit-code HEAD -- Cargo.lock')
+        runs = [s['run'] for j in self.PR_LINT['jobs'].values() for s in j['steps'] if s.get('name') == 'Lockfile unchanged']
+        self.assertEqual(runs, ['git diff --exit-code HEAD -- Cargo.lock'])
+
+    def test_the_build_checks_the_lockfile_after_the_after_archive_command(self):
+        names = [s.get('name') for s in JOBS['build']['steps']]
+        after = names.index('Lockfile unchanged after the after-archive command')
+        self.assertGreater(after, names.index('After the archive'))
+        self.assertEqual(JOBS['build']['steps'][after]['run'], 'git diff --exit-code HEAD -- Cargo.lock')
+
+    def test_a_staged_lockfile_change_fails_the_check(self):
+        command = 'git diff --exit-code HEAD -- Cargo.lock'
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                               cwd=directory, check=True, capture_output=True)
+            lock = Path(directory, 'Cargo.lock')
+            lock.write_text('version = 4\n')
+            git('init', '-q')
+            git('add', 'Cargo.lock')
+            git('commit', '-q', '-m', 'lock')
+            def check(text):
+                return subprocess.run(['bash', '-c', text], cwd=directory, capture_output=True).returncode
+            self.assertEqual(check(command), 0)
+            lock.write_text('version = 4\n# changed\n')
+            git('add', 'Cargo.lock')
+            self.assertNotEqual(check(command), 0)
+            # The old, unstaged-only check passed this same state.
+            self.assertEqual(check('git diff --exit-code -- Cargo.lock'), 0)
+
+
+class GateCommandTests(unittest.TestCase):
+    STEP = RUN_STEP
+
+    def run_gate(self, command):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory, 'ran')
+            status, out, _, _ = run_script(self.STEP['run'], {'GATE': command.replace('MARK', f"touch '{marker}'"),
+                                                              'GATE_TIMEOUT': '0'}, directory)
+            return status, out, marker.exists()
+
+    def test_a_whitespace_only_command_is_refused(self):
+        for command in ('   ', '\n\t', ' \n '):
+            with self.subTest(command=repr(command)):
+                status, out, ran = self.run_gate(command)
+                self.assertEqual(status, 1, out)
+                self.assertIn('::error::', out)
+                self.assertFalse(ran)
+
+    def test_a_command_with_words_runs(self):
+        status, out, ran = self.run_gate('MARK')
+        self.assertEqual((status, ran), (0, True), out)
 
 
 class GateTimeoutTests(unittest.TestCase):
@@ -544,7 +619,7 @@ class CargoStallTests(unittest.TestCase):
     settings are not the defaults. Every command that may run cargo needs such a setting."""
 
     def seconds(self, run, **env):
-        """What the command sees in HTTP_TIMEOUT."""
+        """What the command prints, normally the HTTP_TIMEOUT it sees."""
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run],
@@ -571,6 +646,56 @@ class CargoStallTests(unittest.TestCase):
                 self.assertRegex(self.seconds(run, **env), r'^[1-9][0-9]*$')
                 self.assertEqual(self.seconds(run, HTTP_TIMEOUT='7', **env), '7')
 
+    def test_the_git_dependency_checks_keep_cargos_transport(self):
+        # From Rust 1.101 cargo fetches with the `git` command, which HTTP_TIMEOUT does not end.
+        name = 'CARGO_NET_GIT_FETCH_WITH_CLI'
+        action = yaml.load((ROOT / 'actions/check-git-sources/action.yml').read_text(), Loader=yaml.BaseLoader)
+        env = {'CHECK_PATH': f'-cimport os; print(os.environ.get("{name}", "unset"))', 'WORKSPACE_DIR': '.', 'ALLOWED_PREFIX': ''}
+        for value, expected in (('', 'false'), ('true', 'true')):
+            self.assertEqual(self.seconds(action['runs']['steps'][0]['run'], **env, **{name: value}), expected)
+        for workflow, job in (('release', 'git-sources'), ('nightly-unix', 'git-sources'), ('nightly-unsigned', 'git-sources'),
+                              ('nightly-windows', 'git-sources')):
+            with self.subTest(workflow=workflow):
+                jobs = yaml.load((ROOT / f'.github/workflows/{workflow}.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)['jobs']
+                self.assertEqual(jobs[job].get('env', {}).get(name), 'false')
+
+    def test_the_gate_and_setup_commands_keep_cargos_transport(self):
+        name = 'CARGO_NET_GIT_FETCH_WITH_CLI'
+        show = f'echo "${{{name}-unset}}"'
+        for title, run, env in (('gate', RUN_STEP['run'], {'GATE': show, 'GATE_TIMEOUT': '0'}),
+                                ('caller setup', step('Caller setup')['run'], {'SETUP': show})):
+            for value, expected in (('', 'false'), ('true', 'true')):
+                with self.subTest(title, value=value):
+                    self.assertEqual(self.seconds(run, **env, **{name: value}), expected)
+
+    def test_callers_of_the_reusable_workflows_choose_cargos_transport(self):
+        # A reusable workflow does not get its caller's workflow-level `env`, so an input sets it.
+        name = 'CARGO_NET_GIT_FETCH_WITH_CLI'
+        for file, job_id, title in (('sonarcloud', 'build', 'Build instrumented test archive'),
+                                    ('sonarcloud', 'sonarcloud', 'Fetch locked Rust dependencies'),
+                                    ('sonarcloud', 'sonarcloud', 'Generate Rust coverage'),
+                                    ('freebsd', 'host-build', 'Build the workspace and its tests')):
+            workflow = yaml.load((ROOT / f'.github/workflows/{file}.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+            job = workflow['jobs'][job_id]
+            run = next(s for s in job['steps'] if s.get('name') == title)['run']
+            for value in ('false', 'true'):
+                with self.subTest(workflow=file, step=title, value=value), tempfile.TemporaryDirectory() as directory:
+                    for tool, text in (('cargo', f'#!/bin/sh\necho "${{{name}-unset}}" >> "$CALLS"\n'), ('jq', '#!/bin/sh\n')):
+                        Path(directory, tool).write_text(text, encoding='utf-8')
+                        Path(directory, tool).chmod(0o755)
+                    log = Path(directory, 'calls')
+                    setting = {**workflow['env'], **job.get('env', {})}[name]
+                    result = subprocess.run(
+                        ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=directory,
+                        capture_output=True, text=True, timeout=60,
+                        env={**os.environ, 'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}', 'CALLS': str(log),
+                             name: setting.replace('${{ inputs.cargo-git-fetch-with-cli }}', value),
+                             'RUNNER_TEMP': directory, 'GITHUB_OUTPUT': str(Path(directory, 'output')),
+                             'CARGO_FEATURES': '', 'SQLX_OFFLINE_INPUT': 'false', 'RUST_TEST_THREADS_INPUT': '',
+                             'COVERAGE_IGNORE': '', 'CARGO_BUILD_EXTRA_ARGS': '', 'CARGO_BUILD_TARGET': 'x86_64-unknown-freebsd'})
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(set(log.read_text(encoding='utf-8').splitlines()), {value})
+
     def test_every_other_job_that_runs_cargo_has_a_network_timeout(self):
         # cargo at the start of a command, so not under `timeout`, or an app's build script.
         cargo = re.compile(r'''(?m)(?:^|[;|&({]|\b(?:if|then|do)\b)\s*(?:\w+=\S*\s+)*cargo(?:\s+\+\S+)?\s+[a-z]'''
@@ -586,13 +711,182 @@ class CargoStallTests(unittest.TestCase):
                 if not cargo.search(runs) and not any(name.startswith('CARGO_') for name in env):
                     continue
                 found += 1
+                # pr-lint.yml runs cargo through gate-run, which sets it. In the job's `env` it would
+                # change the key of the gate's cache, which that job restores.
+                own_transport = path.name != 'pr-lint.yml' and not path.name.startswith(('release', 'nightly'))
                 with self.subTest(workflow=path.name, job=job_id):
                     self.assertRegex(env.get('HTTP_TIMEOUT', ''), r'^[1-9][0-9]*$')
+                    if own_transport:
+                        expected = 'false'
+                        if 'workflow_call' in workflow['on']:
+                            expected = '${{ inputs.cargo-git-fetch-with-cli }}'
+                            option = workflow['on']['workflow_call']['inputs']['cargo-git-fetch-with-cli']
+                            # GitHub refuses a value that is not a boolean.
+                            self.assertEqual((option['type'], option['default']), ('boolean', 'false'))
+                        self.assertEqual(env.get('CARGO_NET_GIT_FETCH_WITH_CLI'), expected)
                     # A virtual machine's guest sees only the variables its step forwards.
                     for s in job.get('steps', []):
+                        if own_transport:
+                            self.assertNotIn('CARGO_NET_GIT_FETCH_WITH_CLI', s.get('env', {}))
                         if 'envs' in s.get('with', {}):
                             self.assertIn('HTTP_TIMEOUT', s['with']['envs'].split())
+                            if own_transport:
+                                # The `git` command, when the caller chooses it, has limits of its own.
+                                self.assertLessEqual({'CARGO_NET_GIT_FETCH_WITH_CLI', *GitStallTests.SETTINGS},
+                                                     set(s['with']['envs'].split()))
         self.assertGreater(found, 0)
+
+
+class GitStallTests(unittest.TestCase):
+    """git waits on a stalled transfer forever unless GIT_HTTP_LOW_SPEED_LIMIT and _TIME are set."""
+
+    SETTINGS = {k: v for k, v in WORKFLOW['env'].items() if k.startswith('GIT_HTTP_')}
+    ADVERTISEMENT = (b'001e# service=git-upload-pack\n0000000eversion 2\n000cls-refs\n0012fetch=shallow\n'
+                     b'0017object-format=sha1\n0000')
+
+    def test_every_reusable_workflow_with_a_checkout_ends_a_stalled_transfer(self):
+        self.assertEqual(set(self.SETTINGS), {'GIT_HTTP_LOW_SPEED_LIMIT', 'GIT_HTTP_LOW_SPEED_TIME'})
+        checked = []
+        for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
+            if path.name.startswith(('release', 'nightly', 'flatpak-oci', 'regression-verify-release')):
+                continue
+            workflow = yaml.load(path.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+            steps = [s for job in workflow['jobs'].values() for s in job.get('steps', [])]
+            if 'workflow_call' not in workflow['on'] or not any(
+                    s.get('uses', '').startswith('actions/checkout@') for s in steps):
+                continue
+            checked.append(path.name)
+            with self.subTest(workflow=path.name):
+                self.assertEqual({k: workflow.get('env', {}).get(k) for k in self.SETTINGS}, self.SETTINGS)
+        self.assertIn('gate.yml', checked)
+        self.assertIn('sonarcloud.yml', checked)
+
+    def fetch(self, stall):
+        """Fetches a commit as actions/checkout does, with the gate's limit held for 2 s, from a server that
+        stops at `stall`. Returns the exit status, git's output and the requests."""
+        requests = []
+        release = threading.Event()
+        advertisement = self.ADVERTISEMENT
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def start(self, kind):
+                self.send_response(200)
+                self.send_header('Content-Type', f'application/x-git-upload-pack-{kind}')
+                self.end_headers()
+
+            def do_GET(self):
+                requests.append('GET')
+                self.start('advertisement')
+                if stall != 'trickle':
+                    self.wfile.write(advertisement)
+                    return
+                try:
+                    while not release.wait(0.1):
+                        self.wfile.write(b'x' * 200)
+                        self.wfile.flush()
+                except OSError:  # git gave up.
+                    pass
+
+            def do_POST(self):
+                requests.append('POST')
+                if stall == 'pack':
+                    self.start('result')
+                    self.wfile.write(b'000dpackfile\n0011\x01PACK\0\0\0\x02\0\0\0\x05')
+                    self.wfile.flush()
+                release.wait()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with tempfile.TemporaryDirectory() as directory:
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith('GIT_') and not k.lower().endswith('_proxy')}
+            env.update(self.SETTINGS, GIT_HTTP_LOW_SPEED_TIME='2', GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0')
+            subprocess.run(['git', 'init', '-q', directory], check=True, env=env)
+            # The timeout only ends a git that waits forever, which fails the test.
+            result = subprocess.run(
+                ['git', '-C', directory, '-c', 'protocol.version=2', 'fetch', '--no-tags', '--depth=1',
+                 f'http://127.0.0.1:{server.server_port}/app.git', f'+{"1" * 40}:refs/remotes/pull/1/merge'],
+                env=env, capture_output=True, text=True, timeout=120)
+        return result.returncode, result.stderr, requests
+
+    def test_git_ends_a_stalled_or_nearly_stalled_fetch(self):
+        for stall, requests in (('trickle', ['GET']), ('answer', ['GET', 'POST']), ('pack', ['GET', 'POST'])):
+            with self.subTest(stall):
+                status, out, seen = self.fetch(stall)
+                self.assertNotEqual(status, 0, out)
+                self.assertIn('Operation too slow', out)
+                self.assertEqual(seen, requests, out)
+
+    def test_the_pull_request_lint_fetches_history_again_after_a_failure(self):
+        workflow = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+        run = next(s for s in workflow['jobs']['lint']['steps'] if s.get('id') == 'merge')['run']
+        # The stand-in's fetch fails `FAILURES` times and leaves the repository shallow. The command
+        # after the fetch ends the script with 7.
+        git = ('#!/bin/sh\nif [ "$2" = --is-shallow-repository ]; then echo true; exit; fi\n'
+               'if [ "$1" != fetch ]; then exit 7; fi\necho "$*" >> "$CALLS"\n'
+               '[ "$(wc -l < "$CALLS")" -gt "$FAILURES" ]\n')
+        for failures, status, calls in ((0, 7, 1), (1, 7, 2), (2, 7, 3), (9, 1, 3)):
+            with self.subTest(failures=failures), tempfile.TemporaryDirectory() as directory:
+                for name, text in (('git', git), ('sleep', '#!/bin/sh\n')):
+                    Path(directory, name).write_text(text, encoding='utf-8')
+                    Path(directory, name).chmod(0o755)
+                log = Path(directory, 'calls')
+                result = subprocess.run(
+                    ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=directory,
+                    capture_output=True, text=True, timeout=60,
+                    env={**os.environ, 'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}', 'CALLS': str(log),
+                         'FAILURES': str(failures), 'HEAD_SHA': '1' * 40, 'BRANCH': 'main'})
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                fetches = log.read_text(encoding='utf-8').splitlines()
+                self.assertEqual(fetches, [fetches[0]] * calls)
+                self.assertIn('--unshallow origin ' + '1' * 40, fetches[0])
+
+    def test_the_pull_request_lint_recovers_when_the_failed_fetch_completed_the_history(self):
+        workflow = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+        run = next(s for s in workflow['jobs']['lint']['steps'] if s.get('id') == 'merge')['run']
+        real = shutil.which('git')
+        # The real git, but the first fetch reports a failure after it has fetched everything. The
+        # command after the fetch ends the script with 7.
+        git = ('#!/bin/sh\nif [ "$1" = fetch ]; then\n  echo "$*" >> "$CALLS"\n  "$REAL_GIT" "$@" || exit\n'
+               '  [ "$(wc -l < "$CALLS")" -gt 1 ]\n  exit\nfi\n'
+               'if [ "$2" = --is-shallow-repository ]; then exec "$REAL_GIT" "$@"; fi\nexit 7\n')
+        with tempfile.TemporaryDirectory() as directory:
+            env = {**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
+                   'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
+                   'GIT_AUTHOR_NAME': 'a', 'GIT_AUTHOR_EMAIL': 'a@example.com',
+                   'GIT_COMMITTER_NAME': 'a', 'GIT_COMMITTER_EMAIL': 'a@example.com'}
+
+            def call(*args):
+                return subprocess.run([real, *args], check=True, env=env, capture_output=True, text=True).stdout.strip()
+
+            source, clone, tools = (Path(directory, name) for name in ('source', 'clone', 'tools'))
+            call('init', '-q', '-b', 'main', str(source))
+            call('-C', str(source), 'config', 'uploadpack.allowFilter', 'true')
+            for subject in ('one', 'two', 'three'):
+                call('-C', str(source), 'commit', '-q', '--allow-empty', '-m', subject)
+            call('clone', '-q', '--depth=1', source.as_uri(), str(clone))
+            self.assertEqual(call('-C', str(clone), 'rev-parse', '--is-shallow-repository'), 'true')
+            tools.mkdir()
+            for name, text in (('git', git), ('sleep', '#!/bin/sh\n')):
+                Path(tools, name).write_text(text, encoding='utf-8')
+                Path(tools, name).chmod(0o755)
+            log = Path(directory, 'calls')
+            result = subprocess.run(
+                ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=clone,
+                capture_output=True, text=True, timeout=60,
+                env={**env, 'PATH': f'{tools}{os.pathsep}{env["PATH"]}', 'CALLS': str(log), 'REAL_GIT': real,
+                     'HEAD_SHA': call('-C', str(source), 'rev-parse', 'HEAD'), 'BRANCH': 'main'})
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+            self.assertEqual(['--unshallow' in line.split() for line in log.read_text(encoding='utf-8').splitlines()],
+                             [True, False])
+            self.assertEqual(call('-C', str(clone), 'rev-list', '--count', 'refs/remotes/origin/main'), '3')
 
 
 @unittest.skipUnless(os.environ.get('RUN_NATIVE_CARGO_FIXTURE') == '1', 'native Cargo fixture opt-in')
@@ -661,7 +955,35 @@ class CallerEnvironmentTests(unittest.TestCase):
             return result.returncode, github_env.read_text().splitlines()
 
     def test_the_step_reads_its_inputs_from_env(self):
-        self.assertEqual(set(self.STEP['env']), {'ALL', 'LINUX', 'WINDOWS', 'DEV_DEBUG', 'DEV_STRIP'})
+        self.assertEqual(set(self.STEP['env']), {'ALL', 'LINUX', 'WINDOWS', 'DEV_DEBUG', 'DEV_STRIP', 'DEV_CGU'})
+
+    def test_dev_cgu_sets_codegen_units(self):
+        self.assertEqual(self.run_step(DEV_CGU='32'), (0, ['CARGO_PROFILE_DEV_CODEGEN_UNITS=32']))
+
+    def test_dev_cgu_is_overridden_by_caller_env(self):
+        rc, lines = self.run_step('Linux', DEV_CGU='32', ALL='CARGO_PROFILE_DEV_CODEGEN_UNITS=16',
+                                 LINUX='CARGO_PROFILE_DEV_CODEGEN_UNITS=8')
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines, [
+            'CARGO_PROFILE_DEV_CODEGEN_UNITS=32',
+            'CARGO_PROFILE_DEV_CODEGEN_UNITS=16',
+            'CARGO_PROFILE_DEV_CODEGEN_UNITS=8',
+        ])
+
+    def test_dev_cgu_defaults_to_no_setting(self):
+        rc, lines = self.run_step()
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(line.startswith('CARGO_PROFILE_DEV_CODEGEN_UNITS=') for line in lines))
+
+    def test_dev_cgu_rejects_non_integer_zero_and_negative(self):
+        for value in ('abc', '0', '-4', '32x', '4294967296', '99999999999999999999'):
+            with self.subTest(value=value):
+                rc, lines = self.run_step(DEV_CGU=value)
+                self.assertEqual(rc, 1)
+                self.assertFalse(any(line.startswith('CARGO_PROFILE_DEV_CODEGEN_UNITS=') for line in lines))
+
+    def test_dev_cgu_accepts_u32_max(self):
+        self.assertEqual(self.run_step(DEV_CGU='4294967295'), (0, ['CARGO_PROFILE_DEV_CODEGEN_UNITS=4294967295']))
 
     def test_writes_shared_and_per_os_lines(self):
         inputs = {'ALL': 'A=1\n\nB=two words', 'LINUX': 'ONLY_LINUX=1', 'WINDOWS': 'ONLY_WINDOWS=1',
@@ -860,6 +1182,20 @@ class WarmSplitTests(unittest.TestCase):
         trim = next(s for s in JOBS['warm-merge']['steps'] if s.get('name') == 'Trim the cache entry to this build')
         self.assertEqual(trim['if'], "env.CRAFT_CACHE_UNITS != '' && steps.unpack.outputs.skip == 'false'")
         self.assertEqual(trim['continue-on-error'], 'true')
+
+    def test_the_merge_leg_records_the_files_that_the_warm_legs_modified(self):
+        legs = graph(cache_workspace_crates=True, **SPLIT)
+        warm = leg(legs, 'cache warm 1/3 (ubuntu-24.04)')
+        names = [name for name, _, _ in warm]
+        order = [names.index(name) for name in ('Gate', 'Record the modified files', 'Add the list of modified files',
+                                                "Upload the build's files")]
+        self.assertEqual(order, sorted(order))
+        merge = leg(legs, 'cache warm (ubuntu-24.04)')
+        self.assertEqual(ran(merge, 'Record the cache commit')[0]['modified-lists'],
+                         ran(merge, "Download the warm legs' files")[0]['path'])
+        warm = leg(graph(**SPLIT), 'cache warm 1/3 (ubuntu-24.04)')
+        self.assertIsNone(ran(warm, 'Record the modified files'))
+        self.assertIsNone(ran(warm, 'Add the list of modified files'))
 
     def test_the_merge_leg_saves_in_an_explicit_step_only_after_a_merge(self):
         steps = JOBS['warm-merge']['steps']
@@ -2995,6 +3331,14 @@ class ShardInputTests(unittest.TestCase):
                 self.assertEqual((status, outputs), (1, []))
                 self.assertIn(message, out)
 
+    def test_a_whitespace_only_shard_command_is_refused_like_an_empty_one(self):
+        for shard in ('', '  ', ' \t\n '):
+            with self.subTest(shard=shard):
+                status, out, outputs = self.run_step(shard=shard)
+                self.assertEqual((status, outputs), (1, []))
+                self.assertIn('test-shards needs shard-command', out)
+        self.assertEqual(self.run_step(shard='cargo nextest run')[0], 0)
+
     def test_an_archive_without_shards_is_an_error(self):
         # The select job runs for an archive-command alone, so the step can refuse it.
         self.assertIn("inputs.archive-command != ''", JOBS['select']['if'])
@@ -3448,13 +3792,23 @@ class ShardEnvironmentTests(unittest.TestCase):
 class ResultTests(unittest.TestCase):
     STEP = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
 
-    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', ran='', log=False):
+    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', ran='', log=False, select='success'):
         with tempfile.TemporaryDirectory() as directory:
             for marker, leg_status in markers.items():
                 Path(directory, marker).write_text(leg_status + '\n')
             status, out, _, _ = run_script(self.STEP['run'], {'RESULT': directory, 'OS': os, 'SHARDS': shards,
-                                                              'BUILD': build, 'RAN': ran})
+                                                              'BUILD': build, 'RAN': ran, 'SELECT_RESULT': select})
             return (status, re.findall(r'::error::(.*)', out)) + ((out,) if log else ())
+
+    def test_a_select_that_did_not_pass_fails_the_result_at_once(self):
+        # The legs' markers all passed, but the selection that chose them did not: nothing is trusted.
+        shards = {f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)}
+        for select in ('failure', 'cancelled', ''):
+            with self.subTest(select=select):
+                status, errors = self.run_step(shards, select=select)
+                self.assertEqual(status, 1)
+                self.assertEqual(len(errors), 1)
+                self.assertIn('select did not pass', errors[0])
 
     def test_passes_when_every_shard_passed(self):
         self.assertEqual(self.run_step({f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)}), (0, []))
@@ -4077,14 +4431,17 @@ class MainCiTurnTests(unittest.TestCase):
             context['github'].update(workflow='CI', ref=f'refs/heads/{ref}', run_id=run_id)
             return Expression(context)(concurrency['group'].strip())
 
-        # A newer push queues behind the older run's turn (replacing only a queued one)...
-        self.assertEqual(group(1), group(2))
+        turn = {'main_ci_interval_minutes': 30}
+        # With an interval, a newer push queues behind the older run's turn (replacing only a queued one)...
+        self.assertEqual(group(1, **turn), group(2, **turn))
         # ...but never the turn of another gate call in the same run,
-        self.assertNotEqual(group(1), group(1, os='["windows-latest"]'))
-        self.assertNotEqual(group(1), group(1, cache_name='wasm'))
+        self.assertNotEqual(group(1, **turn), group(1, os='["windows-latest"]', **turn))
+        self.assertNotEqual(group(1, **turn), group(1, cache_name='wasm', **turn))
         # nor anything in runs the turn does not apply to.
-        self.assertNotEqual(group(1, event='pull_request', ref='1/merge'), group(2, event='pull_request', ref='1/merge'))
+        self.assertNotEqual(group(1, event='pull_request', ref='1/merge', **turn), group(2, event='pull_request', ref='1/merge', **turn))
         self.assertNotEqual(group(1, main_ci_interval_minutes=0), group(2, main_ci_interval_minutes=0))
+        # The default (0) gives each push its own group, so no main commit is superseded.
+        self.assertNotEqual(group(1), group(2))
 
     def test_neither_turn_entry_point_cancels_a_started_turn(self):
         # A newer push may only replace a queued turn; cancelling a started one left nightly commits without CI.

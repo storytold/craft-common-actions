@@ -82,12 +82,17 @@ def check_packaged_release():
     work = Path(tempfile.mkdtemp(prefix="release-regression-", dir=os.environ["RUNNER_TEMP"]))
     results = work / "results"
     append_github_file("GITHUB_OUTPUT", [f"evidence-path={results}"])
-    return cli.main([
+    code = cli.main([
         "check-release", "--manifest=" + os.environ["REGRESSION_MANIFEST"], f"--target={target}",
         "--artifacts-dir", os.environ["CRAFT_ARTIFACTS_DIR"], "--artifact-glob", artifact, pattern,
-        "--output", str(results), "--github-output", "--restore-executable-modes",
+        "--output", str(results), "--restore-executable-modes",
         *macos_release_options(target),
     ])
+    if code == 0:
+        approval = work / f"approval-{target}.json"
+        approval.write_bytes((results / "candidate.json").read_bytes())
+        append_github_file("GITHUB_OUTPUT", [f"approval-path={approval}"])
+    return code
 
 
 def collect_packaged_release_evidence():
@@ -104,12 +109,16 @@ def collect_packaged_release_evidence():
 
     for target in targets:
         artifact = RELEASE_PACKAGES[target][2]
-        key = "APPROVED_" + target.replace("-", "_").upper()
         if target == "macos-arm64" and legacy_macos:
-            key = "APPROVED_LEGACY_MACOS"
-        raw = os.environ[key]
-        require(raw, f"{target} produced no approved candidate")
-        inventory = validate_candidate(parse_json(raw, target), app=app)
+            raw = os.environ.get("APPROVED_LEGACY_MACOS")
+            require(raw, f"{target} produced no approved candidate")
+            candidate = parse_json(raw, target)
+        else:
+            root = Path(os.environ["CRAFT_APPROVALS_DIR"]).resolve()
+            path = root / f"approval-{target}.json"
+            require(path.is_file(), f"{target} produced no approved candidate")
+            candidate, _ = read_json(file_within(root, path, f"{target} approval"))
+        inventory = validate_candidate(candidate, app=app)
         require(inventory["revision"] == source, f"{target} tested a different source commit")
         require(inventory["artifacts"].keys() == {artifact}, f"{target} approved unexpected package IDs")
         artifacts.update(inventory["artifacts"])

@@ -54,14 +54,14 @@ jobs:
           name: release-linux-${{ matrix.arch }}
           path: dist/linux
 
-      - name: Configure apt mirrors
-        uses: storytold/craft-common-actions/actions/configure-apt-mirrors@main
-
       - name: Install Flatpak and Skopeo
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder librsvg2-common skopeo
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        uses: $/actions/install-apt-packages
+        with:
+          cache: false
+          packages: flatpak flatpak-builder librsvg2-common skopeo
+
+      - name: Allow unprivileged user namespaces for the Flatpak sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Add Flathub Remote
         run: flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo

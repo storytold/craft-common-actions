@@ -40,9 +40,7 @@ runs:
         ARCHIVE: ${{ steps.archive.outputs.archive }}
       run: |
         source "$GITHUB_ACTION_PATH/../verified-tool-download/download.sh"
-        sudo "$GITHUB_ACTION_PATH/../configure-apt-mirrors/configure-apt-mirrors.sh"
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends shellcheck desktop-file-utils appstream libxml2-utils python3-yaml
+        "$GITHUB_ACTION_PATH/../install-apt-packages/install.sh" shellcheck desktop-file-utils appstream libxml2-utils python3-yaml
         if [[ "$ACTIONLINT_VERSION" != "1.7.12" ]]; then
           version="$ACTIONLINT_VERSION"
           archive_name="actionlint_${version}_linux_amd64.tar.gz"
@@ -73,6 +71,16 @@ runs:
         fi
         if [ -n "$sh_files" ]; then
           shellcheck $sh_files
+        fi
+
+    - name: Shared deb/rpm postinst
+      shell: bash
+      run: |
+        shared="$GITHUB_ACTION_PATH/../../scripts/linux-postinst.sh"
+        if grep -qsF 'Source: storytold/craft-common-actions scripts/linux-postinst.sh' packaging/linux/postinst.sh \
+          && ! cmp -s "$shared" packaging/linux/postinst.sh; then
+          echo "::error file=packaging/linux/postinst.sh::differs from scripts/linux-postinst.sh in storytold/craft-common-actions; copy that file unchanged"
+          exit 1
         fi
 
     - name: AppImage AppRun desktop integration
@@ -106,11 +114,15 @@ runs:
     - name: PowerShell
       shell: pwsh
       run: |
-        foreach ($f in Get-ChildItem packaging/windows/*.ps1) {
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
-          if ($errors) { $errors | ForEach-Object { Write-Output "::error file=$($f.Name)::$_" }; exit 1 }
-          Write-Output "ok $($f.Name)"
+        if (Test-Path ./packaging/windows) {
+          foreach ($f in Get-ChildItem packaging/windows/*.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { $errors | ForEach-Object { Write-Output "::error file=$($f.Name)::$_" }; exit 1 }
+            Write-Output "ok $($f.Name)"
+          }
+        } else {
+          Write-Output "::notice::packaging/windows is absent; skipping PowerShell checks"
         }
         if (Test-Path ./packaging/windows/check-icons.ps1) {
           ./packaging/windows/check-icons.ps1

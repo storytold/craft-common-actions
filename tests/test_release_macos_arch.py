@@ -236,20 +236,12 @@ class MacosArchitecturesTests(unittest.TestCase):
         self.assertEqual(evidence_upload['with']['name'], 'macos-regression-results-${{ github.run_attempt }}')
         self.assertEqual(evidence_upload['with']['path'], '${{ steps.macos-regression.outputs.evidence-path }}')
         self.assertNotIn('if', upload)
-        self.assertEqual(
-            upload['with']['overwrite'],
-            "${{ github.run_attempt > 1 && env.REGRESSION_MANIFEST != '' }}",
-        )
+        self.assertIn("steps.macos-regression.outputs.approved-candidate", upload['with']['overwrite'])
         self.assertIn("matrix.arch == 'universal'", check['if'])
         self.assertIn('exec python3 -B', check['run'])
         self.assertIn('macos', draft['needs'])
         self.assertIn('package-regression', draft['needs'])
         self.assertIn('web-optimize', draft['needs'])
-        self.assertEqual(
-            draft['if'],
-            "${{ inputs.photocraft-024-draft-id == '' && (!inputs.dry-run && !cancelled() && "
-            "!contains(needs.*.result, 'failure')) && (inputs.macos-regression-manifest == '' || needs.macos.result == 'success') }}",
-        )
         self.assertEqual(MACOS['outputs']['approved-regression-candidate'], '${{ steps.macos-regression.outputs.approved-candidate }}')
 
         system = platform.system()
@@ -313,24 +305,26 @@ sys.exit(int(not passed))
                               RUNNER_TEMP=str(root), GITHUB_OUTPUT=str(config_output),
                               CRAFT_RELEASE_MANIFESTS='{"macos-arm64": "catalog.json"}',
                               LEGACY_MACOS_MANIFEST='', REGRESSION_RUNNER_CLASS='fixture', REGRESSION_BASELINE='')
-            for event, dry_run, staged, allowed in (
-                ('schedule', 'true', 'false', True),
-                ('workflow_dispatch', 'false', 'false', False),
-                ('workflow_dispatch', 'false', 'true', True),
+            macos_catalog = {'macos-arm64': 'catalog.json'}
+            for event, dry_run, staged, catalogs, allowed in (
+                ('schedule', 'true', 'false', macos_catalog, True),
+                ('workflow_dispatch', 'false', 'false', macos_catalog, False),
+                ('workflow_dispatch', 'false', 'true', macos_catalog, True),
+                ('workflow_dispatch', 'false', 'false', {}, True),
             ):
-                with self.subTest(event=event, dry_run=dry_run, staged=staged):
+                with self.subTest(event=event, dry_run=dry_run, staged=staged, catalogs=catalogs):
                     config_output.unlink(missing_ok=True)
                     result = subprocess.run(
                         ['bash', '-euo', 'pipefail', '-c', configure['run']], cwd=root,
                         env=dict(config_env, GITHUB_EVENT_NAME=event, CRAFT_RELEASE_DRY_RUN=dry_run,
-                                 CRAFT_STAGE_FLATPAK_OCI=staged),
+                                 CRAFT_STAGE_FLATPAK_OCI=staged, CRAFT_RELEASE_MANIFESTS=json.dumps(catalogs)),
                         capture_output=True, text=True, timeout=10,
                     )
                     if allowed:
                         self.assertEqual(result.returncode, 0, result.stderr)
                         plan = dict(line.split('=', 1) for line in config_output.read_text().splitlines())
-                        self.assertEqual(json.loads(plan['package-manifests']), {'macos-arm64': 'catalog.json'})
-                        self.assertEqual(bool(plan['package-matrix']), dry_run == 'false')
+                        self.assertEqual(json.loads(plan['package-manifests']), catalogs)
+                        self.assertEqual(bool(plan['package-matrix']), bool(catalogs) and dry_run == 'false')
                     else:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn('set stage-flatpak-oci', result.stderr)
@@ -412,36 +406,130 @@ sys.exit(int(not passed))
                 'linux-x64-appimage': {'path': 'demo.AppImage', 'sha256': hashlib.sha256(b'linux').hexdigest()},
             }
             linux = dict(mac, artifacts=linux_artifact)
-            require_candidate = next(s for s in draft['steps'] if s.get('name') == 'Require approved regression evidence')
-            for legacy, catalogs, mac_output, linux_output, expected in (
-                ('catalog.json', {}, '', '', mac['artifacts']),
-                ('catalog.json', {'linux-x64': 'linux.json'}, '', json.dumps(linux),
-                 {**mac['artifacts'], **linux_artifact}),
-                ('', {'macos-arm64': 'catalog.json', 'linux-x64': 'linux.json'}, json.dumps(mac), json.dumps(linux),
-                 {**mac['artifacts'], **linux_artifact}),
-                ('', {'macos-arm64': 'catalog.json'}, '', '', None),
-                ('catalog.json', {'linux-x64': 'linux.json'}, '', '', None),
+            legacy_gate = next(s for s in draft['steps'] if s.get('name') == 'Require approved regression evidence')
+            for approval in ('', json.dumps(mac)):
+                with self.subTest(legacy_approval=bool(approval)):
+                    legacy = subprocess.run(
+                        ['bash', '-euo', 'pipefail', '-c', legacy_gate['run']], cwd=root,
+                        env=dict(env, APPROVED_CANDIDATE=approval), capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(legacy.returncode, int(not approval), legacy.stderr)
+                    if not approval:
+                        self.assertIn('produced no approved candidate', legacy.stderr)
+
+            combine = next(s for s in draft['steps'] if s.get('name') == 'Combine approved package inventories')
+            approvals = runner_temp / 'approvals'
+            for legacy, catalogs, mac_approval, linux_approval, expected, missing in (
+                ('catalog.json', {'linux-x64': 'linux.json'}, mac, linux,
+                 {**mac['artifacts'], **linux_artifact}, ''),
+                ('', {'macos-arm64': 'catalog.json', 'linux-x64': 'linux.json'}, mac, linux,
+                 {**mac['artifacts'], **linux_artifact}, ''),
+                ('', {'macos-arm64': 'catalog.json', 'linux-x64': 'linux.json'}, None, linux, None, 'macos-arm64'),
+                ('', {'macos-arm64': 'catalog.json', 'linux-x64': 'linux.json'}, mac, None, None, 'linux-x64'),
+                ('catalog.json', {'linux-x64': 'linux.json'}, None, linux, None, 'macos-arm64'),
             ):
-                with self.subTest(legacy=legacy, catalogs=catalogs, expected=expected):
+                with self.subTest(legacy=legacy, missing=missing):
+                    for target, inventory in (('macos-arm64', mac_approval if not legacy else None),
+                                              ('linux-x64', linux_approval)):
+                        path = approvals / f'approval-{target}.json'
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        if inventory:
+                            path.write_text(json.dumps(inventory), encoding='utf-8')
+                        else:
+                            path.unlink(missing_ok=True)
                     step_output = runner_temp / 'draft-step-output'
                     step_output.unlink(missing_ok=True)
                     result = subprocess.run(
-                        ['bash', '-euo', 'pipefail', '-c', require_candidate['run']], cwd=root,
+                        ['bash', '-euo', 'pipefail', '-c', combine['run']], cwd=root,
                         env=dict(env, APP_NAME='demo', GITHUB_SHA=mac['revision'], GITHUB_OUTPUT=str(step_output),
                                  CRAFT_RELEASE_MANIFESTS=json.dumps(catalogs), LEGACY_MACOS_MANIFEST=legacy,
-                                 APPROVED_LEGACY_MACOS=json.dumps(mac), APPROVED_MACOS_ARM64=mac_output,
-                                 APPROVED_LINUX_X64=linux_output),
+                                 CRAFT_APPROVALS_DIR=str(approvals),
+                                 APPROVED_LEGACY_MACOS=json.dumps(mac_approval) if legacy and mac_approval else ''),
                         capture_output=True, text=True, timeout=10,
                     )
                     if expected is None:
                         self.assertNotEqual(result.returncode, 0)
-                        self.assertIn('produced no approved candidate', result.stderr)
+                        self.assertIn(f'{missing} produced no approved candidate', result.stderr)
                         self.assertFalse(step_output.exists())
                     else:
                         self.assertEqual(result.returncode, 0, result.stderr)
                         key, value = step_output.read_text(encoding='utf-8').split('=', 1)
                         self.assertEqual(key, 'approved-candidate')
                         self.assertEqual(json.loads(value), dict(mac, artifacts=expected))
+
+    def test_downloaded_appimage_worker_restores_execute_mode_and_reports_the_verdict(self):
+        host = 'macos' if platform.system() == 'Darwin' else platform.system().lower()
+        machine = platform.machine().lower()
+        arch = {'aarch64': 'arm64', 'amd64': 'x64', 'x86_64': 'x64'}.get(machine, machine)
+        target = f'linux-{arch}'
+        artifact = f'{target}-appimage'
+        check = next(s for s in DATA['jobs']['package-regression']['steps'] if s.get('id') == 'check')
+        catalog = {
+            'version': 1,
+            'app': 'demo',
+            'targets': {target: {'host_os': host, 'host_arch': arch}},
+            'interactions': {'launch': {'cli': [target]}},
+            'scenarios': {'launch': {
+                'profiles': ['release'], 'targets': [target], 'timeout_seconds': 10,
+                'covers': [{'interaction': 'launch', 'entry_point': 'cli'}],
+                'artifacts': [artifact], 'executables': [artifact],
+                'adapter_files': ['probe.sh'],
+                'command': ['bash', 'probe.sh', '{artifact:' + artifact + '}'],
+            }},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            subprocess.run(['git', 'init', '-q', root], check=True)
+            subprocess.run(
+                ['git', '-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                 '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture', '--allow-empty'],
+                check=True,
+            )
+            (root / 'release-regression-tooling').symlink_to(ROOT, target_is_directory=True)
+            (root / 'catalog.json').write_text(json.dumps(catalog), encoding='utf-8')
+            (root / 'probe.sh').write_text(
+                'set -euo pipefail\n'
+                'if [[ "$("$1")" == "demo 1.0.0" ]]; then\n'
+                '  printf \'{"version":1,"status":"passed"}\n\' >"$CRAFT_REGRESSION_RESULT"\n'
+                'else\n'
+                '  printf \'{"version":1,"status":"failed","message":"unexpected package version"}\n\' '
+                '>"$CRAFT_REGRESSION_RESULT"\n'
+                '  exit 1\n'
+                'fi\n',
+                encoding='utf-8',
+            )
+            downloads = root / 'downloaded artifacts'
+            downloads.mkdir()
+            (downloads / 'other-package.tar.gz').touch()
+            package = downloads / 'demo.AppImage'
+            for version, passed in [('1.0.0', True), ('0.9.0', False)]:
+                with self.subTest(version=version):
+                    payload = f'#!/bin/sh\nprintf "demo {version}\n"\n'.encode()
+                    package.write_bytes(payload)
+                    package.chmod(0o644)
+                    self.assertFalse(os.access(package, os.X_OK))
+                    step_output = root / f'output-{version}'
+                    result = subprocess.run(
+                        ['bash', '-euo', 'pipefail', '-c', check['run']], cwd=root,
+                        env=dict(os.environ, RUNNER_OS='macOS' if host == 'macos' else 'Linux',
+                                 CRAFT_TARGET=target, REGRESSION_MANIFEST='catalog.json',
+                                 CRAFT_ARTIFACTS_DIR=str(downloads), RUNNER_TEMP=str(root),
+                                 GITHUB_OUTPUT=str(step_output), GITHUB_STEP_SUMMARY=str(root / 'summary')),
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(result.returncode, int(not passed), result.stdout + result.stderr)
+                    self.assertTrue(os.access(package, os.X_OK))
+                    outputs = dict(line.split('=', 1) for line in step_output.read_text().splitlines())
+                    evidence = Path(outputs['evidence-path'])
+                    decision = json.loads((evidence / 'release-decision.json').read_bytes())
+                    self.assertEqual(decision['allowed'], passed)
+                    self.assertTrue((evidence / 'report.json').is_file())
+                    if passed:
+                        expected = {artifact: {'path': package.name, 'sha256': hashlib.sha256(payload).hexdigest()}}
+                        self.assertEqual(json.loads(Path(outputs['approval-path']).read_text())['artifacts'], expected)
+                    else:
+                        self.assertNotIn('approval-path', outputs)
+                        self.assertIn('unexpected package version', (evidence / 'report.json').read_text())
 
     def test_draft_checksum_step_requires_the_tested_revision_and_downloaded_bytes(self):
         action_dir = ROOT / 'actions/draft-release'

@@ -77,7 +77,9 @@ jobs:
   validate:
     if: github.repository == format('storytold/{0}', inputs.app-name) && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/release' || github.ref == 'refs/heads/nightly-signer') && github.ref_type == 'branch'
     runs-on: windows-latest
-    timeout-minutes: 20
+    # Admission may wait up to 10 minutes for a late Sonar analysis of C (scripts/nightly_candidate.py),
+    # then still collect, download, check and revalidate.
+    timeout-minutes: 35
     permissions:
       contents: read
       actions: read
@@ -93,6 +95,10 @@ jobs:
       tag: ${{ steps.validate.outputs.tag }}
       source-commit: ${{ steps.validate.outputs.source-commit }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Check out only the actual release execution source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -278,6 +284,10 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       bundle-sha256: ${{ steps.sign.outputs.bundle-sha256 }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Check out only the actual release execution source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -693,6 +703,10 @@ jobs:
       bundle-sha256: ${{ steps.sign.outputs.bundle-sha256 }}
       final-sha256: ${{ steps.sign.outputs.final-sha256 }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -728,9 +742,10 @@ jobs:
           digest-mismatch: error
       - name: Install Linux package signing tools
         if: needs.validate.outputs.has-linux-packages == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm debsigs binutils skopeo
+        env:
+          APT_NETWORK_TIMEOUT: 60
+          APT_NETWORK_LAST_TIMEOUT: 120
+        run: .nightly-tools/actions/install-apt-packages/install.sh rpm debsigs binutils skopeo
       - name: Recheck real ref, quality, pause and freshness before the signing secret is exposed
         env:
           GH_TOKEN: ${{ github.token }}
@@ -769,6 +784,10 @@ jobs:
     outputs:
       final-sha256: ${{ steps.verify.outputs.final-sha256 }}
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Select Python for nightly helpers
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -825,7 +844,7 @@ jobs:
     runs-on: windows-latest
     # Every step has its own bound and the job budget exceeds their sum, so a slow
     # step fails as a step: the tolerant ownership upload can never time the job out.
-    timeout-minutes: 110
+    timeout-minutes: 140
     # Fresh Windows verifier, but NO release environment or platform secrets.
     permissions:
       contents: write
@@ -834,6 +853,11 @@ jobs:
       attestations: write
       id-token: write
     steps:
+      - name: Harden runner
+        timeout-minutes: 3
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - name: Check out only the actual release execution source
         timeout-minutes: 5
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -918,7 +942,8 @@ jobs:
         with:
           subject-path: ${{ steps.final.outputs.subject-path }}
       - name: Publish the signed nightly and preserve ownership
-        timeout-minutes: 15
+        # Room for publish_nightly's upload recovery: a 10-minute reply wait and retries on top of ~10 min.
+        timeout-minutes: 45
         id: publish
         shell: pwsh
         env:

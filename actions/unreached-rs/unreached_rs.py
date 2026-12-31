@@ -2,8 +2,9 @@
 """Fail when a Rust source file no module reaches, because such a file never compiles.
 
 Roots are every workspace crate's lib, bin, test, bench and example targets (Cargo.toml paths and the
-default locations) and build.rs. The walk follows `mod x;` (also inside inline `mod x { }` blocks),
-`#[path = "..."]` (also inside `cfg_attr`) and literal `include!("...")`.
+default locations) and build.rs, and those of each workspace below the root that holds a changed file.
+The walk follows `mod x;` (also inside inline `mod x { }` blocks), `#[path = "..."]` (also inside
+`cfg_attr`) and literal `include!("...")`.
 
 Modes: diff (default) reports only files the change adds or modifies against --base; strict reports
 every unreached file; off does nothing. --allow is newline-separated glob text (`*` within a segment, `**`
@@ -209,7 +210,8 @@ def workspace_crates(root):
     if "package" in manifest:
         queue.append(root)
     for pat in ws.get("members", []):
-        queue += [p for p in sorted(root.glob(pat)) if p.is_dir()]
+        # `glob` refuses ".", which names the root package, queued above when there is one.
+        queue += [] if os.path.normpath(pat) == "." else [p for p in sorted(root.glob(pat)) if p.is_dir()]
     while queue:
         crate = queue.pop(0)
         key = crate.resolve()
@@ -325,15 +327,19 @@ def text(done):
 
 
 def changed_files(root, base, token=""):
-    """Repo-relative .rs paths the change adds or modifies against base, or None when there is no base or it cannot be fetched."""
+    """Repo-relative .rs paths the change adds or modifies against base, or None when there is no base
+    (empty or all zeros, as on a branch's first push). A base that is named but cannot be fetched exits 1."""
     if not base or set(base) == {"0"}:
         return None
     if git(root, "cat-file", "-e", f"{base}^{{commit}}").returncode:
         fetched = git(root, "fetch", "--no-tags", "--depth=1", "origin", base, token=token)
         if fetched.returncode:
-            # A push's previous head can be gone after a force-push; that is no reason to fail the run.
-            print(f"::warning::unreached-rs: cannot fetch base {base}: {fetched.stderr.decode(errors='replace').strip()}")
-            return None
+            # Skipping here would pass a change that was never checked, so the run fails. A push's
+            # previous head that a force-push removed lands here too; a new push, or unreached-rs-mode: off
+            # for that run, is the way out (gate.yml does not expose the base).
+            message = f"unreached-rs: cannot fetch base {base}: {fetched.stderr.decode(errors='replace').strip()}"
+            print(f"::error::{message}")
+            raise SystemExit(1)
     diff = git(root, "diff", "-z", "--name-status", "--no-renames", "--diff-filter=AM", base, "HEAD", "--", "*.rs")
     if diff.returncode:
         raise SystemExit(f"git diff failed: {diff.stderr.decode(errors='replace').strip()}")
@@ -341,15 +347,51 @@ def changed_files(root, base, token=""):
     return {fields[i + 1] for i in range(0, len(fields) - 1, 2)}
 
 
+def scan_workspace(directory, root, extra, reached, seen):
+    """Add what the workspace in `directory` compiles to `reached`, and return its crates. `root` holds the
+    whole checkout."""
+    manifest = load(directory / "Cargo.toml")
+    ws_package = manifest.get("workspace", {}).get("package", {})
+    crates = workspace_crates(directory)
+    # A local [patch] supplies real Cargo targets even when workspace.exclude keeps the
+    # dependency out of the workspace. Diff mode checks changed files in such crates.
+    targets = set(crates)
+    for source in manifest.get("patch", {}).values():
+        for dep in source.values():
+            if isinstance(dep, dict) and "path" in dep:
+                crate = (directory / dep["path"]).resolve()
+                if crate.is_relative_to(root) and any(f.is_relative_to(crate) for f in extra) and (crate / "Cargo.toml").is_file():
+                    targets.add(crate)
+    for crate in targets:
+        for r in crate_roots(crate, ws_package):
+            scan(r, r.resolve().parent, reached, seen)
+    return crates
+
+
+def nested_workspaces(root, files):
+    """The directories below `root` and above one of `files` whose manifest starts a workspace of its own,
+    as the fuzz targets of a crate do. A manifest that cannot be read starts none."""
+    for directory in sorted({d for f in files for d in f.parents if d != root and d.is_relative_to(root)}):
+        try:
+            if "workspace" in load(directory / "Cargo.toml"):
+                yield directory
+        except (OSError, ValueError, RecursionError):
+            continue
+
+
 def unreached(root, extra=()):
     """Unreached files as repository paths. `extra` are changed files to check even when no crate holds them."""
     reached, seen, candidates = set(), set(), {}
-    ws_package = load(root / "Cargo.toml").get("workspace", {}).get("package", {})
-    for crate in workspace_crates(root):
-        for r in crate_roots(crate, ws_package):
-            scan(r, r.resolve().parent, reached, seen)
+    for crate in scan_workspace(root, root, extra, reached, seen):
         for f in crate_files(crate):
             candidates[f.resolve()] = f
+    for directory in nested_workspaces(root, [f for f in extra if f.resolve() not in reached]):
+        more, more_seen = set(reached), set(seen)
+        try:
+            scan_workspace(directory, root, extra, more, more_seen)
+        except Exception:  # A fixture's manifests can be broken in any way. What was read of them does not count.
+            continue
+        reached, seen = more, more_seen
     for f in extra:
         if f.is_file():
             candidates.setdefault(f.resolve(), f)

@@ -11,6 +11,18 @@
 # the others move to the end, where apt still falls back to them. Every mirror carries the same
 # archive signed with Ubuntu's key, which apt checks wherever the files come from.
 #
+# A mirror can also answer and then send almost nothing: on 29 Dec 2026 azure.archive sent less
+# than 200 kB a second for a quarter of an hour, and apt, which only leaves a mirror that fails,
+# read everything from it. If the first mirror runs out of time (10 seconds) before sending 3 MiB
+# of the release's universe package index, it is written to craft-apt-slow-mirrors.txt and the next
+# mirror is measured. A missing index file leaves the mirror in place. The mirrors in that file
+# come after the other answering ones for the rest of the job, the latest addition last.
+#
+# Usage: configure-apt-mirrors.sh [--no-cloud-init-wait] [--lead-was-slow]
+#   --no-cloud-init-wait  the caller has already waited for cloud-init.
+#   --lead-was-slow  a download from the current list ran out of time: its first mirror counts as
+#                    slow, whatever it sends now.
+#
 # Only the image's own source files change. A list another action adds keeps its own URIs:
 # install-riscv64-cross pins amd64 and riscv64 to one pair of mirrors so both architectures match.
 #
@@ -21,8 +33,23 @@
 # (_https._tcp.<host>) are turned off: Harden-Runner blocks those names, and apt does not need them.
 set -euo pipefail
 
+cloud_init_wait=1
+if [[ "${1-}" == --no-cloud-init-wait ]]; then
+  cloud_init_wait=
+  shift
+fi
+lead_was_slow=
+if [[ "$#" -eq 1 && "${1-}" == --lead-was-slow ]]; then
+  lead_was_slow=1
+elif [[ "$#" -ne 0 ]]; then
+  echo "::error::configure-apt-mirrors: unknown arguments: $*"
+  exit 2
+fi
+
 # cloud-init may still be about to write ubuntu.sources; changing it before then is undone.
-"$(dirname "${BASH_SOURCE[0]}")/wait-for-cloud-init.sh"
+if [[ -n "$cloud_init_wait" ]]; then
+  "$(dirname "${BASH_SOURCE[0]}")/wait-for-cloud-init.sh"
+fi
 
 # CRAFT_APT_ROOT and CRAFT_APT_ARCH stand in for / and the dpkg architecture in tests.
 root=${CRAFT_APT_ROOT:-}
@@ -81,15 +108,61 @@ for i in "${!mirrors[@]}"; do
 done
 wait
 
+# The slow mirrors, one per line, the latest addition last.
+slow_file="$apt_dir/craft-apt-slow-mirrors.txt"
+touch "$slow_file"
+is_slow() {
+  grep -qxF -- "$1" "$slow_file"
+}
+mark_slow() {
+  { grep -vxF -- "$1" "$slow_file" || true; } > "$results/slow"
+  echo "$1" >> "$results/slow"
+  install -m 0644 "$results/slow" "$slow_file"
+}
+# Fails only when the mirror runs out of time before it has sent 3 MiB (one that ignores the range
+# may send more). Any other answer, such as a missing file, says nothing about its speed.
+fast_enough() {
+  local status=0 bytes
+  bytes=$(curl --proto '=http,https' -fsS -o /dev/null -w '%{size_download}' -r 0-3145727 \
+    --connect-timeout 5 --max-time 10 \
+    "$1dists/$codename/universe/binary-$arch/Packages.gz" 2> /dev/null) || status=$?
+  [[ "$status" -ne 28 ]] || [[ "${bytes%%[!0-9]*}" -ge 3145728 ]]
+}
+
+if [[ -n "$lead_was_slow" ]] && [[ -s "$apt_dir/$list_name" ]]; then
+  lead=$(head -n 1 "$apt_dir/$list_name" | cut -f 1)
+  mark_slow "$lead"
+  echo "::notice::configure-apt-mirrors: A download ran out of time while $lead was first in the list; apt now tries the other mirrors first"
+fi
+
 ordered=()
 late=()
 for i in "${!mirrors[@]}"; do
-  if [[ -e "$results/$i.ok" ]]; then
-    ordered+=("${mirrors[$i]}")
-  else
+  mirror=${mirrors[$i]}
+  if is_slow "$mirror"; then
+    continue
+  elif [[ ! -e "$results/$i.ok" ]]; then
     late+=("$i")
+  # Once a mirror has led the list, the ones behind it are not measured.
+  elif [[ "${#ordered[@]}" -gt 0 ]] || fast_enough "$mirror"; then
+    ordered+=("$mirror")
+  else
+    mark_slow "$mirror"
+    echo "::notice::configure-apt-mirrors: $mirror did not send 3 MiB in 10 seconds; apt tries it after the other mirrors that answer"
   fi
 done
+# The slow mirrors go behind their peers: the answering ones here, the others at the end.
+while IFS= read -r mirror; do
+  for i in "${!mirrors[@]}"; do
+    if [[ "${mirrors[$i]}" != "$mirror" ]]; then
+      continue
+    elif [[ -e "$results/$i.ok" ]]; then
+      ordered+=("$mirror")
+    else
+      late+=("$i")
+    fi
+  done
+done < "$slow_file"
 # A mirror that fails while another one answers is a notice: apt reads from the one that answered.
 # When none answers, apt has nothing to read from first, and that is a warning.
 level=warning

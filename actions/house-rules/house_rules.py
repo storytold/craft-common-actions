@@ -52,9 +52,12 @@ def without_fenced_examples(text: str) -> str:
     """Mask Markdown fences without changing offsets used for byte-preserving writes."""
     result = []
     fence = None
-    for line in text.splitlines(keepends=True):
+    for index, line in enumerate(text.splitlines(keepends=True)):
         if fence is None:
-            opening = re.match(r" {0,3}(`{3,}|~{3,})([^\r\n]*)", line)
+            # A byte-order mark may precede a fence on the first line; it is not part of the
+            # fence, and masking below keeps every offset unchanged.
+            probe = line[1:] if index == 0 and line.startswith("\ufeff") else line
+            opening = re.match(r" {0,3}(`{3,}|~{3,})([^\r\n]*)", probe)
             if opening and not (opening[1][0] == "`" and "`" in opening[2]):
                 fence = opening[1]
             else:

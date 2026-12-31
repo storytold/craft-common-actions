@@ -125,7 +125,8 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
     def test_every_source_build_consumes_one_snapshot_before_compilation(self):
         """Install the named snapshot before every source build starts."""
         jobs = load('release.yml')['jobs']
-        for name in ('macos-build', 'macos', 'windows', 'linux', 'freebsd', 'web', 'linux-riscv64', 'server'):
+        for name in ('macos-build', 'macos', 'windows', 'linux', 'freebsd-build', 'freebsd', 'web',
+                     'linux-riscv64', 'server'):
             with self.subTest(job=name):
                 steps = jobs[name]['steps']
                 download = next(i for i, s in enumerate(steps) if s.get('name') == 'Load refreshed contributor credits')
@@ -171,13 +172,14 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
                     # site for web-optimize. Regression results are CI evidence. Keep them in the
                     # download fixture so the checksum/upload assertions prove that only
                     # distributable packages enter a release.
-                    if (job != 'macos-build' and name != 'web-site-unoptimized'
+                    if (job not in ('macos-build', 'freebsd-build') and name != 'web-site-unoptimized'
                             and not name.startswith(('staged-flatpak-oci-', 'macos-regression-results-',
-                                                     'package-regression-results-'))):
+                                                     'package-regression-'))):
                         packages[filename] = data
         self.assertTrue(any(name.startswith('macos-binaries-') for name in artifacts))
         self.assertIn('macos-regression-results-1', artifacts)
         self.assertIn('package-regression-results-windows-x64-1', artifacts)
+        self.assertIn('package-regression-approval-windows-x64', artifacts)
         self.assertTrue(packages, 'The fixture must include real release artifact producers')
 
         action = yaml.load((ROOT / 'actions/draft-release/action.yml').read_text(),
