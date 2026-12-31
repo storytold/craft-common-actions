@@ -2096,6 +2096,12 @@ pinned coverage.py in an isolated virtual environment and writes `python-coverag
 Both paths must be inside the checkout and contain no commas or glob characters.
 The environment contains only coverage.py and the runner’s Python standard library;
 caller coverage configuration is ignored so parallel-data settings cannot hide the report.
+For a test script that launches Python subprocesses, set `python-coverage-subprocesses: true`
+as well as both paths. The same isolated configuration enables subprocess measurement and
+parallel data; the job combines the resulting data before writing XML. If combining fails,
+no combined data exists, or the generated report is missing, invalid or has no executed
+source lines, the job stops before scanning. The default is false, so callers that do not
+opt in keep their existing behavior.
 Set `sonar.python.coverage.reportPaths=python-coverage.xml` in the caller's Sonar
 configuration and classify its test files as tests. The script runs in full, but
 is omitted from the production coverage report. Missing inputs or

@@ -49,6 +49,11 @@ on:
         type: string
         required: false
         default: ""
+      python-coverage-subprocesses:
+        description: "Also measure Python processes spawned by the test script; requires both Python coverage paths"
+        type: boolean
+        required: false
+        default: false
       sqlx-offline:
         description: >-
           Build with SQLX_OFFLINE=true, so sqlx's query macros read the committed .sqlx metadata
@@ -1135,11 +1140,12 @@ jobs:
           path: lcov.info
       - name: Generate Python coverage
         id: python-coverage
-        if: steps.token.outputs.available == 'true' && (inputs.python-coverage-source != '' || inputs.python-coverage-script != '')
+        if: steps.token.outputs.available == 'true' && (inputs.python-coverage-source != '' || inputs.python-coverage-script != '' || inputs.python-coverage-subprocesses)
         shell: bash
         env:
           PYTHON_COVERAGE_SOURCE: ${{ inputs.python-coverage-source }}
           PYTHON_COVERAGE_SCRIPT: ${{ inputs.python-coverage-script }}
+          PYTHON_COVERAGE_SUBPROCESSES: ${{ inputs.python-coverage-subprocesses }}
         run: |
           set -euo pipefail
           if [[ -z "$PYTHON_COVERAGE_SOURCE" || -z "$PYTHON_COVERAGE_SCRIPT" ]]; then
@@ -1174,11 +1180,40 @@ jobs:
           # Environment substitution keeps paths literal and shares selection with reporting.
           # shellcheck disable=SC2016
           printf '%s\n' '[run]' 'branch = true' 'source = ${PYTHON_COVERAGE_SOURCE_REAL}' 'omit = ${PYTHON_COVERAGE_SCRIPT_REAL}' > "$coverage_config"
+          if [[ "$PYTHON_COVERAGE_SUBPROCESSES" == true ]]; then
+            # coverage.py 7.10's subprocess patch writes separate data files, including the parent.
+            printf '%s\n' 'patch = subprocess' 'parallel = true' >> "$coverage_config"
+          fi
           # As the Rust and JavaScript/TypeScript coverage does, a red test still lets the scan measure
           # what ran: record the status, and the failure step after the scan fails the job.
           status=0
           "$coverage_env/bin/python" -m coverage run --rcfile="$coverage_config" "$test_script" || status=$?
+          if [[ "$PYTHON_COVERAGE_SUBPROCESSES" == true ]]; then
+            "$coverage_env/bin/python" -m coverage combine --rcfile="$coverage_config"
+            if [[ ! -s "$COVERAGE_FILE" ]]; then
+              echo '::error::No combined Python coverage data; nothing was measured'
+              exit 1
+            fi
+            # Never accept a stale report from the checkout or the test script.
+            rm -f -- python-coverage.xml
+          fi
           "$coverage_env/bin/python" -m coverage xml --rcfile="$coverage_config" -o python-coverage.xml
+          if [[ "$PYTHON_COVERAGE_SUBPROCESSES" == true ]]; then
+            "$coverage_env/bin/python" - python-coverage.xml <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          try:
+              report = ET.parse(sys.argv[1]).getroot()
+              valid = int(report.attrib["lines-valid"])
+              covered = int(report.attrib["lines-covered"])
+              hit = any(int(line.attrib["hits"]) > 0 for line in report.findall(".//class/lines/line"))
+              if report.tag != "coverage" or not 0 < covered <= valid or not hit:
+                  raise ValueError("no executed source lines in the report")
+          except (OSError, ET.ParseError, KeyError, ValueError) as error:
+              sys.exit(f"::error::Invalid Python coverage report: {error}")
+          PY
+          fi
           echo "status=$status" >>"$GITHUB_OUTPUT"
       - name: Set up Node.js for coverage
         if: steps.token.outputs.available == 'true' && inputs.node-coverage-script != ''
