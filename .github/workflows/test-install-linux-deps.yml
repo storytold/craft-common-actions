@@ -66,18 +66,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Remove the image's own copies
-        # Some images have these packages, and the check below would pass without the action's.
-        run: |
-          set -euo pipefail
-          mapfile -t installed < <(dpkg-query -W -f '${db:Status-Status} ${Package}\n' \
-            xvfb libxcursor1 libxkbcommon-x11-0 2> /dev/null | sed -n 's/^installed //p')
-          if [ "${#installed[@]}" -gt 0 ]; then
-            sudo apt-get remove -y "${installed[@]}"
-          fi
-          if command -v Xvfb; then
-            exit 1
-          fi
+      - name: Remove the image's own Xvfb
+        # Both images have it, and the check below would pass without the action's. libXcursor stays:
+        # the image's browsers depend on it. The images have no libxkbcommon-x11.
+        run: sudo dpkg --remove xvfb
       - name: Install the Linux dependencies
         uses: ./actions/install-linux-deps
         env:
