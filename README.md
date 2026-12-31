@@ -1717,6 +1717,7 @@ Individual actions are also available for composing custom pipelines:
 - `actions/build-stage-handover`: Lets one job continue a Cargo build that another job of the same run began. It runs on Linux and macOS. Both jobs run `mode: prepare` from the workspace root after checkout and toolchain setup. It refuses a target or build folder reported by Cargo if it already holds a build. It records the inputs of the build: `target` (the Rust target triple, empty for the host), the output of `rustc -vV`, and the commit of each Git checkout in the workspace. It then gives the workspace files and folders one old file time. `mode: save` takes `name` and `path`. It uploads the folder and the recorded inputs for one day, preserves the folder's permissions and file times, and returns `artifact-id`. `mode: restore` takes that `artifact-id` and `path` after `prepare` in the second job. It fails if the ID is missing, the folder already exists, the artifact is gone, or the two jobs recorded different inputs. Save and restore need zstd on the runner. Rerun all jobs after a day, or if a Rust release appeared or a checked-out branch or tag moved after the first job. The action does not compare files that no commit holds, the environment, or the paths of the checkout, Cargo home, and target folder. Both jobs need the same ones. Every local source file must be inside the workspace. The action leaves out any Cargo build folder (`build.build-dir`) outside `path`.
 - `actions/gate-setup`: The setup a `gate.yml` job runs after its checkout: craft-fonts and craft-i18n, the caller's environment, Linux packages, the Rust toolchain and cargo tools, the dependency cache through `actions/rust-cache` (with `actions/restore-mtimes` for `cache-workspace-crates`), sccache, and the caller's setup command and its cache. It takes `gate.yml`'s inputs plus which parts a job needs; other workflows have no use for it.
 - `actions/main-ci-turn`: The wait `gate.yml` and `main-ci-turn.yml` run before main CI (see "Main CI turn" under `gate.yml`). Run it in a job named `main CI turn` on a GitHub-hosted runner, followed by a step named `Start main CI` with `if: steps.<id>.outputs.run == 'true'`; other runs read both names. Outputs `run` (`false` when superseded), `decision` and `reason`.
+- `actions/time-budget`: Warns when the job it runs in has used more than a share of its time limit, and fails the job instead with `fail: true` (see "Job time limits").
 - `actions/gate-run`: Runs one of `gate.yml`'s commands with bash; with `timeout-minutes`, GNU `timeout` stops the command after that many minutes, and the log lists the processes still running a minute before.
 - `actions/select-platforms`: The legs a pull request needs, for `gate.yml`'s `select-os` (see `gate.yml`); an app job that runs its own platform legs can call it after a `fetch-depth: 2` checkout and read its `os`, `platform` and `reason` outputs. With `select-tests: true` it also selects the tests: `tests` (`all`, `some` or `none`), `filter` (a nextest filterset) and `skip` (the members whose tests do not run). A pull request runs the tests of the crates that own a changed file, of the crates that declare a read of it, and of every crate that depends on those by any dependency kind; the build setup, `paths`, a crate's own `Cargo.toml` or a non-documentation file outside the crates (`docs` adds documentation globs) runs every test, and documentation outside the crates alone runs none unless a crate declares a read of it. A documentation file inside a crate's directory, such as its README, selects that crate like any other file in it. The step's log lists the skipped crates and the reason. With `shard-members` (one line per test shard, as `gate.yml` takes it) it also writes `shards`, a JSON array of the shards that run. On a pull request it also writes the changed files it compared (the merge commit against its first parent, renames as a removal and an addition): `changed-files`, a JSON array, with `changed-files-count` and `changed-files-status` (`ok`; `truncated` when the array would pass 20,000 characters; `unknown` for other events, the label or a failed diff, with `[]`), so a later job need not fetch the merge parents itself; treat anything but `ok` as "run everything". Pass the filter to `cargo nextest run --workspace ... -E "$filter"`, so the build stays the whole workspace and only the run is narrowed. A crate whose build or tests read another crate's files declares them in its `Cargo.toml`:
 
@@ -1975,6 +1976,32 @@ deadline. The default, 0, sets no limit of its own. Windows legs use Git Bash's 
 With `test-shards`, `shard-gate-timeout-minutes` sets a lower limit for the test shards only, so a
 hung shard ends early while the build job keeps the time a cold build needs. Its default, 0, uses
 `gate-timeout-minutes`.
+
+A job that gets a little slower with every merge gives no sign until the day it reaches its limit.
+`actions/time-budget` warns before that, when a job has used more than `percent` (default `50`) of
+its `limit-minutes`. Run it as the last step of an app's own job:
+
+```yaml
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # ...the job's own steps...
+      - uses: storytold/craft-common-actions/actions/time-budget@main
+        if: ${{ !cancelled() }}
+        with:
+          limit-minutes: 45 # The same number as timeout-minutes
+          fail: ${{ github.event_name == 'schedule' }} # Default false: warn only
+```
+
+GitHub gives a step no way to read its job's limit, so a change to `timeout-minutes` changes
+`limit-minutes` too. The time counts from the job's start and leaves out post steps, such as a cache
+save. A job that is canceled at its limit does not run the step. The step asks the GitHub API for
+the job's start once, or up to three times when a request fails. It then warns and passes if it
+still has no answer, also with `fail: true`. It needs Python 3.7 or newer in the job, access to
+`api.github.com:443`, and `actions: read` in a private repository. An invalid input fails the step.
+The `minutes` output holds the time the job has run, and is empty when the time was not checked.
 
 The gate commands, the caller's `setup-command` and the `check-git-sources` action run with
 `HTTP_TIMEOUT=60` unless the caller's `env` sets another value. Cargo's default transport for git
