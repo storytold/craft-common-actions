@@ -23,12 +23,27 @@ import tomllib
 HINT = ("no module reaches this file, so it never compiles. Add a `mod` line (or `#[path]`) for it, "
         "or delete it. List it in unreached-rs-allow only if it is unreached on purpose.")
 MOD_RS = {"mod.rs", "lib.rs", "main.rs"}
+WORD = re.compile(r"\w+")
+# A decimal point with no fractional digits cannot start a range or a field access.
+NUMBER = re.compile(
+    r"0(?:x[0-9a-fA-F_]*|[bo][0-9_]*)"
+    r"|[0-9][0-9_]*(?:\.(?![.\w])|(?:\.[0-9][0-9_]*)?(?:[eE][+-]?_*[0-9][0-9_]*)?)"
+)
 
 
 def tokens(src):
-    """Identifiers, punctuation and string values; comments and char literals are dropped."""
-    i, n, out = 0, len(src), []
+    """Identifiers, lifetimes, punctuation, numbers, char literals and string values; comments are dropped."""
+    return lex(src)[0]
+
+
+def lex(src):
+    """The tokens of a source text, and the start and end offset of each one."""
+    i, n, out, spans = 0, len(src), [], []
+    start = 0
     while i < n:
+        if len(spans) < len(out):
+            spans.append((start, i))
+        start = i
         c = src[i]
         if c.isspace():
             i += 1
@@ -67,22 +82,35 @@ def tokens(src):
             m = re.match(r"'(?:\\.[^']*|[^\\'])'", src[i:i + 16])
             if m:
                 i += m.end()
+                out.append(("c", m.group()))
             else:
                 i += 1
+                if src[i:i + 1].isidentifier():
+                    if src.startswith("r#", i) and src[i + 2:i + 3].isidentifier():
+                        i += 2
+                    i = WORD.match(src, i).end()
+                    out.append(("l", src[start:i]))
+                else:
+                    out.append(("p", c))
         elif c.isidentifier():
-            m = re.compile(r"\w+").match(src, i)
+            m = WORD.match(src, i)
             i = m.end()
             if m.group() == "r" and src.startswith("#", i) and src[i + 1:i + 2].isidentifier():
                 i += 1  # raw identifier `r#name` is the identifier `name`
-                m = re.compile(r"\w+").match(src, i)
+                m = WORD.match(src, i)
                 i = m.end()
             out.append(("i", m.group()))
-        elif c.isdigit():
-            i = re.compile(r"[\w.]+").match(src, i).end()
+        elif "0" <= c <= "9":
+            i = NUMBER.match(src, i).end()
+            if src[i:i + 1].isidentifier():
+                i = WORD.match(src, i).end()  # literal suffix
+            out.append(("n", src[start:i]))
         else:
             out.append(("p", c))
             i += 1
-    return out
+    if len(spans) < len(out):
+        spans.append((start, min(i, n)))
+    return out, spans
 
 
 def path_attrs(attr):
@@ -116,8 +144,16 @@ def scan(file, mod_dir, reached, seen):
     seen.add((file, mod_dir))
     reached.add(file)
     toks = tokens(file.read_text(encoding="utf-8", errors="replace"))
+    for _, target, directory in declared(toks, file, mod_dir):
+        scan(target, directory, reached, seen)
+
+
+def declared(toks, file, mod_dir):
+    """Each file the tokens of `file` load: the index of the token that names it (the `mod`, the `include`
+    or the attribute with its path), its path, and the directory where `mod x;` in it resolves. A module
+    without a file gives both places where its file can be."""
     stack = []  # inline module directory components, None for any other block
-    sure, maybe = [], []  # `#[path]` values before the next item; maybe = inside cfg_attr
+    sure, maybe = [], []  # `#[path]` values before the next item, as (token index, value); maybe = inside cfg_attr
     k = 0
     while k < len(toks):
         t = toks[k]
@@ -134,7 +170,7 @@ def scan(file, mod_dir, reached, seen):
                         break
                     e += 1
                 found, conditional = path_attrs(toks[j + 1:e])
-                (maybe if conditional else sure).extend(found)
+                (maybe if conditional else sure).extend((j, rel) for rel in found)
                 k = e + 1
                 continue
         elif t == ("i", "mod") and k + 2 < len(toks) and toks[k + 1][0] == "i":
@@ -142,31 +178,30 @@ def scan(file, mod_dir, reached, seen):
             dirs = inline_dirs(stack, mod_dir, file.parent)
             inline = any(e is not None for e in stack)
             if after == ("p", ";"):
-                for rel in sure or maybe:
+                for at, rel in sure or maybe:
                     for base in dirs if inline else [file.parent]:
                         target = base / rel
-                        scan(target, target.resolve().parent, reached, seen)
+                        yield at, target, target.resolve().parent
                 if not sure:
                     for base in dirs:
-                        for cand, child in ((base / f"{name}.rs", base / name), (base / name / "mod.rs", base / name)):
-                            if cand.is_file():
-                                scan(cand, child if cand.name != "mod.rs" else cand.parent, reached, seen)
-                                break
+                        places = [base / f"{name}.rs", base / name / "mod.rs"]
+                        for cand in [p for p in places if p.is_file()][:1] or places:
+                            yield k, cand, base / name
                 sure, maybe = [], []
                 k += 3
                 continue
             if after == ("p", "{"):
                 if sure:
-                    stack.append([("path", sure[0])])
+                    stack.append([("path", sure[0][1])])
                 else:
-                    stack.append([("name", name)] + [("path", m) for m in maybe])
+                    stack.append([("name", name)] + [("path", m) for _, m in maybe])
                 sure, maybe = [], []
                 k += 3
                 continue
         elif t == ("i", "include") and toks[k + 1:k + 2] == [("p", "!")] and \
                 len(toks) > k + 3 and toks[k + 2][1] in "([{" and toks[k + 3][0] == "s":
             target = (file.parent / toks[k + 3][1]).resolve()
-            scan(target, target.parent, reached, seen)
+            yield k, target, target.parent
         elif t == ("p", "{"):
             stack.append(None)
         elif t == ("p", "}"):

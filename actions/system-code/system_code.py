@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Find the crates in which a change touches code that compiles for another system and never for Linux.
+
+Such code is a token under a `cfg` that is false for x86-64 Linux and can be true for the system: in an
+item, statement, field or arm with the attribute, in a block or file with the inner attribute, or in a
+file that only such a `mod`, `#[path]` or `include!` loads. A condition that depends on a feature or on
+`test` can be true everywhere, so `any(windows, test)` is not such code. The dependency tables of a
+`[target.'cfg(...)']` with such a condition count too. Lines that the change removes are looked up in the
+base commit. A place where only comments or spaces change does not count.
+
+The command enables the features that the conditions of the changed code name, and the
+`required-features` of its target.
+
+A build script compiles for the runner. When a system is checked on a Linux runner, build scripts are
+left out. These changes are not found either: a file in a workspace below the top one, an included file
+whose name does not end in `.rs`, and a manifest that names another file as a target or changes only
+features. The command is one run with all of the features, so code under a `not(feature = "...")` of one
+of them is not compiled. The features that an earlier branch of a `cfg_if!` or a dependency needs are not
+enabled.
+
+Writes to $GITHUB_OUTPUT: `matrix`, a JSON array with the `system` and `runner` of each system that has
+such a change, and `command`, the cargo command that checks the crates when one system is asked for, or
+nothing.
+
+Usage: system_code.py --systems "windows macos" --base REV [--directory DIR]
+"""
+import argparse
+from bisect import bisect_left, bisect_right
+from collections import namedtuple
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "unreached-rs"))
+import unreached_rs as rust  # noqa: E402
+
+
+def target(triple, families, **values):
+    return {"triple": triple, "flags": families, "values": {f"target_{k}": {v} for k, v in values.items()}
+            | {"target_family": families}}
+
+
+LINUX = target("x86_64-unknown-linux-gnu", {"unix"}, os="linux", env="gnu", arch="x86_64", vendor="unknown",
+               pointer_width="64", endian="little")
+# `cross`: the runner is another system, so build scripts do not compile for the target.
+SYSTEMS = {
+    "windows": {"runner": "ubuntu-24.04", "cross": True,
+                "target": target("x86_64-pc-windows-msvc", {"windows"}, os="windows", env="msvc", arch="x86_64",
+                                 vendor="pc", pointer_width="64", endian="little")},
+    "macos": {"runner": "macos-15", "cross": False,
+              "target": target("aarch64-apple-darwin", {"unix"}, os="macos", env="", arch="aarch64",
+                               vendor="apple", pointer_width="64", endian="little")},
+}
+OPEN, CLOSE = {"(": ")", "[": "]", "{": "}"}, {")", "]", "}"}
+PUNCT = frozenset("=<>!~+-*/%^&|@.,;:#$?")
+# Items that hold commas outside brackets, as in `fn f<A, B>()`.
+ITEMS = {"fn", "impl", "struct", "enum", "trait", "mod", "unsafe", "extern", "async", "const", "union"}
+
+
+def both(values):
+    return False if False in values else None if None in values else True
+
+
+def predicate(toks, i, facts):
+    """The value of the condition at token i for a target (None: it depends on something else), and the
+    index after it."""
+    name = toks[i][1]
+    if toks[i + 1:i + 2] == [("p", "(")]:
+        values, i = [], i + 2
+        while toks[i] != ("p", ")"):
+            if toks[i] == ("p", ","):
+                i += 1
+                continue
+            value, i = predicate(toks, i, facts)
+            values.append(value)
+        inverse = {True: False, False: True, None: None}
+        if name == "all":
+            return both(values), i + 1
+        if name == "any":
+            return inverse[both([inverse[v] for v in values])], i + 1
+        return inverse[values[0]] if name == "not" and len(values) == 1 else None, i + 1
+    if toks[i + 1:i + 2] == [("p", "=")]:
+        known = facts["values"].get(name)
+        return None if known is None else toks[i + 2][1] in known, i + 3
+    if name in ("true", "false"):
+        return name == "true", i + 1
+    return name in facts["flags"] if name in ("unix", "windows") else None, i + 1
+
+
+def excluded(attr, kind, facts):
+    """Whether an attribute is `kind` (`cfg` or `cfg_attr`) with a condition that is false for the target."""
+    if attr[:2] != [("i", kind), ("p", "(")]:
+        return False
+    try:
+        return predicate(attr, 2, facts)[0] is False
+    except (IndexError, RecursionError):
+        return False  # rustc rejects it on every system
+
+
+def applied(attr, facts):
+    """The index in an attribute's tokens of each attribute it stands for on the target: its own, or those
+    in a `cfg_attr` whose condition is true."""
+    queue = [0]
+    while queue:
+        i = queue.pop()
+        if attr[i:i + 2] != [("i", "cfg_attr"), ("p", "(")]:
+            yield i
+            continue
+        value, i = predicate(attr, i + 2, facts)
+        depth = 0
+        while value and i < len(attr) and depth >= 0:
+            if attr[i] == ("p", ",") and not depth:
+                queue.append(i + 1)
+            elif attr[i][0] == "p":
+                depth += (attr[i][1] in OPEN) - (attr[i][1] in CLOSE)
+            i += 1
+
+
+def named_features(condition):
+    """The features a condition names outside `not`."""
+    found, inverted = set(), []
+    for k, tok in enumerate(condition):
+        if tok == ("p", "("):
+            inverted.append(condition[k - 1:k] == [("i", "not")])
+        elif tok == ("p", ")") and inverted:
+            inverted.pop()
+        elif tok == ("i", "feature") and condition[k + 1:k + 2] == [("p", "=")] and not sum(inverted) % 2:
+            found |= {text for kind, text in condition[k + 2:k + 3] if kind == "s"}
+    return found
+
+
+def gate(attr, facts):
+    """What an attribute does to its item on the target: the value of its `cfg` conditions, the features
+    they name, and whether it gives the path of a module."""
+    values, features, path = [], set(), False
+    try:
+        for i in applied(attr, facts):
+            if attr[i:i + 2] == [("i", "cfg"), ("p", "(")]:
+                value, end = predicate(attr, i + 2, facts)
+                values.append(value)
+                features |= named_features(attr[i + 2:end])
+            path = path or attr[i:i + 2] == [("i", "path"), ("p", "=")]
+    except (IndexError, RecursionError):
+        return None, set(), False  # rustc rejects it on every system
+    return both(values), features, path
+
+
+def closers(toks):
+    """{index of an opening bracket: index of its closing one}"""
+    found, stack = {}, []
+    for k, (kind, text) in enumerate(toks):
+        if kind == "p" and text in OPEN:
+            stack.append(k)
+        elif kind == "p" and text in CLOSE and stack and OPEN[toks[stack[-1]][1]] == text:
+            found[stack.pop()] = k
+    return found
+
+
+def item_end(toks, k, close):
+    """The index after the item, statement, expression, field or arm that starts at token k."""
+    n = len(toks)
+
+    def punct(i):
+        return toks[i][1] if 0 <= i < n and toks[i][0] == "p" else ""
+
+    first = k
+    if toks[k:k + 1] == [("i", "pub")]:
+        first += 1
+        if punct(first) == "(":
+            first = close.get(first, n) + 1
+    words = [text if kind == "i" else "" for kind, text in toks[first:first + 2]] + ["", ""]
+    to_semicolon = words[0] in ("use", "static", "type", "let") or (
+        words[0] == "const" and words[1] not in ("", "fn", "unsafe", "extern", "async"))
+    typed = punct(first + 1) == ":" and punct(first + 2) != ":"  # `name: Type<A, B>,`
+    angles = 0
+    i = k
+    while i < n:
+        text = punct(i)
+        if text in CLOSE:
+            return i
+        if text == ";":
+            return i + 1
+        if text == "," and not to_semicolon and words[0] not in ITEMS and not angles:
+            return i + 1
+        if text == "<" and (typed or angles or punct(i - 1) == ":"):
+            angles += 1
+        elif text == ">" and angles and punct(i - 1) not in ("-", "="):
+            angles -= 1
+        elif text in OPEN:
+            before = punct(i - 1)
+            i = close.get(i, n)
+            # A block can be an argument of a type, as in `Array<u8, { N }>`.
+            goes_on = (punct(i + 1) in (".", "?", "=", "|", ">") or toks[i + 1:i + 2] == [("i", "else")]
+                       or before == "<" or before == punct(i + 1) == ",")
+            if text == "{" and not to_semicolon and not goes_on:
+                return min(i + 1 + (punct(i + 1) in (",", ";")), n)
+        i += 1
+    return n
+
+
+# on: for each token, whether the target can compile it. gates: (first token, token after the last one,
+# features named) of the code under each condition with features. moved: the `mod` tokens whose file a
+# `cfg_attr` names on the target.
+Compiled = namedtuple("Compiled", "on gates moved")
+
+
+def compiled(toks, facts):
+    n, close = len(toks), closers(toks)
+    on, gates, moved = [True] * n, [], set()
+    opened, k = [], 0
+    settled = set()  # where the branches of a `cfg_if!` start that follow a branch the target takes
+
+    def leave_out(start, end):
+        on[start:end] = [False] * (min(end, n) - start)
+
+    def attribute(i):
+        """The index of the `[` of an attribute at i, or 0."""
+        b = i + 1 + (toks[i + 1:i + 2] == [("p", "!")])
+        return b if toks[i:i + 1] == [("p", "#")] and toks[b:b + 1] == [("p", "[")] else 0
+
+    while k < n:
+        b = attribute(k)
+        if b == k + 2:
+            end = close.get(b, n)
+            value, features, _ = gate(toks[b + 1:end], facts)
+            start, stop = (opened[-1], close.get(opened[-1], n) + 1) if opened else (0, n)
+            if value is False:
+                leave_out(start, stop)
+            if features:
+                gates.append((start, stop, features))
+            k = end + 1
+        elif b:
+            start, values, features, path = k, [], set(), False
+            while b == k + 1:
+                end = close.get(b, n)
+                value, names, its_path = gate(toks[b + 1:end], facts)
+                values.append(value)
+                features |= names
+                path = path or its_path
+                if excluded(toks[b + 1:end], "cfg_attr", facts):
+                    leave_out(k, end + 1)
+                k = end + 1
+                b = attribute(k)
+            value, stop = both(values), n
+            if toks[max(start - 1, 0):start] == [("i", "if")]:  # `if #[cfg(...)] { }` of cfg_if!
+                stop = close.get(k, n) + 1
+                if start in settled:
+                    value = False
+                if (value or start in settled) and toks[stop:stop + 1] == [("i", "else")]:
+                    settled.add(stop + 1 + (toks[stop + 1:stop + 2] == [("i", "if")]))
+            elif value is False or features:
+                stop = item_end(toks, k, close)
+            if value is False:
+                leave_out(start, stop)
+            if features:
+                gates.append((start, stop, features))
+            if path:
+                at = k + (toks[k:k + 1] == [("i", "pub")])
+                if at > k and toks[at:at + 1] == [("p", "(")]:
+                    at = close.get(at, n) + 1
+                moved.add(at)
+        else:
+            if k in settled:
+                leave_out(k, close.get(k, n) + 1)
+            if toks[k][0] == "p" and toks[k][1] in OPEN and k in close:
+                opened.append(k)
+            elif opened and close[opened[-1]] == k:
+                opened.pop()
+            k += 1
+    return Compiled(on, gates, moved)
+
+
+def features_at(gates, tokens):
+    """The features that the conditions around any of these tokens name."""
+    return frozenset(name for start, stop, names in gates if any(start <= k < stop for k in tokens) for name in names)
+
+
+def source(data):
+    return data.decode("utf-8", "replace")
+
+
+class Walk:
+    """The files that the targets of a crate reach, which systems can compile them, and the features that the
+    conditions on the way name."""
+
+    def __init__(self, targets):
+        self.targets = targets
+        self.loads = {}
+
+    def children(self, file, mod_dir):
+        key = (file, mod_dir)
+        if key not in self.loads:
+            text = source(file.read_bytes()) if file.is_file() else ""
+            found = []
+            # Most files load no other one, and the text shows it without reading the tokens.
+            if re.search(r"\bmod\s*(?:/[/*]|[\w#]+\s*(?:;|/[/*]))|\binclude\b", text):
+                toks = rust.tokens(text)
+                found = list(rust.declared(toks, file, mod_dir))
+                if found:
+                    each = [compiled(toks, t) for t in self.targets]
+                    found = [(f.resolve(), d, tuple(c.on[at] and at not in c.moved for c in each),
+                              frozenset().union(*(features_at(c.gates, [at]) for c in each))) for at, f, d in found]
+            self.loads[key] = found
+        return self.loads[key]
+
+    def reach(self, roots):
+        """{file: (for each target, whether it can compile the file; features)}, from [(root file, the same two)]."""
+        found, seen = {}, set()
+        queue = [(f.resolve(), f.resolve().parent, on, features) for f, on, features in roots]
+        while queue:
+            state = file, mod_dir, on, features = queue.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            was, named = found.get(file, (on, features))
+            found[file] = tuple(a or b for a, b in zip(on, was)), features | named
+            queue += [(f, d, tuple(a and b for a, b in zip(on, more)), features | names)
+                      for f, d, more, names in self.children(file, mod_dir)]
+        return found
+
+
+def git(root, *args):
+    done = rust.git(root, *args)
+    if done.returncode:
+        raise SystemExit(f"::error::git {args[0]} failed: {done.stderr.decode(errors='replace').strip()}")
+    return done.stdout
+
+
+def changed_lines(root, base, path):
+    """For each place the change touches: the line numbers it removes from the base's file, and those it adds
+    to the new one."""
+    diff = git(root, "--literal-pathspecs", "diff", "-U0", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
+               "--no-renames", base, "HEAD", "--", path)
+    return [[range(int(first), int(first) + int(count or 1)) for first, count in (hunk.group(1, 2), hunk.group(3, 4))]
+            for hunk in re.finditer(rb"(?m)^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", diff)]
+
+
+class Source:
+    """One side of a changed file."""
+
+    def __init__(self, text):
+        self.toks, spans = rust.lex(text)
+        # Rust macros can observe joint punctuation such as `=>`. Delimiters form groups.
+        # Rust 2024 also reserves `#"`, and this comparison is edition-independent.
+        punct = [kind == "p" and symbol in PUNCT for kind, symbol in self.toks]
+        self.words = [
+            (text[start:end], punct[k] and k + 1 < len(spans) and spans[k + 1][0] == end
+             and (punct[k + 1] or text[start:end + 1] == '#"'))
+            for k, (start, end) in enumerate(spans)
+        ]
+        ends = [m.start() for m in re.finditer("\n", text)]
+        self.first = [bisect_right(ends, start) + 1 for start, _ in spans]
+        self.last = [bisect_right(ends, max(start, end - 1)) + 1 for start, end in spans]
+
+    def on_lines(self, lines):
+        """The tokens that have a part on these lines."""
+        return range(bisect_left(self.last, lines.start), bisect_left(self.first, lines.stop)) if lines else range(0)
+
+
+def touched(sources, places, reached, targets):
+    """For each system after Linux in `targets`: the features that the conditions of the changed code name
+    when a changed line holds code only that system compiles, else None. `reached` says which of the targets
+    can compile the file."""
+    changed = [], []
+    for lines in places:
+        pair = [side.on_lines(its) for side, its in zip(sources, lines)]
+        before, after = ([side.words[k] for k in at] for side, at in zip(sources, pair))
+        # A line can have code that stays beside a comment that changes.
+        most = min(len(before), len(after))
+        first = next((k for k in range(most) if before[k] != after[k]), most)
+        last = next((k for k in range(most - first) if before[-1 - k] != after[-1 - k]), most - first)
+        for all_of_side, at in zip(changed, pair):
+            all_of_side.extend(at[first:len(at) - last])
+    found = [None] * (len(targets) - 1)
+    for side, at in zip(sources, changed):
+        if not at:
+            continue
+        linux, *others = [compiled(side.toks, t) for t in targets]
+        for n, other in enumerate(others):
+            hits = [k for k in at if reached[n + 1] and other.on[k] and not (reached[0] and linux.on[k])]
+            if hits:
+                found[n] = (found[n] or frozenset()) | features_at(other.gates, hits)
+    return found
+
+
+def system_tables(manifest, facts, shared):
+    """The dependency tables that the system has and Linux has not. An entry with `workspace = true` has the
+    values it takes from `shared`, the workspace's dependencies."""
+    def applies(key, to):
+        if key.startswith("cfg("):
+            return not excluded(rust.tokens(key), "cfg", to)
+        return key == to["triple"]
+
+    def whole(name, entry):
+        return [entry, shared.get(name)] if isinstance(entry, dict) and entry.get("workspace") is True else entry
+    return {key: {k: {name: whole(name, entry) for name, entry in v.items()}
+                  for k, v in table.items() if k.endswith("dependencies")}
+            for key, table in manifest.get("target", {}).items() if applies(key, facts) and not applies(key, LINUX)}
+
+
+def required_features(manifest, crate):
+    """{root file of a target: its `required-features`}"""
+    found = {}
+    for kind, folder in (("bin", "src/bin"), ("test", "tests"), ("bench", "benches"), ("example", "examples")):
+        for its in manifest.get(kind, []):
+            name = its.get("name", "")
+            places = [its["path"]] if "path" in its else [f"{folder}/{name}.rs", f"{folder}/{name}/main.rs"]
+            if "path" not in its and kind == "bin" and name == manifest["package"]["name"]:
+                places.append("src/main.rs")
+            for place in places:
+                found[(crate / place).resolve()] = frozenset(its.get("required-features", []))
+    return found
+
+
+def own_features(manifest):
+    """The features a crate has: those it lists, and its optional dependencies that no `dep:` names."""
+    listed = manifest.get("features", {})
+    hidden = {value[4:] for values in listed.values() for value in values if value.startswith("dep:")}
+    tables = [table for part in (manifest, *manifest.get("target", {}).values())
+              for key, table in part.items() if key in ("dependencies", "build-dependencies")]
+    return set(listed) | {name for table in tables for name, entry in table.items()
+                          if isinstance(entry, dict) and entry.get("optional") is True and name not in hidden}
+
+
+def package_spec(manifest, ws_package):
+    package = manifest["package"]
+    version = package.get("version", "0.0.0")
+    if isinstance(version, dict):
+        version = ws_package.get("version", "0.0.0")
+    spec = f"{package['name']}@{version}"
+    if not re.fullmatch(r"[\w-]+@[\w.+-]+", spec, re.ASCII):
+        raise SystemExit(f"::error::{spec!r} is not a package name and version")
+    return spec
+
+
+def crates_with_changes(root, base, names):
+    """{system: {package spec: features to enable}}"""
+    changed = {os.fsdecode(p) for p in git(root, "diff", "-z", "--name-only", "--no-renames", base, "HEAD", "--",
+                                           "*.rs", "Cargo.toml", "**/Cargo.toml").split(b"\0") if p}
+    found = {name: {} for name in names}
+    if not changed:
+        return found
+    targets = [LINUX] + [SYSTEMS[name]["target"] for name in names]
+    in_base = {os.fsdecode(p) for p in git(root, "ls-tree", "-r", "-z", "--name-only", base).split(b"\0") if p}
+
+    def before(path):
+        return source(git(root, "show", f"{base}:{path}")) if path in in_base else ""
+
+    workspace = rust.load(root / "Cargo.toml").get("workspace", {})
+    ws_package, shared = workspace.get("package", {}), workspace.get("dependencies", {})
+    old_shared = shared
+    if "Cargo.toml" in changed:
+        old_shared = rust.tomllib.loads(before("Cargo.toml")).get("workspace", {}).get("dependencies", {})
+    walk, specs, reached, features_of = Walk(targets), {}, {}, {}
+    for crate in rust.workspace_crates(root):
+        manifest = rust.load(crate / "Cargo.toml")
+        if "package" not in manifest:
+            continue
+        specs[crate.resolve()] = spec = package_spec(manifest, ws_package)
+        features_of[spec] = own_features(manifest)
+        path = (crate / "Cargo.toml").resolve().relative_to(root).as_posix()
+        if path in changed or shared != old_shared:
+            old = rust.tomllib.loads(before(path)) if path in changed else manifest
+            for name in names:
+                facts = SYSTEMS[name]["target"]
+                if system_tables(manifest, facts, shared) != system_tables(old, facts, old_shared):
+                    found[name].setdefault(spec, set())
+                    print(f"{path}: dependencies for {name} only, in {spec}")
+        build = manifest["package"].get("build", True)
+        build = (crate / (build if isinstance(build, str) else "build.rs")).resolve()
+        everywhere = (True,) * len(targets)
+        by_host = (True, *(not SYSTEMS[name]["cross"] for name in names))
+        required = required_features(manifest, crate)
+        roots = [(r, by_host if r.resolve() == build else everywhere, required.get(r.resolve(), frozenset()))
+                 for r in rust.crate_roots(crate, ws_package)]
+        for file, (on, features) in walk.reach(roots).items():
+            reached.setdefault(file, []).append((spec, on, features))
+
+    for path in sorted(p for p in changed if p.endswith(".rs")):
+        file = (root / path).resolve()
+        users = reached.get(file, [])
+        if not users and not file.exists():
+            # The module of a removed file can have its file in the other place now, `x.rs` or `x/mod.rs`.
+            # Else the file belonged to the crate of the nearest manifest above it.
+            users = reached.get(file.parent.with_suffix(".rs") if file.name == "mod.rs" else file.with_suffix("") / "mod.rs", [])
+            owner = next((specs[d] for d in file.parents if d in specs), None)
+            users = users or ([(owner, (True,) * len(targets), frozenset())] if owner else [])
+        if not users:
+            continue
+        places = changed_lines(root, base, path)
+        sources = Source(before(path)), Source(source(file.read_bytes()) if file.is_file() else "")
+        for on in {on for _, on, _ in users}:
+            for name, features in zip(names, touched(sources, places, on, targets)):
+                if features is None:
+                    continue
+                for spec, its, on_the_way in sorted((u for u in users if u[1] == on), key=lambda u: u[0]):
+                    found[name].setdefault(spec, set()).update((features | on_the_way) & features_of[spec])
+                    print(f"{path}: code for {name} only, in {spec}")
+    return found
+
+
+def command(system, packages):
+    features = sorted(f"{spec.split('@')[0]}/{feature}" for spec, its in packages.items() for feature in its)
+    for feature in features:
+        if not re.fullmatch(r"[\w-]+/\w[\w+.-]*", feature, re.ASCII):
+            raise SystemExit(f"::error::{feature!r} is not the name of a feature")
+    return " ".join(["cargo check --locked --keep-going --all-targets", f"--target {SYSTEMS[system]['target']['triple']}",
+                     *(f"-p {spec}" for spec in sorted(packages)), *(["--features " + ",".join(features)] if features else [])])
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--directory", default=".")
+    ap.add_argument("--systems", required=True)
+    ap.add_argument("--base", required=True)
+    args = ap.parse_args(argv)
+    names = list(dict.fromkeys(args.systems.replace(",", " ").split()))
+    unknown = [name for name in names if name not in SYSTEMS]
+    if unknown:
+        print(f"::error::unknown system {' '.join(unknown)}; choose from {' '.join(SYSTEMS)}")
+        return 1
+    # The base goes to git as a revision, never as an option.
+    if not args.base or args.base.startswith("-"):
+        ap.error(f"--base {args.base!r} is not a revision")
+    root = Path(os.path.realpath(args.directory))
+    if (root / "Cargo.toml").is_file():
+        found = crates_with_changes(root, args.base, names)
+    else:
+        print("::notice::no Cargo.toml at the top of the repository, so no system-only code is looked for")
+        found = {name: {} for name in names}
+    hits = [name for name in names if found[name]]
+    matrix = json.dumps([{"system": name, "runner": SYSTEMS[name]["runner"]} for name in hits])
+    check = command(hits[0], found[hits[0]]) if len(names) == 1 and hits else ""
+    print(f"Systems to check: {' '.join(hits) or 'none'}")
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"matrix={matrix}\ncommand={check}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

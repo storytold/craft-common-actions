@@ -1,0 +1,33 @@
+name: Find changed system-only code
+description: >-
+  Names the systems whose own code a change touches: code that compiles for Windows or macOS and never
+  for Linux, where pull requests are linted. Run it in a checkout that has the base commit. Needs
+  Python 3.11 or newer.
+
+inputs:
+  systems:
+    description: "The systems to look for, separated by spaces: windows, macos"
+    required: true
+  base:
+    description: "The commit the change is compared with"
+    required: true
+
+outputs:
+  matrix:
+    description: "JSON array of the systems with such a change, each with `system` and `runner`; [] when there is none"
+    value: ${{ steps.find.outputs.matrix }}
+  command:
+    description: "With one system: the cargo command that checks the crates with such a change, or nothing"
+    value: ${{ steps.find.outputs.command }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find the changed code
+      id: find
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/system_code.py
+        SYSTEMS: ${{ inputs.systems }}
+        BASE: ${{ inputs.base }}
+      run: python3 "$SCRIPT" --systems "$SYSTEMS" --base "$BASE"

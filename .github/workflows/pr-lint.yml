@@ -4,6 +4,12 @@ name: "Pull request lint"
 # workflow_dispatch: for a push whose commit message has `[skip ci]`, say. It lints the pull
 # request's head merged with the newest base (the head alone, against its merge base, when they
 # conflict) and reports the result on the head commit as the commit status `status-context`.
+#
+# The lint compiles for Linux. When the pull request changes code that compiles only for another
+# system in `system-checks` (`#[cfg(windows)]`, say), a job beside the lint runs `cargo check` for that
+# system on the crates with the change, and the commit status covers both. A pull request without such
+# a change starts no such job.
+#
 # Pass the values the caller's gate.yml call has, so the leg is the same:
 #
 #   on:
@@ -84,8 +90,13 @@ on:
         type: string
         required: false
         default: "**/fixtures/**"
+      system-checks:
+        description: "The systems, separated by spaces, whose own code is compiled when the pull request changes it: windows (on a Linux runner), macos (on a macOS runner). Empty: none"
+        type: string
+        required: false
+        default: windows
       timeout-minutes:
-        description: "Time limit of the lint job"
+        description: "Time limit of the lint job and of each system check"
         type: number
         required: false
         default: 150
@@ -231,7 +242,8 @@ jobs:
             static.crates.io:443
             static.rust-lang.org:443
             ${{ inputs.allowed-endpoints }}
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.head }}
           persist-credentials: false
@@ -240,7 +252,8 @@ jobs:
       # this makes the merge with the tip of the base branch. A head that conflicts with it is
       # linted alone, against its merge base. `cargo xtask test-lint` and the check below compare
       # the change with the base commit.
-      - name: Merge the head with the newest base
+      - &merge
+        name: Merge the head with the newest base
         id: merge
         shell: bash
         env:
@@ -325,10 +338,125 @@ jobs:
         shell: bash
         run: git diff --exit-code HEAD -- Cargo.lock
 
+  # Reads the pull request's files and runs none of them.
+  systems:
+    name: find changed system-only code
+    needs: resolve
+    if: ${{ inputs.system-checks != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.code.outputs.matrix }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+      - *checkout
+      - *merge
+      - name: Find the systems with changed code
+        id: code
+        uses: storytold/craft-common-actions/actions/system-code@main
+        with:
+          systems: ${{ inputs.system-checks }}
+          base: ${{ steps.merge.outputs.base }}
+
+  # Runs the pull request's code, with the same limits as the lint job.
+  system-check:
+    name: check (${{ matrix.system }})
+    needs: [resolve, systems]
+    if: ${{ needs.systems.outputs.matrix != '' && needs.systems.outputs.matrix != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.systems.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    # The lint job's variables: they are part of the cache key.
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+      HTTP_TIMEOUT: 60
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Build scripts may need hosts outside the shared list.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            download.visualstudio.microsoft.com:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
+      - *checkout
+      - *merge
+      # Looked up again, because the base branch can have moved since the systems job.
+      - name: Find the crates with changed code
+        id: code
+        uses: storytold/craft-common-actions/actions/system-code@main
+        with:
+          systems: ${{ matrix.system }}
+          base: ${{ steps.merge.outputs.base }}
+
+      - name: Setup
+        if: steps.code.outputs.command != ''
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
+          dev-debug: ${{ inputs.dev-debug }}
+          dev-strip: ${{ inputs.dev-strip }}
+          packages: ${{ inputs.packages }}
+          # The lint's entry has the sources of the dependencies, and on Linux the build scripts too.
+          cache-job: lint
+          cache-save: "false"
+          writes: "false"
+          caller-setup: "false"
+
+      - name: Set up the build for Windows
+        if: matrix.system == 'windows' && steps.code.outputs.command != ''
+        uses: storytold/craft-common-actions/actions/windows-cross-build@main
+
+      - name: Check
+        if: steps.code.outputs.command != ''
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ steps.code.outputs.command }}
+
   # Runs after a failure and a cancellation too, so no status stays pending.
   report:
     name: report result
-    needs: [resolve, pending, lint]
+    needs: [resolve, pending, lint, systems, system-check]
     if: ${{ always() && needs.resolve.outputs.head != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -350,14 +478,19 @@ jobs:
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
           WHAT: ${{ needs.lint.outputs.what }}
           RESULT: ${{ needs.lint.result }}
+          # Skipped when there is nothing to look for or to check.
+          SYSTEMS: ${{ needs.systems.result }}
+          SYSTEM_CHECK: ${{ needs.system-check.result }}
           CONTEXT: ${{ inputs.status-context }}
         run: |
           set -euo pipefail
           # Empty when the lint job stopped before or while it made the merge.
           WHAT=${WHAT:-"head, before it was merged with the newest base"}
-          case "$RESULT" in
-            success) state=success text="Passed on the $WHAT" ;;
-            failure) state=failure text="Failed on the $WHAT" ;;
+          case "$RESULT $SYSTEMS $SYSTEM_CHECK" in
+            failure\ *) state=failure text="Failed on the $WHAT" ;;
+            success\ success\ success | success\ success\ skipped | success\ skipped\ skipped)
+              state=success text="Passed on the $WHAT" ;;
+            success\ *failure*) state=failure text="Lint passed; the check for other systems failed on the $WHAT" ;;
             *) state=failure text="Canceled before it finished; start the workflow again" ;;
           esac
           for attempt in 1 2 3 4; do
