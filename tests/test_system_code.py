@@ -82,6 +82,8 @@ class ExtentTests(unittest.TestCase):
             "#[cfg(windows)] mod a { #[cfg(test)] fn hit() {} #[cfg(unix)] fn miss() {} }",
             "#[cfg(not(windows))] mod a { #[cfg(windows)] fn miss() {} }",
             "#[cfg_attr(windows, hit)] fn miss() {}",
+            "#[cfg_attr(test, cfg_attr(windows, hit), miss)] fn miss2() {}",
+            "#[r#cfg(r#windows)] fn hit() {} fn miss() {}",
             "#[cfg_attr(not(windows), inline, cfg(any()))] fn hit() {} fn miss() {}",
             '#[cfg_attr(feature = "x", cfg(windows))] fn miss() {}',
             "#[cfg_attr(unix, cfg(windows))] #[cfg(unix)] fn miss() {}",
@@ -301,6 +303,15 @@ class ChangeTests(unittest.TestCase):
         self.base = self.commit({"crates/b/src/lib.rs": '#[cfg_attr(unix, path = "unix.rs")]\npub(crate) mod sys;\n',
                                  "crates/b/src/sys.rs": "pub fn one() {}\n", "crates/b/src/unix.rs": "pub fn one() {}\n"})
         for name, crates in (("sys.rs", [B]), ("unix.rs", [])):
+            with self.subTest(name=name):
+                self.assertEqual(self.crates({f"crates/b/src/{name}": "pub fn two() {}\n"}), crates)
+
+    def test_a_path_whose_condition_is_inside_another_one(self):
+        lib = ('#[cfg_attr(debug_assertions, cfg_attr(windows, path = "win.rs"))]\nmod sys;\n'
+               '#[cfg_attr(debug_assertions, cfg_attr(unix, path = "unix.rs"), cfg_attr(windows, path = "nt.rs"))]\nmod os;\n')
+        names = {"win.rs": [B], "sys.rs": [], "unix.rs": [], "nt.rs": [B], "os.rs": []}
+        self.base = self.commit({"crates/b/src/lib.rs": lib, **{f"crates/b/src/{name}": "pub fn one() {}\n" for name in names}})
+        for name, crates in names.items():
             with self.subTest(name=name):
                 self.assertEqual(self.crates({f"crates/b/src/{name}": "pub fn two() {}\n"}), crates)
 

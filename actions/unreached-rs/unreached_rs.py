@@ -24,6 +24,11 @@ HINT = ("no module reaches this file, so it never compiles. Add a `mod` line (or
         "or delete it. List it in unreached-rs-allow only if it is unreached on purpose.")
 MOD_RS = {"mod.rs", "lib.rs", "main.rs"}
 WORD = re.compile(r"\w+")
+# The words of the language. Written as a raw identifier, such a word is a name like any other.
+KEYWORDS = frozenset((
+    "Self abstract as async await become box break const continue crate do dyn else enum extern false final fn for gen if impl "
+    "in let loop macro match mod move mut override priv pub ref return self static struct super trait true try type typeof "
+    "union unsafe unsized use virtual where while yield").split())
 # A decimal point with no fractional digits cannot start a range or a field access.
 NUMBER = re.compile(
     r"0(?:x[0-9a-fA-F_]*|[bo][0-9_]*)"
@@ -94,9 +99,13 @@ def lex(src):
                     out.append(("p", c))
         elif c.isidentifier():
             i = WORD.match(src, i).end()
-            if src[start:i] == "r" and src.startswith("#", i) and src[i + 1:i + 2].isidentifier():
-                i = WORD.match(src, i + 1).end()  # a raw identifier keeps its `r#`, as `r#async` is no keyword
-            out.append(("i", src[start:i]))
+            word = src[start:i]
+            if word == "r" and src.startswith("#", i) and src[i + 1:i + 2].isidentifier():
+                i = WORD.match(src, i + 1).end()
+                word = src[start + 2:i]  # `r#cfg` is the name `cfg`
+                if word in KEYWORDS:  # `r#async` is no keyword
+                    word = src[start:i]
+            out.append(("i", word))
         elif "0" <= c <= "9":
             i = NUMBER.match(src, i).end()
             if src[i:i + 1].isidentifier():
@@ -111,8 +120,9 @@ def lex(src):
 
 
 def path_attrs(attr):
-    """The `path = "..."` strings in an attribute's tokens, and whether `cfg_attr` makes them conditional."""
-    found = [attr[k + 2][1] for k in range(len(attr) - 2)
+    """The index and the string of each `path = "..."` in an attribute's tokens, and whether `cfg_attr` makes them
+    conditional."""
+    found = [(k, attr[k + 2][1]) for k in range(len(attr) - 2)
              if attr[k] == ("i", "path") and attr[k + 1] == ("p", "=") and attr[k + 2][0] == "s"]
     return found, attr[:1] == [("i", "cfg_attr")] or attr[1:2] == [("i", "cfg_attr")]
 
@@ -147,8 +157,8 @@ def scan(file, mod_dir, reached, seen):
 
 def declared(toks, file, mod_dir):
     """Each file the tokens of `file` load: the indexes of the tokens that name it, its path, and the
-    directory where `mod x;` in it resolves. The tokens are the `mod`, the `include` or the attribute with
-    the path, and for each inline module around a `mod` the one that gives its directory. A module without a
+    directory where `mod x;` in it resolves. The tokens are the `mod`, the `include` or the `path` in an
+    attribute, and for each inline module around a `mod` the one that gives its directory. A module without a
     file gives both places where its file can be."""
     stack = []  # inline module directory components, None for any other block
     sure, maybe = [], []  # `#[path]` values before the next item, as (token index, value); maybe = inside cfg_attr
@@ -168,7 +178,7 @@ def declared(toks, file, mod_dir):
                         break
                     e += 1
                 found, conditional = path_attrs(toks[j + 1:e])
-                (maybe if conditional else sure).extend((j, rel) for rel in found)
+                (maybe if conditional else sure).extend((j + 1 + at, rel) for at, rel in found)
                 k = e + 1
                 continue
         elif t == ("i", "mod") and k + 2 < len(toks) and toks[k + 1][0] == "i":

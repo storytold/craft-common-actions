@@ -211,6 +211,12 @@ class UnreachedRsTests(unittest.TestCase):
         self.assertStrict(self.strict({"src/lib.rs": '#[path = "café.rs"]\nmod café;\nmod r#type;\nfn é() {}\n',
                                       "src/café.rs": "", "src/type.rs": ""}), [])
 
+    def test_a_raw_name_that_is_no_keyword_is_the_plain_name(self):
+        files = {"src/lib.rs": 'r#include!("gen.rs");\n#[r#path = "other.rs"]\nmod moved;\n'
+                               '#[r#cfg_attr(unix, r#path = "unix.rs")]\nmod r#sys;\n',
+                 "src/gen.rs": "", "src/other.rs": "", "src/moved.rs": "", "src/unix.rs": "", "src/sys.rs": ""}
+        self.assertStrict(self.strict(files), ["src/moved.rs"])
+
     def test_a_file_is_scanned_as_module_and_as_target_root(self):
         files = {"src/lib.rs": "mod shared;\n", "src/shared.rs": "mod child;\nfn main() {}\n",
                  "src/shared/child.rs": "", "src/child.rs": ""}

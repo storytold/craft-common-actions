@@ -102,6 +102,15 @@ def excluded(attr, kind, facts):
         return False  # rustc rejects it on every system
 
 
+def ruled_out(attr, facts):
+    """Each `cfg_attr` in an attribute that the target cannot have, also one inside another: the index of its first
+    token, and the index after its last one."""
+    close = closers(attr)
+    for i, token in enumerate(attr):
+        if token == ("i", "cfg_attr") and excluded(attr[i:], "cfg_attr", facts):
+            yield i, close.get(i + 1, len(attr) - 1) + 1
+
+
 def applied(attr, facts):
     """Each attribute that an attribute can stand for on the target, its own or those in a `cfg_attr` whose
     condition is not false: its index in the tokens, whether the target always has it, and, when it
@@ -326,8 +335,9 @@ def compiled(toks, facts):
                 path = path or its_path
                 if for_path:  # The file of the path needs them, and the default file does not.
                     gates.append((k, end + 1, for_path))
-                if excluded(toks[b + 1:end], "cfg_attr", facts):
-                    leave_out(k, end + 1)
+                for at, after in ruled_out(toks[b + 1:end], facts):
+                    # The attribute's own condition takes the brackets with it.
+                    leave_out(*((b + 1 + at, b + 1 + after) if at else (k, end + 1)))
                 k = end + 1
                 b = attribute(k)
             value, stop = both(values), n
