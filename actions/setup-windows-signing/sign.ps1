@@ -13,6 +13,11 @@
   CRAFT_ALLOW_UNSIGNED=1, and the script prints a notice instead of the warning. Any other
   non-empty value is refused.
 
+  A nightly signer passes -Required: missing signing material is then an error instead of unsigned
+  output, and each signed file must carry a valid Authenticode signature. -Required -CheckOnly
+  checks that signing material is configured and signs nothing. -CheckBuildEnvironment is for a
+  compilation step, which must run without signing credentials: it fails when one is set.
+
   The description and URL embedded in the signature come from -ProductName and -ProductUrl, or from
   CRAFT_SIGN_PRODUCT and CRAFT_SIGN_URL, which the setup-windows-signing action exports.
 
@@ -26,7 +31,10 @@
 param(
   [string] $ProductName = $env:CRAFT_SIGN_PRODUCT,
   [string] $ProductUrl = $env:CRAFT_SIGN_URL,
-  [Parameter(Mandatory = $true, ValueFromRemainingArguments = $true)]
+  [switch] $Required,
+  [switch] $CheckOnly,
+  [switch] $CheckBuildEnvironment,
+  [Parameter(ValueFromRemainingArguments = $true)]
   [string[]] $Files
 )
 $ErrorActionPreference = 'Stop'
@@ -47,6 +55,12 @@ function Write-Warn([string] $Message) {
 
 function Write-Notice([string] $Message) {
   if ($env:GITHUB_ACTIONS) { Write-Output "::notice::$Message" } else { Write-Output $Message }
+}
+
+function Assert-AuthenticodeSignature($Signature) {
+  if (-not $Signature -or [string]$Signature.Status -cne 'Valid' -or -not $Signature.SignerCertificate) {
+    throw 'Required signing must produce a valid Authenticode signature and signer certificate'
+  }
 }
 
 function Find-SignTool {
@@ -79,6 +93,26 @@ function Invoke-SignTool([string[]] $Arguments) {
   if ($LASTEXITCODE -ne 0) { throw "signtool $($Arguments[0]) failed with exit code $LASTEXITCODE" }
 }
 
+$azureVars = 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_CERT_PROFILE'
+if ($CheckBuildEnvironment) {
+  if ($Required -or $CheckOnly -or $Files) { throw '-CheckBuildEnvironment is separate from signing' }
+  $names = @('WINDOWS_CERTIFICATE', 'WINDOWS_CERTIFICATE_PASSWORD') + $azureVars
+  if ($names | Where-Object { [Environment]::GetEnvironmentVariable($_) }) {
+    throw 'Compilation must not receive signing credentials; use a separate trusted signing step'
+  }
+  return
+}
+$haveCert = [bool]$env:WINDOWS_CERTIFICATE
+$haveAzure = -not ($azureVars | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
+if ($Required -and -not $haveCert -and -not $haveAzure) {
+  throw 'Nightly signing is required: configure WINDOWS_CERTIFICATE or the complete existing Azure signing configuration'
+}
+if ($CheckOnly) {
+  if ($Files) { throw '-CheckOnly does not sign files' }
+  return
+}
+if (-not $Files) { throw 'At least one file is required for signing' }
+
 if (-not $ProductName) { throw 'No product name: pass -ProductName or set CRAFT_SIGN_PRODUCT (see the setup-windows-signing action).' }
 if (-not $ProductUrl) { throw 'No product URL: pass -ProductUrl or set CRAFT_SIGN_URL (see the setup-windows-signing action).' }
 if ($env:CRAFT_ALLOW_UNSIGNED -and $env:CRAFT_ALLOW_UNSIGNED -ne '1') {
@@ -87,9 +121,6 @@ if ($env:CRAFT_ALLOW_UNSIGNED -and $env:CRAFT_ALLOW_UNSIGNED -ne '1') {
 
 # -LiteralPath: a file name such as 'App [x64].msi' must not be read as a wildcard pattern.
 $Files = $Files | ForEach-Object { (Resolve-Path -LiteralPath $_).Path }
-$haveCert = [bool]$env:WINDOWS_CERTIFICATE
-$azureVars = 'AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT', 'AZURE_CERT_PROFILE'
-$haveAzure = -not ($azureVars | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
 
 if (-not $haveCert -and -not $haveAzure) {
   $message = "Windows signing secrets not set (WINDOWS_CERTIFICATE or AZURE_*): leaving unsigned: $($Files -join ', ')"
@@ -143,6 +174,9 @@ try {
     Invoke-SignTool ($common + @('/tr', $ts, '/dlib', $dlib.FullName, '/dmdf', $metadata) + $Files)
   }
   Invoke-SignTool (@('verify', '/pa', '/v') + $Files)
+  if ($Required) {
+    foreach ($file in $Files) { Assert-AuthenticodeSignature (Get-AuthenticodeSignature -LiteralPath $file) }
+  }
 }
 finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
