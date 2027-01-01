@@ -106,9 +106,10 @@ The repository admin/credential owner follows
 Build without credentials, then sign/verify in the isolated trusted signing job.
 Before any separately authorized activation, review all credential-bearing code
 and its transitive helpers/installers, not
-just the workflow filename: Windows invokes `packaging/windows/sign.ps1`, and
+just the workflow filename: Windows invokes the shared
+`actions/setup-windows-signing/sign.ps1` from the tooling checkout, and
 the pending Mac route invokes `packaging/macos/nightly-sign.sh` with its import
-helper. Those are trusted app code, never downloaded-payload executables. Audit
+helper. Those are trusted shared and app code, never downloaded-payload executables. Audit
 same-name repo/org signing secrets before activation; a settings-plan review
 alone does not establish credential isolation or native signing acceptance.
 Public trust anchors are independently reviewed source configuration: Windows
