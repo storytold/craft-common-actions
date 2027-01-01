@@ -78,7 +78,8 @@ runs:
           exit 0
         fi
         # The registry and repository Flatpak pulls the OCI images from (the identity it checks).
-        OCI_REGISTRY="ghcr.io/${GITHUB_REPOSITORY,,}" "$GITHUB_ACTION_PATH/sign-linux.sh" .
+        repository=$(tr '[:upper:]' '[:lower:]' <<< "$GITHUB_REPOSITORY")
+        OCI_REGISTRY="ghcr.io/$repository" "$GITHUB_ACTION_PATH/sign-linux.sh" .
 
     - name: Compute checksums
       shell: bash

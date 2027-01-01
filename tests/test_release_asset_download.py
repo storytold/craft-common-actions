@@ -14,7 +14,8 @@ BASH = r'''
 curl() {
     printf '%s\n' "${@: -1}" >> calls
     local attempt status response output
-    attempt=$(wc -l < calls)
+    # The wc of macOS puts spaces before the number.
+    attempt=$(($(wc -l < calls)))
     IFS=: read -r status response < <(sed -n "${attempt}p" responses)
     [[ -n $status ]] || return 99
     while (($#)); do
@@ -26,7 +27,7 @@ curl() {
     else
         printf partial > "$output"
     fi
-    if [[ $attempt == 1 ]]; then printf '%s' "$response"; fi
+    printf '%s' "$response"
     return "$status"
 }
 source "$1"
@@ -43,6 +44,10 @@ class ReleaseAssetDownloadTests(unittest.TestCase):
             ("404", "22:404\n", 1, 22, "old"),
             ("503", "22:503\n", 1, 22, "old"),
             ("partial 200", "18:200\n", 1, 18, "old"),
+            # curl 8.14.1 ends with status 0 after an HTTP error when --retry is set.
+            ("404 with status 0", "0:503404\n", 1, 22, "old"),
+            ("618 with status 0 recovers", "0:618\n0:200\n", 2, 0, "valid"),
+            ("618 twice with status 0", "0:618\n0:618\n", 2, 22, "old"),
         ]
         for name, responses, count, status, content in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:

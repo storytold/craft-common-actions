@@ -30,7 +30,7 @@ class ContributorRefreshTests(unittest.TestCase):
         """Execute the real validation step with a fixture refresh script."""
         step = shared_action()['runs']['steps'][0]
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             action = root / 'shared action'
             action.mkdir()
             (root / 'contributors').mkdir()

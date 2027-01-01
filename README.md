@@ -2251,6 +2251,12 @@ report an explicit skip when a local sandbox denies socket creation or binding;
 the same restriction remains a failure on GitHub Actions. Other GPG errors are
 not skipped, and the hosted suite exercises the real protected-key fixture.
 
+The suite also runs on macOS with a `timeout` command on `PATH`. `tests/gnu_tools.py` stands in for
+other Linux tools that macOS does not have. Four tests fail there and name what they need when it is
+not installed: `dpkg-deb` (two tests), an `rsync` that compares the nanoseconds of file times, and
+bash 4.4 or newer. `tests/test_shell_portability.py` reports shell in the workflows, actions and
+scripts that the tools of macOS run differently, and lists the form to use instead.
+
 The tests execute the FreeBSD run template under the host's POSIX shell with
 fixture build/test commands and real tar archives. They cover failures in each
 custom test group, default build/test failures, missing/corrupt packages and font

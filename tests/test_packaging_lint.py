@@ -11,6 +11,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 from threading import Thread
@@ -180,6 +181,9 @@ class PackagingDownloadTests(unittest.TestCase):
             # Reserve the port without listening, so another process cannot claim it.
             closed_port.bind(("127.0.0.1", 0))
             port = closed_port.getsockname()[1]
+            if sys.platform == "darwin":
+                # macOS drops a connection to a port that is bound but not listening.
+                closed_port.close()
             script = loopback_install_script(Path(directory))
             source_helper = next(line for line in script.splitlines() if line.startswith("source "))
             download = next(

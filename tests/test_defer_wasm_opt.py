@@ -84,7 +84,7 @@ def sri(data):
 class DeferWasmOptTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        base = Path(self.tmp.name)
+        base = Path(self.tmp.name).resolve()
         self.root = base / 'app'
         (self.root / 'apps/app-web').mkdir(parents=True)
         (self.root / 'packaging/web').mkdir(parents=True)

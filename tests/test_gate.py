@@ -2194,18 +2194,26 @@ class WarmSplitTests(unittest.TestCase):
             with tarfile.open(Path(temp, 'in/gate-warm-ubuntu-24.04-1/warm.tar')) as tar:
                 self.assertCountEqual([m.name.removeprefix('./') for m in tar], ['debug/app', 'debug/new'])
 
-    def test_packing_tells_tar_to_leave_out_extended_attributes(self):
+    def test_packing_leaves_out_extended_attributes(self):
+        import tarfile
         # macOS tar stores them as an extra `._<name>` file unless COPYFILE_DISABLE is set.
         with tempfile.TemporaryDirectory() as temp:
+            leg = 'gate-warm-macos-26-1'
             tools, log = Path(temp, 'tools'), Path(temp, 'log')
             tools.mkdir()
-            (tools / 'tar').write_text('#!/bin/sh\necho "disable=$COPYFILE_DISABLE" >> "$TAR_LOG"\nexec "$REAL_TAR" "$@"\n')
+            # On macOS the packed file has an attribute; elsewhere only the variable can be checked.
+            (tools / 'tar').write_text('#!/bin/sh\nset -e\necho "disable=$COPYFILE_DISABLE" >> "$TAR_LOG"\n'
+                                       'if [ "$(uname)" = Darwin ]; then /usr/bin/xattr -w craft.test value "$PACKED"; fi\n'
+                                       'exec "$REAL_TAR" "$@"\n')
             (tools / 'tar').chmod(0o755)
             with patch.dict(os.environ, {'PATH': f"{tools}{os.pathsep}{os.environ['PATH']}", 'TAR_LOG': str(log),
+                                         'PACKED': str(Path(temp, leg, 'work/target/debug/app')),
                                          'REAL_TAR': shutil.which('tar')}):
                 os.environ.pop('COPYFILE_DISABLE', None)
-                self.pack_leg(temp, 'gate-warm-macos-26-1', {'debug/app': ('app', 500)})
+                self.pack_leg(temp, leg, {'debug/app': ('app', 500)})
             self.assertEqual(log.read_text(), 'disable=1\n')
+            with tarfile.open(Path(temp, 'in', leg, 'warm.tar')) as tar:
+                self.assertEqual([m.name.removeprefix('./') for m in tar], ['debug/app'])
 
     def test_packing_includes_old_outputs_of_changed_build_script_directories(self):
         import tarfile

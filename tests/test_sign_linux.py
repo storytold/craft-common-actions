@@ -5,6 +5,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -204,7 +205,9 @@ class SigningWiringTests(unittest.TestCase):
     @unittest.skipUnless(have("gpg"), "needs GnuPG")
     def test_the_import_action_refuses_a_key_that_needs_a_passphrase(self):
         script = yaml.load(IMPORT.read_text(), Loader=yaml.BaseLoader)["runs"]["steps"][0]["run"]
-        with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
+        # The path of an agent socket has room for about 100 characters, and the temporary folder of macOS uses half of them.
+        short = "/tmp" if sys.platform == "darwin" else None
+        with tempfile.TemporaryDirectory(dir=short) as directory, ExitStack() as cleanup:
             root = Path(directory)
             home = root / "gen"
             home.mkdir(mode=0o700)

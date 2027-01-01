@@ -37,7 +37,7 @@ def _write_oci_layout(pkg_dir: Path, base_name: str, manifest_bytes: bytes, conf
 class NightlyOciAndPackagesTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.env_patch = patch.dict(os.environ, {"RUNNER_TEMP": str(self.root), "GITHUB_WORKSPACE": str(self.root)})
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)

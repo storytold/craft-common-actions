@@ -61,7 +61,7 @@ class PublicationRecoveryTests(unittest.TestCase):
         return result.exception.code,output.getvalue()
 
     def test_cli_unowned_receipt_path_refuses_before_publication(self):
-        root=Path(self.temp.name);workspace=root/'workspace';workspace.mkdir();runner=root/'runner';runner.mkdir()
+        root=Path(self.temp.name).resolve();workspace=root/'workspace';workspace.mkdir();runner=root/'runner';runner.mkdir()
         self.output=root/'unowned-output'
         with patch.dict(os.environ,{'GITHUB_WORKSPACE':str(workspace),'RUNNER_TEMP':str(runner)}):
             code,message=self.run_cli(OSError('not reached'))

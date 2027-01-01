@@ -53,7 +53,8 @@ runs:
           exit 1
         fi
         source "$GITHUB_ACTION_PATH/download.sh"
-        prepare_tool_archive "$TOOL" "$VERSION" "$ASSET" "${SHA256,,}"
+        digest=$(tr '[:upper:]' '[:lower:]' <<< "$SHA256")
+        prepare_tool_archive "$TOOL" "$VERSION" "$ASSET" "$digest"
 
     - name: Restore the pinned archive
       id: restore
@@ -77,7 +78,9 @@ runs:
         if [[ "$RETRY_DOWNLOAD" == 'true' ]]; then
           download_options=("${tool_download_retry_options[@]}")
         fi
-        fetch_verified_tool_archive "$ARCHIVE" "$DIGEST" "$URL" "$RETRY_HTTP_618" "${download_options[@]}"
+        # With set -u, bash before 4.4 reports a plain "${download_options[@]}" as unbound when it is empty.
+        fetch_verified_tool_archive "$ARCHIVE" "$DIGEST" "$URL" "$RETRY_HTTP_618" \
+          ${download_options[@]+"${download_options[@]}"}
 
     - name: Save the verified archive
       if: >-

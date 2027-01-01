@@ -37,7 +37,7 @@ curl() {
   done
   [[ -n "$destination" && "$destination" != "$ARCHIVE_PATH" ]] || return 1
   [[ ! -e "$ARCHIVE_PATH" && ! -L "$ARCHIVE_PATH" ]] || return 1
-  if [[ "${FAIL_FIRST_WITH_618:-false}" == 'true' && $(wc -l < curl-attempts) == 1 ]]; then
+  if [[ "${FAIL_FIRST_WITH_618:-false}" == 'true' && $(wc -l < curl-attempts) -eq 1 ]]; then
     printf partial > "$destination"
     if [[ "$report_status" == 'true' ]]; then printf 618; fi
     return 22
@@ -178,12 +178,41 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         self.assertFalse(self.archive.is_symlink())
         self.assertEqual(target.read_bytes(), ARCHIVE)
 
+    def test_an_http_error_fails_also_when_curl_ends_with_status_0(self):
+        for codes, status in (("404", 22), ("503503404", 22), ("618", 22), ("200", 0), ("503200", 0), ("", 0)):
+            with self.subTest(codes=codes):
+                result = self.run_helper(
+                    f'source "$GITHUB_ACTION_PATH/download.sh"\ncurl() {{ printf "{codes}"; }}\n'
+                    f'download_tool_file --retry 3 -o archive "{URL}"\n')
+                self.assertEqual((result.returncode, result.stdout), (status, ""), result.stderr)
+
+    def test_an_archive_path_that_becomes_a_folder_is_an_error(self):
+        script = action_script("Verify or fetch the archive")
+        # Another process makes the folder while the archive is downloaded.
+        racing = FAKE_CURL.replace('  cp -- response "$destination"', '  cp -- response "$destination"; mkdir "$ARCHIVE_PATH"')
+        self.assertNotEqual(racing, FAKE_CURL)
+        (self.workspace / "response").write_bytes(ARCHIVE)
+        result = self.run_helper(racing + script, ARCHIVE=self.relative_archive, ARCHIVE_PATH=self.relative_archive,
+                                 DIGEST=DIGEST, URL=URL, RETRY_DOWNLOAD="true", RETRY_HTTP_618="false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(self.archive.iterdir()), [])
+        self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+
+        # The folder appears between the last check and the move.
+        self.archive.rmdir()
+        racing = FAKE_CURL + 'mv() { mkdir "$ARCHIVE_PATH"; command mv "$@"; }\n'
+        result = self.run_helper(racing + script, ARCHIVE=self.relative_archive, ARCHIVE_PATH=self.relative_archive,
+                                 DIGEST=DIGEST, URL=URL, RETRY_DOWNLOAD="true", RETRY_HTTP_618="false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(self.archive.iterdir()), [])
+        self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+
     def test_version_digest_platform_and_relative_layout_separate_cache_keys(self):
-        def prepare(version, digest, home, workspace, arch="X64"):
+        def prepare(version, digest, home, workspace, arch="X64", before=""):
             output = self.workspace / "output"
             output.unlink(missing_ok=True)
             result = self.run_helper(
-                'export HOME="$TEST_HOME"\n' + action_script("Prepare the archive request"),
+                'export HOME="$TEST_HOME"\n' + before + action_script("Prepare the archive request"),
                 GITHUB_OUTPUT="output",
                 RUNNER_OS="Linux",
                 RUNNER_ARCH=arch,
@@ -210,6 +239,13 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         self.assertNotEqual(original["key"], arm["key"])
         nested = prepare("1.2.3", DIGEST, "/arc-home", "/arc-home/_work/nested/fixture/fixture")
         self.assertNotEqual(original["key"], nested["key"])
+        self.assertEqual(prepare("1.2.3", DIGEST.upper(), "/arc-home", arc_workspace), original)
+        # The realpath of macOS refuses the options; the key is the same without it.
+        refused = "realpath() { echo 'realpath: illegal option' >&2; return 1; }\n"
+        self.assertEqual(prepare("1.2.3", DIGEST, "/arc-home", arc_workspace, before=refused), original)
+        layout = "../../../.cache/craft-tool-archives"
+        identity = hashlib.sha256("\n".join(["fixture", "1.2.3", "archive.tar.gz", DIGEST, layout, ""]).encode())
+        self.assertEqual(original["key"], f"craft-tool-archive-v1-Linux-X64-{identity.hexdigest()}")
 
         changed_digest = hashlib.sha256(b"next release contents").hexdigest()
         for version, digest in (("1.2.4", DIGEST), ("1.2.3", changed_digest)):

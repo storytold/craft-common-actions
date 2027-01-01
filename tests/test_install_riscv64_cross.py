@@ -90,6 +90,11 @@ class SelectMirrorsTests(unittest.TestCase):
             for name, body in files.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(body, newline='\n')
+            # A second name for each file: it keeps the old text when the script replaces the file as a whole.
+            old = {name: Path(tmpdir) / f'old-{i}' for i, name in enumerate(files)}
+            for name, link in old.items():
+                (root / name).chmod(0o600)
+                os.link(root / name, link)
             bin_dir = Path(tmpdir) / 'bin'
             bin_dir.mkdir()
             (bin_dir / 'curl').write_text(FAKE_CURL, newline='\n')
@@ -111,6 +116,14 @@ class SelectMirrorsTests(unittest.TestCase):
             parts = root / 'etc/apt/sources.list.d'
             written = {name: (parts / name).read_text() for name in UBUNTU}
             image = {name: (root / name).read_text() for name in files}
+            for name, link in old.items():
+                self.assertEqual((root / name).stat().st_mode, link.stat().st_mode, name)
+                if not cloud_init:
+                    self.assertEqual(link.read_text(), files[name], name)
+            apt = root / 'etc/apt'
+            staging_files = [path.relative_to(apt) for pattern in ('ubuntu.sources.*', 'sources.list.*')
+                             for path in apt.rglob(pattern) if path.is_file()]
+            self.assertEqual(staging_files, [])
             return res, written, image
 
     def test_ubuntu_itself_when_it_answers(self):

@@ -430,7 +430,7 @@ class WorkflowTests(unittest.TestCase):
                 f"nextest list --list-type binaries-only --message-format json {options}",
                 f"nextest archive --archive-file {archive} --tool-config-file craft-freebsd:{work}/nextest-out-dirs.toml {options}"])
             self.assertEqual(json.loads((work / "craft-freebsd-tests/run-args.json").read_text()), ["--no-fail-fast"])
-            self.assertRegex((work / "output").read_text(), r"\Aartifact=freebsd-tests-x86_64-[0-9a-f-]{36}\n\Z")
+            self.assertRegex((work / "output").read_text(), r"\Aartifact=freebsd-tests-x86_64-[0-9a-fA-F-]{36}\n\Z")
 
     def test_the_package_steps_need_a_successful_linux_job(self):
         names = [s.get("name") for s in GUEST["steps"]]
