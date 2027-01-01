@@ -13,7 +13,6 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import stat
-import sys
 import tomllib
 from urllib.parse import quote
 
