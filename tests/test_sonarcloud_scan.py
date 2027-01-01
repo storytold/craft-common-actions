@@ -128,6 +128,29 @@ class SonarCloudScanTests(unittest.TestCase):
         self.assertIn("-Dsonar.qualitygate.wait=${{ inputs.qualitygate-wait }}", args)
         self.assertEqual(args.count('sonar.qualitygate.wait'), 1)
 
+    def test_coverage_directory_guard_rejects_existing_paths(self):
+        guard = self.step(name='Refuse a pre-existing coverage directory')
+        cases = {
+            'fresh': lambda root: None,
+            'existing directory': lambda root: (root / 'coverage-reports').mkdir(),
+            'existing file': lambda root: (root / 'coverage-reports').write_text('x'),
+            'symlink to directory': lambda root: ((root / 'elsewhere').mkdir(),
+                                                  (root / 'coverage-reports').symlink_to(root / 'elsewhere')),
+            'dangling symlink': lambda root: (root / 'coverage-reports').symlink_to(root / 'missing'),
+        }
+        for label, setup in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                setup(root)
+                result = subprocess.run(
+                    ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', guard['run']],
+                    cwd=temp, capture_output=True, text=True)
+                if label == 'fresh':
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('coverage-reports already exists', result.stdout)
+
     # Behaviour of the trust decision.
 
     def decide(self, event, head='storytold/craft-common-actions', base='storytold/craft-common-actions',
