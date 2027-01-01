@@ -2188,9 +2188,12 @@ Inputs:
 - `coverage-artifact` (default empty): the name of an artifact this same run uploaded. Empty scans without coverage.
 - `lcov-path` (default `lcov.info`): the report's path inside that artifact, passed as `sonar.rust.lcov.reportPaths`. Used only when `coverage-artifact` is set, and then the file must exist.
 - `cpd-exclusions` (default `**/i18n/**`): passed on the scanner command line, which replaces the same key in `sonar-project.properties`. Repeat any exclusions that file holds.
-- `qualitygate-wait` (default `false`): when `true`, the scan waits for the quality gate and a red gate fails the job.
+- `qualitygate-wait` (default `false`): passed explicitly either way, so `sonar-project.properties`
+  cannot silently enable it. When `true`, the scan waits for the quality gate and a red gate fails the job.
 
-There are no secrets. The workflow declares no `secrets` input, so `secrets: inherit` passes nothing.
+There are no secrets. The workflow declares no `secrets` input. Do not pass `secrets: inherit`:
+the entry point needs none, and inheriting would hand this job's caller every secret the caller holds
+for no benefit. Pass no `secrets:` block at all.
 Its only grants are on its one job: `contents: read` and `id-token: write`. The calling job must grant
 both, or GitHub refuses the call:
 

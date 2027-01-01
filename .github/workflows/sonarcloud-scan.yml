@@ -158,6 +158,17 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Refuse a pre-existing coverage directory
+        if: ${{ success() && steps.scope.outputs.available == 'true' && inputs.coverage-artifact != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The artifact must land in a directory this job creates. A checked-out coverage-reports,
+          # or a symlink by that name, could redirect extraction over the source tree.
+          if [[ -e coverage-reports || -L coverage-reports ]]; then
+            echo "::error::coverage-reports already exists in the checkout. Nothing was scanned: remove it from the repository so the coverage artifact extracts into a fresh directory."
+            exit 1
+          fi
       - name: Download the coverage artifact
         if: ${{ success() && steps.scope.outputs.available == 'true' && inputs.coverage-artifact != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -231,4 +242,4 @@ jobs:
             "-Dsonar.organization=${{ inputs.organization }}"
             "-Dsonar.cpd.exclusions=${{ inputs.cpd-exclusions }}"
             ${{ inputs.coverage-artifact != '' && format('"-Dsonar.rust.lcov.reportPaths=coverage-reports/{0}"', inputs.lcov-path) || '' }}
-            ${{ inputs.qualitygate-wait && '-Dsonar.qualitygate.wait=true' || '' }}
+            -Dsonar.qualitygate.wait=${{ inputs.qualitygate-wait }}

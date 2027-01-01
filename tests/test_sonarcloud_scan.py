@@ -121,11 +121,11 @@ class SonarCloudScanTests(unittest.TestCase):
         self.assertIn("steps.scope.outputs.available == 'true'", scan['if'])
         self.assertIn('success()', scan['if'])
 
-    def test_qualitygate_wait_is_added_only_when_the_input_is_true(self):
+    def test_qualitygate_wait_is_passed_explicitly_either_way(self):
         self.assertEqual(self.document['on']['workflow_call']['inputs']['qualitygate-wait']['default'],
                          'false')
         args = self.step(uses_prefix='step-security/sonarqube-scan-action@')['with']['args']
-        self.assertIn("${{ inputs.qualitygate-wait && '-Dsonar.qualitygate.wait=true' || '' }}", args)
+        self.assertIn("-Dsonar.qualitygate.wait=${{ inputs.qualitygate-wait }}", args)
         self.assertEqual(args.count('sonar.qualitygate.wait'), 1)
 
     # Behaviour of the trust decision.
