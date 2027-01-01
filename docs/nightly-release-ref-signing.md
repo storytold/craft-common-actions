@@ -115,7 +115,7 @@ has run on a Mac or against Apple's services from this repository.
   stdout file is parsed, never downloaded verification JSON or a boolean claim.
 - A fresh Windows signer alone uses the existing `release` environment. It checks
   admission before the sole leaf step exports the existing PFX/Azure values. The
-  protected release checkout supplies `sign.ps1`; shared existing ZIP/PE/inventory,
+  tooling checkout supplies the shared `sign.ps1`; shared existing ZIP/PE/inventory,
   mandatory configuration, adapter and native verification helpers handle data.
   No payload or main compiler/package script is executed beside keys.
 - A fresh Windows publisher has no release environment/platform keys. It checks
