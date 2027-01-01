@@ -1,8 +1,9 @@
 name: "Gate run"
 description: >-
-  Runs one of gate.yml's commands with bash from the repository root. With timeout-minutes, GNU
-  timeout stops a hung command before the job's own timeout would, so the log says which processes
-  hung instead of just "cancelled".
+  Runs one of gate.yml's commands with bash from the repository root, after checking that the app
+  does not pin a craft-libs revision that is on hold for it. With timeout-minutes, GNU timeout stops
+  a hung command before the job's own timeout would, so the log says which processes hung instead of
+  just "cancelled".
 
 inputs:
   command:
@@ -16,6 +17,22 @@ inputs:
 runs:
   using: "composite"
   steps:
+    # Here, and not in gate-setup, because every app's gate runs this action and AutoCraft reads a
+    # failure in a step named "Setup" as a runner fault. The script is this action's own revision.
+    - name: craft-libs repin holds
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        CHECK_PATH: ${{ github.action_path }}/../check-repin-holds/check_repin_holds.py
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        # shortcut: a runner with an older Python (ubuntu-22.04) skips the check. The gates that decide a
+        # merge run on ubuntu-24.04 or newer; install Python as unreached-rs does if one stops doing so.
+        if ! python3 -I -c 'import tomllib' 2>/dev/null; then
+          echo "::warning title=craft-libs repin holds not checked::the check needs Python 3.11 or newer"
+          exit 0
+        fi
+        python3 -I "$CHECK_PATH"
     - name: Gate
       shell: bash
       env:
@@ -30,6 +47,12 @@ runs:
       # CARGO_NET_GIT_FETCH_WITH_CLI=false keeps cargo's own transport. It is exported here, after
       # rust-cache, so it is not in the cache key.
       run: |
+        # An empty command is a no-op (gate.yml's unsharded leg is optional); a whitespace-only one is a
+        # mistake that would pass without running anything.
+        if [[ -n "$GATE" && -z "${GATE//[[:space:]]/}" ]]; then
+          echo "::error::the gate command is whitespace only; nothing ran" >&2
+          exit 1
+        fi
         export HTTP_TIMEOUT="${HTTP_TIMEOUT:-60}"
         export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-false}"
         printf '%s\n' "$GATE" > "$RUNNER_TEMP/gate.sh"

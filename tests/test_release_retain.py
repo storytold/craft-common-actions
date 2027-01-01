@@ -26,7 +26,9 @@ from pathlib import Path
 with Path("calls").open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["release", "view"]:
-    print("true" if "isDraft" in sys.argv else "Windows.exe\\nmacOS.dmg")
+    print("Windows.exe\\nmacOS.dmg")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("true")
 ''')
                 gh.chmod(0o755)
                 (root / "SHA256SUMS.txt").write_text("checksum  Linux.deb\n")
@@ -53,7 +55,9 @@ if sys.argv[1:3] == ["release", "view"]:
             gh.write_text('''#!/usr/bin/env python3
 import sys
 if sys.argv[1:3] == ["release", "view"]:
-    print("false" if "isDraft" in sys.argv else "Windows.exe\\nmacOS.dmg")
+    print("Windows.exe\\nmacOS.dmg")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("false")
 ''')
             gh.chmod(0o755)
             (root / "SHA256SUMS.txt").write_text("checksum  Linux.deb\n")
@@ -79,7 +83,9 @@ from pathlib import Path
 with Path("calls").open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["release", "view"]:
-    print("false" if "isDraft" in sys.argv else "Windows.exe\\nmacOS.dmg")
+    print("Windows.exe\\nmacOS.dmg")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("false")
 ''')
             gh.chmod(0o755)
             (root / "SHA256SUMS.txt").write_text("checksum  Linux.deb\n")
@@ -120,7 +126,9 @@ from pathlib import Path
 with Path({str(calls_log)!r}).open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["release", "view"]:
-    print("true" if "isDraft" in sys.argv else "Linux.deb\\nSHA256SUMS.txt\\nSHA256SUMS.txt.asc")
+    print("Linux.deb\\nSHA256SUMS.txt\\nSHA256SUMS.txt.asc")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("true")
 ''')
             gh.chmod(0o755)
             (artifacts / "ArtCraft_0.43.0_aarch64.dmg").write_bytes(b"arm64")
@@ -128,7 +136,7 @@ if sys.argv[1:3] == ["release", "view"]:
             env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}",
                        CHECKSUMS="false", SIGNING_ENABLED="false", TESTED_CANDIDATE="",
                        TAG_PREFIX="artcraft-v", RETAIN="true", ALLOW_PUBLISHED="false",
-                       VERSION="0.43.0", APP_TITLE="ArtCraft", PRERELEASE="false",
+                       GH_REPO="o/r", VERSION="0.43.0", APP_TITLE="ArtCraft", PRERELEASE="false",
                        GITHUB_SHA="a" * 40, GITHUB_STEP_SUMMARY=str(summary))
             subprocess.run(["bash", "-euo", "pipefail", "-c", checksum_step["run"]],
                            cwd=artifacts, check=True, capture_output=True, text=True, env=env)
@@ -170,14 +178,16 @@ from pathlib import Path
 with Path({str(calls_log)!r}).open("a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 if sys.argv[1:3] == ["release", "view"]:
-    print("true" if "isDraft" in sys.argv else "Linux.deb")
+    print("Linux.deb")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("true")
 ''')
             gh.chmod(0o755)
             (artifacts / "ArtCraft_0.43.0_aarch64.dmg").write_bytes(b"arm64")
             env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}",
                    "CHECKSUMS": "true", "SIGNING_ENABLED": "false", "TESTED_CANDIDATE": "",
                    "TAG_PREFIX": "artcraft-v", "RETAIN": "true", "ALLOW_PUBLISHED": "false",
-                   "VERSION": "0.43.0", "APP_TITLE": "ArtCraft", "PRERELEASE": "false",
+                   "GH_REPO": "o/r", "VERSION": "0.43.0", "APP_TITLE": "ArtCraft", "PRERELEASE": "false",
                    "GITHUB_SHA": "a" * 40, "GITHUB_STEP_SUMMARY": str(summary)}
             subprocess.run(["bash", "-euo", "pipefail", "-c", checksum_step["run"]],
                            cwd=artifacts, check=True, capture_output=True, text=True, env=env)
@@ -213,3 +223,58 @@ if sys.argv[1:3] == ["release", "view"]:
                                      cwd=artifacts, capture_output=True, text=True, env=env)
                 self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertIn(expected_err, res.stdout + res.stderr)
+
+    def _checksum_and_release_steps(self):
+        action = yaml.load((Path(__file__).resolve().parents[1] /
+                            "actions/draft-release/action.yml").read_text(), Loader=yaml.BaseLoader)
+        steps = {s["name"]: s for s in action["runs"]["steps"]}
+        return steps["Compute checksums"], steps["Create or update draft release"]
+
+    def test_updating_a_published_release_without_retain_deletes_nothing(self):
+        _, release_step = self._checksum_and_release_steps()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            calls_log = root / "calls"
+            gh = root / "gh"
+            gh.write_text(f'''#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(calls_log)!r}).open("a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+if sys.argv[1:3] == ["release", "view"]:
+    print("Windows.exe\\nmacOS.dmg")
+elif sys.argv[1:3] == ["api", "graphql"]:
+    print("false")
+''')
+            gh.chmod(0o755)
+            res = subprocess.run(["bash", "-e", "-c", release_step["run"]], cwd=root,
+                                 capture_output=True, text=True,
+                                 env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                                          TAG_PREFIX="artcraft-v", ALLOW_PUBLISHED="true", RETAIN="false",
+                                          VERSION="0.41.0", APP_TITLE="ArtCraft", PRERELEASE="false",
+                                          GITHUB_SHA="a" * 40, GITHUB_STEP_SUMMARY=str(root / "summary")))
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("retain", res.stdout + res.stderr)
+            calls = [json.loads(line) for line in calls_log.read_text().splitlines()] if calls_log.exists() else []
+            self.assertEqual([c for c in calls if c[:2] == ["release", "delete-asset"]], [])
+            self.assertEqual([c for c in calls if c[:2] in (["release", "upload"], ["release", "edit"])], [])
+
+    def test_checksums_true_refuses_staged_sums_with_no_tested_candidate(self):
+        checksum_step, _ = self._checksum_and_release_steps()
+        for label, staged in [
+            ("file", lambda d: (d / "SHA256SUMS.txt").write_bytes(b"stale  app.dmg\n")),
+            ("file signature", lambda d: (d / "SHA256SUMS.txt.asc").write_bytes(b"stale")),
+            ("symlink", lambda d: (d / "SHA256SUMS.txt").symlink_to(d / "elsewhere")),
+            ("signature symlink", lambda d: (d / "SHA256SUMS.txt.asc").symlink_to(d / "elsewhere")),
+        ]:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                artifacts = Path(tmp)
+                (artifacts / "app.dmg").write_bytes(b"data")
+                staged(artifacts)
+                res = subprocess.run(["bash", "-euo", "pipefail", "-c", checksum_step["run"]],
+                                     cwd=artifacts, capture_output=True, text=True,
+                                     env={**os.environ, "CHECKSUMS": "true", "SIGNING_ENABLED": "false",
+                                          "TESTED_CANDIDATE": ""})
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("generates both", res.stdout + res.stderr)
+                self.assertFalse((artifacts / "elsewhere").exists())

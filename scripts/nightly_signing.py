@@ -32,6 +32,8 @@ AZURE_SECRETS = ('AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET',
 # Longest exact Windows publisher subject the native signer accepts; release
 # policy validation uses the same bound so a bad subject refuses before artifact work.
 WINDOWS_PUBLISHER_SUBJECT_MAX = 1024
+# The shared script, from this tooling checkout's own commit: the app carries no Windows signer.
+WINDOWS_SIGNER = Path(__file__).resolve().parents[1]/'actions/setup-windows-signing/sign.ps1'
 APPLE_SECRETS = ('APPLE_CERTIFICATE', 'APPLE_CERTIFICATE_PASSWORD', 'KEYCHAIN_PASSWORD',
                  'APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID')
 # Never handed to verification tools; signing calls alone receive their own credentials.
@@ -165,7 +167,7 @@ def require_config(platform, environment):
 
 def adapter(platform, source):
     source = n.owned_path(source)
-    required = {'windows-x86_64': ('packaging/windows/sign.ps1',),
+    required = {'windows-x86_64': (),
                 'macos-aarch64': ('packaging/macos/nightly.sh', 'packaging/macos/nightly-sign.sh',
                                   'packaging/macos/import-cert.sh'),
                 'linux-x86_64': ('.github/nightly-linux-signing-key.asc',)}['macos-aarch64' if platform == 'macos-x86_64' else platform]
@@ -173,6 +175,8 @@ def adapter(platform, source):
         path = n.owned_path(source/name)
         n.require(path.is_file() and not path.is_symlink() and source in path.resolve().parents,
                   'missing actual reviewed signing adapter/configuration: '+name)
+    if platform == 'windows-x86_64':
+        n.require(WINDOWS_SIGNER.is_file() and not WINDOWS_SIGNER.is_symlink(), 'missing shared Windows signing script')
     return True
 
 
@@ -469,12 +473,16 @@ def verify_oci_signature(public_key, signature, manifest, expected_reference, fi
 
 
 def sign_windows(source, archive, output, environment, version):
+    app = apps.current()
     with tempfile.TemporaryDirectory(prefix='nightly-sign-', dir=n.owned_path(environment['RUNNER_TEMP'])) as temporary:
         payload = windows_unpack(archive, Path(temporary)/'payload')
         command(['pwsh', '-NoProfile', '-File', Path(__file__).with_name('nightly_signing_windows.ps1').resolve(),
-                 '-Mode', 'sign', '-Root', payload, '-Signer', Path(source).resolve()/'packaging/windows/sign.ps1',
+                 '-Mode', 'sign', '-Root', payload, '-Signer', WINDOWS_SIGNER,
                  '-ExpectedPublisher', environment['NIGHTLY_WINDOWS_PUBLISHER_SUBJECT'], '-ExpectedVersion', version,
-                 '-ExeName', windows_names()[0], '-ProductName', windows_names()[1]], env=environment)
+                 '-ExeName', windows_names()[0], '-ProductName', windows_names()[1]],
+                # signtool /d and /du, as each app's own script had them: its name and repository.
+                env={**environment, 'CRAFT_SIGN_PRODUCT': app.display,
+                     'CRAFT_SIGN_URL': 'https://github.com/'+app.repository})
         signer = windows_verify(payload, environment, version)
         repack_windows(payload, output)
         # Verify signatures in final repacked package as well, without execution.

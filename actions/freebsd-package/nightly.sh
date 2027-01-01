@@ -13,14 +13,15 @@ case "$ARCH:${CARGO_BUILD_TARGET:-}" in
 esac
 git config --global --add safe.directory "$PWD"
 test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
-export CRAFT_FONTS_DIR="$PWD/craft-fonts" CRAFT_FONTS_REQUIRED=1
-if [ -f craft-i18n.rev ]; then export CRAFT_I18N_DIR="$PWD/craft-i18n" CRAFT_I18N_REQUIRED=1; fi
-export CARGO_TARGET_DIR=/var/tmp/craft-target CARGO_HOME=/var/tmp/craft-cargo
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-# The 20 GB guest runs on a 16 GB host whose swap backs it. At the default -j 4 the host
-# swapped so hard that the runner lost contact (photocraft x86_64, 2026-12-20 and 12-23).
-cargo build --locked --release -j 2 --bin "$APP"
-binary="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/$APP"
+if [ -f .craft-nightly/program ]; then
+  binary=.craft-nightly/program  # Compiled on a Linux runner.
+else
+  export CARGO_TARGET_DIR=/var/tmp/craft-target CARGO_HOME=/var/tmp/craft-cargo
+  # The 20 GB guest runs on a 16 GB host whose swap backs it. At the default -j 4 the host
+  # swapped so hard that the runner lost contact (photocraft x86_64, 2026-12-20 and 12-23).
+  sh .craft-nightly/compile.sh -j 2
+  binary="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/$APP"
+fi
 prefix=".craft-nightly/stage"
 mkdir -p "$prefix/bin" "$prefix/libexec/$APP-nightly" "$prefix/share/doc/$APP-nightly" dist/release
 install -m 755 "$binary" "$prefix/libexec/$APP-nightly/gui"
@@ -31,6 +32,20 @@ fi
 for notice in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   if [ -f "$notice" ]; then install -m 644 "$notice" "$prefix/share/doc/$APP-nightly/"; fi
 done
+# For a program that reads a font folder: the folder with that id beside the program, and the licenses
+# of its craft-fonts faces. Both must be as compile.sh listed them.
+wanted=$(python3 -I .craft-nightly/font_folder.py id "$APP" "$binary")
+echo "$wanted" > .craft-nightly/font-folder-id  # The check of the finished packages reads it.
+if [ -n "$wanted" ]; then
+  files=.craft-nightly/fonts/files
+  if [ "$(cat "$files/libexec/$APP-nightly/fonts/id.txt" 2>/dev/null)" != "$wanted" ]; then
+    echo "::error::the $APP nightly for FreeBSD $ARCH reads font folder $wanted, which the build did not write" >&2
+    exit 1
+  fi
+  python3 -I .craft-nightly/font_folder.py check "$APP" "$files" "$files.sha256"
+  cp -R "$files/libexec" "$files/share" "$prefix/"
+  chmod -R u=rwX,go=rX "$prefix/libexec/$APP-nightly/fonts" "$prefix/share/doc/$APP-nightly"
+fi
 # The launcher entry, metainfo and icon, as the Linux nightly packages have them.
 sh .craft-nightly/desktop.sh "$binary" "$prefix"
 tar -C "$prefix" -czf "dist/release/$APP-$VERSION-freebsd-$ARCH.tar.gz" bin libexec share

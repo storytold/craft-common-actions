@@ -1,0 +1,43 @@
+id: clap-error-message
+valid:
+  - cmd.error(ErrorKind::ArgumentConflict, UsageError::BridgeRoots)
+  - cmd.error(ErrorKind::ArgumentConflict, Conflict { a, b })
+  - sub.error(kind, self)
+  - log.error("not a clap error")
+  - diagnostics.error(span, "missing field")
+  - diagnostics.error(Severity::Error, "missing field")
+  - cmd.error(ErrorKind::ValueValidation, e.to_owned())
+  - |
+    const BAD_VALUE: UsageError = UsageError::BadValue;
+    fn fail(cmd: &mut Command) -> clap::Error { cmd.error(ErrorKind::InvalidValue, BAD_VALUE) }
+  - |
+    use clap::Error;
+    fn fail(e: UsageError) -> Error { Error::raw(clap::error::ErrorKind::InvalidValue, e) }
+  - |
+    static BAD_VALUE: UsageError = UsageError::BadValue;
+    fn fail(cmd: &mut Command) -> clap::Error { cmd.error(ErrorKind::InvalidValue, BAD_VALUE) }
+invalid:
+  - cmd.error(ErrorKind::ArgumentConflict, "configure automation roots on the desktop app")
+  - sub.error(ErrorKind::MissingRequiredArgument, format!("{flag} requires {transport}"))
+  - sub.error(ErrorKind::ArgumentConflict, BRIDGE_ROOTS)
+  - cmd.error(ErrorKind::InvalidValue, e.to_string())
+  - cmd.error(ErrorKind::InvalidValue, String::from("bad value"))
+  - cmd.error(ErrorKind::InvalidValue, "bad value".to_owned())
+  - clap::Error::raw(ErrorKind::InvalidValue, "bad value")
+  - cmd.error(ErrorKind::InvalidValue, r#"bad value"#)
+  - clap::Error::raw(clap::error::ErrorKind::InvalidValue, "bad value")
+  - |
+    const BAD_VALUE: &str = "bad value";
+    fn fail(cmd: &mut Command) -> clap::Error { cmd.error(ErrorKind::InvalidValue, BAD_VALUE) }
+  - |
+    use clap::Error;
+    fn fail() -> Error { Error::raw(clap::error::ErrorKind::InvalidValue, "bad value") }
+  - |
+    use clap::Error;
+    fn fail() -> Error { Error::raw(clap::ErrorKind::InvalidValue, "bad value") }
+  - |
+    use clap::Error;
+    fn fail() -> Error { Error::raw(ErrorKind::InvalidValue, "bad value") }
+  - |
+    static BAD_VALUE: &str = "bad value";
+    fn fail(cmd: &mut Command) -> clap::Error { cmd.error(ErrorKind::InvalidValue, BAD_VALUE) }

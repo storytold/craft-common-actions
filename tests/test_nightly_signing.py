@@ -211,6 +211,13 @@ class SigningTests(unittest.TestCase):
             self.assertEqual(argv[0],'pwsh')
             self.assertIn('nightly_signing_windows.ps1',str(argv[3]))
             if argv[argv.index('-Mode')+1]=='sign':
+                # The shared script signs, under the app's own name and repository; nothing of the
+                # app checkout (self.root here, which has no sign.ps1) runs beside the keys.
+                signer=Path(argv[argv.index('-Signer')+1])
+                self.assertEqual(signer,ROOT/'actions/setup-windows-signing/sign.ps1')
+                self.assertTrue(signer.is_file())
+                self.assertEqual(kwargs['env']['CRAFT_SIGN_PRODUCT'],'PhotoCraft')
+                self.assertEqual(kwargs['env']['CRAFT_SIGN_URL'],'https://github.com/storytold/photocraft')
                 path=Path(argv[argv.index('-Root')+1])/'photocraft.exe'
                 path.write_bytes(path.read_bytes()+b'SYNTHETIC-SIGNATURE-NOT-A-SIGNATURE')
                 return ''
@@ -237,8 +244,7 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(error.exception.code,1)
 
     def test_real_sign_cli_uses_final_hash_and_exact_unsigned_handoff_name(self):
-        source=self.root/'source'; (source/'packaging/windows').mkdir(parents=True)
-        (source/'packaging/windows/sign.ps1').write_text('# never executed mock')
+        source=self.root/'source'; source.mkdir()
         (source/'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.0.0"\n')
         final=self.root/'signed'/self.asset; receipts=self.root/'cli-receipt'; output=self.root/'github-output'
         args=['fixture','sign','--platform','windows-x86_64','--source',str(source),
@@ -258,8 +264,7 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(s.sha(self.archive),self.unsigned)
 
     def test_real_sign_cli_refuses_foreign_or_linked_receipt_directory_before_signing(self):
-        source=self.root/'source'; (source/'packaging/windows').mkdir(parents=True)
-        (source/'packaging/windows/sign.ps1').write_text('# never executed mock')
+        source=self.root/'source'; source.mkdir()
         (source/'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.0.0"\n')
         with tempfile.TemporaryDirectory() as outside:
             link=self.root/'receipt-link'; link.symlink_to(Path(outside),target_is_directory=True)
@@ -425,8 +430,7 @@ class SigningTests(unittest.TestCase):
 
     def test_real_sign_cli_refuses_backend_unsigned_noop(self):
         # Final-byte change is mandatory even if a mocked backend claims success.
-        source=self.root/'source'; (source/'packaging/windows').mkdir(parents=True)
-        (source/'packaging/windows/sign.ps1').write_text('# mock')
+        source=self.root/'source'; source.mkdir()
         (source/'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.0.0"\n')
         args=['fixture','sign','--platform','windows-x86_64','--source',str(source),
               '--registry',str(ROOT/'nightly-apps.json'),'--version',self.case.prepared['version'],

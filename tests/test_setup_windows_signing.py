@@ -144,6 +144,71 @@ class WindowsSigningScriptTests(unittest.TestCase):
                 self.assertIn(f"0x{label}", output)
                 self.assertEqual(self.log.read_text(), "", "signtool must not be run")
 
+    def run_script(self, *args, **extra):
+        return subprocess.run([PWSH, "-NoProfile", "-File", str(SIGN_PS1), *args],
+                              env={**self.env, **extra}, capture_output=True, text=True)
+
+    def test_a_build_environment_with_any_signing_credential_is_refused(self):
+        clean = self.run_script("-CheckBuildEnvironment")
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        for name in ("WINDOWS_CERTIFICATE", "WINDOWS_CERTIFICATE_PASSWORD", "AZURE_CLIENT_SECRET"):
+            with self.subTest(name=name):
+                result = self.run_script("-CheckBuildEnvironment", **{name: "fixture"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Compilation must not receive signing credentials", result.stdout + result.stderr)
+        mixed = self.run_script("-CheckBuildEnvironment", str(self.file))
+        self.assertNotEqual(mixed.returncode, 0)
+        self.assertIn("separate from signing", mixed.stdout + mixed.stderr)
+
+    def test_required_signing_refuses_missing_and_partial_configuration(self):
+        for extra in ({}, {"AZURE_CLIENT_SECRET": "fixture"}, {"CRAFT_ALLOW_UNSIGNED": "1"}):
+            for args in (("-Required", "-CheckOnly"), ("-Required", str(self.file))):
+                with self.subTest(extra=extra, args=args[1]):
+                    before = self.file.read_bytes()
+                    result = self.run_script(*args, **extra)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Nightly signing is required", result.stdout + result.stderr)
+                    self.assertNotIn("leaving unsigned", result.stdout)
+                    self.assertEqual(self.file.read_bytes(), before)
+
+    def test_the_required_check_accepts_either_complete_configuration_and_signs_nothing(self):
+        azure = {name: "x" for name in ("AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET",
+                                        "AZURE_SIGNING_ENDPOINT", "AZURE_SIGNING_ACCOUNT", "AZURE_CERT_PROFILE")}
+        for extra in ({"WINDOWS_CERTIFICATE": "fixture"}, azure):
+            with self.subTest(extra=sorted(extra)):
+                # No product name: the check needs none, so a signer can run it before anything else.
+                env = {key: value for key, value in self.env.items() if not key.startswith("CRAFT_SIGN")}
+                result = subprocess.run([PWSH, "-NoProfile", "-File", str(SIGN_PS1), "-Required", "-CheckOnly"],
+                                        env={**env, **extra}, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.log.read_text(), "", "signtool must not be run")
+        files = self.run_script("-Required", "-CheckOnly", str(self.file), WINDOWS_CERTIFICATE="fixture")
+        self.assertNotEqual(files.returncode, 0)
+        self.assertIn("-CheckOnly does not sign files", files.stdout + files.stderr)
+
+    def test_signing_without_a_file_is_refused(self):
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("At least one file is required", result.stdout + result.stderr)
+
+    def test_a_required_signature_must_be_valid_and_name_its_signer(self):
+        # Dot-sourcing with -CheckOnly loads the policy function without signing. The objects stand
+        # in for Get-AuthenticodeSignature results; they are not signatures.
+        script = f"""
+$ErrorActionPreference = 'Stop'
+. '{SIGN_PS1}' -CheckOnly
+$refused = 0
+foreach ($value in @($null, [pscustomobject]@{{Status='NotSigned';SignerCertificate='x'}},
+    [pscustomobject]@{{Status='HashMismatch';SignerCertificate='x'}}, [pscustomobject]@{{Status='Valid';SignerCertificate=$null}})) {{
+  try {{ Assert-AuthenticodeSignature $value }} catch {{ $refused++ }}
+}}
+Assert-AuthenticodeSignature ([pscustomobject]@{{Status='Valid';SignerCertificate='x'}})
+Write-Output "refused=$refused"
+"""
+        result = subprocess.run([PWSH, "-NoProfile", "-Command", script], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("refused=4", result.stdout)
+
     def test_the_trusted_signing_client_is_pinned_by_version_and_hash(self):
         text = SIGN_PS1.read_text()
         self.assertRegex(text, r"Version = '\d+\.\d+\.\d+'")

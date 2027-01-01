@@ -104,19 +104,17 @@ class FlatpakOciPublishTests(unittest.TestCase):
         self.assertEqual(self.log.read_text(), "")
 
     def test_the_step_never_runs_for_a_pull_request_or_a_dry_run(self):
-        condition = "inputs.photocraft-024-draft-id == '' && (github.event_name != 'pull_request' && !inputs.dry-run"
-        self.assertEqual(STEP.get("if"), "${{ " + condition + " && !inputs.stage-flatpak-oci) }}")
-        self.assertEqual(STAGE.get("if"), "${{ " + condition + " && inputs.stage-flatpak-oci) }}")
+        condition = "github.event_name != 'pull_request' && !inputs.dry-run"
+        self.assertEqual(STEP.get("if"), f"{condition} && !inputs.stage-flatpak-oci")
+        self.assertEqual(STAGE.get("if"), f"{condition} && inputs.stage-flatpak-oci")
 
-    def test_staging_rejects_all_frozen_release_inputs_before_protected_jobs(self):
+    def test_staging_rejects_automatic_publication_before_protected_jobs(self):
         guard = next(step for step in WORKFLOW["jobs"]["version"]["steps"]
-                     if step.get("name") == "Refuse publication or frozen promotion in staging mode")
-        self.assertEqual(guard["if"],
-                         "inputs.stage-flatpak-oci && (inputs.publish || "
-                         "inputs.photocraft-024-draft-id != '' || inputs.photocraft-024-publish)")
+                     if step.get("name") == "Refuse publication in staging mode")
+        self.assertEqual(guard["if"], "inputs.stage-flatpak-oci && inputs.publish")
         result = subprocess.run([BASH, "-e", "-c", guard["run"]], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("incompatible with automatic publication or the frozen PhotoCraft release path", result.stdout)
+        self.assertIn("incompatible with automatic publication", result.stdout)
 
     def test_staging_keeps_a_manifest_and_layout_without_a_registry_call(self):
         import tarfile

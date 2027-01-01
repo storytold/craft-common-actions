@@ -205,21 +205,40 @@ def unchanged(path, record):
     return path.is_file() and path.stat().st_size == record['size'] and file_sha256(path) == record['sha256']
 
 
-def site_path(root, record):
+def site_index(root):
+    """The site's files that the upload places where they are, keyed by their path relative to `root`.
+
+    Built by walking dist/, never from a recorded path: a recorded path only selects an entry, so a
+    `..` or a link (dist/ itself, or one in it) that leads elsewhere finds none."""
+    root = Path(root).absolute()
+    dist = root / 'dist'
+    try:
+        real_dist = root.resolve() / 'dist'
+    except RuntimeError:  # a link loop: Python before 3.13 raises where os.path.realpath returned a path
+        return {}
+    index = {}
+    for path in site_files(dist):
+        try:
+            real = path.resolve()
+        except RuntimeError:  # a link loop, as above: not a file the upload places
+            continue
+        if real == real_dist / path.relative_to(dist):
+            index[path.relative_to(root).as_posix()] = real
+    return index
+
+
+def site_path(root, record, index=None):
     """The recorded call's file in dist/, relative to `root`, or None when it is not in the site."""
+    if index is None:
+        index = site_index(root)
     path = Path(record['site_path'])
-    dist = (Path(root) / 'dist').absolute()
-    if not path.is_relative_to(dist) or path.is_relative_to(dist / 'release'):
+    if not path.is_relative_to(Path(root).absolute()):
         return None
-    # A `..` or a link (dist/ itself, or one in it) can lead to a file that the upload does not place
-    # at this path.
-    real_dist = str(Path(root).resolve() / 'dist')
-    real = os.path.realpath(path)
-    if os.path.commonpath([real_dist, real]) != real_dist or real != os.path.join(real_dist, path.relative_to(dist)):
+    key = path.relative_to(Path(root).absolute()).as_posix()
+    real = index.get(key)
+    if real is None or not unchanged(real, record):
         return None
-    if not unchanged(Path(real), record):
-        return None
-    return path.relative_to(Path(root).absolute()).as_posix()
+    return key
 
 
 def build(args):
@@ -237,7 +256,8 @@ def build(args):
         code = subprocess.run(command, env=env, check=False).returncode
         if code == 0:
             deferred = records(calls)
-            paths = [site_path(root, r) for r in deferred]
+            index = site_index(root)
+            paths = [site_path(root, r, index) for r in deferred]
             # Each call's file must be where Trunk put it, with the bytes the stand-in copied: a
             # post_build hook that renamed or rewrote it would name or hash the unoptimized wasm.
             # A sidecar named after it (<file>.gz, <file>.br) holds the unoptimized bytes too. Two
@@ -359,12 +379,13 @@ def replay(args):
     replacements = {}
     with tempfile.TemporaryDirectory() as scratch:
         scratch = Path(scratch)
-        real_dist = os.path.realpath(dist)
+        index = site_index(root)
         for record in calls:
             # calls.jsonl comes from the web job's artifact: each call is checked as the stand-in
-            # checked it before anything is read or run.
-            path = Path(os.path.realpath(root / record['site_path']))
-            if os.path.commonpath([real_dist, path]) != real_dist or not unchanged(path, record):
+            # checked it before anything is read or run. Its site path only selects a file found by
+            # walking dist/, as in the build job.
+            path = index.get(record['site_path'])
+            if path is None or not unchanged(path, record):
                 print(f'defer-wasm-opt replay: {record["site_path"]} is not the file the web job recorded', file=sys.stderr)
                 return 1
             if (version_number(record['version']) is None or record['level'] not in LEVELS

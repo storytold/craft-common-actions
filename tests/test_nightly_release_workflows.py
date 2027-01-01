@@ -44,11 +44,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_main_build_and_attester_are_separate_and_credential_bound(self):
         graph = jobs(self.unsigned)
-        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "build-macos-intel", "attest-macos-intel", "build-linux", "attest-linux", "build-linux-packages", "build-linux-flatpak", "build-linux-arch-arm", "build-freebsd-packages", "build-web", "attest-linux-packages"})
+        self.assertEqual(set(graph), {"admit-app", "select-platforms", "git-sources", "build", "attest", "build-macos", "attest-macos", "compile-macos-intel", "build-macos-intel", "attest-macos-intel", "nightly-identity", "build-linux", "attest-linux", "build-linux-packages", "build-linux-flatpak", "build-linux-arch-arm", "build-linux-arch-intel", "build-freebsd-packages", "build-web", "attest-linux-packages"})
         self.assertEqual(graph["select-platforms"].count("secrets."), 0); self.assertIn("permissions: {}", graph["select-platforms"])
         self.assertIn("cargo metadata --locked", graph["git-sources"])
         web = graph["build-web"]
-        self.assertIn("if: inputs.web-packages", web)
+        self.assertIn("if: inputs.web-packages && ", web)
         self.assertIn("trunk-version: ${{ inputs.trunk-version }}", web)
         self.assertIn("contents: read", web)
         for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", ": write"):
@@ -58,17 +58,21 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("bash packaging/macos/nightly.sh --arch aarch64", graph["build-macos"])
         self.assertIn("default: '[\"windows-x86_64\"]'", self.unsigned)
         for build, attest, platform in (("build", "attest", "windows-x86_64"), ("build-macos", "attest-macos", "macos-aarch64"), ("build-macos-intel", "attest-macos-intel", "macos-x86_64")):
-            self.assertIn("needs: [admit-app, git-sources, select-platforms]", graph[build])
-            self.assertIn("contains(fromJSON(needs.select-platforms.outputs.platforms), '"+platform+"')", graph[build])
-            self.assertNotIn("fromJSON(inputs.platforms)", graph[build])
+            # Another job compiles the Intel app; build-macos-intel checks and seals it.
+            compiler = "compile-macos-intel" if build == "build-macos-intel" else build
+            self.assertIn("needs: [admit-app, git-sources, select-platforms, nightly-identity]", graph[compiler])
+            self.assertIn("needs: [admit-app, git-sources, select-platforms, nightly-identity"+(", "+compiler if compiler != build else "")+"]", graph[build])
+            for job in {compiler, build}:
+                self.assertIn("contains(fromJSON(needs.select-platforms.outputs.platforms), '"+platform+"')", graph[job])
+                self.assertNotIn("fromJSON(inputs.platforms)", graph[job])
+                for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", "actions/cache", "save-cache", "restore-cache", "APPLE_", "KEYCHAIN"):
+                    self.assertNotIn(forbidden, graph[job])
             self.assertIn("nightly_smoke.py", graph[build])
-            for mode in ("main-plan", "main-seal"):
-                self.assertIn("nightly_release_entry.py "+mode+" --platform "+platform, graph[build])
+            for mode in ("main-reuse-plan", "main-seal"):
+                self.assertIn("nightly_release_entry.py "+mode+" --platform "+platform+" --", graph[build])
             self.assertIn("name: nightly-unsigned-"+platform+"-${{ github.run_id }}-${{ github.run_attempt }}", graph[build])
-            for forbidden in ("secrets.", "id-token:", "attestations:", "environment:", "actions/cache", "save-cache", "restore-cache", "APPLE_", "KEYCHAIN"):
-                self.assertNotIn(forbidden, graph[build])
             attester = graph[attest]
-            self.assertIn("needs: "+build, attester)
+            self.assertIn("needs: [git-sources, select-platforms, "+build+"]\n", attester)
             self.assertIn("id-token: write", attester)
             self.assertIn("EXPECTED_COMPILER_SHA256: ${{ needs."+build+".outputs.unsigned-sha256 }}", attester)
             self.assertIn("main-subject --platform "+platform, attester)
@@ -320,6 +324,26 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(result.stderr.strip(), "linux-package-formats must be a JSON array of distinct supported formats")
                 self.assertFalse(output.exists())
+
+    def test_web_packages_need_linux_x86_64_in_the_platforms(self):
+        import os, subprocess, tempfile, textwrap
+
+        block = jobs(self.unsigned)["select-platforms"].split("      - name: Validate optional Linux package formats", 1)[1]
+        script = textwrap.dedent(block.split("        run: |\n", 1)[1])
+        cases = [
+            ('["macos-aarch64"]', "true", 1, "web-packages requires linux-x86_64 in platforms"),
+            ('["linux-x86_64"]', "true", 0, ""),
+            ('["macos-aarch64"]', "false", 0, ""),
+        ]
+        for platforms, web, status, message in cases:
+            with self.subTest(platforms=platforms, web=web), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)/"output"
+                env = dict(os.environ, PLATFORMS=platforms, LINUX_PACKAGE_FORMATS="[]", WEB_PACKAGES=web,
+                    GITHUB_OUTPUT=str(output))
+                result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(output.exists(), status == 0)
 
     def test_outside_git_origin_refuses_without_running_cargo(self):
         import os, subprocess, sys, tempfile, textwrap

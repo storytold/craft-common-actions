@@ -41,7 +41,11 @@ runs:
           help=$("$BINARY" --help)
           found=$(awk '/^Commands:[[:space:]]*$/ {on=1; next} on && NF==0 {next} on && $0 !~ /^[[:space:]]/ {exit} on {match($0, /^[[:space:]]*/); if (base == "") base = RLENGTH; if (RLENGTH == base && $1 != "help") print $1}' <<< "$help")
           if [ -z "$found" ]; then
-            echo "::error::no 'Commands:' block in '$BINARY --help'"
+            if grep -Eq '^Commands:[[:space:]]*$' <<< "$help"; then
+              echo "::error::the 'Commands:' block in '$BINARY --help' lists no subcommand besides help"
+            else
+              echo "::error::no 'Commands:' block in '$BINARY --help'"
+            fi
             exit 1
           fi
           read -r -d '' -a more <<< "$found" || true

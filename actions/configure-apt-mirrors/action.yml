@@ -1,5 +1,5 @@
 name: "Configure apt mirrors"
-description: "Points the runner's Ubuntu archive sources at a mirror list that reaches beyond ubuntu.com (kernel.org and dotsrc.org for amd64, dotsrc.org and TU Chemnitz for arm), with the mirrors that answer first. Run it before apt-get update; install-apt-packages already does."
+description: "Points the runner's Ubuntu archive sources at a mirror list that reaches beyond ubuntu.com (kernel.org and dotsrc.org for amd64, dotsrc.org and TU Chemnitz for arm), with the mirrors that answer first. A mirror goes behind the other answering mirrors if it runs out of time (10 seconds) before sending 3 MiB of the release's universe package index. A missing index file leaves it in place. Run it before apt-get update. The install-apt-packages action already does this."
 
 runs:
   using: "composite"
