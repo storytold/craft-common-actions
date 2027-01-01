@@ -108,6 +108,14 @@ class ExtentTests(unittest.TestCase):
             "std::cfg_select!(windows => hit, _ => cfg_select! { unix => miss, _ => miss2 })",
             "#[cfg(windows)] cfg_select! { unix => { miss } _ => { hit } }",
             "cfg_select! { miss } cfg_select! { windows, miss2 }",
+            "cfg_select! { unix => <S as T<u8, miss>>::get(), windows => hit(), _ => miss2 }",
+            "cfg_select! { unix => 1 + <S as T<u8, miss>>::N, windows => &mut <S as T<u8, hit>>::get(), _ => miss2 }",
+            "cfg_select! { unix => miss as *const m::Pair<u8, miss2>, windows => hit as ::m::Pair<u8, hit2>, _ => miss3 }",
+            "cfg_select! { unix => miss < 2, windows => hit::N < <S as T<u8, hit2>>::N, _ => miss2() << 1, true => miss3 }",
+            "cfg_select! { unix => |a, b: Pair<u8, miss>| miss2(a, b), windows => || hit(), _ => miss3 || miss4 }",
+            "cfg_select! { unix => for<'a, 'b> |a: &'a u8, b| -> Pair<u8, miss> { miss2 }, windows => hit, _ => miss3 }",
+            "fn f() { match x { #[cfg(windows)] A | B => move |a, (b, c)| hit(a, b), 0.. | C => miss, D | E => miss2 } }",
+            "const R: Rule = Rule { #[cfg(windows)] check: |a, b| hit(a, b), other: miss || miss2 };",
         ):
             with self.subTest(text=text):
                 hits, misses = only(text)

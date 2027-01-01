@@ -57,6 +57,9 @@ OPEN, CLOSE = {"(": ")", "[": "]", "{": "}"}, {")", "]", "}"}
 PUNCT = frozenset("=<>!~+-*/%^&|@.,;:#$?")
 # Items that hold commas outside brackets, as in `fn f<A, B>()`.
 ITEMS = {"fn", "impl", "struct", "enum", "trait", "mod", "unsafe", "extern", "async", "const", "union"}
+# Words that no value ends with.
+NO_VALUE = {"as", "async", "break", "const", "dyn", "else", "for", "if", "impl", "in", "match", "move", "mut", "return",
+            "static", "while", "yield"}
 
 
 def both(values):
@@ -183,6 +186,35 @@ def item_end(toks, k, close):
             i = close.get(i, i) + 1
         return 0
 
+    def after_value(i):
+        """Whether a value can end in front of the operator at i."""
+        kind, text = toks[i - 1]
+        if kind == "p":
+            return text in CLOSE or text in (".", "?", toks[i][1])
+        return kind != "l" and not (kind == "i" and text in NO_VALUE)
+
+    def opens_type(i):
+        """Whether the `<` at i belongs to a path or a type, as in `<S as Trait<u8, u16>>::get()` and
+        `x as *const Pair<u8, u16>`. Any other one compares or shifts the value in front of it."""
+        if i == k or not after_value(i):
+            return True
+        i -= 1
+        while i > k and toks[i][0] == "i" and toks[i][1] not in NO_VALUE:
+            i -= 1
+            if punct(i) != ":" or punct(i - 1) != ":":
+                break
+            i -= 2
+        while i > k and (toks[i][0] == "l" or toks[i][1] in ("&", "*", "const", "dyn", "impl", "mut")):
+            i -= 1
+        return i > k and (toks[i] == ("i", "as") or punct(i) == ":" or punct(i - 1) + punct(i) == "->")
+
+    def parameters_end(i):
+        """The index of the `|` that ends the parameters of the closure whose `|` is at i, or i without one."""
+        end = i + 1
+        while end < n and punct(end) != "|" and punct(end) not in CLOSE:
+            end = close.get(end, end) + 1
+        return end if punct(end) == "|" else i
+
     first = k
     if toks[k:k + 1] == [("i", "pub")]:
         first += 1
@@ -206,7 +238,9 @@ def item_end(toks, k, close):
             return i + 1
         if text == "," and not to_semicolon and words[0] not in ITEMS and not angles:
             return i + 1
-        if text == "<" and (typed or angles or punct(i - 1) == ":"):
+        if text == "|" and i > k and not angles and not after_value(i):
+            i = parameters_end(i)
+        elif text == "<" and (typed or angles or opens_type(i)):
             angles += 1
         elif text == ">" and angles and punct(i - 1) not in ("-", "="):
             angles -= 1
