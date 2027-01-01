@@ -114,6 +114,12 @@ class ExtentTests(unittest.TestCase):
             "cfg_select! { unix => miss < 2, windows => hit::N < <S as T<u8, hit2>>::N, _ => miss2() << 1, true => miss3 }",
             "cfg_select! { unix => |a, b: Pair<u8, miss>| miss2(a, b), windows => || hit(), _ => miss3 || miss4 }",
             "cfg_select! { unix => for<'a, 'b> |a: &'a u8, b| -> Pair<u8, miss> { miss2 }, windows => hit, _ => miss3 }",
+            "cfg_select! { unix => r#async < 2, windows => hit(), _ => miss }",
+            "cfg_select! { unix => 1 as Id<u8> | 2, windows => || hit(), _ => miss }",
+            "cfg_select! { unix => match miss { A => 1, B => 2 } windows => unsafe { hit } _ => miss2 }",
+            'cfg_select! { unix => f(miss, a) + m!(b => miss2), target_os = "windows" => hit, all(unix, test) => 0, _ => miss3 }',
+            "fn f() { match x { #[cfg(windows)] A => r#async < hit, miss => 1 } }",
+            "const R: Rule = Rule { #[cfg(windows)] a: hit as Id<Id<u8>> | 2, b: || miss, c: 0 };",
             "fn f() { match x { #[cfg(windows)] A | B => move |a, (b, c)| hit(a, b), 0.. | C => miss, D | E => miss2 } }",
             "const R: Rule = Rule { #[cfg(windows)] check: |a, b| hit(a, b), other: miss || miss2 };",
         ):

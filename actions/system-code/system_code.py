@@ -190,7 +190,7 @@ def item_end(toks, k, close):
         """Whether a value can end in front of the operator at i."""
         kind, text = toks[i - 1]
         if kind == "p":
-            return text in CLOSE or text in (".", "?", toks[i][1])
+            return text in CLOSE or text in (".", "?", toks[i][1]) or i - 1 == type_end
         return kind != "l" and not (kind == "i" and text in NO_VALUE)
 
     def opens_type(i):
@@ -225,6 +225,7 @@ def item_end(toks, k, close):
         words[0] == "const" and words[1] not in ("", "fn", "unsafe", "extern", "async"))
     typed = punct(first + 1) == ":" and punct(first + 2) != ":"  # `name: Type<A, B>,`
     angles = 0
+    type_end = -1  # the last `>` that ends the arguments of a type, as in `x as Id<u8> | 2`
     in_body = False  # after the `=>` of a match arm
     i = k
     while i < n:
@@ -243,7 +244,7 @@ def item_end(toks, k, close):
         elif text == "<" and (typed or angles or opens_type(i)):
             angles += 1
         elif text == ">" and angles and punct(i - 1) not in ("-", "="):
-            angles -= 1
+            angles, type_end = angles - 1, i
         elif text in OPEN:
             before = punct(i - 1)
             i = close.get(i, n)
@@ -277,17 +278,26 @@ def compiled(toks, facts):
         b = i + 1 + (toks[i + 1:i + 2] == [("p", "!")])
         return b if toks[i:i + 1] == [("p", "#")] and toks[b:b + 1] == [("p", "[")] else 0
 
+    def arm(at):
+        """The value of the condition of the `cfg_select!` arm that starts at token `at`, and the index of its
+        `=>`. None when no arm starts there."""
+        if toks[at][0] != "i":
+            return None
+        try:
+            value, arrow = (True, at + 1) if toks[at][1] == "_" else predicate(toks, at, facts)
+        except (IndexError, RecursionError):
+            return None  # rustc rejects it on every system
+        return (value, arrow) if toks[arrow:arrow + 2] == [("p", "="), ("p", ">")] else None
+
     def select(at, stop):
-        """The arms of a `cfg_select!` between two tokens: the target compiles the first one that is true."""
+        """The arms of a `cfg_select!` between two tokens: the target compiles the first one that is true. An
+        arm ends where the next one starts. A value has no `=>` outside brackets, so its tokens are not read."""
         taken = False
-        while at < stop:
-            try:
-                value, arrow = (True, at + 1) if toks[at] == ("i", "_") else predicate(toks, at, facts)
-            except (IndexError, RecursionError):
-                return  # rustc rejects it on every system
-            if toks[arrow:arrow + 2] != [("p", "="), ("p", ">")]:
-                return
-            end = item_end(toks, at, close)
+        while at < stop and (found := arm(at)):
+            value, arrow = found
+            end = arrow + 2
+            while end < stop and not (toks[end - 1] in (("p", ","), ("p", "}")) and arm(end)):
+                end = close.get(end, end) + 1
             if taken or value is False:
                 leave_out(at, end)
             elif names := named_features(toks[at:arrow]):

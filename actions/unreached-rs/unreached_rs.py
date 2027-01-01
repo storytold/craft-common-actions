@@ -93,13 +93,10 @@ def lex(src):
                 else:
                     out.append(("p", c))
         elif c.isidentifier():
-            m = WORD.match(src, i)
-            i = m.end()
-            if m.group() == "r" and src.startswith("#", i) and src[i + 1:i + 2].isidentifier():
-                i += 1  # raw identifier `r#name` is the identifier `name`
-                m = WORD.match(src, i)
-                i = m.end()
-            out.append(("i", m.group()))
+            i = WORD.match(src, i).end()
+            if src[start:i] == "r" and src.startswith("#", i) and src[i + 1:i + 2].isidentifier():
+                i = WORD.match(src, i + 1).end()  # a raw identifier keeps its `r#`, as `r#async` is no keyword
+            out.append(("i", src[start:i]))
         elif "0" <= c <= "9":
             i = NUMBER.match(src, i).end()
             if src[i:i + 1].isidentifier():
@@ -175,7 +172,7 @@ def declared(toks, file, mod_dir):
                 k = e + 1
                 continue
         elif t == ("i", "mod") and k + 2 < len(toks) and toks[k + 1][0] == "i":
-            name, after = toks[k + 1][1], toks[k + 2]
+            name, after = toks[k + 1][1].removeprefix("r#"), toks[k + 2]
             dirs = inline_dirs(stack, mod_dir, file.parent)
             inline = any(e is not None for e in stack)
             if after == ("p", ";"):
