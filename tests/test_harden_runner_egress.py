@@ -55,6 +55,7 @@ AUDIT = {
     ("photo-target-projection.yml", "planned-graph"): FEW_RUNS,
     ("photo-unit-graph.yml", "planned-graph"): FEW_RUNS,
     ("regression-matrix.yml", "plan"): NEW_JOB,
+    ("sonarcloud-scan.yml", "scan"): "secretless OIDC pilot (Jan 2027); destinations unverified until a live run is observed, then promote to block before CI cutover",
     ("regression-verify-release.yml", "verify"): NEW_JOB,
     ("supply-chain.yml", "attest"): NO_RUNS,
     ("test-craft-regression.yml", "test"): NEW_JOB,
