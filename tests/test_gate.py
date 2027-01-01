@@ -2107,7 +2107,9 @@ class WarmSplitTests(unittest.TestCase):
         pack = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Pack the build's files")['run']
         pack = pack.replace(LOCK_CHECK, 'if false; then')
         mark = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Mark the build's start")['run']
-        work, runner = Path(temp, leg, 'work'), Path(temp, leg, 'runner')
+        # Cargo and the mark step give the target directory without symlinks; macOS has one in $TMPDIR.
+        folder = Path(temp, leg).resolve()
+        work, runner = folder / 'work', folder / 'runner'
         (work / 'target').mkdir(parents=True)
         (work / '.ci-cache-meta').mkdir()
         (work / '.ci-cache-meta/commit').write_text(base)
@@ -2191,6 +2193,19 @@ class WarmSplitTests(unittest.TestCase):
                           {'debug/app': ('cached', 1), 'debug/new': ('new', 500)}, units=units)
             with tarfile.open(Path(temp, 'in/gate-warm-ubuntu-24.04-1/warm.tar')) as tar:
                 self.assertCountEqual([m.name.removeprefix('./') for m in tar], ['debug/app', 'debug/new'])
+
+    def test_packing_tells_tar_to_leave_out_extended_attributes(self):
+        # macOS tar stores them as an extra `._<name>` file unless COPYFILE_DISABLE is set.
+        with tempfile.TemporaryDirectory() as temp:
+            tools, log = Path(temp, 'tools'), Path(temp, 'log')
+            tools.mkdir()
+            (tools / 'tar').write_text('#!/bin/sh\necho "disable=$COPYFILE_DISABLE" >> "$TAR_LOG"\nexec "$REAL_TAR" "$@"\n')
+            (tools / 'tar').chmod(0o755)
+            with patch.dict(os.environ, {'PATH': f"{tools}{os.pathsep}{os.environ['PATH']}", 'TAR_LOG': str(log),
+                                         'REAL_TAR': shutil.which('tar')}):
+                os.environ.pop('COPYFILE_DISABLE', None)
+                self.pack_leg(temp, 'gate-warm-macos-26-1', {'debug/app': ('app', 500)})
+            self.assertEqual(log.read_text(), 'disable=1\n')
 
     def test_packing_includes_old_outputs_of_changed_build_script_directories(self):
         import tarfile
@@ -2401,7 +2416,7 @@ class WarmSplitTests(unittest.TestCase):
             self.assertEqual((target / 'debug/app-1').read_bytes(), b'newer')
 
     def merge(self, temp, base=OLD, units=True, shards=2, entry='123', output=True, report_skip=True):
-        out = Path(temp, 'out')
+        out = Path(temp).resolve() / 'out'
         out.mkdir(exist_ok=True)
         (out / '.ci-cache-meta').mkdir(exist_ok=True)
         (out / '.ci-cache-meta/commit').write_text(base)
@@ -3354,6 +3369,22 @@ class ShardInputTests(unittest.TestCase):
         self.assertEqual(outputs, ['shards=[1,2,3]'])
         self.assertEqual(self.run_step('1')[2], ['shards=[1]'])
         self.assertNotIn('exclude', JOBS['select']['outputs'])
+
+    def test_the_shards_are_a_json_list_where_seq_ends_its_output_with_the_separator(self):
+        with tempfile.TemporaryDirectory() as tools:
+            # The seq of macOS: a separator also follows the last number.
+            Path(tools, 'seq').write_text('#!/bin/bash\nend=$\'\\n\'\nif [ "${1:0:2}" = -s ]; then end=${1:2}; shift; fi\n'
+                                          'for ((n = $1; n <= $2; n++)); do printf "%s%s" "$n" "$end"; done\n')
+            Path(tools, 'seq').chmod(0o755)
+            path = tools + os.pathsep + os.environ['PATH']
+            probe = subprocess.run(['seq', '-s,', '1', '3'], env={**os.environ, 'PATH': path}, capture_output=True, text=True)
+            self.assertEqual(probe.stdout, '1,2,3,')
+            with patch.dict(os.environ, PATH=path):
+                for shards in (1, 3, 12):
+                    with self.subTest(shards=shards):
+                        status, out, outputs = self.run_step(str(shards))
+                        self.assertEqual(status, 0, out)
+                        self.assertEqual(json.loads(outputs[0].removeprefix('shards=')), list(range(1, shards + 1)))
 
     def test_rejects_what_cannot_run(self):
         for case, message in ((dict(shards='2.5'), 'whole number'), (dict(shards='-1'), 'whole number'),

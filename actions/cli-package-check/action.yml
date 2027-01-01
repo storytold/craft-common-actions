@@ -52,7 +52,8 @@ runs:
           subs+=("${more[@]}")
         fi
         args=(python3 "$CHECK_PATH" --cli "$CLI")
-        for s in "${subs[@]}"; do
+        # With set -u, bash before 4.4 reports a plain "${subs[@]}" as unbound when it is empty.
+        for s in ${subs[@]+"${subs[@]}"}; do
           args+=(--subcommand "$s")
         done
         case "$PACKAGE" in

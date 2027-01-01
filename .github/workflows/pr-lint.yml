@@ -257,7 +257,8 @@ jobs:
             # A failed fetch can leave a complete repository, and git refuses to unshallow that.
             unshallow=()
             if [ "$(git rev-parse --is-shallow-repository)" = true ]; then unshallow=(--unshallow); fi
-            if git fetch --no-tags --filter=blob:none "${unshallow[@]}" origin \
+            # With set -u, bash before 4.4 reports a plain "${unshallow[@]}" as unbound when it is empty.
+            if git fetch --no-tags --filter=blob:none ${unshallow[@]+"${unshallow[@]}"} origin \
               "$HEAD_SHA" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then break; fi
             if [ "$attempt" = 3 ]; then
               echo "::error::the history of the two branches could not be fetched"
