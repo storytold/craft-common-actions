@@ -415,8 +415,10 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result)
                     self.assertTrue(result.stdout.endswith(
                         f" --no-tests=warn -E platform(target){partition} --no-fail-fast -- --skip slow\n"), result.stdout)
-        vm = step(GUEST, "Start the FreeBSD VM")["with"]["envs"].split()
-        self.assertLessEqual({"CRAFT_TEST_PART", "CRAFT_PACKAGE_APP"}, set(vm))
+        # ssh passes only the variables in this list to the guest, the app's own build variables included.
+        vm = step(GUEST, "Start the FreeBSD VM")["with"]["envs"]
+        self.assertLessEqual({"CRAFT_TEST_PART", "CRAFT_PACKAGE_APP"}, set(vm.split()))
+        self.assertIn(" ${{ needs.host-build.outputs.package-variables }} ", vm)
 
     def test_the_programs_of_the_package_are_compiled_once_for_x86_64(self):
         matrix = HOST["strategy"]["matrix"]
@@ -603,7 +605,7 @@ class WorkflowTests(unittest.TestCase):
                 f"nextest list --list-type binaries-only --message-format json {options}",
                 f"nextest archive --archive-file {archive} --tool-config-file craft-freebsd:{work}/nextest-out-dirs.toml {options}"])
             self.assertEqual(json.loads((work / "craft-freebsd-tests/run-args.json").read_text()), ["--no-fail-fast"])
-            self.assertRegex((work / "output").read_text(), r"\Aartifact=freebsd-tests-x86_64-[0-9a-f-]{36}\n\Z")
+            self.assertRegex((work / "output").read_text(), r"\Aartifact=freebsd-tests-x86_64-[0-9a-fA-F-]{36}\n\Z")
 
     def test_the_package_steps_need_a_successful_linux_job(self):
         names = [s.get("name") for s in GUEST["steps"]]
