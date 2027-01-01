@@ -679,7 +679,8 @@ one without `host-build`, or together with `nightly-app`, fails the job:
   `<PREFIX>_VERSION`, `<PREFIX>_BUILD_DATE` and `<PREFIX>_BUILD_SHA`. Without `package-app`,
   `package.sh` compiles the programs in the VM.
 
-The VMs start when all Linux jobs have ended.
+The VMs start when all Linux jobs have ended. A job that runs tests fails after them when a Linux job
+failed.
 
 `package-check-job` and `package-app` have no effect without `run-package-check`. With `skip-tests`, one
 job checks the package, and `test-vms` and `package-check-job` have no effect. A branch rule that

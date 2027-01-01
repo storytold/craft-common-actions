@@ -1265,16 +1265,17 @@ jobs:
           # Free the disk for the release build.
           rm -rf /var/tmp/craft-tests
       # The guest runs its tests even when the Linux job failed after the upload, but builds no
-      # package: a failed procedural macro test or a refused input stops the package steps here. A
-      # package job checked what it needs from Linux before the VM started.
+      # package: a failed procedural macro test or a refused input stops the package steps here. Each
+      # job that runs tests fails then, because those tests are part of the same suite. A package job
+      # checked what it needs from Linux before the VM started.
       - name: Check the Linux build
-        if: inputs.host-build && matrix.part == 'all'
+        if: inputs.host-build && matrix.part != 'package'
         shell: bash
         env:
           RESULT: ${{ needs.host-build.result }}
         run: |
           if [ "$RESULT" != success ]; then
-            echo "::error title=FreeBSD host-build::the Linux job ended with '$RESULT', so the package steps do not run"
+            echo "::error title=FreeBSD host-build::the Linux build ended with '$RESULT'; see its jobs. This job builds no package"
             exit 1
           fi
       # package.sh builds for the guest's own architecture, so the cross-compiled aarch64

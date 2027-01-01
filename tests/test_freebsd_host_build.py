@@ -514,8 +514,8 @@ class WorkflowTests(unittest.TestCase):
         for part, app, programs, needs_programs, needs_tests, needs_linux, transfer in (
                 ("package", "app", "artifact", True, False, False, True), ("package", "app", None, True, False, False, False),
                 ("package", "", None, False, True, False, False), ("all", "app", "artifact", False, True, True, True),
-                ("all", "app", None, False, True, True, False), ("1/3", "app", "artifact", False, True, False, False),
-                ("tests", "app", "artifact", False, True, False, False)):
+                ("all", "app", None, False, True, True, False), ("1/3", "app", "artifact", False, True, True, False),
+                ("tests", "app", "artifact", False, True, True, False)):
             with self.subTest(part=part, app=app, programs=programs):
                 inputs = {"host-build": True, "run-package-check": True, "part": part, "package-app": app, "programs": programs}
                 self.assertEqual(bool(self.evaluate(has["if"], **inputs)), needs_programs)
