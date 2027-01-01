@@ -643,7 +643,8 @@ each architecture runs `cargo build --workspace --all-targets --locked` with cla
 FreeBSD sysroot (`actions/freebsd-host-build`), with the runner's whole memory and compressed swap.
 It stops the build after 180 minutes. The `x86_64` job uploads the tests as a nextest archive, and the
 VM job only runs them, as `craft-test` and for at most 180 minutes. With `run-package-check` the VM job
-then builds and checks the package as before. The `aarch64` tests are built, not run, as in the VM.
+then builds and checks the package as before, unless `test-vms` or `package-check-job` gives that
+check a job of its own. The `aarch64` tests are built, not run, as in the VM.
 With `host-build`:
 
 - no Cargo cache is restored or saved;
@@ -656,6 +657,41 @@ With `host-build`:
 - `test-runner` must be `nextest`, and `custom-test-command` must be empty;
 - the job fails if a workspace library has doc tests, because a Linux runner cannot run them for
   FreeBSD.
+
+Three more inputs divide the work of `host-build` between jobs. Each is off by default, and setting
+one without `host-build`, or together with `nightly-app`, fails the job:
+
+- `test-vms` (default `1`, at most `4`) is the number of VMs that share the `x86_64` tests. All of them
+  use the same nextest archive, and each test runs in one of them (`--partition hash:1/3`). With
+  `test-vms: 3` the jobs are `FreeBSD 15 x86_64 (test 1/3)` to `(test 3/3)` instead of
+  `FreeBSD 15 x86_64 (test)`. A value above 1 also gives the package check a job of its own. Without
+  `--no-fail-fast`, a failed test stops only its own VM.
+- `package-check-job: true` runs the package check in the job `FreeBSD 15 x86_64 (package)` beside the
+  tests, so it also runs when a test fails. It does not start when the Linux build stopped before it
+  had what the job needs: the test archive, or with `package-app` the programs. The test job keeps its
+  name.
+- `package-app: <app>` compiles the programs of the package on a Linux runner. The job
+  `FreeBSD 15 x86_64 (compile the package on Linux)` builds the Cargo packages `<app>` and `<app>-cli`
+  as `freebsd-host-build` in `release.yml` does, with 16 codegen units. The VM then runs
+  `packaging/freebsd/package.sh --skip-build`. The script has to accept that option and leave the
+  programs unchanged, or the job fails. `packaging/env.sh` or `packaging/common.sh` has to set
+  `VERSION`, and `package.sh` gets the version, date and commit of the compiled programs as
+  `<PREFIX>_VERSION`, `<PREFIX>_BUILD_DATE` and `<PREFIX>_BUILD_SHA`. Without `package-app`,
+  `package.sh` compiles the programs in the VM.
+
+The VMs start when all Linux jobs have ended.
+
+`package-check-job` and `package-app` have no effect without `run-package-check`. With `skip-tests`, one
+job checks the package, and `test-vms` and `package-check-job` have no effect. A branch rule that
+requires `FreeBSD 15 x86_64 (test)` needs the new names when `test-vms` is above 1.
+
+```yaml
+    with:
+      host-build: true
+      run-package-check: true
+      test-vms: 3
+      package-app: vectorcraft
+```
 
 `nightly-unsigned.yml` compiles the FreeBSD nightly this way with `freebsd-host-build: true` (default
 `false`). The `build on Linux` jobs then run only `cargo build --locked --release --bin <app>`, with
