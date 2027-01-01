@@ -2207,6 +2207,13 @@ warns and leaves the files unsigned. A job that builds unsigned output on purpos
 `CRAFT_ALLOW_UNSIGNED=1` in the packaging step's environment, and the script prints a notice instead
 of the warning; `windows-arm64.yml` does this. Any other non-empty value fails the script.
 
+A nightly signer passes `-Required`: missing signing material is then an error instead of unsigned
+output, whatever `CRAFT_ALLOW_UNSIGNED` says, and every signed file must carry a valid Authenticode
+signature. `-Required -CheckOnly` checks that signing material is configured and signs nothing.
+`-CheckBuildEnvironment` is for a compilation step, which must run without signing credentials: it
+fails when `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD` or one of the six `AZURE_*` signing
+values is set.
+
 The shared `release.yml` and `windows-arm64.yml` run this action before `package.ps1`, with the
 app's `app-title` as the product name (`windows-arm64.yml` falls back to `app-dir`), so
 `CRAFT_SIGN_SCRIPT` is always set there. Both call it as `$/actions/setup-windows-signing`, so the
