@@ -15,8 +15,8 @@ A build script compiles for the runner. When a system is checked on a Linux runn
 left out. These changes are not found either: a file in a workspace below the top one, an included file
 whose name does not end in `.rs`, and a manifest that names another file as a target or changes only
 features. The command is one run with all of the features, so code under a `not(feature = "...")` of one
-of them is not compiled. The features that an earlier branch of a `cfg_if!` or a dependency needs are not
-enabled.
+of them is not compiled. The features that an earlier branch of a `cfg_if!` or `cfg_select!` or a
+dependency needs are not enabled.
 
 Writes to $GITHUB_OUTPUT: `matrix`, a JSON array with the `system` and `runner` of each system that has
 such a change, and `command`, the cargo command that checks the crates when one system is asked for, or
@@ -81,7 +81,7 @@ def predicate(toks, i, facts):
         if name == "any":
             return inverse[both([inverse[v] for v in values])], i + 1
         return inverse[values[0]] if name == "not" and len(values) == 1 else None, i + 1
-    if toks[i + 1:i + 2] == [("p", "=")]:
+    if toks[i + 1:i + 2] == [("p", "=")] and toks[i + 2] != ("p", ">"):  # `windows =>` starts an arm of cfg_select!
         known = facts["values"].get(name)
         return None if known is None else toks[i + 2][1] in known, i + 3
     if name in ("true", "false"):
@@ -100,19 +100,23 @@ def excluded(attr, kind, facts):
 
 
 def applied(attr, facts):
-    """The index in an attribute's tokens of each attribute it stands for on the target: its own, or those
-    in a `cfg_attr` whose condition is true."""
-    queue = [0]
+    """Each attribute that an attribute can stand for on the target, its own or those in a `cfg_attr` whose
+    condition is not false: its index in the tokens, whether the target always has it, and, when it
+    does not, the features that the conditions name."""
+    queue = [(0, True, frozenset())]
     while queue:
-        i = queue.pop()
+        i, always, features = queue.pop()
         if attr[i:i + 2] != [("i", "cfg_attr"), ("p", "(")]:
-            yield i
+            yield i, always, features
             continue
-        value, i = predicate(attr, i + 2, facts)
+        start = i + 2
+        value, i = predicate(attr, start, facts)
+        if value is None:
+            always, features = False, features | named_features(attr[start:i])
         depth = 0
-        while value and i < len(attr) and depth >= 0:
+        while value is not False and i < len(attr) and depth >= 0:
             if attr[i] == ("p", ",") and not depth:
-                queue.append(i + 1)
+                queue.append((i + 1, always, features))
             elif attr[i][0] == "p":
                 depth += (attr[i][1] in OPEN) - (attr[i][1] in CLOSE)
             i += 1
@@ -133,18 +137,23 @@ def named_features(condition):
 
 def gate(attr, facts):
     """What an attribute does to its item on the target: the value of its `cfg` conditions, the features
-    they name, and whether it gives the path of a module."""
-    values, features, path = [], set(), False
+    they name, whether it always gives the path of a module, and the features with which it can give one."""
+    values, features, path, for_path = [], set(), False, set()
     try:
-        for i in applied(attr, facts):
+        for i, always, names in applied(attr, facts):
             if attr[i:i + 2] == [("i", "cfg"), ("p", "(")]:
                 value, end = predicate(attr, i + 2, facts)
-                values.append(value)
-                features |= named_features(attr[i + 2:end])
-            path = path or attr[i:i + 2] == [("i", "path"), ("p", "=")]
+                # A `cfg` that the target can be without leaves the item there, also when it is false.
+                if always:
+                    values.append(value)
+                if always or value is not False:
+                    features |= named_features(attr[i + 2:end])
+            elif attr[i:i + 2] == [("i", "path"), ("p", "=")]:
+                path = path or always
+                for_path |= names
     except (IndexError, RecursionError):
-        return None, set(), False  # rustc rejects it on every system
-    return both(values), features, path
+        return None, set(), False, set()  # rustc rejects it on every system
+    return both(values), features, path, for_path
 
 
 def closers(toks):
@@ -165,6 +174,15 @@ def item_end(toks, k, close):
     def punct(i):
         return toks[i][1] if 0 <= i < n and toks[i][0] == "p" else ""
 
+    def guard_end(i):
+        """The index of the `=>` after the guard of a match arm whose `if` is at i, or 0 when that `if` is
+        an expression."""
+        while i < n and punct(i) != ";" and punct(i) not in CLOSE:
+            if punct(i) == "=" and punct(i + 1) == ">":
+                return i
+            i = close.get(i, i) + 1
+        return 0
+
     first = k
     if toks[k:k + 1] == [("i", "pub")]:
         first += 1
@@ -175,9 +193,13 @@ def item_end(toks, k, close):
         words[0] == "const" and words[1] not in ("", "fn", "unsafe", "extern", "async"))
     typed = punct(first + 1) == ":" and punct(first + 2) != ":"  # `name: Type<A, B>,`
     angles = 0
+    in_body = False  # after the `=>` of a match arm
     i = k
     while i < n:
+        if toks[i] == ("i", "if") and i > first and not in_body:
+            i = guard_end(i) or i
         text = punct(i)
+        in_body = in_body or text == "=" and punct(i + 1) == ">"
         if text in CLOSE:
             return i
         if text == ";":
@@ -193,7 +215,8 @@ def item_end(toks, k, close):
             i = close.get(i, n)
             # A block can be an argument of a type, as in `Array<u8, { N }>`.
             goes_on = (punct(i + 1) in (".", "?", "=", "|", ">") or toks[i + 1:i + 2] == [("i", "else")]
-                       or before == "<" or before == punct(i + 1) == ",")
+                       or before == "<" or before == punct(i + 1) == ","
+                       or toks[i + 1:i + 2] == [("i", "if")] and not in_body and guard_end(i + 1))
             if text == "{" and not to_semicolon and not goes_on:
                 return min(i + 1 + (punct(i + 1) in (",", ";")), n)
         i += 1
@@ -220,11 +243,29 @@ def compiled(toks, facts):
         b = i + 1 + (toks[i + 1:i + 2] == [("p", "!")])
         return b if toks[i:i + 1] == [("p", "#")] and toks[b:b + 1] == [("p", "[")] else 0
 
+    def select(at, stop):
+        """The arms of a `cfg_select!` between two tokens: the target compiles the first one that is true."""
+        taken = False
+        while at < stop:
+            try:
+                value, arrow = (True, at + 1) if toks[at] == ("i", "_") else predicate(toks, at, facts)
+            except (IndexError, RecursionError):
+                return  # rustc rejects it on every system
+            if toks[arrow:arrow + 2] != [("p", "="), ("p", ">")]:
+                return
+            end = item_end(toks, at, close)
+            if taken or value is False:
+                leave_out(at, end)
+            elif names := named_features(toks[at:arrow]):
+                gates.append((at, end, names))
+            taken = taken or value is True
+            at = end
+
     while k < n:
         b = attribute(k)
         if b == k + 2:
             end = close.get(b, n)
-            value, features, _ = gate(toks[b + 1:end], facts)
+            value, features, *_ = gate(toks[b + 1:end], facts)
             start, stop = (opened[-1], close.get(opened[-1], n) + 1) if opened else (0, n)
             if value is False:
                 leave_out(start, stop)
@@ -235,10 +276,12 @@ def compiled(toks, facts):
             start, values, features, path = k, [], set(), False
             while b == k + 1:
                 end = close.get(b, n)
-                value, names, its_path = gate(toks[b + 1:end], facts)
+                value, names, its_path, for_path = gate(toks[b + 1:end], facts)
                 values.append(value)
                 features |= names
                 path = path or its_path
+                if for_path:  # The file of the path needs them, and the default file does not.
+                    gates.append((k, end + 1, for_path))
                 if excluded(toks[b + 1:end], "cfg_attr", facts):
                     leave_out(k, end + 1)
                 k = end + 1
@@ -266,6 +309,8 @@ def compiled(toks, facts):
                 leave_out(k, close.get(k, n) + 1)
             if toks[k][0] == "p" and toks[k][1] in OPEN and k in close:
                 opened.append(k)
+                if toks[max(k - 2, 0):k] == [("i", "cfg_select"), ("p", "!")]:
+                    select(k + 1, close[k])
             elif opened and close[opened[-1]] == k:
                 opened.pop()
             k += 1
@@ -300,8 +345,8 @@ class Walk:
                 found = list(rust.declared(toks, file, mod_dir))
                 if found:
                     each = [compiled(toks, t) for t in self.targets]
-                    found = [(f.resolve(), d, tuple(c.on[at] and at not in c.moved for c in each),
-                              frozenset().union(*(features_at(c.gates, [at]) for c in each))) for at, f, d in found]
+                    found = [(f.resolve(), d, tuple(all(c.on[k] and k not in c.moved for k in by) for c in each),
+                              frozenset().union(*(features_at(c.gates, by) for c in each))) for by, f, d in found]
             self.loads[key] = found
         return self.loads[key]
 

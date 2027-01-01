@@ -121,16 +121,16 @@ def path_attrs(attr):
 
 
 def inline_dirs(stack, mod_dir, file_dir):
-    """Directories `mod x;` can resolve in, given the enclosing inline modules. Each inline module is a list
-    of alternatives: its name, or its `#[path]` values, which replace the implicit directory above it
-    when it is the outermost one and otherwise extend it."""
-    dirs = [mod_dir]
+    """Directories `mod x;` can resolve in, given the enclosing inline modules, each with the indexes of the
+    tokens that select it. Each inline module is a list of alternatives: its name, or its `#[path]` values,
+    which replace the implicit directory above it when it is the outermost one and otherwise extend it."""
+    dirs = [(mod_dir, ())]
     outer = True
     for entry in stack:
         if entry is None:
             continue
-        dirs = [(file_dir if outer else d) / seg if kind == "path" else d / seg
-                for d in dirs for kind, seg in entry]
+        dirs = [((file_dir if outer else d) / seg if kind == "path" else d / seg, (*by, at))
+                for d, by in dirs for kind, seg, at in entry]
         outer = False
     return dirs
 
@@ -149,9 +149,10 @@ def scan(file, mod_dir, reached, seen):
 
 
 def declared(toks, file, mod_dir):
-    """Each file the tokens of `file` load: the index of the token that names it (the `mod`, the `include`
-    or the attribute with its path), its path, and the directory where `mod x;` in it resolves. A module
-    without a file gives both places where its file can be."""
+    """Each file the tokens of `file` load: the indexes of the tokens that name it, its path, and the
+    directory where `mod x;` in it resolves. The tokens are the `mod`, the `include` or the attribute with
+    the path, and for each inline module around a `mod` the one that gives its directory. A module without a
+    file gives both places where its file can be."""
     stack = []  # inline module directory components, None for any other block
     sure, maybe = [], []  # `#[path]` values before the next item, as (token index, value); maybe = inside cfg_attr
     k = 0
@@ -179,29 +180,29 @@ def declared(toks, file, mod_dir):
             inline = any(e is not None for e in stack)
             if after == ("p", ";"):
                 for at, rel in sure or maybe:
-                    for base in dirs if inline else [file.parent]:
+                    for base, by in dirs if inline else [(file.parent, ())]:
                         target = base / rel
-                        yield at, target, target.resolve().parent
+                        yield (*by, at), target, target.resolve().parent
                 if not sure:
-                    for base in dirs:
+                    for base, by in dirs:
                         places = [base / f"{name}.rs", base / name / "mod.rs"]
                         for cand in [p for p in places if p.is_file()][:1] or places:
-                            yield k, cand, base / name
+                            yield (*by, k), cand, base / name
                 sure, maybe = [], []
                 k += 3
                 continue
             if after == ("p", "{"):
                 if sure:
-                    stack.append([("path", sure[0][1])])
+                    stack.append([("path", sure[0][1], sure[0][0])])
                 else:
-                    stack.append([("name", name)] + [("path", m) for _, m in maybe])
+                    stack.append([("name", name, k)] + [("path", rel, at) for at, rel in maybe])
                 sure, maybe = [], []
                 k += 3
                 continue
         elif t == ("i", "include") and toks[k + 1:k + 2] == [("p", "!")] and \
                 len(toks) > k + 3 and toks[k + 2][1] in "([{" and toks[k + 3][0] == "s":
             target = (file.parent / toks[k + 3][1]).resolve()
-            yield k, target, target.parent
+            yield (k,), target, target.parent
         elif t == ("p", "{"):
             stack.append(None)
         elif t == ("p", "}"):

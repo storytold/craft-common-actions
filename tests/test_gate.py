@@ -852,6 +852,8 @@ class GitStallTests(unittest.TestCase):
     def test_the_pull_request_lint_recovers_when_the_failed_fetch_completed_the_history(self):
         workflow = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
         run = next(s for s in workflow['jobs']['lint']['steps'] if s.get('id') == 'merge')['run']
+        # Bash before 4.4 ends the step at an empty array under `set -u`. Newer versions do not show it.
+        self.assertNotRegex(run, r'(?<!\+)"\$\{unshallow\[@\]\}"')
         real = shutil.which('git')
         # The real git, but the first fetch reports a failure after it has fetched everything. The
         # command after the fetch ends the script with 7.

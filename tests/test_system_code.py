@@ -93,6 +93,21 @@ class ExtentTests(unittest.TestCase):
             'cfg_if! { if #[cfg(feature = "x")] { miss } else { miss2 } }',
             'fn f() { if cfg!(windows) { miss } let s = "#[cfg(windows)] { ";  miss2() } // #[cfg(windows)]\nfn miss3() {}',
             "fn f() { #[cfg(windows)] let c = '}'; miss() }",
+            "fn f() { match x { #[cfg(windows)] E::A { b } if b > 0 => hit(), miss => 1 } }",
+            "fn f() { match x { #[cfg(windows)] E::A { b } if b == (S { c: 1 }) => { hit() } miss => 1 } }",
+            "fn f() { match x { #[cfg(windows)] A(b) if unsafe { g(b) } && hit => hit2, miss => 1 } }",
+            "fn f() { match x { #[cfg(windows)] A => if hit { 1 } else { hit2 } miss => 1 } }",
+            "fn f() { match x { #[cfg(windows)] A { b } => if hit { 1 } else { hit2 }, miss if miss2 => 1 } }",
+            "fn f() { #[cfg(windows)] { hit(); } if miss { miss2(); } match y { A => miss3() } }",
+            "cfg_select! { windows => { fn f() { hit(); } } _ => { fn miss() {} } } fn miss2() {}",
+            "cfg_select! { unix => { miss } _ => { hit } } fn miss2() {}",
+            'cfg_select! { target_os = "windows" => { hit }, unix => { miss }, _ => { miss2 } }',
+            "fn f() { let a = cfg_select! { unix => miss::<u8, miss2>(), windows => hit::<u8, hit2>(1), _ => miss3, }; miss4() }",
+            'cfg_select! { feature = "x" => { miss } windows => { hit } _ => { miss2 } }',
+            "cfg_select! { not(any(unix, test)) => { hit } true => { miss } windows => { miss2 } }",
+            "std::cfg_select!(windows => hit, _ => cfg_select! { unix => miss, _ => miss2 })",
+            "#[cfg(windows)] cfg_select! { unix => { miss } _ => { hit } }",
+            "cfg_select! { miss } cfg_select! { windows, miss2 }",
         ):
             with self.subTest(text=text):
                 hits, misses = only(text)
@@ -102,7 +117,8 @@ class ExtentTests(unittest.TestCase):
 
     def test_unfinished_text_is_read_to_its_end(self):
         for text in ("#[cfg(windows)]", "#[cfg(windows", "#[", "#", "#[cfg(windows)] fn hit() { (", "} ) #[cfg(windows)] hit",
-                     '#[cfg(windows)] fn hit() { "'):
+                     '#[cfg(windows)] fn hit() { "', "cfg_select! {", "cfg_select! { windows", "cfg_select! { windows =",
+                     "cfg_select! { all(", "cfg_select! { }", "cfg_select! { windows => }", "#[cfg(windows)] A { } if"):
             with self.subTest(text=text):
                 self.assertEqual(only(text)[1], [])
 
@@ -274,19 +290,44 @@ class ChangeTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.crates({f"crates/b/src/{name}": "pub fn two() {}\n"}), crates)
 
+    def test_the_directory_of_an_inline_module_that_has_another_path_on_one_system(self):
+        code = "pub fn one() {}\n"
+        lib = ('#[cfg_attr(windows, path = "win")]\nmod sys { mod imp; }\n#[cfg_attr(unix, path = "unix")]\nmod os { mod imp; }\n'
+               '#[cfg_attr(windows, path = "deep")]\nmod a { mod b { #[path = "file.rs"] mod c; } }\n')
+        names = {"win/imp.rs": [B], "sys/imp.rs": [], "os/imp.rs": [B], "unix/imp.rs": [], "deep/b/file.rs": [B], "a/b/file.rs": []}
+        self.base = self.commit({"crates/b/src/lib.rs": lib, **{f"crates/b/src/{name}": code for name in names}})
+        for name, crates in names.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.crates({f"crates/b/src/{name}": "pub fn two() {}\n"}), crates)
+
+    def test_a_file_that_a_branch_of_cfg_select_loads(self):
+        lib = "cfg_select! {\n    windows => { mod win; }\n    _ => { mod other; }\n}\n"
+        self.base = self.commit({"crates/b/src/lib.rs": lib, "crates/b/src/win.rs": "", "crates/b/src/other.rs": ""})
+        for name, crates in (("win.rs", [B]), ("other.rs", [])):
+            with self.subTest(name=name):
+                self.assertEqual(self.crates({f"crates/b/src/{name}": "pub fn two() {}\n"}), crates)
+
     def test_the_command_enables_the_features_of_the_changed_code(self):
         manifest = ('[package]\nname = "c"\nversion = "1.0.0"\nedition = "2021"\n[features]\nx = ["dep:hidden"]\ny = []\nz = []\n'
                     '[dependencies]\nhidden = { version = "1", optional = true }\nshown = { version = "1", optional = true }\n'
                     '[[example]]\nname = "e"\nrequired-features = ["z"]\n')
         lib = ('#[cfg(feature = "x")]\nmod inner;\n#[cfg(all(windows, feature = "y", not(feature = "z")))]\nfn f() { one() }\n'
                '#[cfg(all(windows, any(feature = "shown", feature = "hidden", feature = "gone")))]\nfn g() { two() }\n'
-               '#[cfg(windows)]\nfn h() { three() }\n')
+               '#[cfg(windows)]\nfn h() { three() }\n'
+               '#[cfg_attr(all(windows, feature = "y"), path = "win.rs")]\nmod sys;\n'
+               '#[cfg(windows)]\n#[cfg_attr(feature = "y", path = "with_y.rs")]\nmod without_y;\n'
+               '#[cfg(windows)]\n#[cfg_attr(feature = "x", cfg(feature = "y"))]\nfn i() { four() }\n'
+               '#[cfg(windows)]\n#[cfg_attr(feature = "x", cfg(all(unix, feature = "y")))]\nfn j() { five() }\n'
+               'cfg_select! {\n    all(windows, feature = "y") => { fn k() { six() } }\n    _ => {}\n}\n')
         code = "#[cfg(windows)]\nfn f() { one() }\n"
-        self.base = self.commit({"crates/c/Cargo.toml": manifest, "crates/c/src/lib.rs": lib, "crates/c/src/inner.rs": code,
-                                 "crates/c/examples/e.rs": code})
+        self.base = self.commit({"crates/c/Cargo.toml": manifest, "crates/c/src/lib.rs": lib, "crates/c/examples/e.rs": code,
+                                 **{f"crates/c/src/{name}.rs": code for name in ("inner", "sys", "win", "with_y", "without_y")}})
         for name, old, features in (("src/lib.rs", "one()", " --features c/y"), ("src/lib.rs", "two()", " --features c/shown"),
                                     ("src/lib.rs", "three()", ""), ("src/inner.rs", "one()", " --features c/x"),
-                                    ("examples/e.rs", "one()", " --features c/z")):
+                                    ("examples/e.rs", "one()", " --features c/z"), ("src/win.rs", "one()", " --features c/y"),
+                                    ("src/sys.rs", "one()", ""), ("src/with_y.rs", "one()", " --features c/y"),
+                                    ("src/without_y.rs", "one()", ""), ("src/lib.rs", "four()", " --features c/y"),
+                                    ("src/lib.rs", "five()", ""), ("src/lib.rs", "six()", " --features c/y")):
             with self.subTest(name=name, old=old):
                 self.commit(self.replace(f"crates/c/{name}", old, "other()"))
                 self.assertTrue(self.run_script("windows")[1]["command"].endswith("-p c@1.0.0" + features))
