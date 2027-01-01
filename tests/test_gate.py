@@ -34,7 +34,8 @@ LOCK_CHECK = ('if ! git ls-files --error-unmatch -- Cargo.lock > /dev/null || ! 
               '  || ! git diff --exit-code HEAD -- Cargo.lock; then')
 SETUP = yaml.load((ROOT / 'actions/gate-setup/action.yml').read_text(), Loader=yaml.BaseLoader)
 SETUP_STEPS = SETUP['runs']['steps']
-RUN_STEP = yaml.load((ROOT / 'actions/gate-run/action.yml').read_text(), Loader=yaml.BaseLoader)['runs']['steps'][0]
+RUN_STEP = next(s for s in yaml.load((ROOT / 'actions/gate-run/action.yml').read_text(), Loader=yaml.BaseLoader)['runs']['steps']
+                if s['name'] == 'Gate')
 # First-party actions in storytold/craft-common-actions are always referenced at @main.
 OWN_ACTION_REV = 'main'
 UNREACHED_RS_REV = 'main'
