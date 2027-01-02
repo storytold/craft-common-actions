@@ -4,7 +4,6 @@ installable identity, target admission, artifact feed or transport."""
 import argparse
 import json
 import os
-from pathlib import Path
 import tomllib
 import nightly_feed as n
 
