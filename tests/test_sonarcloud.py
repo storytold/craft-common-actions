@@ -1,5 +1,6 @@
 """Exercise the reusable SonarCloud workflow's project-key trust boundary."""
 
+import json
 import os
 import re
 from pathlib import Path
@@ -500,6 +501,23 @@ class SonarCloudTests(unittest.TestCase):
         # The step runs without a Cargo.toml, so there is no workspace to shard.
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output, 'matrix={"shard":[]}\n')
+
+    def test_the_shard_matrix_is_json_where_seq_ends_its_output_with_the_separator(self):
+        workflow = yaml.load(
+            (ROOT / '.github/workflows/sonarcloud.yml').read_text(), Loader=yaml.BaseLoader)
+        plan = next(step for step in workflow['jobs']['plan']['steps'] if step.get('id') == 'matrix')
+        plan = {**plan, 'run': 'touch Cargo.toml\n' + plan['run']}
+        with tempfile.TemporaryDirectory() as tools:
+            # The seq of macOS: a separator also follows the last number.
+            Path(tools, 'seq').write_text('#!/bin/bash\nend=$\'\\n\'\nif [ "${1:0:2}" = -s ]; then end=${1:2}; shift; fi\n'
+                                          'for ((n = $1; n <= $2; n++)); do printf "%s%s" "$n" "$end"; done\n')
+            Path(tools, 'seq').chmod(0o755)
+            path = tools + os.pathsep + os.environ['PATH']
+            for shards in (1, 3):
+                with self.subTest(shards=shards):
+                    result, output = self.run_step(plan, SHARDS=str(shards), SONAR_TOKEN='t', EVENT_NAME='push', PATH=path)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(output.removeprefix('matrix=')), {'shard': list(range(1, shards + 1))})
 
     def test_merge_uses_the_archives_toolchain_and_test_binaries_only(self):
         workflow = yaml.load(
