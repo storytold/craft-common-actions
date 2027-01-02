@@ -11,8 +11,8 @@ base commit. A place where only comments or spaces change does not count.
 The command enables the features that the conditions of the changed code name, and the
 `required-features` of its target.
 
-A build script compiles for the runner. When a system is checked on a Linux runner, build scripts are
-left out. These changes are not found either: a file in a workspace below the top one, an included file
+A build script and a proc macro compile for the runner. When a system is checked on a Linux runner, they
+are left out. These changes are not found either: a file in a workspace below the top one, an included file
 whose name does not end in `.rs`, and a manifest that names another file as a target or changes only
 features. The command is one run with all of the features, so code under a `not(feature = "...")` of one
 of them is not compiled. The features that an earlier branch of a `cfg_if!` or `cfg_select!` or a
@@ -44,7 +44,7 @@ def target(triple, families, **values):
 
 LINUX = target("x86_64-unknown-linux-gnu", {"unix"}, os="linux", env="gnu", arch="x86_64", vendor="unknown",
                pointer_width="64", endian="little")
-# `cross`: the runner is another system, so build scripts do not compile for the target.
+# `cross`: the runner is another system, so build scripts and proc macros do not compile for the target.
 SYSTEMS = {
     "windows": {"runner": "ubuntu-24.04", "cross": True,
                 "target": target("x86_64-pc-windows-msvc", {"windows"}, os="windows", env="msvc", arch="x86_64",
@@ -55,8 +55,12 @@ SYSTEMS = {
 }
 OPEN, CLOSE = {"(": ")", "[": "]", "{": "}"}, {")", "]", "}"}
 PUNCT = frozenset("=<>!~+-*/%^&|@.,;:#$?")
+# What can follow a block inside a value, beside `as` and what never starts something else.
+OPERATORS = frozenset("+-*/%^&<!([")
 # Items that hold commas outside brackets, as in `fn f<A, B>()`.
 ITEMS = {"fn", "impl", "struct", "enum", "trait", "mod", "unsafe", "extern", "async", "const", "union"}
+# First words of what ends with its block, so that an operator after the block starts something else.
+BLOCKS = ITEMS | {"for", "if", "loop", "macro_rules", "match", "while"}
 # Words that no value ends with.
 NO_VALUE = {"as", "async", "break", "const", "dyn", "else", "for", "if", "impl", "in", "match", "move", "mut", "return",
             "static", "while", "yield"}
@@ -92,43 +96,42 @@ def predicate(toks, i, facts):
     return name in facts["flags"] if name in ("unix", "windows") else None, i + 1
 
 
-def excluded(attr, kind, facts):
-    """Whether an attribute is `kind` (`cfg` or `cfg_attr`) with a condition that is false for the target."""
-    if attr[:2] != [("i", kind), ("p", "(")]:
-        return False
+def excluded(table, facts):
+    """Whether the `cfg(...)` of a dependency table is false for the target."""
     try:
-        return predicate(attr, 2, facts)[0] is False
+        return predicate(table, 2, facts)[0] is False
     except (IndexError, RecursionError):
-        return False  # rustc rejects it on every system
+        return False  # Cargo rejects it on every system
 
 
-def ruled_out(attr, facts):
-    """Each `cfg_attr` in an attribute that the target cannot have, also one inside another: the index of its first
-    token, and the index after its last one."""
+def conditional(attr, facts):
+    """Each `cfg_attr` in an attribute, also one inside another: the index of its first token, the index after its
+    last one, the value of its condition for the target, and the features that the condition names."""
     close = closers(attr)
     for i, token in enumerate(attr):
-        if token == ("i", "cfg_attr") and excluded(attr[i:], "cfg_attr", facts):
-            yield i, close.get(i + 1, len(attr) - 1) + 1
+        if token == ("i", "cfg_attr") and attr[i + 1:i + 2] == [("p", "(")]:
+            try:
+                value, end = predicate(attr, i + 2, facts)
+            except (IndexError, RecursionError):
+                continue  # rustc rejects it on every system
+            yield i, close.get(i + 1, len(attr) - 1) + 1, value, named_features(attr[i + 2:end])
 
 
 def applied(attr, facts):
     """Each attribute that an attribute can stand for on the target, its own or those in a `cfg_attr` whose
-    condition is not false: its index in the tokens, whether the target always has it, and, when it
-    does not, the features that the conditions name."""
-    queue = [(0, True, frozenset())]
+    condition is not false: its index in the tokens, and whether the target always has it."""
+    queue = [(0, True)]
     while queue:
-        i, always, features = queue.pop()
+        i, always = queue.pop()
         if attr[i:i + 2] != [("i", "cfg_attr"), ("p", "(")]:
-            yield i, always, features
+            yield i, always
             continue
-        start = i + 2
-        value, i = predicate(attr, start, facts)
-        if value is None:
-            always, features = False, features | named_features(attr[start:i])
+        value, i = predicate(attr, i + 2, facts)
+        always = always and value is not None
         depth = 0
         while value is not False and i < len(attr) and depth >= 0:
             if attr[i] == ("p", ",") and not depth:
-                queue.append((i + 1, always, features))
+                queue.append((i + 1, always))
             elif attr[i][0] == "p":
                 depth += (attr[i][1] in OPEN) - (attr[i][1] in CLOSE)
             i += 1
@@ -149,10 +152,10 @@ def named_features(condition):
 
 def gate(attr, facts):
     """What an attribute does to its item on the target: the value of its `cfg` conditions, the features
-    they name, whether it always gives the path of a module, and the features with which it can give one."""
-    values, features, path, for_path = [], set(), False, set()
+    they name, and whether it always gives the path of a module."""
+    values, features, path = [], set(), False
     try:
-        for i, always, names in applied(attr, facts):
+        for i, always in applied(attr, facts):
             if attr[i:i + 2] == [("i", "cfg"), ("p", "(")]:
                 value, end = predicate(attr, i + 2, facts)
                 # A `cfg` that the target can be without leaves the item there, also when it is false.
@@ -162,10 +165,9 @@ def gate(attr, facts):
                     features |= named_features(attr[i + 2:end])
             elif attr[i:i + 2] == [("i", "path"), ("p", "=")]:
                 path = path or always
-                for_path |= names
     except (IndexError, RecursionError):
-        return None, set(), False, set()  # rustc rejects it on every system
-    return both(values), features, path, for_path
+        return None, set(), False  # rustc rejects it on every system
+    return both(values), features, path
 
 
 def closers(toks):
@@ -224,6 +226,16 @@ def item_end(toks, k, close):
             end = close.get(end, end) + 1
         return end if punct(end) == "|" else i
 
+    def in_value(i):
+        """Whether the block whose `{` is at i is a part of a value, as in `a: { 1 } + 2,` and `x = m! { } as u8;`,
+        so that an operator after the block belongs to the value too. An item ends with its block, and so does a
+        statement or the value of an arm that starts with a block or a loop, and a statement that calls a macro."""
+        begin = body or first
+        kind, text = toks[begin]
+        call = i - 1 > begin == first and punct(i - 1) == "!" and not typed and all(
+            kind == "i" or text == ":" for kind, text in toks[first:i - 1])
+        return not (call or i == begin or kind == "l" or kind == "i" and text in BLOCKS)
+
     first = k
     if toks[k:k + 1] == [("i", "pub")]:
         first += 1
@@ -235,13 +247,14 @@ def item_end(toks, k, close):
     typed = punct(first + 1) == ":" and punct(first + 2) != ":"  # `name: Type<A, B>,`
     angles = 0
     type_end = -1  # the last `>` that ends the arguments of a type, as in `x as Id<u8> | 2`
-    in_body = False  # after the `=>` of a match arm
+    body = 0  # where the value of a match arm starts, after its `=>`
     i = k
     while i < n:
-        if toks[i] == ("i", "if") and i > first and not in_body:
+        if toks[i] == ("i", "if") and i > first and not body:
             i = guard_end(i) or i
         text = punct(i)
-        in_body = in_body or text == "=" and punct(i + 1) == ">"
+        if text == "=" and punct(i + 1) == ">":
+            body = body or i + 2
         if text in CLOSE:
             return i
         if text == ";":
@@ -255,37 +268,54 @@ def item_end(toks, k, close):
         elif text == ">" and angles and punct(i - 1) not in ("-", "="):
             angles, type_end = angles - 1, i
         elif text in OPEN:
-            before = punct(i - 1)
+            before, start = punct(i - 1), i
             i = close.get(i, n)
+            after = toks[i + 1:i + 2]
             # A block can be an argument of a type, as in `Array<u8, { N }>`.
-            goes_on = (punct(i + 1) in (".", "?", "=", "|", ">") or toks[i + 1:i + 2] == [("i", "else")]
+            goes_on = (punct(i + 1) in (".", "?", "=", "|", ">") or after == [("i", "else")]
                        or before == "<" or before == punct(i + 1) == ","
-                       or toks[i + 1:i + 2] == [("i", "if")] and not in_body and guard_end(i + 1))
+                       or after == [("i", "if")] and not body and guard_end(i + 1)
+                       or (after == [("i", "as")] or punct(i + 1) in OPERATORS) and in_value(start))
             if text == "{" and not to_semicolon and not goes_on:
                 return min(i + 1 + (punct(i + 1) in (",", ";")), n)
         i += 1
     return n
 
 
-# on: for each token, whether the target can compile it. gates: (first token, token after the last one,
-# features named) of the code under each condition with features. moved: the `mod` tokens whose file a
-# `cfg_attr` names on the target.
-Compiled = namedtuple("Compiled", "on gates moved")
+# on: for each token, whether the target can compile it. kept: the same, but the tokens of an attribute have
+# the value of its item, also in a `cfg_attr` that the target does not apply. gates: (first token, token after
+# the last one, features named) of the code under each condition with features. moved: the `mod` tokens whose
+# file a `cfg_attr` names on the target.
+Compiled = namedtuple("Compiled", "on kept gates moved")
 
 
 def compiled(toks, facts):
     n, close = len(toks), closers(toks)
-    on, gates, moved = [True] * n, [], set()
+    on, kept, gates, moved = [True] * n, [True] * n, [], set()
     opened, k = [], 0
     settled = set()  # where the branches of a `cfg_if!` start that follow a branch the target takes
 
-    def leave_out(start, end):
-        on[start:end] = [False] * (min(end, n) - start)
+    def leave_out(start, end, *of):
+        for each in of or (on, kept):
+            each[start:end] = [False] * (min(end, n) - start)
 
     def attribute(i):
         """The index of the `[` of an attribute at i, or 0."""
         b = i + 1 + (toks[i + 1:i + 2] == [("p", "!")])
         return b if toks[i:i + 1] == [("p", "#")] and toks[b:b + 1] == [("p", "[")] else 0
+
+    def read(i, b):
+        """What the attribute at i does to its item, whose `[` is at b, and the index after it. Each `cfg_attr`
+        in it has its own condition and features, which the ones beside it do not have."""
+        end = close.get(b, n)
+        for at, after, value, names in conditional(toks[b + 1:end], facts):
+            # The attribute's own condition takes the brackets with it.
+            place = (b + 1 + at, b + 1 + after) if at else (i, end + 1)
+            if value is False:
+                leave_out(*place, on)
+            elif value is None and names:
+                gates.append((*place, names))
+        return gate(toks[b + 1:end], facts), end + 1
 
     def arm(at):
         """The value of the condition of the `cfg_select!` arm that starts at token `at`, and the index of its
@@ -317,28 +347,19 @@ def compiled(toks, facts):
     while k < n:
         b = attribute(k)
         if b == k + 2:
-            end = close.get(b, n)
-            value, features, *_ = gate(toks[b + 1:end], facts)
+            (value, features, _), k = read(k, b)
             start, stop = (opened[-1], close.get(opened[-1], n) + 1) if opened else (0, n)
             if value is False:
                 leave_out(start, stop)
             if features:
                 gates.append((start, stop, features))
-            k = end + 1
         elif b:
             start, values, features, path = k, [], set(), False
             while b == k + 1:
-                end = close.get(b, n)
-                value, names, its_path, for_path = gate(toks[b + 1:end], facts)
+                (value, names, its_path), k = read(k, b)
                 values.append(value)
                 features |= names
                 path = path or its_path
-                if for_path:  # The file of the path needs them, and the default file does not.
-                    gates.append((k, end + 1, for_path))
-                for at, after in ruled_out(toks[b + 1:end], facts):
-                    # The attribute's own condition takes the brackets with it.
-                    leave_out(*((b + 1 + at, b + 1 + after) if at else (k, end + 1)))
-                k = end + 1
                 b = attribute(k)
             value, stop = both(values), n
             if toks[max(start - 1, 0):start] == [("i", "if")]:  # `if #[cfg(...)] { }` of cfg_if!
@@ -368,7 +389,7 @@ def compiled(toks, facts):
             elif opened and close[opened[-1]] == k:
                 opened.pop()
             k += 1
-    return Compiled(on, gates, moved)
+    return Compiled(on, kept, gates, moved)
 
 
 def features_at(gates, tokens):
@@ -478,7 +499,9 @@ def touched(sources, places, reached, targets):
             continue
         linux, *others = [compiled(side.toks, t) for t in targets]
         for n, other in enumerate(others):
-            hits = [k for k in at if reached[n + 1] and other.on[k] and not (reached[0] and linux.on[k])]
+            # The condition of an attribute decides on its item, also where the attribute does not apply.
+            hits = [k for k in at if reached[n + 1] and (other.on[k] and not (reached[0] and linux.on[k])
+                                                         or other.kept[k] and not (reached[0] and linux.kept[k]))]
             if hits:
                 found[n] = (found[n] or frozenset()) | features_at(other.gates, hits)
     return found
@@ -489,7 +512,7 @@ def system_tables(manifest, facts, shared):
     values it takes from `shared`, the workspace's dependencies."""
     def applies(key, to):
         if key.startswith("cfg("):
-            return not excluded(rust.tokens(key), "cfg", to)
+            return not excluded(rust.tokens(key), to)
         return key == to["triple"]
 
     def whole(name, entry):
@@ -511,6 +534,14 @@ def required_features(manifest, crate):
             for place in places:
                 found[(crate / place).resolve()] = frozenset(its.get("required-features", []))
     return found
+
+
+def host_roots(manifest, crate):
+    """The roots that Cargo compiles for the runner, as `crate_roots` names them: the build script, and the library
+    of a proc macro."""
+    script, lib = rust.build_script(crate, manifest["package"]), manifest.get("lib", {})
+    macro = lib.get("proc-macro", lib.get("proc_macro")) is True
+    return [script] * (script is not None) + [crate / lib.get("path", "src/lib.rs")] * macro
 
 
 def own_features(manifest):
@@ -567,13 +598,14 @@ def crates_with_changes(root, base, names):
                 if system_tables(manifest, facts, shared) != system_tables(old, facts, old_shared):
                     found[name].setdefault(spec, set())
                     print(f"{path}: dependencies for {name} only, in {spec}")
-        build = manifest["package"].get("build", True)
-        build = (crate / (build if isinstance(build, str) else "build.rs")).resolve()
         everywhere = (True,) * len(targets)
         by_host = (True, *(not SYSTEMS[name]["cross"] for name in names))
         required = required_features(manifest, crate)
-        roots = [(r, by_host if r.resolve() == build else everywhere, required.get(r.resolve(), frozenset()))
-                 for r in rust.crate_roots(crate, ws_package)]
+        places, for_host = rust.crate_roots(crate, ws_package), host_roots(manifest, crate)
+        for root_file in for_host:
+            places.remove(root_file)  # one entry: another target can have the same file
+        roots = [(r, everywhere, required.get(r.resolve(), frozenset())) for r in places]
+        roots += [(r, by_host, frozenset()) for r in for_host]
         for file, (on, features) in walk.reach(roots).items():
             reached.setdefault(file, []).append((spec, on, features))
 

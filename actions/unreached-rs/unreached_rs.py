@@ -275,6 +275,12 @@ def edition_of(package, ws_package):
     return str(edition)
 
 
+def build_script(crate, package):
+    """The file of the crate's build script, also when a default one does not exist, or None for `build = false`."""
+    build = package.get("build", True)
+    return None if build is False else crate / (build if isinstance(build, str) else "build.rs")
+
+
 def crate_roots(crate, ws_package=None):
     """Every target root Cargo builds: explicit targets, and the conventional files unless the
     manifest overrides them, turns auto-discovery off, or names a target of the same name."""
@@ -288,9 +294,9 @@ def crate_roots(crate, ws_package=None):
         roots.append(crate / lib["path"])
     elif isinstance(lib, dict) or package.get("autolib", True):
         roots.append(crate / "src/lib.rs")
-    build = package.get("build", True)
-    if build is not False:
-        roots.append(crate / (build if isinstance(build, str) else "build.rs"))
+    script = build_script(crate, package)
+    if script is not None:
+        roots.append(script)
     for kind, folder, auto in (("bin", "src/bin", "autobins"), ("test", "tests", "autotests"),
                                ("bench", "benches", "autobenches"), ("example", "examples", "autoexamples")):
         explicit = manifest.get(kind, [])

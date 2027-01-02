@@ -124,6 +124,21 @@ class ExtentTests(unittest.TestCase):
             "const R: Rule = Rule { #[cfg(windows)] a: hit as Id<Id<u8>> | 2, b: || miss, c: 0 };",
             "fn f() { match x { #[cfg(windows)] A | B => move |a, (b, c)| hit(a, b), 0.. | C => miss, D | E => miss2 } }",
             "const R: Rule = Rule { #[cfg(windows)] check: |a, b| hit(a, b), other: miss || miss2 };",
+            # A block inside a value: the operator after it goes on with the value.
+            "fn f() { S { #[cfg(windows)] a: { 1 } + hit(), miss: 0 } }",
+            "fn f() { S { #[cfg(windows)] a: m! { } - hit, miss: 0 } }",
+            "fn f() { S { #[cfg(windows)] a: { b } (hit), miss: 0 } }",
+            "enum E { #[cfg(windows)] A = { 1 } << hit, B = miss }",
+            "fn f() { #[cfg(windows)] x = { 1 } as hit; miss() }",
+            "fn f() { match x { #[cfg(windows)] A => m! { } [hit], miss => 1 } }",
+            # What ends with its block: the operator after it starts something else.
+            "fn f() { #[cfg(windows)] if hit { } *miss = 1; }",
+            "fn f() { #[cfg(windows)] { hit } (miss)(); }",
+            "fn f() { #[cfg(windows)] 'a: loop { hit } &miss; }",
+            "fn f() { #[cfg(windows)] fn hit() { } <miss>::g() }",
+            "fn f() { #[cfg(windows)] m::hit! { } [miss]; }",
+            "fn f() { match x { #[cfg(windows)] A => { hit } (miss, 1) => 2 } }",
+            "fn f() { match x { #[cfg(windows)] A => match hit { } &miss => 2 } }",
         ):
             with self.subTest(text=text):
                 hits, misses = only(text)
@@ -175,6 +190,21 @@ class TokenChangeTests(unittest.TestCase):
             with self.subTest(before=before, after=after):
                 self.assertEqual(self.touched(before, after), [None])
         self.assertEqual(self.touched("m!(+-)", "m!(+/* split */-)"), [frozenset()])
+
+    def test_the_condition_of_an_attribute_that_changes_decides_on_its_item(self):
+        def change(before, after):
+            sources = [system_code.Source(f"{attribute}\nfn f() {{}}\n") for attribute in (before, after)]
+            return system_code.touched(sources, [(range(1, 2), range(1, 2))], (True, True), (system_code.LINUX, WINDOWS))
+
+        # The item is for Windows only with `unix`, and for Linux only with `windows`.
+        for attribute in ("#[cfg_attr({}, cfg(any()))]", "#[cfg_attr(all(), cfg_attr({}, cfg(any())))]",
+                          "#![cfg_attr({}, cfg(any()))]", "#![cfg_attr(all(), cfg_attr({}, cfg(any())))]"):
+            for before, after in (("windows", "unix"), ("unix", "windows")):
+                with self.subTest(attribute=attribute, before=before):
+                    self.assertEqual(change(attribute.format(before), attribute.format(after)), [frozenset()])
+        for before, after in (("inline", "cold"), ("cfg_attr(all(), inline)", "cfg_attr(all(), cold)")):
+            with self.subTest(before=before):
+                self.assertEqual(change(f"#[cfg_attr(unix, {before})]", f"#[cfg_attr(unix, {after})]"), [None])
 
 
 WORKSPACE = {
@@ -343,14 +373,18 @@ class ChangeTests(unittest.TestCase):
                '#[cfg(windows)]\n#[cfg_attr(feature = "y", path = "with_y.rs")]\nmod without_y;\n'
                '#[cfg(windows)]\n#[cfg_attr(feature = "x", cfg(feature = "y"))]\nfn i() { four() }\n'
                '#[cfg(windows)]\n#[cfg_attr(feature = "x", cfg(all(unix, feature = "y")))]\nfn j() { five() }\n'
-               'cfg_select! {\n    all(windows, feature = "y") => { fn k() { six() } }\n    _ => {}\n}\n')
+               'cfg_select! {\n    all(windows, feature = "y") => { fn k() { six() } }\n    _ => {}\n}\n'
+               '#[cfg_attr(windows, cfg_attr(feature = "x", path = "with_x.rs"), cfg_attr(not(feature = "x"), path = "no_x.rs"))]\n'
+               'mod two_paths;\n')
         code = "#[cfg(windows)]\nfn f() { one() }\n"
         self.base = self.commit({"crates/c/Cargo.toml": manifest, "crates/c/src/lib.rs": lib, "crates/c/examples/e.rs": code,
-                                 **{f"crates/c/src/{name}.rs": code for name in ("inner", "sys", "win", "with_y", "without_y")}})
+                                 **{f"crates/c/src/{name}.rs": code for name in ("inner", "sys", "win", "with_y", "without_y",
+                                                                                 "with_x", "no_x")}})
         for name, old, features in (("src/lib.rs", "one()", " --features c/y"), ("src/lib.rs", "two()", " --features c/shown"),
                                     ("src/lib.rs", "three()", ""), ("src/inner.rs", "one()", " --features c/x"),
                                     ("examples/e.rs", "one()", " --features c/z"), ("src/win.rs", "one()", " --features c/y"),
                                     ("src/sys.rs", "one()", ""), ("src/with_y.rs", "one()", " --features c/y"),
+                                    ("src/with_x.rs", "one()", " --features c/x"), ("src/no_x.rs", "one()", ""),
                                     ("src/without_y.rs", "one()", ""), ("src/lib.rs", "four()", " --features c/y"),
                                     ("src/lib.rs", "five()", ""), ("src/lib.rs", "six()", " --features c/y")):
             with self.subTest(name=name, old=old):
@@ -378,6 +412,23 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(self.crates(self.replace(script, "one();", "two();")), [])
         text = self.replace(script, "#[cfg(windows)]\n    one();", '#[cfg(target_os = "macos")]\n    one();')
         self.assertEqual(self.crates(text, "macos"), [A])
+
+    def test_a_library_named_build_rs_compiles_for_the_system(self):
+        manifest, code = WORKSPACE["crates/b/Cargo.toml"], "#[cfg(windows)]\nfn f() { one() }\n"
+        for build in ("build = false\n", ""):  # without the line, the file is the build script too
+            with self.subTest(build=build):
+                self.base = self.commit({"crates/b/Cargo.toml": f'{manifest}{build}[lib]\npath = "build.rs"\n',
+                                         "crates/b/build.rs": code})
+                self.assertEqual(self.crates(self.replace("crates/b/build.rs", "one()", "two()")), [B])
+
+    def test_a_proc_macro_counts_where_the_runner_is_the_system(self):
+        code = '#[cfg(any(windows, target_os = "macos"))]\nfn f() { one() }\n'
+        for key in ("proc-macro", "proc_macro"):
+            self.base = self.commit({"crates/b/Cargo.toml": f'{WORKSPACE["crates/b/Cargo.toml"]}[lib]\n{key} = true\n',
+                                     "crates/b/src/lib.rs": code, "crates/b/tests/it.rs": code})
+            for name, system, crates in (("src/lib.rs", "windows", []), ("src/lib.rs", "macos", [B]), ("tests/it.rs", "windows", [B])):
+                with self.subTest(key=key, name=name, system=system):
+                    self.assertEqual(self.crates(self.replace(f"crates/b/{name}", "one()", "two()"), system), crates)
 
     def test_a_crate_that_the_change_adds_or_removes(self):
         self.assertEqual(self.crates({"crates/c/Cargo.toml": '[package]\nname = "c"\nversion = "2.0.0"\n',

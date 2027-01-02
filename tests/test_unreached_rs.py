@@ -250,6 +250,11 @@ class UnreachedRsTests(unittest.TestCase):
         manifest = 'build = "ci/build.rs"\n[lib]\npath = "src/actual.rs"\n'
         self.assertStrict(self.strict(files, manifest), ["build.rs", "src/b.rs", "src/lib.rs", "src/old.rs"])
 
+    def test_a_package_without_a_build_script_does_not_compile_build_rs(self):
+        files = {"src/lib.rs": "", "build.rs": ""}
+        self.assertStrict(self.strict(files, "build = false\n"), ["build.rs"])
+        self.assertStrict(self.strict(files, ""), [])
+
     def test_disabled_auto_discovery_keeps_only_explicit_targets(self):
         files = {"src/lib.rs": "", "tests/orphan.rs": "", "tests/named.rs": "", "examples/e.rs": ""}
         manifest = 'autotests = false\nautoexamples = false\n[[test]]\nname = "named"\n'
