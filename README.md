@@ -655,6 +655,7 @@ With `host-build`:
   test name before `--` and harness options that nextest lacks fail the job. `--manifest-path`,
   `--target`, `--target-dir` and `--artifact-dir` in `cargo-build-extra-args` fail it too;
 - `test-runner` must be `nextest`, and `custom-test-command` must be empty;
+- `architectures` must not list an architecture twice;
 - the job fails if a workspace library has doc tests, because a Linux runner cannot run them for
   FreeBSD.
 
@@ -683,8 +684,11 @@ one without `host-build`, or together with `nightly-app`, fails the job:
   `<PREFIX>_VERSION`, `<PREFIX>_BUILD_DATE` and `<PREFIX>_BUILD_SHA`. Without `package-app`,
   `package.sh` compiles the programs in the VM.
 
-The VMs start when all Linux jobs have ended. A job that runs tests fails after them when a Linux job
-failed.
+The VMs start when all Linux jobs have ended. A job that runs tests fails after them when the `x86_64`
+`build on Linux` job failed, for example in a test of a procedural macro. A failed `aarch64` build or a
+failed compile of the package does not fail the jobs that only run tests. A job that runs the tests and
+then checks the package fails when `package-app` is set and the programs are missing. A branch rule that
+has to stop on every failure needs the Linux jobs and the package job too.
 
 `package-check-job` and `package-app` have no effect without `run-package-check`. With `skip-tests`, one
 job checks the package, and `test-vms` and `package-check-job` have no effect. A branch rule that
