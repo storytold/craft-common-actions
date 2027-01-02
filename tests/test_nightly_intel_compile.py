@@ -1,4 +1,4 @@
-"""nightly-unsigned.yml compiles the Intel macOS app on Apple silicon: nightly.sh runs in an x86_64
+"""nightly-unsigned.yml normally compiles the Intel macOS app on Apple silicon: nightly.sh runs in an x86_64
 shell, cargo runs natively, and the Intel job accepts only the archive that was compiled for it."""
 import os
 from pathlib import Path
@@ -53,6 +53,18 @@ class IntelCompileTests(unittest.TestCase):
                                NIGHTLY_VERSION="1", NIGHTLY_SOURCE_COMMIT="2", NIGHTLY_BUILD_DATE="3")
         self.assertEqual(result.stdout,
                          "script:x86_64:nightly-v1:--arch x86_64\ncargo:arm64:<build><-p><two words>", result.stderr)
+        self.assertEqual(result.returncode, 7)
+
+    def test_loopcraft_builds_on_intel_without_translating_the_shell_or_cargo(self):
+        self.tool("arch", "exit 17\n")
+        self.tool("python3", 'echo "export LOOPCRAFT_BUILD_CHANNEL=nightly-v1"\n')
+        self.tool("cargo", 'echo "cargo:$*"\nexit 7\n')
+        packaging = self.root / "packaging/macos"
+        packaging.mkdir(parents=True)
+        (packaging / "nightly.sh").write_text('echo "$LOOPCRAFT_BUILD_CHANNEL:$*"\ncargo build\n')
+        result = self.run_step("compile-macos-intel", "Compile unsigned package only", NIGHTLY_APP="loopcraft",
+                               NIGHTLY_VERSION="1", NIGHTLY_SOURCE_COMMIT="2", NIGHTLY_BUILD_DATE="3")
+        self.assertEqual(result.stdout, "nightly-v1:--arch x86_64\ncargo:build\n", result.stderr)
         self.assertEqual(result.returncode, 7)
 
     def test_intel_job_accepts_only_the_plan_and_the_archive_that_were_compiled(self):

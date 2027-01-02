@@ -642,7 +642,8 @@ jobs:
     needs: [admit-app, git-sources, select-platforms, nightly-identity]
     if: needs.admit-app.outputs.ok == 'true' && github.ref == 'refs/heads/main' && contains(fromJSON(needs.select-platforms.outputs.platforms), 'macos-x86_64')
     # No secrets, environment, OIDC or cache.
-    runs-on: macos-15
+    # LoopCraft requires native Intel hardware even for the unsigned compile.
+    runs-on: ${{ inputs.app-name == 'loopcraft' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 240
     permissions:
       contents: read
@@ -674,7 +675,11 @@ jobs:
           set -euo pipefail
           test "$(git -C .nightly-tools rev-parse HEAD)" = "$DEFINING_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(uname -m)" = arm64
+          if [[ "$NIGHTLY_APP" == loopcraft ]]; then
+            test "$(uname -m)" = x86_64
+          else
+            test "$(uname -m)" = arm64
+          fi
           python3 -I -B .nightly-tools/scripts/nightly_release_entry.py main-reuse-plan --platform macos-x86_64 --output .unsigned-plan
       - *build-macos-storytold-craft-common-actions-actions-checkout-craft-fonts
       - *build-macos-storytold-craft-common-actions-actions-checkout-craft-i18n
@@ -699,6 +704,9 @@ jobs:
           identity="$(python3 -I -B .nightly-tools/scripts/nightly_app.py env --app-name "$NIGHTLY_APP" --export \
             --version "$NIGHTLY_VERSION" --sha "$NIGHTLY_SOURCE_COMMIT" --date "$NIGHTLY_BUILD_DATE")"
           eval "$identity"
+          if [[ "$NIGHTLY_APP" == loopcraft ]]; then
+            exec bash packaging/macos/nightly.sh --arch x86_64
+          fi
           # nightly.sh accepts only a shell of the architecture it packages, so it runs under Rosetta. The
           # cargo placed first on PATH leaves Rosetta again: without it, the compiler and the linker that
           # cargo starts would run translated too.
