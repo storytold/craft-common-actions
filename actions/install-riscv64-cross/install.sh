@@ -42,8 +42,9 @@ packages=(
 sudo dpkg --add-architecture riscv64
 # Only the selected Ubuntu mirrors supply the cross toolchain. An unrelated feed on the runner
 # (e.g. packages.microsoft.com) can fail the entire update with a 403.
-sources=$(mktemp --suffix=.list)
-trap 'rm -f "$sources"' EXIT
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+sources="$work/ubuntu.list"
 apt_sources=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
 opts=("${apt_sources[@]}" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
 

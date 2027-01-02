@@ -211,6 +211,12 @@ class UnreachedRsTests(unittest.TestCase):
         self.assertStrict(self.strict({"src/lib.rs": '#[path = "café.rs"]\nmod café;\nmod r#type;\nfn é() {}\n',
                                       "src/café.rs": "", "src/type.rs": ""}), [])
 
+    def test_a_raw_name_that_is_no_keyword_is_the_plain_name(self):
+        files = {"src/lib.rs": 'r#include!("gen.rs");\n#[r#path = "other.rs"]\nmod moved;\n'
+                               '#[r#cfg_attr(unix, r#path = "unix.rs")]\nmod r#sys;\n',
+                 "src/gen.rs": "", "src/other.rs": "", "src/moved.rs": "", "src/unix.rs": "", "src/sys.rs": ""}
+        self.assertStrict(self.strict(files), ["src/moved.rs"])
+
     def test_a_file_is_scanned_as_module_and_as_target_root(self):
         files = {"src/lib.rs": "mod shared;\n", "src/shared.rs": "mod child;\nfn main() {}\n",
                  "src/shared/child.rs": "", "src/child.rs": ""}
@@ -243,6 +249,11 @@ class UnreachedRsTests(unittest.TestCase):
                  "src/b.rs": "", "ci/build.rs": ""}
         manifest = 'build = "ci/build.rs"\n[lib]\npath = "src/actual.rs"\n'
         self.assertStrict(self.strict(files, manifest), ["build.rs", "src/b.rs", "src/lib.rs", "src/old.rs"])
+
+    def test_a_package_without_a_build_script_does_not_compile_build_rs(self):
+        files = {"src/lib.rs": "", "build.rs": ""}
+        self.assertStrict(self.strict(files, "build = false\n"), ["build.rs"])
+        self.assertStrict(self.strict(files, ""), [])
 
     def test_disabled_auto_discovery_keeps_only_explicit_targets(self):
         files = {"src/lib.rs": "", "tests/orphan.rs": "", "tests/named.rs": "", "examples/e.rs": ""}

@@ -109,7 +109,9 @@ class LinuxReleasePluginTests(unittest.TestCase):
         cls.keys.cleanup()
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='nightly-linux-'); self.addCleanup(self.temp.cleanup)
+        # The path of an agent socket has room for about 100 characters, and the temporary folder of macOS uses half of them.
+        self.temp = tempfile.TemporaryDirectory(prefix='nightly-linux-', dir='/tmp' if sys.platform == 'darwin' else None)
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         owned = patch.dict(os.environ, {'GITHUB_WORKSPACE': str(ROOT), 'RUNNER_TEMP': str(self.root)})
         owned.start(); self.addCleanup(owned.stop)

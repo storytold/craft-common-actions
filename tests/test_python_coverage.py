@@ -22,7 +22,7 @@ class PythonCoverageTests(unittest.TestCase):
 
     def run_coverage(self, *, test_status=0, report_status=0, missing=False, nonexistent=False, outside=False):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             source = root / 'source with spaces'
             source.mkdir()
             script = source / 'test tools.py'

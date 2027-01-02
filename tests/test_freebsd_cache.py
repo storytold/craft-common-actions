@@ -577,7 +577,6 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
 
     def test_save_copies_only_what_changed_since_the_restore(self):
         for path, value in (("target/release/deps/libsame.rlib", "same"), ("target/release/deps/libchanged.rlib", "old"),
-                            ("target/release/deps/libsubsecond.rlib", "old"),
                             ("target/release/build/dependency/out/generated.rs", "old"), ("target/release/libbundled.so", "old"),
                             ("target/release/deps/libremoved.rlib", "gone"), ("target/release/incremental/state", "stale"),
                             ("registry/src/dependency/lib.rs", "source"), ("git/db/repository/objects/pack/data", "object")):
@@ -587,11 +586,6 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
         self.write(guest_target, "deps/libchanged.rlib", "new")
         later = (guest_target / "deps/libchanged.rlib").stat().st_mtime + 100
         os.utime(guest_target / "deps/libchanged.rlib", (later, later))
-        # A rewrite with the same size, within the same second as the restored file.
-        restored = (guest_target / "deps/libsubsecond.rlib").stat().st_mtime_ns
-        self.write(guest_target, "deps/libsubsecond.rlib", "new")
-        rewritten = restored - 1 if restored % 10**9 else restored + 1
-        os.utime(guest_target / "deps/libsubsecond.rlib", ns=(rewritten, rewritten))
         # Build and packaging scripts that extract files with the archive's fixed mtime.
         for path in ("build/dependency/out/generated.rs", "libbundled.so"):
             extracted = (guest_target / path).stat().st_mtime_ns
@@ -612,12 +606,27 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
             self.assertEqual((self.cache / path).read_text(), value, path)
         saved = self.cache / "target/release"
         self.assertEqual((saved / "deps/libchanged.rlib").read_text(), "new")
-        self.assertEqual((saved / "deps/libsubsecond.rlib").read_text(), "new")
         self.assertEqual((saved / "build/dependency/out/generated.rs").read_text(), "new")
         self.assertEqual((saved / "libbundled.so").read_text(), "new")
         self.assertEqual((saved / "deps/libadded.rlib").read_text(), "added")
         self.assertFalse((saved / "deps/libremoved.rlib").exists())
         self.assertFalse((saved / "incremental").exists())
+
+    def test_save_copies_a_rewrite_with_the_same_size_within_the_same_second(self):
+        # openrsync, the rsync of macOS, accepts --modify-window=-1 and still compares whole seconds.
+        version = subprocess.run(["rsync", "--version"], capture_output=True, text=True).stdout
+        if "openrsync" in version:
+            self.fail("an rsync that compares the nanoseconds of file times is needed; openrsync does not")
+        self.write(self.cache, "target/release/deps/libsubsecond.rlib", "old")
+        self.transfer("restore", CACHE_PROFILE="release")
+        file = self.guest / "var/tmp/craft-target/release/deps/libsubsecond.rlib"
+        self.assertEqual(file.read_text(), "old")
+        restored = file.stat().st_mtime_ns
+        file.write_text("new")
+        rewritten = restored - 1 if restored % 10**9 else restored + 1
+        os.utime(file, ns=(rewritten, rewritten))
+        self.transfer("save", CACHE_PROFILE="release")
+        self.assertEqual((self.cache / "target/release/deps/libsubsecond.rlib").read_text(), "new")
 
     def test_untouched_empty_guest_profile_preserves_host_artifacts(self):
         self.write(self.cache, "target/release/app", "cached-release")
@@ -775,8 +784,8 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
     # be restored by a later run; dry-run must share the release's entry so a dry run warms it;
     # publish only decides whether the finished draft is published.
     RELEASE_INPUTS_OUTSIDE_THE_KEY = {
-        "app-title", "web-craft-fonts", "web-defer-wasm-opt", "version", "contributors-artifact", "has-web", "has-riscv64",
-        "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
+        "app-title", "web-craft-fonts", "web-defer-wasm-opt", "version", "tag-commit", "contributors-artifact", "has-web",
+        "has-riscv64", "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
         "freebsd-host-build",  # The job then restores and saves no cache.
         "freebsd-architectures", "has-server", "dry-run", "publish", "allow-fewer-assets",
         "macos-runner", "macos-architectures", "macos-split-build", "macos-cargo-features", "macos-regression-manifest",
@@ -841,7 +850,7 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                                         text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_freebsd_cache_configuration_excludes_only_network_inputs(self):
+    def test_freebsd_cache_configuration_excludes_only_network_and_host_build_inputs(self):
         data = yaml.load((ROOT / ".github/workflows/freebsd.yml").read_text(), Loader=yaml.BaseLoader)
         steps = data["jobs"]["freebsd"]["steps"]
         prepare = next(step for step in steps if step.get("id") == "cache-config")
@@ -850,8 +859,9 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
         inputs.update({"skip-tests": True, "custom-test-command": "cargo test\necho 'done'"})
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
-            for policy, hosts, git_cli in [("audit", "", False), ("block", "example.org:443\nexample.net:443", True)]:
-                inputs.update({"egress-policy": policy, "allowed-endpoints": hosts, "cargo-git-fetch-with-cli": git_cli})
+            for policy, hosts, git_cli, vms in [("audit", "", False, 1), ("block", "example.org:443\nexample.net:443", True, 3)]:
+                inputs.update({"egress-policy": policy, "allowed-endpoints": hosts, "cargo-git-fetch-with-cli": git_cli,
+                               "test-vms": vms, "package-check-job": git_cli, "package-app": "app" * (vms - 1)})
                 output.write_text("")
                 subprocess.run(["bash", "-eo", "pipefail", "-c", prepare["run"]], check=True,
                                env=dict(os.environ, BUILD_INPUTS=json.dumps(inputs), GITHUB_OUTPUT=str(output)))
@@ -859,7 +869,8 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
                 self.assertEqual(lines[0], "configuration<<EOF")
                 self.assertEqual(lines[-1], "EOF")
                 expected = {k: v for k, v in inputs.items()
-                            if k not in ("egress-policy", "allowed-endpoints", "cargo-git-fetch-with-cli")}
+                            if k not in ("egress-policy", "allowed-endpoints", "cargo-git-fetch-with-cli",
+                                         "test-vms", "package-check-job", "package-app")}
                 self.assertEqual("\n".join(lines[1:-1]), json.dumps(expected, indent=2))
         cache = [step for step in steps if "/freebsd-cargo-cache@" in step.get("uses", "")]
         self.assertEqual(len(cache), 3)

@@ -60,7 +60,8 @@ fi
 if [[ ${2:-} == --include-freebsd || ${2:-} == --nightly-packages ]]; then
   packages+=(*-freebsd-*.pkg *-freebsd-*.tar.gz)
 fi
-for f in "${packages[@]}"; do
+# With set -u, bash before 4.4 reports a plain "${packages[@]}" as unbound when it is empty.
+for f in ${packages[@]+"${packages[@]}"}; do
   case "$f" in
     *.asc | *.sig | *.oci-manifest.json) ;;
     *.pkg.tar.zst)

@@ -19,7 +19,7 @@ on:
         required: false
         default: release.yml
       run-id:
-        description: "Run that staged the layouts (empty: the newest successful run of release-workflow on the release branch at the tag's commit)"
+        description: "Run that staged the layouts (empty: the newest successful run of release-workflow on the release branch at the tag's commit, or at its parent when the tag's commit only sets the version)"
         type: string
         required: false
         default: ""
@@ -84,15 +84,125 @@ jobs:
             echo "::error::$TAG is still a draft: its Flatpak OCI images are pushed only once it is published"
             exit 1
           fi
-          sha="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
+          # For a bare name, GitHub answers with the branch when a branch and a tag share it.
+          commit="$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq '{sha, parents: [.parents[].sha], files: [.files[] | {filename, status}]}')"
+          sha="$(jq -r .sha <<<"$commit")"
+          # Whether commit $1 (JSON) only sets version $2 of the repository's own packages, compared with its parent.
+          # Comments and formatting are not compared. Returns 0 for yes, 1 for no, and another status when a file could not be read.
+          sets_version() {
+            local dir file names parent sha
+            jq -e '(.parents | length) == 1 and all(.files[]; .status == "modified")
+              and ([.files[].filename] | index("Cargo.toml") != null and . - ["Cargo.toml", "Cargo.lock"] == [])' <<<"$1" >/dev/null || return 1
+            parent="$(jq -r '.parents[0]' <<<"$1")"
+            sha="$(jq -r .sha <<<"$1")"
+            dir="$(mktemp -d)" || return 2
+            mkdir "$dir/old" "$dir/new" || return 2
+            # A lock file that the commit left as it was is compared too: it can still have the earlier version.
+            names="$(gh api "repos/$GH_REPO/contents/?ref=$sha" --jq '.[].name')" || return 2
+            for file in Cargo.toml Cargo.lock; do
+              grep -qxF "$file" <<<"$names" || continue
+              gh api "repos/$GH_REPO/contents/$file?ref=$parent" -H "Accept: application/vnd.github.raw+json" >"$dir/old/$file" || return 2
+              gh api "repos/$GH_REPO/contents/$file?ref=$sha" -H "Accept: application/vnd.github.raw+json" >"$dir/new/$file" || return 2
+            done
+            python3 -I - "$2" "$dir" <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+
+          version, root = sys.argv[1], Path(sys.argv[2])
+
+          def read(side, name):
+              path = root / side / name
+              try:
+                  return tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+              except (OSError, ValueError) as error:
+                  print(f"{side} {name}: {error}", file=sys.stderr)
+                  sys.exit(2)
+
+          def same(left, right):
+              """Whether two values have the same types and content. In Python, true is equal to 1."""
+              if type(left) is not type(right):
+                  return False
+              if isinstance(left, dict):
+                  return left.keys() == right.keys() and all(same(left[key], right[key]) for key in left)
+              if isinstance(left, list):
+                  return len(left) == len(right) and all(map(same, left, right))
+              return repr(left) == repr(right)
+
+          def packages(manifest):
+              """The [package] and [workspace.package] tables that set a version."""
+              tables = {"package": manifest.get("package", {}), "workspace": manifest.get("workspace", {}).get("package", {})}
+              return {place: table for place, table in tables.items() if isinstance(table.get("version"), str)}
+
+          def own(manifest):
+              """The tables that name a version of the repository's own packages: its packages and its path dependencies."""
+              found = packages(manifest)
+              parents = {"": manifest, "workspace": manifest.get("workspace", {}), **manifest.get("target", {})}
+              for place, parent in parents.items():
+                  for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                      for name, table in parent.get(kind, {}).items():
+                          if isinstance(table, dict) and "path" in table and isinstance(table.get("version"), str):
+                              found[place, kind, name] = table
+              return found
+
+          def lock_entries(lock):
+              """The lock file with its lists in an order that does not depend on the versions."""
+              entries = [{**entry, "dependencies": sorted(entry.get("dependencies", []))} for entry in lock.get("package", [])]
+              return {**lock, "package": sorted(entries, key=lambda entry: sorted(map(str, entry.items())))}
+
+          old, new = read("old", "Cargo.toml"), read("new", "Cargo.toml")
+          before = {table["version"] for table in packages(old).values()}
+          if {table["version"] for table in packages(new).values()} != {version} or before == {version}:
+              sys.exit(1)
+          # The packages that must have the version in the lock file, with their earlier versions: the root package and each path
+          # dependency that was changed.
+          required = {new["package"]["name"]: set(before)} if new.get("package", {}).get("version") else {}
+          earlier = own(old)
+          for place, table in own(new).items():
+              if place in earlier and table["version"] == version != earlier[place]["version"]:
+                  if isinstance(place, tuple):
+                      required.setdefault(table.get("package", place[-1]), set(before)).add(earlier[place]["version"])
+                  earlier[place]["version"] = version
+
+          old_lock, new_lock = read("old", "Cargo.lock"), read("new", "Cargo.lock")
+          # A package from a registry or from git has a source. The repository's own packages had the version in Cargo.toml.
+          released = {entry["name"] for entry in new_lock.get("package", []) if "source" not in entry and entry["version"] == version}
+          members = [entry for entry in old_lock.get("package", []) if "source" not in entry and entry["version"] in before]
+          renamed = {}
+          for entry in members:
+              if entry["name"] in released:
+                  renamed[f"{entry['name']} {entry['version']}"] = f"{entry['name']} {version}"
+                  entry["version"] = version
+          # Another package of the repository can have the name of a required one and keep a version of its own.
+          outdated = any("source" not in entry and entry["version"] != version and entry["name"] in required
+                         and (entry["name"] not in released or entry["version"] in required[entry["name"]])
+                         for entry in new_lock.get("package", []))
+          if members and not renamed or outdated:
+              sys.exit(1)
+          for entry in old_lock.get("package", []):
+              entry["dependencies"] = [renamed.get(name, name) for name in entry.get("dependencies", [])]
+          sys.exit(not (same(old, new) and same(lock_entries(old_lock), lock_entries(new_lock))))
+          PY
+          }
+          # Use the tagged commit or its parent if the commit only sets the release version.
+          commits="$sha"
+          only_version=0
+          sets_version "$commit" "$version" || only_version=$?
+          case "$only_version" in
+            0) commits="$(jq -r '.sha, .parents[0]' <<<"$commit")" ;;
+            1) ;;
+            *) echo "::error::could not compare the Cargo files of $TAG with those of its parent"
+               exit 1 ;;
+          esac
           # Prints the artifact prefix run $1 staged this version under: staged-flatpak-oci-<version>
           # (release.yml names it by version, so a version-override build at the same commit is
           # never mistaken for this one), or the older unversioned staged-flatpak-oci, whose layout
-          # file name the push job still checks. Prints nothing when the run staged neither.
+          # file name the push job still checks. The older name counts only for a run at the tagged commit:
+          # a run at the parent can have staged another version. Prints nothing when the run staged neither.
           staged() {
-            local name count
+            local name count filter=.total_count
             for name in "staged-flatpak-oci-$version" staged-flatpak-oci; do
-              if ! count="$(gh api "repos/$GH_REPO/actions/runs/$1/artifacts?name=$name-x86_64" --jq .total_count)"; then
+              [ "$name" != staged-flatpak-oci ] || filter="[.artifacts[] | select(.workflow_run.head_sha == \"$sha\")] | length"
+              if ! count="$(gh api "repos/$GH_REPO/actions/runs/$1/artifacts?name=$name-x86_64" --jq "$filter")"; then
                 return 2
               fi
               if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
@@ -101,15 +211,22 @@ jobs:
               fi
             done
           }
+          # The newest run of all the commits comes first: a later run has a higher id.
           runs() {
-            gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$sha&per_page=100&$1" \
-              --jq '.workflow_runs[].id'
+            local commit
+            for commit in $commits; do
+              gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$commit&per_page=100&$1" \
+                --jq '.workflow_runs[].id' || return
+            done | sort -rn
           }
           # Every run not yet completed, whatever its status (requested, queued, waiting, in_progress),
           # in one listing, so a run moving between those states between two queries is not missed.
           active_runs() {
-            gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$sha&per_page=100" \
-              --jq '.workflow_runs[] | select(.status != "completed") | .id'
+            local commit
+            for commit in $commits; do
+              gh api --paginate "repos/$GH_REPO/actions/workflows/$RELEASE_WORKFLOW/runs?branch=release&head_sha=$commit&per_page=100" \
+                --jq '.workflow_runs[] | select(.status != "completed") | .id' || return
+            done
           }
           artifact=""
           if [ -z "$RUN_ID" ]; then
@@ -121,7 +238,8 @@ jobs:
               # below, so an empty list here means nothing was still building.
               active="$(active_runs)"
               # Newest first; a publish-only run (this workflow's own retry) staged nothing, so skip it.
-              for id in $(runs status=success); do
+              succeeded="$(runs status=success)"
+              for id in $succeeded; do
                 if ! artifact="$(staged "$id")"; then
                   echo "::error::could not list the artifacts of run $id"
                   exit 1
@@ -145,8 +263,9 @@ jobs:
             exit 1
           fi
           run="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '{sha: .head_sha, branch: .head_branch, conclusion, path}')"
-          # The staged layouts must come from the release build of exactly the tagged commit.
-          if [ "$(jq -r .sha <<<"$run")" != "$sha" ] || [ "$(jq -r .branch <<<"$run")" != release ] \
+          # The staged layouts must come from the release build of exactly the tagged commit, or of its
+          # parent as above.
+          if ! grep -qxF "$(jq -r .sha <<<"$run")" <<<"$commits" || [ "$(jq -r .branch <<<"$run")" != release ] \
             || [ "$(jq -r .conclusion <<<"$run")" != success ] \
             || [ "$(jq -r .path <<<"$run")" != ".github/workflows/$RELEASE_WORKFLOW" ]; then
             echo "::error::run $RUN_ID is not a successful $RELEASE_WORKFLOW run on the release branch at $sha: $run"
@@ -261,7 +380,7 @@ jobs:
           shopt -s nullglob
           layouts=(staged/*-"$RELEASE_VERSION"-linux-"$ARCH".oci-layout.tar)
           if [ "${#layouts[@]}" -ne 1 ]; then
-            echo "::error::expected one staged layout for $RELEASE_VERSION $ARCH, found ${#layouts[@]}: ${layouts[*]}"
+            echo "::error::expected one staged layout for $RELEASE_VERSION $ARCH, found ${#layouts[@]}: ${layouts[*]-}"
             exit 1
           fi
           base="$(basename "${layouts[0]}" .oci-layout.tar)"
@@ -289,7 +408,7 @@ jobs:
               exit 1
             fi
           }
-          registry_lc="${REGISTRY,,}"
+          registry_lc=$(tr '[:upper:]' '[:lower:]' <<< "$REGISTRY")
           registries=("$registry_lc|${GITHUB_ACTOR:-storytold}:$GITHUB_TOKEN")
           if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
             registries+=("docker.io/storytold/${registry_lc##*/}|$DOCKERHUB_USERNAME:$DOCKERHUB_TOKEN")

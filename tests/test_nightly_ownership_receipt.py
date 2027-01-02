@@ -57,7 +57,7 @@ class ReceiptTests(unittest.TestCase):
    self.assertFalse((out/'ownership.json').exists())
  def test_reservation_confines_both_names_before_any_creation(self):
   with tempfile.TemporaryDirectory() as tmp:
-   root=Path(tmp);workspace=root/'workspace';workspace.mkdir();runner=root/'runner';runner.mkdir()
+   root=Path(tmp).resolve();workspace=root/'workspace';workspace.mkdir();runner=root/'runner';runner.mkdir()
    outside=root/'external';outside.mkdir();(workspace/'link').symlink_to(outside,target_is_directory=True)
    (workspace/'dangling').symlink_to(outside/'missing',target_is_directory=True)
    paths=[outside/'receipt',root/'workspace-lookalike'/'receipt',workspace/'..'/'escape',str(workspace)+r'\..\escape',workspace/'link'/'receipt',workspace/'dangling',workspace]
@@ -70,7 +70,7 @@ class ReceiptTests(unittest.TestCase):
    self.assertFalse((root/'escape').exists());self.assertFalse((root/'workspace-lookalike').exists())
  def test_reservation_accepts_owned_workspace_and_runner_temp(self):
   with tempfile.TemporaryDirectory() as tmp:
-   root=Path(tmp);workspace=root/'workspace';workspace.mkdir();runner=root/'runner';runner.mkdir()
+   root=Path(tmp).resolve();workspace=root/'workspace';workspace.mkdir();runner=root/'runner';runner.mkdir()
    with patch.dict(os.environ,{'GITHUB_WORKSPACE':str(workspace),'RUNNER_TEMP':str(runner)}):
     for index,(base,filename) in enumerate(((workspace,'ownership.json'),(runner,'ownership.pending.json'))):
      out=base/'nested'/str(index)

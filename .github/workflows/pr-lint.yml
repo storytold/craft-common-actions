@@ -4,6 +4,12 @@ name: "Pull request lint"
 # workflow_dispatch: for a push whose commit message has `[skip ci]`, say. It lints the pull
 # request's head merged with the newest base (the head alone, against its merge base, when they
 # conflict) and reports the result on the head commit as the commit status `status-context`.
+#
+# The lint compiles for Linux. When the pull request changes code that compiles only for another
+# system in `system-checks` (`#[cfg(windows)]`, say), a job beside the lint runs `cargo check` for that
+# system on the crates with the change, and the commit status covers both. A pull request without such
+# a change starts no such job.
+#
 # Pass the values the caller's gate.yml call has, so the leg is the same:
 #
 #   on:
@@ -84,8 +90,13 @@ on:
         type: string
         required: false
         default: "**/fixtures/**"
+      system-checks:
+        description: "The systems, separated by spaces, whose own code is compiled when the pull request changes it: windows (on a Linux runner), macos (on a macOS runner). Empty: none"
+        type: string
+        required: false
+        default: windows
       timeout-minutes:
-        description: "Time limit of the lint job"
+        description: "Time limit of the lint job and of each system check"
         type: number
         required: false
         default: 150
@@ -102,8 +113,8 @@ env:
   GIT_HTTP_LOW_SPEED_TIME: 60
 
 jobs:
-  # Picks the head once; the lint job checks it and the status is written to it. The lint job picks
-  # the base commit when it starts, which can be many minutes later.
+  # Picks the head and the newest base commit once. Each later job checks the merge of these two, and
+  # the status is written to the head.
   resolve:
     name: resolve pull request
     runs-on: ubuntu-24.04
@@ -113,6 +124,7 @@ jobs:
       pull-requests: read
     outputs:
       head: ${{ steps.pull.outputs.head }}
+      base: ${{ steps.pull.outputs.base }}
       branch: ${{ steps.pull.outputs.branch }}
     steps:
       - name: Harden runner
@@ -123,7 +135,7 @@ jobs:
           allowed-endpoints: >
             api.github.com:443
             github.com:443
-      - name: Pick the head
+      - name: Pick the head and the base
         id: pull
         shell: bash
         env:
@@ -135,19 +147,27 @@ jobs:
             echo "::error::pr must be a pull request number"
             exit 1
           fi
-          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.state, .head.sha, .base.ref] | join(" ")')
-          read -r state head branch <<<"$pull"
-          if [ "$state" != open ]; then
+          # The `base.sha` of the REST API can be an older commit of the base branch.
+          # shellcheck disable=SC2016
+          query='query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) {
+            pullRequest(number: $pr) { state headRefOid baseRefName baseRef { target { oid } } } } }'
+          pull=$(gh api graphql -f query="$query" -f owner="${GITHUB_REPOSITORY%%/*}" -f name="${GITHUB_REPOSITORY#*/}" \
+            -F pr="$PR" --jq '.data.repository.pullRequest | [.state, .headRefOid, (.baseRef.target.oid // "none"), .baseRefName] | join(" ")')
+          read -r state head base branch <<<"$pull"
+          if [ "$state" != OPEN ]; then
             echo "::error::pull request #$PR is $state"
             exit 1
           fi
-          if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::expected a commit SHA, got '$head'"
-            exit 1
-          fi
-          echo "Pull request #$PR: head $head, base branch $branch."
+          for commit in "$head" "$base"; do
+            if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::expected a commit SHA, got '$commit'"
+              exit 1
+            fi
+          done
+          echo "Pull request #$PR: head $head, base $base of branch $branch."
           {
             echo "head=$head"
+            echo "base=$base"
             echo "branch=$branch"
           } >> "$GITHUB_OUTPUT"
 
@@ -193,6 +213,7 @@ jobs:
       contents: read
     outputs:
       what: ${{ steps.merge.outputs.what }}
+      commit: ${{ steps.merge.outputs.commit }}
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -231,20 +252,23 @@ jobs:
             static.crates.io:443
             static.rust-lang.org:443
             ${{ inputs.allowed-endpoints }}
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.head }}
           persist-credentials: false
 
       # GitHub's own merge commit of a pull request can have an old base commit as its parent, so
-      # this makes the merge with the tip of the base branch. A head that conflicts with it is
-      # linted alone, against its merge base. `cargo xtask test-lint` and the check below compare
+      # this makes the merge with the base commit that the resolve job picked. A head that conflicts
+      # with it is linted alone, against its merge base. `cargo xtask test-lint` and the check below compare
       # the change with the base commit.
-      - name: Merge the head with the newest base
+      - &merge
+        name: Merge the head with the newest base
         id: merge
         shell: bash
         env:
           BRANCH: ${{ needs.resolve.outputs.branch }}
+          BASE_SHA: ${{ needs.resolve.outputs.base }}
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
@@ -257,8 +281,9 @@ jobs:
             # A failed fetch can leave a complete repository, and git refuses to unshallow that.
             unshallow=()
             if [ "$(git rev-parse --is-shallow-repository)" = true ]; then unshallow=(--unshallow); fi
-            if git fetch --no-tags --filter=blob:none "${unshallow[@]}" origin \
-              "$HEAD_SHA" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then break; fi
+            # With set -u, bash before 4.4 reports an empty array as unbound when it is expanded plainly.
+            if git fetch --no-tags --filter=blob:none ${unshallow[@]+"${unshallow[@]}"} origin \
+              "$HEAD_SHA" "+$BASE_SHA:refs/remotes/origin/$BRANCH"; then break; fi
             if [ "$attempt" = 3 ]; then
               echo "::error::the history of the two branches could not be fetched"
               exit 1
@@ -266,7 +291,10 @@ jobs:
             echo "::warning::fetch attempt $attempt failed; trying again"
             sleep $((attempt * 10))
           done
-          base=$(git rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")
+          base=$BASE_SHA
+          # With the time of the head commit, the merge commit has the same ID in each job.
+          GIT_AUTHOR_DATE=$(git show -s --format=%cI "$HEAD_SHA")
+          export GIT_AUTHOR_DATE GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
           conflict=0
           merged=$(git merge-tree --write-tree --name-only --no-messages "$base" "$HEAD_SHA") || conflict=$?
           case "$conflict" in
@@ -290,8 +318,12 @@ jobs:
           # Fetches the base's side of the changed files in one request.
           git diff "$base" "$ref" > /dev/null
           echo "Linting $ref ($what), compared with $base."
-          echo "what=$what" >> "$GITHUB_OUTPUT"
-          echo "base=$base" >> "$GITHUB_OUTPUT"
+          commit=$(git rev-parse --verify HEAD)
+          {
+            echo "what=$what"
+            echo "base=$base"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
           echo "TEST_LINT_BASE=$base" >> "$GITHUB_ENV"
 
       - name: Unreached Rust files
@@ -325,10 +357,134 @@ jobs:
         shell: bash
         run: git diff --exit-code HEAD -- Cargo.lock
 
+  # Reads the pull request's files and runs none of them.
+  systems:
+    name: find changed system-only code
+    needs: resolve
+    if: ${{ inputs.system-checks != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.merge.outputs.commit }}
+      matrix: ${{ steps.code.outputs.matrix }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Keep GitHub reachable even when domain discovery is unavailable.
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+      - *checkout
+      - *merge
+      - name: Find the systems with changed code
+        id: code
+        uses: storytold/craft-common-actions/actions/system-code@main
+        with:
+          systems: ${{ inputs.system-checks }}
+          base: ${{ steps.merge.outputs.base }}
+
+  # Runs the pull request's code, with the same limits as the lint job.
+  system-check:
+    name: check (${{ matrix.system }})
+    needs: [resolve, systems]
+    if: ${{ needs.systems.outputs.matrix != '' && needs.systems.outputs.matrix != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.systems.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    # The lint job's variables: they are part of the cache key.
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+      HTTP_TIMEOUT: 60
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Build scripts may need hosts outside the shared list.
+          egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            *.amazontrust.com:80
+            archive.ubuntu.com:80
+            archive.ubuntu.com:443
+            azure.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:443
+            crates.io:443
+            download.visualstudio.microsoft.com:443
+            esm.ubuntu.com:443
+            ftp.tu-chemnitz.de:443
+            index.crates.io:443
+            mirrors.dotsrc.org:443
+            mirrors.edge.kernel.org:443
+            motd.ubuntu.com:443
+            packages.microsoft.com:443
+            ports.ubuntu.com:80
+            ports.ubuntu.com:443
+            release-assets.githubusercontent.com:443
+            security.ubuntu.com:80
+            security.ubuntu.com:443
+            sh.rustup.rs:443
+            static.crates.io:443
+            static.rust-lang.org:443
+            ${{ inputs.allowed-endpoints }}
+      - *checkout
+      - *merge
+      - name: Compare with the searched commit
+        shell: bash
+        env:
+          COMMIT: ${{ steps.merge.outputs.commit }}
+          SEARCHED: ${{ needs.systems.outputs.commit }}
+          COMMAND: ${{ matrix.command }}
+        run: |
+          set -euo pipefail
+          if [ -z "$COMMIT" ] || [ "$COMMIT" != "$SEARCHED" ]; then
+            echo "::error::this job has commit '$COMMIT', but the changed code was looked for in '$SEARCHED'"
+            exit 1
+          fi
+          if [ -z "${COMMAND//[[:space:]]/}" ]; then
+            echo "::error::the search selected this system without a command to check it"
+            exit 1
+          fi
+          echo "Checking $COMMIT with: $COMMAND"
+
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
+          dev-debug: ${{ inputs.dev-debug }}
+          dev-strip: ${{ inputs.dev-strip }}
+          packages: ${{ inputs.packages }}
+          # The lint's entry has the sources of the dependencies, and on Linux the build scripts too.
+          cache-job: lint
+          cache-save: "false"
+          writes: "false"
+          caller-setup: "false"
+
+      - name: Set up the build for Windows
+        if: matrix.system == 'windows'
+        uses: storytold/craft-common-actions/actions/windows-cross-build@main
+
+      - name: Check
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ matrix.command }}
+
   # Runs after a failure and a cancellation too, so no status stays pending.
   report:
     name: report result
-    needs: [resolve, pending, lint]
+    needs: [resolve, pending, lint, systems, system-check]
     if: ${{ always() && needs.resolve.outputs.head != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -350,14 +506,36 @@ jobs:
           HEAD_SHA: ${{ needs.resolve.outputs.head }}
           WHAT: ${{ needs.lint.outputs.what }}
           RESULT: ${{ needs.lint.result }}
+          LINTED: ${{ needs.lint.outputs.commit }}
+          # Skipped when there is nothing to look for or to check.
+          SYSTEMS: ${{ needs.systems.result }}
+          SYSTEM_CHECK: ${{ needs.system-check.result }}
+          SYSTEM_CHECKS: ${{ inputs.system-checks }}
+          SEARCHED: ${{ needs.systems.outputs.commit }}
+          MATRIX: ${{ needs.systems.outputs.matrix }}
           CONTEXT: ${{ inputs.status-context }}
         run: |
           set -euo pipefail
           # Empty when the lint job stopped before or while it made the merge.
           WHAT=${WHAT:-"head, before it was merged with the newest base"}
-          case "$RESULT" in
-            success) state=success text="Passed on the $WHAT" ;;
-            failure) state=failure text="Failed on the $WHAT" ;;
+          # Whether the change needs a system check. Only an explicit empty list says that it needs none.
+          case "$MATRIX" in
+            '') needed=unknown ;;
+            '[]') needed=no ;;
+            *) needed=yes ;;
+          esac
+          if [ -z "$SYSTEM_CHECKS" ]; then needed=off; fi
+          case "$RESULT $SYSTEMS $SYSTEM_CHECK $needed" in
+            failure\ *) state=failure text="Failed on the $WHAT" ;;
+            success\ skipped\ skipped\ off) state=success text="Passed on the $WHAT" ;;
+            success\ success\ success\ yes | success\ success\ skipped\ no)
+              if [ -n "$LINTED" ] && [ "$LINTED" = "$SEARCHED" ]; then
+                state=success text="Passed on the $WHAT"
+              else
+                state=failure text="The lint and the search for system-only code had different commits; start the workflow again"
+              fi ;;
+            success\ *failure*) state=failure text="Lint passed; the check for other systems failed on the $WHAT" ;;
+            success\ success\ s*) state=failure text="Lint passed; the check for other systems did not run on the $WHAT" ;;
             *) state=failure text="Canceled before it finished; start the workflow again" ;;
           esac
           for attempt in 1 2 3 4; do

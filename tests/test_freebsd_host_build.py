@@ -321,15 +321,17 @@ class ToolchainTests(unittest.TestCase):
 
 class WorkflowTests(unittest.TestCase):
     def evaluate(self, expression, **inputs):
-        defaults = {"host-build": False, "skip-tests": False, "run-package-check": False, "architectures": "", "nightly-app": ""}
-        built = inputs.pop("built", "success")
+        defaults = {"host-build": False, "skip-tests": False, "run-package-check": False, "architectures": "", "nightly-app": "",
+                    "test-vms": 1, "package-check-job": False, "package-app": "", "runtime-library-check": "fail"}
+        built, programs, x86_64 = inputs.pop("built", "success"), inputs.pop("programs", None), inputs.pop("x86_64", None)
+        matrix = {"arch": inputs.pop("arch", "x86_64"), "part": inputs.pop("part", "all")}
 
         class Workflow(Expression):
             def call(self, name, args):
                 return args[1] in args[0] if name == "contains" else super().call(name, args)
 
-        return Workflow({"inputs": {**defaults, **inputs}, "cancelled": False, "matrix": {"arch": "x86_64"},
-                         "needs": {"host-build": {"result": built}},
+        return Workflow({"inputs": {**defaults, **inputs}, "cancelled": False, "matrix": matrix,
+                         "needs": {"host-build": {"result": built, "outputs": {"programs": programs, "x86_64-build": x86_64}}},
                          "github": {"event_name": "push"}})(expression if "${{" in expression else "${{ " + expression + " }}")
 
     def test_host_build_is_opt_in(self):
@@ -363,8 +365,188 @@ class WorkflowTests(unittest.TestCase):
         # A failed compile of either architecture packages nothing.
         self.assertFalse(self.evaluate(GUEST["if"], **nightly, **{"host-build": True, "built": "failure"}))
         for name, expected in (("Compile the nightly program", True), ("Build the workspace and its tests", False)):
-            self.assertEqual(bool(self.evaluate(step(HOST, name)["if"], **nightly)), expected)
-            self.assertEqual(bool(self.evaluate(step(HOST, name)["if"])), not expected)
+            self.assertEqual(bool(self.evaluate(step(HOST, name)["if"], part="tests", **nightly)), expected)
+            self.assertEqual(bool(self.evaluate(step(HOST, name)["if"], part="tests")), not expected)
+
+    def test_each_test_and_the_package_check_run_in_one_vm_only(self):
+        package = {"host-build": True, "run-package-check": True}
+        halves, thirds = ["1/2", "2/2"], ["1/3", "2/3", "3/3"]
+        for inputs, tests, checks, names in (
+                ({}, [], ["all"], ["build + test"]),
+                ({"run-package-check": True}, [], ["all"], ["build + test"]),
+                (package, ["all"], ["all"], ["test"]),
+                ({**package, "package-check-job": True}, ["tests"], ["package"], ["test", "package"]),
+                ({**package, "test-vms": 3}, thirds, ["package"], ["test 1/3", "test 2/3", "test 3/3", "package"]),
+                ({**package, "test-vms": 2, "package-check-job": True}, halves, ["package"], ["test 1/2", "test 2/2", "package"]),
+                ({"host-build": True, "test-vms": 4}, ["1/4", "2/4", "3/4", "4/4"], [], [f"test {n}/4" for n in range(1, 5)]),
+                ({"host-build": True, "package-check-job": True}, ["all"], [], ["test"]),
+                ({**package, "test-vms": 3, "skip-tests": True}, [], ["all"], ["test"]),
+                ({"host-build": True, "nightly-app": "app", "skip-tests": True}, [], [], ["package"])):
+            with self.subTest(inputs=inputs):
+                parts = self.evaluate(GUEST["strategy"]["matrix"]["part"], **inputs)
+
+                def legs(name):
+                    return [part for part in parts if self.evaluate(step(GUEST, name)["if"], part=part, **inputs)]
+
+                self.assertEqual([self.evaluate(GUEST["name"], part=part, **inputs) for part in parts],
+                                 [f"FreeBSD 15 x86_64 ({name})" for name in names])
+                for name in ("Download the tests built on Linux", "Copy the tests to the guest", "Run the tests built on Linux"):
+                    self.assertEqual(legs(name), tests, name)
+                expected = checks if inputs.get("run-package-check") else []
+                for name in ("Build and validate the FreeBSD package", "Check the package's shared libraries on a base system"):
+                    self.assertEqual(legs(name), expected, name)
+                self.assertEqual(legs("Create FreeBSD 15.1 native packages"), ["all"] if "nightly-app" in inputs else expected)
+
+    def test_each_vm_runs_its_part_of_the_archive(self):
+        run = step(GUEST, "Run the tests built on Linux")
+        program = re.search(r"<<'PY'\n(.*?)\nPY\n", run["run"], re.S)[1]
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "run-args.json").write_text('["--no-fail-fast", "--", "--skip", "slow"]')
+            cargo = work / "cargo"
+            cargo.write_text('#!/bin/sh\necho "$*"\n')
+            cargo.chmod(0o755)
+            for part, partition in (("all", ""), ("tests", ""), ("1/3", " --partition hash:1/3"), ("3/3", " --partition hash:3/3")):
+                with self.subTest(part=part):
+                    result = subprocess.run(["python3", "-c", program.replace("/var/tmp/craft-tests", str(work))], text=True,
+                                            capture_output=True, check=False, cwd=work,
+                                            env={**os.environ, "PATH": f"{work}:{os.environ['PATH']}",
+                                                 **{name: self.evaluate(value, part=part) for name, value in run["env"].items()}})
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertTrue(result.stdout.endswith(
+                        f" --no-tests=warn -E platform(target){partition} --no-fail-fast -- --skip slow\n"), result.stdout)
+        # ssh passes only the variables in this list to the guest, the app's own build variables included.
+        vm = step(GUEST, "Start the FreeBSD VM")["with"]["envs"]
+        self.assertLessEqual({"CRAFT_TEST_PART", "CRAFT_PACKAGE_APP"}, set(vm.split()))
+        self.assertIn(" ${{ needs.host-build.outputs.package-variables }} ", vm)
+
+    def test_the_programs_of_the_package_are_compiled_once_for_x86_64(self):
+        matrix = HOST["strategy"]["matrix"]
+        self.assertEqual(matrix["exclude"], [{"arch": "aarch64", "part": "programs"}])
+        package = {"host-build": True, "run-package-check": True, "package-app": "app"}
+        for inputs, parts in ((package, ["tests", "programs"]), ({**package, "package-app": ""}, ["tests"]),
+                              ({**package, "run-package-check": False}, ["tests"]),
+                              ({**package, "nightly-app": "app"}, ["tests"])):
+            with self.subTest(inputs=inputs):
+                self.assertEqual(self.evaluate(matrix["part"], **inputs), parts)
+        self.assertEqual(self.evaluate(HOST["name"], part="tests", arch="aarch64"), "FreeBSD 15 aarch64 (build on Linux)")
+        self.assertEqual(self.evaluate(HOST["name"], part="programs"), "FreeBSD 15 x86_64 (compile the package on Linux)")
+        # Each build step belongs to one of the two parts.
+        work = {"tests": ["Build the workspace and its tests", "Install cargo-nextest", "Check for doc tests", "Archive the tests",
+                          "Upload the tests", "Run the tests of procedural macros"],
+                "programs": ["Check that package.sh can package compiled programs", "Resolve the version of the package",
+                             "Export the app's build variables", "Compile the programs of the package",
+                             "Upload the programs of the package"]}
+        for owner, names in work.items():
+            for name in names:
+                for part in work:
+                    with self.subTest(step=name, part=part):
+                        self.assertEqual(bool(self.evaluate(step(HOST, name)["if"], part=part, **package)), part == owner)
+
+    def test_the_guest_packages_with_the_version_and_date_of_the_compiled_programs(self):
+        values = {"steps.version.outputs.version": "1.2.3", "steps.version.outputs.date": "2026-03-04", "inputs.package-app": "app"}
+
+        def resolve(text):
+            """The text with each output of the Linux job replaced by what that job resolved."""
+            text = re.sub(r"needs\.host-build\.outputs\.([\w-]+)", lambda match: HOST["outputs"][match[1]][3:-2].strip(), text)
+            return re.sub(r"\$\{\{ (.*?) \}\}", lambda match: values[match[1]], text)
+
+        expected = {"app-name": "app", "version": "1.2.3", "date": "2026-03-04"}
+        for job, name in ((HOST, "Export the app's build variables"), (GUEST, "Export the build variables of the compiled programs")):
+            with self.subTest(step=name):
+                self.assertEqual({key: resolve(value) for key, value in step(job, name)["with"].items()}, expected)
+
+    def test_compiled_programs_reach_the_guest_unchanged_and_executable(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                cargo = work / "cargo"
+                cargo.write_text('#!/bin/sh\necho "$* $CARGO_PROFILE_RELEASE_CODEGEN_UNITS" > "$HOME/calls"\n'
+                                 'out="$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release"\nmkdir -p "$out"\n'
+                                 'for name in app app-cli; do printf "the program $name" > "$out/$name"; chmod 755 "$out/$name"; done\n'
+                                 + ('rm "$out/app-cli"\n' if missing else ""))
+                (work / "ssh").write_text('#!/bin/sh\n[ "$1" = freebsd ] && exec sh -c "$2"\nexit 9\n')
+                for tool in (cargo, work / "ssh"):
+                    tool.chmod(0o755)
+                env = {**os.environ, "PATH": f"{work}:{os.environ['PATH']}", "HOME": str(work), "GITHUB_OUTPUT": str(work / "output"),
+                       "CARGO_TARGET_DIR": str(work / "target"), "CARGO_BUILD_TARGET": "x86_64-unknown-freebsd", "PACKAGE_APP": "app"}
+                env.pop("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", None)
+                result = subprocess.run(["bash", "-e", "-c", step(HOST, "Compile the programs of the package")["run"]], env=env,
+                                        text=True, capture_output=True, check=False)
+                self.assertEqual((work / "calls").read_text(),
+                                 "build --release --locked --target x86_64-unknown-freebsd -p app -p app-cli 16\n")
+                if missing:
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertFalse((work / "output").exists())
+                    continue
+                self.assertEqual(result.returncode, 0, result)
+                self.assertRegex((work / "output").read_text(), r"\Aartifact=freebsd-programs-x86_64-[0-9a-fA-F-]{36}\n\Z")
+                copy = step(GUEST, "Copy the programs compiled on Linux to the guest")["run"].replace("/var/tmp/", f"{work}/guest/")
+                result = subprocess.run(["bash", "-e", "-c", copy], env=env, text=True, capture_output=True, check=False)
+                self.assertEqual(result.returncode, 0, result)
+                release = work / "guest/craft-target/release"
+                self.assertEqual({path.name: path.read_text() for path in release.iterdir()},
+                                 {"app": "the program app", "app-cli": "the program app-cli"})
+                self.assertTrue(all(os.access(path, os.X_OK) for path in release.iterdir()))
+
+    def test_package_sh_without_skip_build_stops_before_the_compile(self):
+        check = step(HOST, "Check that package.sh can package compiled programs")
+        self.assertLess(HOST["steps"].index(check), HOST["steps"].index(step(HOST, "Set up the FreeBSD cross toolchain")))
+        for text, code in ((None, 1), ("cargo build --release\n", 1), ("case $1 in --skip-build) ;; esac\n", 0)):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                if text is not None:
+                    script = Path(directory) / "packaging/freebsd/package.sh"
+                    script.parent.mkdir(parents=True)
+                    script.write_text(text)
+                result = subprocess.run(["bash", "-e", "-c", check["run"]], cwd=directory, text=True, capture_output=True, check=False)
+                self.assertEqual((result.returncode, "accepts --skip-build" in result.stdout), (code, bool(code)), result)
+
+    def test_a_package_job_needs_only_the_programs_it_packages(self):
+        has = step(GUEST, "Check that the Linux build has the programs")
+        for programs, code in (("", 1), ("freebsd-programs-x86_64-1", 0)):
+            result = subprocess.run(["bash", "-e", "-c", has["run"]], env={**os.environ, "PROGRAMS": programs},
+                                    text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, code, result)
+        # An artifact counts only when its upload succeeded; its name is known before that.
+        for output, maker, upload in (("tests", "archive", "Upload the tests"),
+                                      ("programs", "programs", "Upload the programs of the package")):
+            for uploaded, expected in (("", ""), ("17", "artifact")):
+                with self.subTest(output=output, uploaded=uploaded):
+                    steps = {maker: {"outputs": {"artifact": "artifact"}},
+                             step(HOST, upload)["id"]: {"outputs": {"artifact-id": uploaded}}}
+                    self.assertEqual(Expression({"steps": steps})(HOST["outputs"][output]), expected)
+        names = [s.get("name") for s in GUEST["steps"]]
+        self.assertLess(names.index(has["name"]), names.index("Start the FreeBSD VM"))
+        transfers = ("Download the programs compiled on Linux", "Export the build variables of the compiled programs",
+                     "Copy the programs compiled on Linux to the guest")
+        # The tests run before a download that can fail and without the build variables of the package.
+        order = [names.index(name) for name in ("Run the tests built on Linux", "Check the Linux build", *transfers,
+                                                "Build and validate the FreeBSD package")]
+        self.assertEqual(order, sorted(order))
+        # The part, the app, the uploaded programs, and which checks and transfers run.
+        for part, app, programs, needs_programs, needs_tests, needs_linux, transfer in (
+                ("package", "app", "artifact", True, False, False, True), ("package", "app", None, True, False, False, False),
+                ("package", "", None, False, True, False, False), ("all", "app", "artifact", False, True, True, True),
+                ("all", "app", None, False, True, True, False), ("1/3", "app", "artifact", False, True, True, False),
+                ("tests", "app", "artifact", False, True, True, False)):
+            with self.subTest(part=part, app=app, programs=programs):
+                inputs = {"host-build": True, "run-package-check": True, "part": part, "package-app": app, "programs": programs}
+                self.assertEqual(bool(self.evaluate(has["if"], **inputs)), needs_programs)
+                self.assertEqual(bool(self.evaluate(step(GUEST, "Check that the Linux build has tests")["if"], **inputs)), needs_tests)
+                self.assertEqual(bool(self.evaluate(step(GUEST, "Check the Linux build")["if"], **inputs)), needs_linux)
+                for name in transfers:
+                    self.assertEqual(bool(self.evaluate(step(GUEST, name)["if"], **inputs)), transfer, name)
+
+    def test_options_of_the_linux_build_are_refused_without_it(self):
+        check = step(GUEST, "Check for options that need host-build")
+        self.assertTrue(self.evaluate(check["if"]))
+        self.assertFalse(self.evaluate(check["if"], **{"host-build": True}))
+        valid = {"TEST_VMS": "1", "PACKAGE_CHECK_JOB": "false", "CRAFT_PACKAGE_APP": ""}
+        for change, code in (({}, 0), ({"TEST_VMS": "3"}, 1), ({"PACKAGE_CHECK_JOB": "true"}, 1), ({"CRAFT_PACKAGE_APP": "app"}, 1)):
+            with self.subTest(change=change):
+                result = subprocess.run(["bash", "-e", "-c", check["run"]], env={**os.environ, **valid, **change},
+                                        capture_output=True, check=False)
+                self.assertEqual(result.returncode, code)
 
     def test_the_guest_builds_or_runs_the_tests_but_never_both(self):
         for host_build in (False, True):
@@ -377,13 +559,26 @@ class WorkflowTests(unittest.TestCase):
     def test_unsupported_inputs_stop_before_the_build(self):
         check = step(HOST, "Validate the inputs")
         self.assertLess(HOST["steps"].index(check), 2)
-        valid = {"ARCH": "x86_64", "TEST_RUNNER": "nextest", "CUSTOM_TESTS": "false", "NIGHTLY_APP": "", "SKIP_TESTS": "false",
-                 "CARGO_BUILD_JOBS": "4"}
-        for change, code in (({}, 0), ({"ARCH": "aarch64"}, 0), ({"ARCH": "riscv64"}, 1), ({"TEST_RUNNER": "cargo-test"}, 1),
+        valid = {"ARCH": "x86_64", "ARCHITECTURES": "", "TEST_RUNNER": "nextest", "CUSTOM_TESTS": "false", "NIGHTLY_APP": "", "SKIP_TESTS": "false",
+                 "CARGO_BUILD_JOBS": "4", "TEST_VMS": "1", "PACKAGE_CHECK_JOB": "false", "PACKAGE_APP": ""}
+        nightly = {"NIGHTLY_APP": "app", "SKIP_TESTS": "true"}
+        for change, code in (({}, 0), ({"TEST_VMS": "4", "PACKAGE_CHECK_JOB": "true", "PACKAGE_APP": "craft-app_2"}, 0),
+                             ({"TEST_VMS": "0"}, 1), ({"TEST_VMS": "5"}, 1), ({"TEST_VMS": "1.5"}, 1),
+                             ({"PACKAGE_APP": " "}, 1), ({"PACKAGE_APP": "--all"}, 1), ({"PACKAGE_APP": "app cli"}, 1),
+                             ({**nightly, "TEST_VMS": "2"}, 1), ({**nightly, "PACKAGE_CHECK_JOB": "true"}, 1),
+                             ({**nightly, "PACKAGE_APP": "app"}, 1),
+({"ARCH": "aarch64"}, 0), ({"ARCH": "riscv64"}, 1), ({"TEST_RUNNER": "cargo-test"}, 1),
                              ({"CUSTOM_TESTS": "true"}, 1), ({"NIGHTLY_APP": "app"}, 1),
                              ({"NIGHTLY_APP": "app", "SKIP_TESTS": "true"}, 0),({"CARGO_BUILD_JOBS": "5"}, 1)):
             with self.subTest(change=change):
                 result = subprocess.run(["bash", "-e", "-c", check["run"]], env={**os.environ, **valid, **change},
+                                        capture_output=True, check=False)
+                self.assertEqual(result.returncode, code)
+        for architectures, code in (("", 0), ('["x86_64"]', 0), ('["x86_64", "aarch64"]', 0), ('["x86_64","x86_64"]', 1),
+                                    ('["x86_64", "aarch64", "\\u007886_64"]', 1)):
+            with self.subTest(architectures=architectures):
+                listed = Expression.string(self.evaluate(check["env"]["ARCHITECTURES"], architectures=architectures))
+                result = subprocess.run(["bash", "-e", "-c", check["run"]], env={**os.environ, **valid, "ARCHITECTURES": listed},
                                         capture_output=True, check=False)
                 self.assertEqual(result.returncode, code)
 
@@ -430,7 +625,62 @@ class WorkflowTests(unittest.TestCase):
                 f"nextest list --list-type binaries-only --message-format json {options}",
                 f"nextest archive --archive-file {archive} --tool-config-file craft-freebsd:{work}/nextest-out-dirs.toml {options}"])
             self.assertEqual(json.loads((work / "craft-freebsd-tests/run-args.json").read_text()), ["--no-fail-fast"])
-            self.assertRegex((work / "output").read_text(), r"\Aartifact=freebsd-tests-x86_64-[0-9a-f-]{36}\n\Z")
+            self.assertRegex((work / "output").read_text(), r"\Aartifact=freebsd-tests-x86_64-[0-9a-fA-F-]{36}\n\Z")
+
+    def test_only_a_passed_x86_64_build_is_recorded(self):
+        record = step(HOST, "Record that the x86_64 build passed")
+        for arch, part, expected in (("x86_64", "tests", True), ("x86_64", "programs", False), ("aarch64", "tests", False)):
+            for skip in (False, True):
+                with self.subTest(arch=arch, part=part, skip=skip):
+                    inputs = {"arch": arch, "part": part, "skip-tests": skip}
+                    self.assertEqual(bool(self.evaluate(record["if"], **inputs)), expected)
+        # A failed step before this one skips it, and no later step can fail the job.
+        self.assertNotRegex(record["if"], r"always\(\)|failure\(\)|cancelled\(\)")
+        position = HOST["steps"].index(record)
+        for index, other in enumerate(HOST["steps"]):
+            if index != position:
+                with self.subTest(step=other.get("name", other.get("uses"))):
+                    self.assertEqual(other.get("continue-on-error", "false"), "true" if index > position else "false")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            subprocess.run(["bash", "-e", "-c", record["run"]], env={**os.environ, "GITHUB_OUTPUT": str(output)}, check=True)
+            recorded = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        for outputs, expected in ((recorded, "success"), ({}, None)):
+            value = Expression({"steps": {record["id"]: {"outputs": outputs}}})(HOST["outputs"]["x86_64-build"])
+            self.assertEqual(value, expected)
+
+    def test_a_test_job_fails_only_for_the_linux_work_it_depends_on(self):
+        check = step(GUEST, "Check the Linux build")
+        package = {"host-build": True, "run-package-check": True, "package-app": "app"}
+        passed = {"built": "success", "x86_64": "success", "programs": "artifact"}
+        # The result of the whole Linux job is a failure in each of these.
+        aarch64 = {**passed, "built": "failure"}
+        programs = {**aarch64, "programs": None}
+        x86_64 = {**aarch64, "x86_64": None}
+        nightly = {"host-build": True, "nightly-app": "app", "skip-tests": True, "programs": None}
+        for name, inputs, error in (
+                ("all passed, tests only", {**package, **passed, "part": "1/3"}, None),
+                ("all passed, tests and package", {**package, **passed, "part": "all"}, None),
+                ("programs failed, one of the test VMs", {**package, **programs, "part": "1/3"}, None),
+                ("programs failed, the only test VM", {**package, **programs, "part": "tests"}, None),
+                ("programs failed, tests and package", {**package, **programs, "part": "all"}, "uploaded no programs"),
+                ("programs failed, package only", {**package, **programs, "part": "all", "skip-tests": True}, "uploaded no programs"),
+                ("no package check", {**package, **passed, "programs": None, "part": "all", "run-package-check": False}, None),
+                ("the VM compiles the package", {**package, **passed, "programs": None, "part": "all", "package-app": ""}, None),
+                ("aarch64 failed, tests only", {**package, **aarch64, "part": "3/3"}, None),
+                ("aarch64 failed, tests and package", {**package, **aarch64, "part": "all"}, None),
+                ("x86_64 failed, tests only", {**package, **x86_64, "part": "1/3"}, "did not pass"),
+                ("x86_64 failed, tests and package", {**package, **x86_64, "part": "all"}, "did not pass"),
+                # A nightly for aarch64 alone has no x86_64 build.
+                ("nightly for aarch64", {**nightly, "arch": "aarch64", "built": "success"}, None),
+                ("failed nightly", {**nightly, "built": "failure", "x86_64": "success"}, "did not pass")):
+            with self.subTest(name=name):
+                self.assertTrue(self.evaluate(check["if"], **inputs))
+                env = {key: Expression.string(self.evaluate(value, **inputs)) for key, value in check["env"].items()}
+                run = subprocess.run(["bash", "-e", "-c", check["run"]], env={**os.environ, **env},
+                                     capture_output=True, text=True, check=False)
+                self.assertEqual(run.returncode, int(error is not None), run)
+                self.assertIn(error or "", run.stdout)
 
     def test_the_package_steps_need_a_successful_linux_job(self):
         names = [s.get("name") for s in GUEST["steps"]]
@@ -439,14 +689,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(names.index("Check the Linux build"), names.index("Build and validate the FreeBSD package"))
         self.assertTrue(self.evaluate(check["if"], **{"host-build": True}))
         self.assertFalse(self.evaluate(check["if"]))
-        self.assertEqual(check["env"]["RESULT"], "${{ needs.host-build.result }}")
         # The package steps after the check keep the default condition, so a failed check skips them.
         for name in names[names.index("Check the Linux build") + 1:]:
             if name and ("package" in name or "nightly" in name):
                 self.assertNotRegex(str(step(GUEST, name).get("if", "")), r"always\(\)|failure\(\)|cancelled\(\)", name)
-        for result, status in (("success", 0), ("failure", 1), ("skipped", 1), ("cancelled", 1)):
+        for result, status in (("success", 0), ("", 1), ("failure", 1), ("skipped", 1), ("cancelled", 1)):
             with self.subTest(result=result):
-                run = subprocess.run(["bash", "-e", "-c", check["run"]], env={**os.environ, "RESULT": result},
+                run = subprocess.run(["bash", "-e", "-c", check["run"]],
+                                     env={**os.environ, "RESULT": result, "PROGRAMS_MISSING": "false"},
                                      capture_output=True, text=True, check=False)
                 self.assertEqual(run.returncode, status, run)
 

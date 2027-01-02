@@ -22,6 +22,8 @@ NEXTEST_NAMES = ('cargo-nextest', 'nextest')
 GATE = '.github/workflows/gate.yml'
 SONAR = '.github/workflows/sonarcloud.yml'
 PR_LINT = '.github/workflows/pr-lint.yml'
+# Its Linux job archives the tests and its Windows job runs them.
+WINDOWS = '.github/workflows/test-windows-cross-build.yml'
 GATE_SETUP = 'actions/gate-setup/action.yml'
 INSTALL_ACTIONS = ('taiki-e/install-action@', 'step-security/taiki-e-install-action@')
 MIRROR_V2_87_32 = 'step-security/taiki-e-install-action@76747d22a7567cc4438546a84f11bdf18e670ab8'
@@ -118,10 +120,11 @@ class NextestVersionTests(unittest.TestCase):
         self.documents = workflow_documents()
 
     def assert_fixed_installers(self, documents):
-        # Discover every tool/default site, not just fixtures for the three known sites.
+        # Discover every tool/default site, not just fixtures for the known sites.
         found = list(nextest_tool_values(documents))
-        self.assertEqual(len(found), 4, 'expected gate and pr-lint defaults and both coverage installers')
-        self.assertEqual(sorted(filename for filename, _, _, _ in found), sorted([GATE, PR_LINT, SONAR, SONAR]))
+        self.assertEqual(sorted(filename for filename, _, _, _ in found),
+                         sorted([GATE, PR_LINT, SONAR, SONAR, WINDOWS, WINDOWS]),
+                         'expected gate and pr-lint defaults, both coverage installers and both Windows test installers')
         for filename, path, _, specs in found:
             # Either name installs the tool, so either name has to reach this assertion.
             nextest = [spec for spec in specs if is_nextest(spec)]
@@ -133,7 +136,7 @@ class NextestVersionTests(unittest.TestCase):
         self.assert_fixed_installers(self.documents)
 
     def test_discovers_the_documented_alias_at_every_site(self):
-        # Spelling every installer with the alias must still inventory the same four sites, so an
+        # Spelling every installer with the alias must still inventory the same sites, so an
         # alias installer is examined rather than skipped.
         changed = deepcopy(self.documents)
         for filename, path, value, _ in nextest_tool_values(self.documents):
@@ -143,7 +146,9 @@ class NextestVersionTests(unittest.TestCase):
                          sorted([(GATE, 'nextest@0.9.150'),
                                  (PR_LINT, 'nextest@0.9.150'),
                                  (SONAR, 'cargo-llvm-cov,nextest@0.9.150'),
-                                 (SONAR, 'nextest@0.9.150')]))
+                                 (SONAR, 'nextest@0.9.150'),
+                                 (WINDOWS, 'nextest@0.9.150'),
+                                 (WINDOWS, 'nextest@0.9.150')]))
 
     def test_gate_default_still_reaches_the_installer_and_allows_caller_overrides(self):
         gate = self.documents[GATE]
@@ -170,7 +175,7 @@ class NextestVersionTests(unittest.TestCase):
 
     def assert_installers_know_the_pin(self, documents):
         found = list(nextest_installer_steps(documents))
-        self.assertEqual(sorted(filename for filename, _ in found), [SONAR, SONAR, GATE_SETUP])
+        self.assertEqual(sorted(filename for filename, _ in found), [SONAR, SONAR, WINDOWS, WINDOWS, GATE_SETUP])
         for filename, step in found:
             raw_ref = step['uses'].split()[0]
             workflow = filename if filename.startswith('.github/workflows/') else None
@@ -184,14 +189,12 @@ class NextestVersionTests(unittest.TestCase):
         self.assert_installers_know_the_pin(self.documents)
 
     def test_rejects_an_installer_whose_manifest_stops_before_the_pin(self):
-        for filename, step in list(nextest_installer_steps(self.documents)):
+        for index, (filename, _) in enumerate(nextest_installer_steps(self.documents)):
             for ref in (MIRROR_V2_87_32, 'taiki-e/install-action@' + '0' * 40):
-                with self.subTest(filename=filename, ref=ref):
+                with self.subTest(filename=filename, index=index, ref=ref):
                     changed = deepcopy(self.documents)
-                    for _, changed_step in nextest_installer_steps(changed):
-                        if changed_step == step:
-                            changed_step['uses'] = ref
-                            break
+                    _, changed_step = list(nextest_installer_steps(changed))[index]
+                    changed_step['uses'] = ref
                     with self.assertRaises(AssertionError):
                         self.assert_installers_know_the_pin(changed)
 

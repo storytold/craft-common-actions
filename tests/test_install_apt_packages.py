@@ -3,6 +3,7 @@ mirror list that keeps apt working when ubuntu.com is down."""
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -161,9 +162,9 @@ class StalledMirrorTests(unittest.TestCase):
             bin_dir.mkdir()
             # Keep the action's system-only man-db cleanup inside the fixture too.
             for name, body in [
-                ('apt-get', FAKE_APT),
+                ('apt-get', FAKE_APT.replace('/usr/bin/sleep', shutil.which('sleep'))),
                 ('configure-apt-mirrors', FAKE_MIRRORS),
-                ('timeout', FAKE_TIMEOUT),
+                ('timeout', FAKE_TIMEOUT.replace('/usr/bin/timeout', shutil.which('timeout') or '/usr/bin/timeout')),
                 ('cloud-init', '#!/bin/bash\n'),
                 ('sudo', '#!/bin/bash\n: > "$SUDO_LOG"\nexec "$@"\n'),
                 ('sleep', '#!/bin/bash\n'),
@@ -347,7 +348,7 @@ class PlainAptTests(unittest.TestCase):
                     called = step.get('uses', '') + step.get('run', '')
                     if not re.search(
                             r'actions/(install-(apt-packages|linux-deps|riscv64-cross)|freebsd-host-build|'
-                            r'packaging-lint|sign-rpms|draft-release)(/install\.sh|@|$)', called):
+                            r'windows-cross-build|packaging-lint|sign-rpms|draft-release)(/install\.sh|@|$)', called):
                         continue
                     timeouts = [int(minutes) for minutes in (job.get('timeout-minutes', ''),
                                                              step.get('timeout-minutes', ''))

@@ -59,7 +59,8 @@ pairs=(
 )
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+staged=
+trap 'rm -rf "$tmp" ${staged:+"$staged"}' EXIT
 
 # Every InRelease of every pair at once, so dead mirrors cost one timeout in all.
 for p in "${!pairs[@]}"; do
@@ -156,12 +157,23 @@ for suite in "${suites[@]}"; do
   echo "deb [arch=riscv64] $ports $suite $components"
 done > "$apt_dir/sources.list.d/riscv64.list"
 
+# Puts $tmp/image in the place of the file $1 in one step, with the owner and the mode of $1.
+# The EXIT trap removes the staged file when a command here fails.
+replace_source() {
+  staged=$(mktemp "$1.XXXXXX")
+  cp -p -- "$1" "$staged"
+  cat "$tmp/image" > "$staged"
+  mv -f -- "$staged" "$1"
+}
+
 # The image's Ubuntu sources: deb822 stanzas get Enabled: no, one-line entries are commented out.
 if [[ -f "$apt_dir/sources.list.d/ubuntu.sources" ]] && ! grep -q '^Enabled: no' "$apt_dir/sources.list.d/ubuntu.sources"; then
-  sed -i '/^Types: /a Enabled: no' "$apt_dir/sources.list.d/ubuntu.sources"
+  awk '{ print } /^Types: / { print "Enabled: no" }' "$apt_dir/sources.list.d/ubuntu.sources" > "$tmp/image"
+  replace_source "$apt_dir/sources.list.d/ubuntu.sources"
 fi
 if [[ -f "$apt_dir/sources.list" ]]; then
-  sed -i -E 's/^(deb|deb-src)([[:space:]])/# install-riscv64-cross: \1\2/' "$apt_dir/sources.list"
+  sed -E 's/^(deb|deb-src)([[:space:]])/# install-riscv64-cross: \1\2/' "$apt_dir/sources.list" > "$tmp/image"
+  replace_source "$apt_dir/sources.list"
 fi
 
 echo "Ubuntu sources for amd64 and riscv64 (pair $((chosen + 1))):"

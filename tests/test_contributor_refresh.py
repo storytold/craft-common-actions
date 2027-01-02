@@ -30,7 +30,7 @@ class ContributorRefreshTests(unittest.TestCase):
         """Execute the real validation step with a fixture refresh script."""
         step = shared_action()['runs']['steps'][0]
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             action = root / 'shared action'
             action.mkdir()
             (root / 'contributors').mkdir()
@@ -201,11 +201,8 @@ Path('contributors/contributors.json').write_text(json.dumps(credits))
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
-if args[:2] == ['release', 'view']:
-    if args[args.index('--json') + 1] == 'isDraft':
-        if os.environ['EXISTING_DRAFT'] != 'true':
-            raise SystemExit(1)
-        print('true')
+if args[:2] == ['api', 'graphql']:
+    print('true' if os.environ['EXISTING_DRAFT'] == 'true' else 'none')
 elif args[:2] in (['release', 'create'], ['release', 'upload']):
     Path(os.environ['UPLOAD_LOG']).write_text(json.dumps(args))
 ''')

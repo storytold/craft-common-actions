@@ -22,7 +22,8 @@ unsigned upload may be consumed; old 8db/f0 archives are not modified. A separat
 protected job checks out exact trusted application source and the defining job's
 own immutable shared-tooling SHA, downloads exact identity/build artifact IDs,
 and checks independently produced hashes. It bounds and extracts a flat
-GUI-only ZIP, calls the actual Photo signing backend:
+GUI-only ZIP, calls the shared signing script (`actions/setup-windows-signing/sign.ps1`
+in the tooling checkout) under the app's name and repository URL:
 
 ```
 sign.ps1 -Required -CheckOnly

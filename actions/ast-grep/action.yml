@@ -69,7 +69,7 @@ runs:
         inside() {
           [[ "$1" != /* && "/$1/" != */../* ]] || return 1
           local real
-          real=$(realpath -e -- "$1" 2>/dev/null) || return 1
+          real=$(realpath -- "$1" 2>/dev/null) || return 1
           [[ "$real" == "$root" || "$real" == "$root"/* ]]
         }
         read -r -d '' -a paths <<< "$PATHS" || true
