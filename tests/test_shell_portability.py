@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # One argument of a command. Quoted parts can contain a shell separator.
 WORD = r'''(?:[^\s;|&<>()'"\\]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*"|\\[^\n])+'''
-# The arguments before an option, up to a comment or the -- that ends the options.
-BEFORE = rf"""[ \t]+(?:(?!["']?--["']?[ \t]|\#){WORD}[ \t]+)*"""
+# The arguments before an option, up to a comment or the -- that ends the options, and the option's quote.
+BEFORE = rf"""[ \t]+(?:(?!["']?--["']?[ \t]|\#){WORD}[ \t]+)*["']?"""
 # Parts of an array's start value that can give no element: "$@", "${a[@]}", $list and $(command).
 NOTHING = r'''"\$(?:@|\{(?:@|\w+\[@\])[^}"]*\})"|\$(?:[@*]|\w+|\{(?!\#)[^}]*\}|\([^()\n]*\))'''
 
@@ -134,6 +134,8 @@ class ShellPortabilityTests(unittest.TestCase):
             ("mv '--' -T b", set()),
             ("mv a b # -T is an option of GNU", set()),
             ('seq -f "#" -s, 1 3', {"seq -s"}),
+            ('mktemp "--suffix=.list"', {"mktemp --suffix"}),
+            ("sed '-i' 's/a/b/' file", {"sed -i"}),
             ("mktemp -d # not --suffix", set()),
             ("mktemp -d --suffix=.list", {"mktemp --suffix"}),
             (strict + 'b=(x)\na=(${#b[@]})\nrun "${a[@]}"', set()),
