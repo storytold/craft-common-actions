@@ -10,6 +10,18 @@ import tempfile
 from pathlib import Path
 
 ARCHES = {'x86_64': ('amd64', 62), 'aarch64': ('aarch64', 183)}
+# FreeBSD pkg(8) license identifiers recognized from top-level LICENSE-* files under share/doc/<app>/.
+LICENSE_FILES = {
+    'license-mit': 'MIT',
+    'license-apache': 'APACHE20',
+    'license-apache-2.0': 'APACHE20',
+}
+PORTAL_MESSAGE = (
+    'Native file dialogs (Open, Save As) use the freedesktop desktop portal.\n'
+    'If no file chooser opens on your desktop, install xdg-desktop-portal\n'
+    'and a backend for your environment, such as xdg-desktop-portal-gtk or\n'
+    'xdg-desktop-portal-kde.'
+)
 # Documentation and licence files of a flat archive: a known name, then optionally a
 # licence qualifier (LICENSE-MIT, LICENSE_APACHE-2.0, THIRD-PARTY-LICENSES) and a
 # documentation extension. A helper such as license-server matches neither part.
@@ -142,6 +154,25 @@ def dependencies(libs, arch, extras, cross):
     return deps
 
 
+def detect_licenses(files, prefix):
+    """Return sorted FreeBSD pkg(8) license IDs for staged top-level LICENSE-* files under share/doc/<app>/."""
+    doc_root = prefix / 'share/doc'
+    found = set()
+    for path in files:
+        if path.is_symlink() or path.parent.parent != doc_root:
+            continue
+        stem = path.stem if path.suffix.lower() in {'.txt', '.md'} else path.name
+        key = stem.lower().replace('_', '-')
+        if key in LICENSE_FILES:
+            found.add(LICENSE_FILES[key])
+    return sorted(found)
+
+
+def has_desktop_entry(files, prefix):
+    apps_dir = prefix / 'share/applications'
+    return any(path.parent == apps_dir and path.suffix == '.desktop' for path in files)
+
+
 def build(archive, arch, repository, extras, cross, mode="release"):
     stem = archive.name.removesuffix('.tar.gz')
     identity = stem.removesuffix(f'-freebsd-{arch}')
@@ -164,9 +195,16 @@ def build(archive, arch, repository, extras, cross, mode="release"):
         www = f'https://github.com/{repository}'
         manifest = dict(name=name, version=version, origin=f'local/{name}', prefix='/usr/local',
                         abi=abi, comment=f'{name} for FreeBSD', desc=f'{name} release from {www}',
-                        maintainer=www + '/issues', www=www, deps=dependencies(libs, arch, extras, cross),
+                        maintainer=www + '/issues', www=www, categories=['local'],
+                        deps=dependencies(libs, arch, extras, cross),
                         shlibs_required=sorted(libs),
                         files={'/' + str(p.relative_to(root)): '-' for p in files})
+        licenses = detect_licenses(files, prefix)
+        if licenses:
+            manifest['licenses'] = licenses
+            manifest['licenselogic'] = 'single' if len(licenses) == 1 else 'or'
+        if has_desktop_entry(files, prefix):
+            manifest['messages'] = [{'type': 'install', 'message': PORTAL_MESSAGE}]
         metadata = work / 'manifest.json'
         metadata.write_text(json.dumps(manifest))
         pkg = ['pkg', '-o', f'ABI={abi}']
