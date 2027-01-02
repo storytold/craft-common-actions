@@ -96,7 +96,7 @@ jobs:
       source-commit: ${{ steps.validate.outputs.source-commit }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Check out only the actual release execution source
@@ -285,7 +285,7 @@ jobs:
       bundle-sha256: ${{ steps.sign.outputs.bundle-sha256 }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Check out only the actual release execution source
@@ -375,7 +375,7 @@ jobs:
           python-version: '3.13'
       - &sign-macos-harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - &sign-macos-check-out-only-the-actual-release-execution-source
@@ -462,7 +462,7 @@ jobs:
           python-version: '3.13'
       - &verify-macos-harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - &verify-macos-check-out-only-the-actual-release-execution-source
@@ -522,7 +522,7 @@ jobs:
           python-version: '3.13'
       - &smoke-macos-harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - &smoke-macos-check-out-only-the-actual-release-execution-source
@@ -704,7 +704,7 @@ jobs:
       final-sha256: ${{ steps.sign.outputs.final-sha256 }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Select Python for nightly helpers
@@ -785,7 +785,7 @@ jobs:
       final-sha256: ${{ steps.verify.outputs.final-sha256 }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Select Python for nightly helpers
@@ -855,7 +855,7 @@ jobs:
     steps:
       - name: Harden runner
         timeout-minutes: 3
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Check out only the actual release execution source
