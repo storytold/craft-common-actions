@@ -1,0 +1,36 @@
+name: Nextest ranking tests
+
+on:
+  pull_request:
+    paths:
+      - actions/rank-nextest-tests/**
+      - .github/workflows/test-rank-nextest.yml
+  push:
+    branches: [main]
+    paths:
+      - actions/rank-nextest-tests/**
+      - .github/workflows/test-rank-nextest.yml
+
+permissions:
+  contents: read
+
+jobs:
+  ranker:
+    name: Rust ranker tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Rust ranker
+        working-directory: actions/rank-nextest-tests
+        run: |
+          timeout 180s rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+          export RUSTUP_TOOLCHAIN=1.100.0
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
