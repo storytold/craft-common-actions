@@ -121,11 +121,70 @@ class UnreachedRsTests(unittest.TestCase):
         git(self.root, "commit", "-qm", "vendor the patch")
         self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^"), (1, ["vendor/patched/src/orphan.rs"]))
 
+    def test_changed_targets_of_a_nested_workspace(self):
+        self.tree({"Cargo.toml": '[workspace]\nmembers = ["crates/app"]\n',
+                   "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n',
+                   "crates/app/src/lib.rs": ""})
+        git(self.root, "init", "-q")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "base")
+        write(self.root, {
+            "crates/app/fuzz/Cargo.toml": '[package]\nname = "app-fuzz"\nversion = "0.0.0"\n'
+                                          '[[bin]]\nname = "read"\npath = "fuzz_targets/read.rs"\n'
+                                          '[workspace]\nmembers = ["."]\nexclude = ["patched"]\n'
+                                          '[patch.crates-io]\npatched = { path = "patched" }\n',
+            "crates/app/fuzz/patched/Cargo.toml": '[package]\nname = "patched"\nversion = "1.0.0"\n',
+            "crates/app/fuzz/patched/src/lib.rs": "",
+            "crates/app/fuzz/fuzz_targets/read.rs": "mod shared;\nfn main() {}\n",
+            "crates/app/fuzz/fuzz_targets/shared.rs": "",
+            "crates/app/fuzz/fuzz_targets/orphan.rs": "",
+        })
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "fuzz the reader")
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^"),
+                         (1, ["crates/app/fuzz/fuzz_targets/orphan.rs"]))
+
+    def test_an_allowed_file_beside_a_broken_manifest_passes(self):
+        git(self.root, "init", "-q")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "base")
+        write(self.root, {"tests/fixtures/broken/Cargo.toml": "[package\n", "tests/fixtures/broken/src/lib.rs": "",
+                          "tests/fixtures/member/Cargo.toml": '[workspace]\nmembers = ["a"]\n',
+                          "tests/fixtures/member/a/Cargo.toml": "[package\n",
+                          "tests/fixtures/member/a/src/lib.rs": "",
+                          "tests/fixtures/type/Cargo.toml": "[workspace]\nmembers = [42]\n",
+                          "tests/fixtures/type/src/lib.rs": "",
+                          "tests/fixtures/absolute/Cargo.toml": '[workspace]\nmembers = ["/absolute/member"]\n',
+                          "tests/fixtures/absolute/src/lib.rs": "",
+                          "tests/fixtures/exclude/Cargo.toml": '[workspace]\nexclude = ["."]\n',
+                          "tests/fixtures/exclude/src/lib.rs": "",
+                          "tests/fixtures/patch/Cargo.toml": '[package]\nname = "p"\nversion = "1.0.0"\n[workspace]\n'
+                                                             '[patch.crates-io]\nq = { path = "q" }\n',
+                          "tests/fixtures/patch/src/lib.rs": "",
+                          "tests/fixtures/patch/q/Cargo.toml": "[package\n",
+                          "tests/fixtures/patch/q/src/lib.rs": ""})
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", "broken manifests to read")
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^", "--allow", "**/fixtures/**"), (0, []))
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", "HEAD^"),
+                         (1, ["tests/fixtures/absolute/src/lib.rs", "tests/fixtures/broken/src/lib.rs",
+                              "tests/fixtures/exclude/src/lib.rs", "tests/fixtures/member/a/src/lib.rs", "tests/fixtures/patch/q/src/lib.rs",
+                              "tests/fixtures/patch/src/lib.rs", "tests/fixtures/type/src/lib.rs"]))
+
     def test_diff_mode_without_base_passes(self):
         self.assertEqual(run(self.root, "--mode", "diff"), (0, []))
 
-    def test_diff_mode_with_an_unfetchable_base_passes(self):
-        self.assertEqual(run(self.root, "--mode", "diff", "--base", "1" * 40), (0, []))
+    def test_diff_mode_with_an_all_zero_base_passes(self):
+        # A branch's first push names no base: that is absent, not a base that failed to fetch.
+        self.assertEqual(run(self.root, "--mode", "diff", "--base", "0" * 40), (0, []))
+
+    def test_diff_mode_with_an_unfetchable_base_fails(self):
+        # A named base that cannot be fetched must not pass: nothing was checked.
+        done = subprocess.run([sys.executable, str(SCRIPT), "--directory", str(self.root), "--mode", "diff",
+                               "--base", "1" * 40], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("::error::unreached-rs: cannot fetch base " + "1" * 40, done.stdout)
+        self.assertNotIn("::warning::", done.stdout)
 
     def test_a_base_that_looks_like_an_option_is_refused(self):
         self.assertEqual(run(self.root, "--mode", "diff", "--base=--upload-pack=touch x"), (2, []))
@@ -151,6 +210,12 @@ class UnreachedRsTests(unittest.TestCase):
     def test_unicode_and_raw_identifiers(self):
         self.assertStrict(self.strict({"src/lib.rs": '#[path = "café.rs"]\nmod café;\nmod r#type;\nfn é() {}\n',
                                       "src/café.rs": "", "src/type.rs": ""}), [])
+
+    def test_a_raw_name_that_is_no_keyword_is_the_plain_name(self):
+        files = {"src/lib.rs": 'r#include!("gen.rs");\n#[r#path = "other.rs"]\nmod moved;\n'
+                               '#[r#cfg_attr(unix, r#path = "unix.rs")]\nmod r#sys;\n',
+                 "src/gen.rs": "", "src/other.rs": "", "src/moved.rs": "", "src/unix.rs": "", "src/sys.rs": ""}
+        self.assertStrict(self.strict(files), ["src/moved.rs"])
 
     def test_a_file_is_scanned_as_module_and_as_target_root(self):
         files = {"src/lib.rs": "mod shared;\n", "src/shared.rs": "mod child;\nfn main() {}\n",
@@ -184,6 +249,11 @@ class UnreachedRsTests(unittest.TestCase):
                  "src/b.rs": "", "ci/build.rs": ""}
         manifest = 'build = "ci/build.rs"\n[lib]\npath = "src/actual.rs"\n'
         self.assertStrict(self.strict(files, manifest), ["build.rs", "src/b.rs", "src/lib.rs", "src/old.rs"])
+
+    def test_a_package_without_a_build_script_does_not_compile_build_rs(self):
+        files = {"src/lib.rs": "", "build.rs": ""}
+        self.assertStrict(self.strict(files, "build = false\n"), ["build.rs"])
+        self.assertStrict(self.strict(files, ""), [])
 
     def test_disabled_auto_discovery_keeps_only_explicit_targets(self):
         files = {"src/lib.rs": "", "tests/orphan.rs": "", "tests/named.rs": "", "examples/e.rs": ""}

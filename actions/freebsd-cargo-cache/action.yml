@@ -300,13 +300,14 @@ runs:
           local filters=() status=0
           # Dependency source directories named incremental must survive intact.
           case "$1" in target/*) filters=(--exclude /incremental --exclude-from="$excludes") ;; esac
-          rsync -a --delete --delete-excluded --modify-window=-1 --timeout=1800 "${filters[@]}" \
+          # With set -u, bash before 4.4 reports a plain "${filters[@]}" as unbound when it is empty.
+          rsync -a --delete --delete-excluded --modify-window=-1 --timeout=1800 ${filters[@]+"${filters[@]}"} \
             -e "$ssh_args" --rsync-path="$remote_rsync" "freebsd:$2/" "$cache/$1/" || status=$?
           # Only Cargo writes deps/ and .fingerprint/, which hold most of a profile. A build
           # or packaging script can write any other file with a fixed archive mtime, so the
           # second pass compares the rest of the profile by content.
           if [ "$status" = 0 ] && [ "${#filters[@]}" -gt 0 ]; then
-            rsync -a --checksum --timeout=1800 "${filters[@]}" --exclude /deps/ --exclude /.fingerprint/ \
+            rsync -a --checksum --timeout=1800 ${filters[@]+"${filters[@]}"} --exclude /deps/ --exclude /.fingerprint/ \
               -e "$ssh_args" --rsync-path="$remote_rsync" "freebsd:$2/" "$cache/$1/" || status=$?
           fi
           if [ "$status" = 0 ]; then

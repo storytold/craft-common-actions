@@ -27,6 +27,13 @@ on:
         type: string
         required: false
         default: ""
+      mysql-test-url-env:
+        description: >-
+          Opt in to an isolated socket-only MySQL on hosted Ubuntu coverage runners and
+          export its test URL under this environment variable name
+        type: string
+        required: false
+        default: ""
       pdf-test-fonts:
         description: "Provision the caller's pinned PDF test fonts with scripts/fetch-pdf-test-fonts.py"
         type: boolean
@@ -261,7 +268,8 @@ jobs:
           # Same gate as the scan job: an untrusted origin, no token or no Rust workspace means no
           # coverage to shard. A token on an untrusted run is not even checked for.
           if [ "$trusted_origin" = true ] && [ -n "$SONAR_TOKEN" ] && [ -f Cargo.toml ]; then
-            echo "matrix={\"shard\":[$(seq -s, 1 "$SHARDS")]}" >>"$GITHUB_OUTPUT"
+            # The seq of macOS ends the output of -s with a separator; paste does not.
+            echo "matrix={\"shard\":[$(seq 1 "$SHARDS" | paste -sd, -)]}" >>"$GITHUB_OUTPUT"
           else
             echo 'matrix={"shard":[]}' >>"$GITHUB_OUTPUT"
           fi
@@ -426,7 +434,7 @@ jobs:
               exit 1
             fi
             case "${BASH_REMATCH[1]}" in
-              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|              ARCHIVE_BUILD_ENV|CARGO_FEATURES|SQLX_OFFLINE|RANDOM|SECONDS|LINENO|HISTCMD|PIPESTATUS|FUNCNAME|BASHOPTS|BASH_VERSINFO|BASH_SOURCE|BASH_LINENO|SHELLOPTS|EUID|UID|PPID|GROUPS|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|              RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|CARGO_BUILD_JOBS|RUST_TEST_THREADS|CRAFT_HOSTILE_DIVISOR|PROPTEST_CASES|nextest_config|test_status)
+              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|ARCHIVE_BUILD_ENV|CARGO_FEATURES|SQLX_OFFLINE|RANDOM|SECONDS|LINENO|HISTCMD|PIPESTATUS|FUNCNAME|BASHOPTS|BASH_VERSINFO|BASH_SOURCE|BASH_LINENO|SHELLOPTS|EUID|UID|PPID|GROUPS|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|CARGO_BUILD_JOBS|RUST_TEST_THREADS|CRAFT_HOSTILE_DIVISOR|PROPTEST_CASES|PROPTEST_RNG_SEED|HTTP_TIMEOUT|GIT_HTTP_LOW_SPEED_LIMIT|GIT_HTTP_LOW_SPEED_TIME|CARGO_NET_GIT_FETCH_WITH_CLI|GIT_CONFIG_*|nextest_config|test_status)
                 echo "::error::archive-build-env name '${BASH_REMATCH[1]}' is reserved for the workflow's own bookkeeping"
                 exit 1 ;;
             esac
@@ -560,6 +568,23 @@ jobs:
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
+      - name: Start socket-only test MySQL
+        if: inputs.mysql-test-url-env != ''
+        uses: storytold/craft-common-actions/actions/mysql-test-fixture@main
+      - name: Export socket-only test MySQL URL
+        if: inputs.mysql-test-url-env != ''
+        shell: bash
+        env:
+          MYSQL_TEST_URL_ENV: ${{ inputs.mysql-test-url-env }}
+        run: |
+          if [[ ! "$MYSQL_TEST_URL_ENV" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+            echo "::error::mysql-test-url-env must be an uppercase environment variable name, got '$MYSQL_TEST_URL_ENV'"
+            exit 1
+          fi
+          test -S /tmp/mysql.sock
+          printf '%s=%s\n' "$MYSQL_TEST_URL_ENV" \
+            'mysql://root@localhost/coverage_test?socket=/tmp/mysql.sock&ssl-mode=DISABLED' \
+            >> "$GITHUB_ENV"
       - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-nextest@0.9.150
@@ -910,6 +935,23 @@ jobs:
             libxi-dev libgtk-3-dev libfontconfig1-dev libfreetype-dev libasound2-dev libsoup-3.0-dev libwebkit2gtk-4.1-dev
             libgl1-mesa-dev mesa-vulkan-drivers
             ${{ inputs.linux-test-packages }}
+      - name: Start socket-only test MySQL
+        if: steps.token.outputs.available == 'true' && inputs.mysql-test-url-env != '' && (inputs.shards <= 1 || inputs.python-coverage-source != '' || inputs.python-coverage-script != '' || inputs.node-coverage-script != '')
+        uses: storytold/craft-common-actions/actions/mysql-test-fixture@main
+      - name: Export socket-only test MySQL URL
+        if: steps.token.outputs.available == 'true' && inputs.mysql-test-url-env != '' && (inputs.shards <= 1 || inputs.python-coverage-source != '' || inputs.python-coverage-script != '' || inputs.node-coverage-script != '')
+        shell: bash
+        env:
+          MYSQL_TEST_URL_ENV: ${{ inputs.mysql-test-url-env }}
+        run: |
+          if [[ ! "$MYSQL_TEST_URL_ENV" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+            echo "::error::mysql-test-url-env must be an uppercase environment variable name, got '$MYSQL_TEST_URL_ENV'"
+            exit 1
+          fi
+          test -S /tmp/mysql.sock
+          printf '%s=%s\n' "$MYSQL_TEST_URL_ENV" \
+            'mysql://root@localhost/coverage_test?socket=/tmp/mysql.sock&ssl-mode=DISABLED' \
+            >> "$GITHUB_ENV"
       - name: Install Rust and cargo-llvm-cov
         if: steps.token.outputs.available == 'true' && hashFiles('Cargo.toml') != '' && inputs.shards <= 1
         run: |
@@ -984,7 +1026,7 @@ jobs:
               exit 1
             fi
             case "${BASH_REMATCH[1]}" in
-              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|              ARCHIVE_BUILD_ENV|CARGO_FEATURES|SQLX_OFFLINE|RANDOM|SECONDS|LINENO|HISTCMD|PIPESTATUS|FUNCNAME|BASHOPTS|BASH_VERSINFO|BASH_SOURCE|BASH_LINENO|SHELLOPTS|EUID|UID|PPID|GROUPS|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|              RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|CARGO_BUILD_JOBS|RUST_TEST_THREADS|CRAFT_HOSTILE_DIVISOR|PROPTEST_CASES|nextest_config|test_status)
+              __craft_archive_*|GITHUB_*|RUNNER_*|PATH|HOME|IFS|BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|ARCHIVE_BUILD_ENV|CARGO_FEATURES|SQLX_OFFLINE|RANDOM|SECONDS|LINENO|HISTCMD|PIPESTATUS|FUNCNAME|BASHOPTS|BASH_VERSINFO|BASH_SOURCE|BASH_LINENO|SHELLOPTS|EUID|UID|PPID|GROUPS|CARGO_BUILD_BUILD_DIR|COVERAGE_IGNORE|SQLX_OFFLINE_INPUT|RUST_TEST_THREADS_INPUT|SAMPLED_RUST_TESTS|CARGO_BUILD_JOBS|RUST_TEST_THREADS|CRAFT_HOSTILE_DIVISOR|PROPTEST_CASES|PROPTEST_RNG_SEED|HTTP_TIMEOUT|GIT_HTTP_LOW_SPEED_LIMIT|GIT_HTTP_LOW_SPEED_TIME|CARGO_NET_GIT_FETCH_WITH_CLI|GIT_CONFIG_*|nextest_config|test_status)
                 echo "::error::archive-build-env name '${BASH_REMATCH[1]}' is reserved for the workflow's own bookkeeping"
                 exit 1 ;;
             esac
@@ -1080,8 +1122,9 @@ jobs:
           fi
           extra=()
           for object in "${objects[@]:1}"; do extra+=(-object "$object"); done
+          # With set -u, bash before 4.4 reports a plain "${extra[@]}" as unbound when it is empty.
           "$llvm_bin/llvm-cov" export -format=lcov -instr-profile=coverage.profdata \
-            "${objects[0]}" "${extra[@]}" -ignore-filename-regex="$ignore" >lcov.info
+            "${objects[0]}" ${extra[@]+"${extra[@]}"} -ignore-filename-regex="$ignore" >lcov.info
           rm -f coverage.profdata
       # Both Rust coverage paths write llvm-cov's LCOV, which lists a #[path] source once per crate and
       # can hold counts above the sensor's 32-bit limit.

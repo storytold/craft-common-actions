@@ -18,10 +18,31 @@
 #
 # The image's own Ubuntu sources are disabled: the lists written here cover every suite the job
 # installs from, and the image's mirrors would only add a second snapshot to mix in.
+#
+# Usage: select-mirrors.sh [--no-cloud-init-wait] [--pair-failed]
+#   --no-cloud-init-wait  the caller has already waited for cloud-init.
+#   --pair-failed  a download from the pair chosen last failed or ran out of time: for the rest of
+#                  the job that pair comes after the others, the latest addition last. It is still
+#                  used when no other pair serves one snapshot.
 set -euo pipefail
 
+cloud_init_wait=1
+if [[ "${1-}" == --no-cloud-init-wait ]]; then
+  cloud_init_wait=
+  shift
+fi
+pair_failed=
+if [[ "$#" -eq 1 && "${1-}" == --pair-failed ]]; then
+  pair_failed=1
+elif [[ "$#" -ne 0 ]]; then
+  echo "::error::install-riscv64-cross: unknown arguments: $*"
+  exit 2
+fi
+
 # cloud-init may still be about to write ubuntu.sources (and re-enable it); wait for it first.
-"$(dirname "${BASH_SOURCE[0]}")/../configure-apt-mirrors/wait-for-cloud-init.sh"
+if [[ -n "$cloud_init_wait" ]]; then
+  "$(dirname "${BASH_SOURCE[0]}")/../configure-apt-mirrors/wait-for-cloud-init.sh"
+fi
 
 # CRAFT_APT_ROOT stands in for / in tests.
 root=${CRAFT_APT_ROOT:-}
@@ -38,7 +59,8 @@ pairs=(
 )
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+staged=
+trap 'rm -rf "$tmp" ${staged:+"$staged"}' EXIT
 
 # Every InRelease of every pair at once, so dead mirrors cost one timeout in all.
 for p in "${!pairs[@]}"; do
@@ -65,9 +87,31 @@ for p in "${!pairs[@]}"; do
 done
 wait
 
+# The index of the pair chosen last, and those of the failed pairs, one per line, the latest
+# addition last.
+chosen_file="$apt_dir/craft-riscv64-pair.txt"
+failed_file="$apt_dir/craft-riscv64-failed-pairs.txt"
+touch "$failed_file"
+if [[ -n "$pair_failed" ]] && [[ -s "$chosen_file" ]]; then
+  last=$(cat "$chosen_file")
+  { grep -vxF -- "$last" "$failed_file" || true; } > "$tmp/failed"
+  echo "$last" >> "$tmp/failed"
+  cat "$tmp/failed" > "$failed_file"
+  echo "::notice::install-riscv64-cross: a download from pair $((last + 1)) failed; the other pairs come first now"
+fi
+order=()
+for p in "${!pairs[@]}"; do
+  if ! grep -qxF -- "$p" "$failed_file"; then
+    order+=("$p")
+  fi
+done
+while IFS= read -r p; do
+  order+=("$p")
+done < "$failed_file"
+
 chosen=""
 reachable=""
-for p in "${!pairs[@]}"; do
+for p in "${order[@]}"; do
   answered=1
   same=1
   for s in "${!suites[@]}"; do
@@ -98,10 +142,11 @@ for p in "${!pairs[@]}"; do
   fi
 done
 if [[ -z "$chosen" ]]; then
-  chosen=${reachable:-0}
+  chosen=${reachable:-${order[0]}}
   echo "::warning::install-riscv64-cross: no mirror pair serves one snapshot for both architectures; using pair $((chosen + 1)), so apt may report held broken packages"
 fi
 read -r amd64 security ports <<< "${pairs[$chosen]}"
+echo "$chosen" > "$chosen_file"
 
 mkdir -p "$apt_dir/sources.list.d"
 for suite in "$codename" "$codename-updates"; do
@@ -112,12 +157,23 @@ for suite in "${suites[@]}"; do
   echo "deb [arch=riscv64] $ports $suite $components"
 done > "$apt_dir/sources.list.d/riscv64.list"
 
+# Puts $tmp/image in the place of the file $1 in one step, with the owner and the mode of $1.
+# The EXIT trap removes the staged file when a command here fails.
+replace_source() {
+  staged=$(mktemp "$1.XXXXXX")
+  cp -p -- "$1" "$staged"
+  cat "$tmp/image" > "$staged"
+  mv -f -- "$staged" "$1"
+}
+
 # The image's Ubuntu sources: deb822 stanzas get Enabled: no, one-line entries are commented out.
 if [[ -f "$apt_dir/sources.list.d/ubuntu.sources" ]] && ! grep -q '^Enabled: no' "$apt_dir/sources.list.d/ubuntu.sources"; then
-  sed -i '/^Types: /a Enabled: no' "$apt_dir/sources.list.d/ubuntu.sources"
+  awk '{ print } /^Types: / { print "Enabled: no" }' "$apt_dir/sources.list.d/ubuntu.sources" > "$tmp/image"
+  replace_source "$apt_dir/sources.list.d/ubuntu.sources"
 fi
 if [[ -f "$apt_dir/sources.list" ]]; then
-  sed -i -E 's/^(deb|deb-src)([[:space:]])/# install-riscv64-cross: \1\2/' "$apt_dir/sources.list"
+  sed -E 's/^(deb|deb-src)([[:space:]])/# install-riscv64-cross: \1\2/' "$apt_dir/sources.list" > "$tmp/image"
+  replace_source "$apt_dir/sources.list"
 fi
 
 echo "Ubuntu sources for amd64 and riscv64 (pair $((chosen + 1))):"

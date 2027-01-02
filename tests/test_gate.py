@@ -34,7 +34,8 @@ LOCK_CHECK = ('if ! git ls-files --error-unmatch -- Cargo.lock > /dev/null || ! 
               '  || ! git diff --exit-code HEAD -- Cargo.lock; then')
 SETUP = yaml.load((ROOT / 'actions/gate-setup/action.yml').read_text(), Loader=yaml.BaseLoader)
 SETUP_STEPS = SETUP['runs']['steps']
-RUN_STEP = yaml.load((ROOT / 'actions/gate-run/action.yml').read_text(), Loader=yaml.BaseLoader)['runs']['steps'][0]
+RUN_STEP = next(s for s in yaml.load((ROOT / 'actions/gate-run/action.yml').read_text(), Loader=yaml.BaseLoader)['runs']['steps']
+                if s['name'] == 'Gate')
 # First-party actions in storytold/craft-common-actions are always referenced at @main.
 OWN_ACTION_REV = 'main'
 UNREACHED_RS_REV = 'main'
@@ -483,6 +484,73 @@ class GateWorkflowTests(unittest.TestCase):
                     self.assertEqual(bool(actual), bool(name) and part == 'test')
 
 
+class LockfileInvariantTests(unittest.TestCase):
+    """The lockfile checks compare with HEAD, so a staged change to Cargo.lock fails them too."""
+    PR_LINT = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(), Loader=yaml.BaseLoader)
+
+    def check_run(self, steps, name):
+        return next(s['run'] for s in steps if s.get('name') == name)
+
+    def test_the_plain_lockfile_checks_compare_with_head(self):
+        for job in ('build', 'gate'):
+            with self.subTest(job=job):
+                steps = [s for s in JOBS[job]['steps'] if s.get('name') == 'Lockfile unchanged']
+                self.assertTrue(steps)
+                for s in steps:
+                    self.assertEqual(s['run'], 'git diff --exit-code HEAD -- Cargo.lock')
+        runs = [s['run'] for j in self.PR_LINT['jobs'].values() for s in j['steps'] if s.get('name') == 'Lockfile unchanged']
+        self.assertEqual(runs, ['git diff --exit-code HEAD -- Cargo.lock'])
+
+    def test_the_build_checks_the_lockfile_after_the_after_archive_command(self):
+        names = [s.get('name') for s in JOBS['build']['steps']]
+        after = names.index('Lockfile unchanged after the after-archive command')
+        self.assertGreater(after, names.index('After the archive'))
+        self.assertEqual(JOBS['build']['steps'][after]['run'], 'git diff --exit-code HEAD -- Cargo.lock')
+
+    def test_a_staged_lockfile_change_fails_the_check(self):
+        command = 'git diff --exit-code HEAD -- Cargo.lock'
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                               cwd=directory, check=True, capture_output=True)
+            lock = Path(directory, 'Cargo.lock')
+            lock.write_text('version = 4\n')
+            git('init', '-q')
+            git('add', 'Cargo.lock')
+            git('commit', '-q', '-m', 'lock')
+            def check(text):
+                return subprocess.run(['bash', '-c', text], cwd=directory, capture_output=True).returncode
+            self.assertEqual(check(command), 0)
+            lock.write_text('version = 4\n# changed\n')
+            git('add', 'Cargo.lock')
+            self.assertNotEqual(check(command), 0)
+            # The old, unstaged-only check passed this same state.
+            self.assertEqual(check('git diff --exit-code -- Cargo.lock'), 0)
+
+
+class GateCommandTests(unittest.TestCase):
+    STEP = RUN_STEP
+
+    def run_gate(self, command):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory, 'ran')
+            status, out, _, _ = run_script(self.STEP['run'], {'GATE': command.replace('MARK', f"touch '{marker}'"),
+                                                              'GATE_TIMEOUT': '0'}, directory)
+            return status, out, marker.exists()
+
+    def test_a_whitespace_only_command_is_refused(self):
+        for command in ('   ', '\n\t', ' \n '):
+            with self.subTest(command=repr(command)):
+                status, out, ran = self.run_gate(command)
+                self.assertEqual(status, 1, out)
+                self.assertIn('::error::', out)
+                self.assertFalse(ran)
+
+    def test_a_command_with_words_runs(self):
+        status, out, ran = self.run_gate('MARK')
+        self.assertEqual((status, ran), (0, True), out)
+
+
 class GateTimeoutTests(unittest.TestCase):
     STEP = RUN_STEP
 
@@ -775,7 +843,7 @@ class GitStallTests(unittest.TestCase):
                     ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=directory,
                     capture_output=True, text=True, timeout=60,
                     env={**os.environ, 'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}', 'CALLS': str(log),
-                         'FAILURES': str(failures), 'HEAD_SHA': '1' * 40, 'BRANCH': 'main'})
+                         'FAILURES': str(failures), 'HEAD_SHA': '1' * 40, 'BASE_SHA': '2' * 40, 'BRANCH': 'main'})
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                 fetches = log.read_text(encoding='utf-8').splitlines()
                 self.assertEqual(fetches, [fetches[0]] * calls)
@@ -784,6 +852,8 @@ class GitStallTests(unittest.TestCase):
     def test_the_pull_request_lint_recovers_when_the_failed_fetch_completed_the_history(self):
         workflow = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
         run = next(s for s in workflow['jobs']['lint']['steps'] if s.get('id') == 'merge')['run']
+        # Bash before 4.4 ends the step at an empty array under `set -u`. Newer versions do not show it.
+        self.assertNotRegex(run, r'(?<!\+)"\$\{unshallow\[@\]\}"')
         real = shutil.which('git')
         # The real git, but the first fetch reports a failure after it has fetched everything. The
         # command after the fetch ends the script with 7.
@@ -815,7 +885,8 @@ class GitStallTests(unittest.TestCase):
                 ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=clone,
                 capture_output=True, text=True, timeout=60,
                 env={**env, 'PATH': f'{tools}{os.pathsep}{env["PATH"]}', 'CALLS': str(log), 'REAL_GIT': real,
-                     'HEAD_SHA': call('-C', str(source), 'rev-parse', 'HEAD'), 'BRANCH': 'main'})
+                     'HEAD_SHA': call('-C', str(source), 'rev-parse', 'HEAD'),
+                     'BASE_SHA': call('-C', str(source), 'rev-parse', 'HEAD'), 'BRANCH': 'main'})
             self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
             self.assertEqual(['--unshallow' in line.split() for line in log.read_text(encoding='utf-8').splitlines()],
                              [True, False])
@@ -1115,6 +1186,20 @@ class WarmSplitTests(unittest.TestCase):
         trim = next(s for s in JOBS['warm-merge']['steps'] if s.get('name') == 'Trim the cache entry to this build')
         self.assertEqual(trim['if'], "env.CRAFT_CACHE_UNITS != '' && steps.unpack.outputs.skip == 'false'")
         self.assertEqual(trim['continue-on-error'], 'true')
+
+    def test_the_merge_leg_records_the_files_that_the_warm_legs_modified(self):
+        legs = graph(cache_workspace_crates=True, **SPLIT)
+        warm = leg(legs, 'cache warm 1/3 (ubuntu-24.04)')
+        names = [name for name, _, _ in warm]
+        order = [names.index(name) for name in ('Gate', 'Record the modified files', 'Add the list of modified files',
+                                                "Upload the build's files")]
+        self.assertEqual(order, sorted(order))
+        merge = leg(legs, 'cache warm (ubuntu-24.04)')
+        self.assertEqual(ran(merge, 'Record the cache commit')[0]['modified-lists'],
+                         ran(merge, "Download the warm legs' files")[0]['path'])
+        warm = leg(graph(**SPLIT), 'cache warm 1/3 (ubuntu-24.04)')
+        self.assertIsNone(ran(warm, 'Record the modified files'))
+        self.assertIsNone(ran(warm, 'Add the list of modified files'))
 
     def test_the_merge_leg_saves_in_an_explicit_step_only_after_a_merge(self):
         steps = JOBS['warm-merge']['steps']
@@ -2025,7 +2110,9 @@ class WarmSplitTests(unittest.TestCase):
         pack = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Pack the build's files")['run']
         pack = pack.replace(LOCK_CHECK, 'if false; then')
         mark = next(s for s in JOBS['warm']['steps'] if s.get('name') == "Mark the build's start")['run']
-        work, runner = Path(temp, leg, 'work'), Path(temp, leg, 'runner')
+        # Cargo and the mark step give the target directory without symlinks; macOS has one in $TMPDIR.
+        folder = Path(temp, leg).resolve()
+        work, runner = folder / 'work', folder / 'runner'
         (work / 'target').mkdir(parents=True)
         (work / '.ci-cache-meta').mkdir()
         (work / '.ci-cache-meta/commit').write_text(base)
@@ -2109,6 +2196,27 @@ class WarmSplitTests(unittest.TestCase):
                           {'debug/app': ('cached', 1), 'debug/new': ('new', 500)}, units=units)
             with tarfile.open(Path(temp, 'in/gate-warm-ubuntu-24.04-1/warm.tar')) as tar:
                 self.assertCountEqual([m.name.removeprefix('./') for m in tar], ['debug/app', 'debug/new'])
+
+    def test_packing_leaves_out_extended_attributes(self):
+        import tarfile
+        # macOS tar stores them as an extra `._<name>` file unless COPYFILE_DISABLE is set.
+        with tempfile.TemporaryDirectory() as temp:
+            leg = 'gate-warm-macos-26-1'
+            tools, log = Path(temp, 'tools'), Path(temp, 'log')
+            tools.mkdir()
+            # On macOS the packed file has an attribute; elsewhere only the variable can be checked.
+            (tools / 'tar').write_text('#!/bin/sh\nset -e\necho "disable=$COPYFILE_DISABLE" >> "$TAR_LOG"\n'
+                                       'if [ "$(uname)" = Darwin ]; then /usr/bin/xattr -w craft.test value "$PACKED"; fi\n'
+                                       'exec "$REAL_TAR" "$@"\n')
+            (tools / 'tar').chmod(0o755)
+            with patch.dict(os.environ, {'PATH': f"{tools}{os.pathsep}{os.environ['PATH']}", 'TAR_LOG': str(log),
+                                         'PACKED': str(Path(temp, leg, 'work/target/debug/app')),
+                                         'REAL_TAR': shutil.which('tar')}):
+                os.environ.pop('COPYFILE_DISABLE', None)
+                self.pack_leg(temp, leg, {'debug/app': ('app', 500)})
+            self.assertEqual(log.read_text(), 'disable=1\n')
+            with tarfile.open(Path(temp, 'in', leg, 'warm.tar')) as tar:
+                self.assertEqual([m.name.removeprefix('./') for m in tar], ['debug/app'])
 
     def test_packing_includes_old_outputs_of_changed_build_script_directories(self):
         import tarfile
@@ -2319,7 +2427,7 @@ class WarmSplitTests(unittest.TestCase):
             self.assertEqual((target / 'debug/app-1').read_bytes(), b'newer')
 
     def merge(self, temp, base=OLD, units=True, shards=2, entry='123', output=True, report_skip=True):
-        out = Path(temp, 'out')
+        out = Path(temp).resolve() / 'out'
         out.mkdir(exist_ok=True)
         (out / '.ci-cache-meta').mkdir(exist_ok=True)
         (out / '.ci-cache-meta/commit').write_text(base)
@@ -3250,6 +3358,14 @@ class ShardInputTests(unittest.TestCase):
                 self.assertEqual((status, outputs), (1, []))
                 self.assertIn(message, out)
 
+    def test_a_whitespace_only_shard_command_is_refused_like_an_empty_one(self):
+        for shard in ('', '  ', ' \t\n '):
+            with self.subTest(shard=shard):
+                status, out, outputs = self.run_step(shard=shard)
+                self.assertEqual((status, outputs), (1, []))
+                self.assertIn('test-shards needs shard-command', out)
+        self.assertEqual(self.run_step(shard='cargo nextest run')[0], 0)
+
     def test_an_archive_without_shards_is_an_error(self):
         # The select job runs for an archive-command alone, so the step can refuse it.
         self.assertIn("inputs.archive-command != ''", JOBS['select']['if'])
@@ -3264,6 +3380,22 @@ class ShardInputTests(unittest.TestCase):
         self.assertEqual(outputs, ['shards=[1,2,3]'])
         self.assertEqual(self.run_step('1')[2], ['shards=[1]'])
         self.assertNotIn('exclude', JOBS['select']['outputs'])
+
+    def test_the_shards_are_a_json_list_where_seq_ends_its_output_with_the_separator(self):
+        with tempfile.TemporaryDirectory() as tools:
+            # The seq of macOS: a separator also follows the last number.
+            Path(tools, 'seq').write_text('#!/bin/bash\nend=$\'\\n\'\nif [ "${1:0:2}" = -s ]; then end=${1:2}; shift; fi\n'
+                                          'for ((n = $1; n <= $2; n++)); do printf "%s%s" "$n" "$end"; done\n')
+            Path(tools, 'seq').chmod(0o755)
+            path = tools + os.pathsep + os.environ['PATH']
+            probe = subprocess.run(['seq', '-s,', '1', '3'], env={**os.environ, 'PATH': path}, capture_output=True, text=True)
+            self.assertEqual(probe.stdout, '1,2,3,')
+            with patch.dict(os.environ, PATH=path):
+                for shards in (1, 3, 12):
+                    with self.subTest(shards=shards):
+                        status, out, outputs = self.run_step(str(shards))
+                        self.assertEqual(status, 0, out)
+                        self.assertEqual(json.loads(outputs[0].removeprefix('shards=')), list(range(1, shards + 1)))
 
     def test_rejects_what_cannot_run(self):
         for case, message in ((dict(shards='2.5'), 'whole number'), (dict(shards='-1'), 'whole number'),
@@ -3703,13 +3835,23 @@ class ShardEnvironmentTests(unittest.TestCase):
 class ResultTests(unittest.TestCase):
     STEP = next(s for s in JOBS['result']['steps'] if s.get('name') == 'Every leg passed')
 
-    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', ran='', log=False):
+    def run_step(self, markers, os='ubuntu-24.04', shards='3', build='false', ran='', log=False, select='success'):
         with tempfile.TemporaryDirectory() as directory:
             for marker, leg_status in markers.items():
                 Path(directory, marker).write_text(leg_status + '\n')
             status, out, _, _ = run_script(self.STEP['run'], {'RESULT': directory, 'OS': os, 'SHARDS': shards,
-                                                              'BUILD': build, 'RAN': ran})
+                                                              'BUILD': build, 'RAN': ran, 'SELECT_RESULT': select})
             return (status, re.findall(r'::error::(.*)', out)) + ((out,) if log else ())
+
+    def test_a_select_that_did_not_pass_fails_the_result_at_once(self):
+        # The legs' markers all passed, but the selection that chose them did not: nothing is trusted.
+        shards = {f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)}
+        for select in ('failure', 'cancelled', ''):
+            with self.subTest(select=select):
+                status, errors = self.run_step(shards, select=select)
+                self.assertEqual(status, 1)
+                self.assertEqual(len(errors), 1)
+                self.assertIn('select did not pass', errors[0])
 
     def test_passes_when_every_shard_passed(self):
         self.assertEqual(self.run_step({f'gate-shard-ubuntu-24.04-{k}': 'success' for k in (1, 2, 3)}), (0, []))

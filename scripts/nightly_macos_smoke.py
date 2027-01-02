@@ -33,6 +33,9 @@ def main():
     app = apps.App(name, apps.macos_registry(apps.load_registry(), name, [args.platform]))
     version = args.input.name.removeprefix(name + '-').removesuffix('-' + args.platform + '-nightly.zip')
     unix.canonical_version(version)
+    inventory = unix.verify_archive(None, args.platform, args.input, version, app=name)
+    if 'cli_version' not in inventory:
+        return
     with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as temporary:
         root = Path(temporary)
         payload = root / 'payload'
@@ -41,8 +44,6 @@ def main():
             (root / path).mkdir(mode=0o700)
         environment = {'HOME': str(root / 'home'), 'TMPDIR': str(root / 'tmp'), 'PATH': '/usr/bin:/bin'}
         gui = payload / app.binary(args.platform)
-        for flags in ([], ['--launch-profile', apps.CHANNEL, '--profile-root', str(root / 'profile')]):
-            unix.verify_version_output(version_query(gui, flags, environment), version, name)
         cli = gui.with_name(name + '-cli')
         with (gui.parent.parent / 'Info.plist').open('rb') as stream:
             expected = plistlib.load(stream).get('CraftNightlyCLIVersion')

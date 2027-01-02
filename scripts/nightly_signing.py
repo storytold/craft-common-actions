@@ -3,7 +3,8 @@
 
 Windows Authenticode changes the executable and ZIP. Receipts bind the original
 build hash, immutable identity, defining tooling and final signed package hash.
-Linux uses the existing release OpenPGP detached .asc route. Mac signs and notarizes the app bundle using the reviewed app entitlements.
+Linux uses the existing release OpenPGP detached .asc route. Mac delegates only
+to a reviewed app-owned adapter; missing adapters/configuration are refusals.
 """
 import argparse
 import hashlib
@@ -12,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import tempfile
@@ -32,6 +32,8 @@ AZURE_SECRETS = ('AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET',
 # Longest exact Windows publisher subject the native signer accepts; release
 # policy validation uses the same bound so a bad subject refuses before artifact work.
 WINDOWS_PUBLISHER_SUBJECT_MAX = 1024
+# The shared script, from this tooling checkout's own commit: the app carries no Windows signer.
+WINDOWS_SIGNER = Path(__file__).resolve().parents[1]/'actions/setup-windows-signing/sign.ps1'
 APPLE_SECRETS = ('APPLE_CERTIFICATE', 'APPLE_CERTIFICATE_PASSWORD', 'KEYCHAIN_PASSWORD',
                  'APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID')
 # Never handed to verification tools; signing calls alone receive their own credentials.
@@ -50,21 +52,8 @@ def command(argv, *, stdin=None, env=None, timeout=3900):
     n.require(arguments and arguments[0] in tools, 'unreviewed signing executable')
     n.require(all(not any(char in value for char in '\0\r\n') for value in arguments),
               'signing arguments contain control characters')
-    if arguments[:2] == ['/bin/bash', str(MAC_SIGN_SCRIPT)]:
-        with subprocess.Popen(arguments, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as process:
-            try:
-                stdout, stderr = process.communicate(timeout=timeout)
-            except BaseException:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass  # The entire group exited as the timeout fired.
-                raise
-            result = subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
-            result.check_returncode()
-    else:
-        result = subprocess.run(arguments, input=stdin, env=env, check=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+    result = subprocess.run(arguments, input=stdin, env=env, check=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     n.require(len(result.stdout) <= n.MAX_JSON_BYTES and len(result.stderr) <= n.MAX_JSON_BYTES,
               'signing tool output exceeds bound')
     return result.stdout.decode('utf-8-sig').strip()
@@ -178,13 +167,16 @@ def require_config(platform, environment):
 
 def adapter(platform, source):
     source = n.owned_path(source)
-    required = {'windows-x86_64': ('packaging/windows/sign.ps1',),
-                'macos-aarch64': ('packaging/macos/entitlements.plist',),
+    required = {'windows-x86_64': (),
+                'macos-aarch64': ('packaging/macos/nightly.sh', 'packaging/macos/nightly-sign.sh',
+                                  'packaging/macos/import-cert.sh'),
                 'linux-x86_64': ('.github/nightly-linux-signing-key.asc',)}['macos-aarch64' if platform == 'macos-x86_64' else platform]
     for name in required:
         path = n.owned_path(source/name)
         n.require(path.is_file() and not path.is_symlink() and source in path.resolve().parents,
                   'missing actual reviewed signing adapter/configuration: '+name)
+    if platform == 'windows-x86_64':
+        n.require(WINDOWS_SIGNER.is_file() and not WINDOWS_SIGNER.is_symlink(), 'missing shared Windows signing script')
     return True
 
 
@@ -193,7 +185,7 @@ def producer_adapter(platform, source):
     n.require(platform in ('macos-aarch64', 'macos-x86_64'), 'unsupported macOS producer adapter')
     source = n.owned_path(source)
     script = n.owned_path(source / 'packaging/macos/nightly.sh')
-    n.require(script.is_file() and source in script.resolve().parents,
+    n.require(script.is_file() and not script.is_symlink() and source in script.resolve().parents,
               'missing macOS producer packaging/macos/nightly.sh')
     return True
 
@@ -286,21 +278,14 @@ def hardened_runtime(details):
 
 
 MAC_SIGN_TIMEOUT = 5400
-MAC_SIGN_SCRIPT = Path(__file__).with_name('nightly_signing_macos.sh').resolve()
 
 
 def sign_mac(platform, source, archive, output, environment):
-    name = apps.current_name(environment)
-    app = apps.App(name, apps.macos_registry(apps.load_registry(), name, [platform]))
-    with tempfile.TemporaryDirectory(dir=n.owned_path(environment['RUNNER_TEMP']), prefix='nightly-macos.') as temporary:
-        try:
-            command(['/bin/bash', MAC_SIGN_SCRIPT, app.binary(platform), name + '-cli',
-                     Path(source).resolve()/'packaging/macos/entitlements.plist', '--input', Path(archive).resolve(),
-                     '--output', Path(output).resolve(), temporary], env=environment, timeout=MAC_SIGN_TIMEOUT)
-        finally:
-            for keychain in Path(temporary).glob('craft-signing.*/signing.keychain-db'):
-                subprocess.run(['/usr/bin/security', 'delete-keychain', str(keychain)], check=True,
-                               env=verification_env(environment), timeout=30, capture_output=True)
+    """Use only the protected app's reviewed signer, including nested helpers and entitlements."""
+    adapter(platform, source)
+    command(['/bin/bash', Path(source).resolve()/'packaging/macos/nightly-sign.sh',
+             '--arch', apps.PLATFORMS[platform][1], '--input', Path(archive).resolve(),
+             '--output', Path(output).resolve()], env=environment, timeout=MAC_SIGN_TIMEOUT)
 
 
 def verify_mac_signature(signed_path, identifier, team, clean):
@@ -524,13 +509,17 @@ def verify_oci_signature(public_key, signature, manifest, expected_reference, fi
 
 
 def sign_windows(source, archive, output, environment, version):
+    app = apps.current()
     with tempfile.TemporaryDirectory(prefix='nightly-sign-', dir=n.owned_path(environment['RUNNER_TEMP'])) as temporary:
         payload = windows_unpack(archive, Path(temporary)/'payload')
         unsigned_members = {path.name for path in payload.iterdir()}
         command(['pwsh', '-NoProfile', '-File', Path(__file__).with_name('nightly_signing_windows.ps1').resolve(),
-                 '-Mode', 'sign', '-Root', payload, '-Signer', Path(source).resolve()/'packaging/windows/sign.ps1',
+                 '-Mode', 'sign', '-Root', payload, '-Signer', WINDOWS_SIGNER,
                  '-ExpectedPublisher', environment['NIGHTLY_WINDOWS_PUBLISHER_SUBJECT'], '-ExpectedVersion', version,
-                 '-ExeName', windows_names()[0], '-CliName', apps.current_name() + '-cli.exe', '-ProductName', windows_names()[1]], env=environment)
+                 '-ExeName', windows_names()[0], '-CliName', apps.current_name() + '-cli.exe', '-ProductName', windows_names()[1]],
+                # signtool /d and /du, as each app's own script had them: its name and repository.
+                env={**environment, 'CRAFT_SIGN_PRODUCT': app.display,
+                     'CRAFT_SIGN_URL': 'https://github.com/'+app.repository})
         n.require({path.name for path in payload.iterdir()} == unsigned_members,
                   'Windows signing changed the package inventory')
         signer = windows_verify(payload, environment, version)
@@ -613,8 +602,9 @@ def main():
                   'unsigned bytes differ from independent build output')
         # Optional: without --pending the app's registry row is the producer contract.
         pending = pending_metadata(args.pending)
+        inventory = {}
         if args.platform in ('linux-x86_64', 'macos-aarch64', 'macos-x86_64'):
-            u.verify_archive(pending, args.platform, args.archive, args.version, app=apps.current_name())
+            inventory = u.verify_archive(pending, args.platform, args.archive, args.version, app=apps.current_name())
         output = n.owned_path(args.output)
         receipt_directory = n.owned_path(args.receipt_directory)
         n.require(not output.exists() and output.name == asset, 'final signed output must be new and exact-named')
@@ -625,6 +615,9 @@ def main():
             sign_mac(args.platform, args.source, args.archive, output, dict(os.environ))
             with tempfile.TemporaryDirectory(prefix='nightly-mac-verify-', dir=n.owned_path(os.environ['RUNNER_TEMP'])) as temporary:
                 signer = mac_verify(output, args.version, pending, os.environ, Path(temporary)/'payload', args.platform)
+            if 'cli_version' in inventory:
+                final_inventory = u.verify_archive(pending, args.platform, output, args.version, app=apps.current_name())
+                n.require(final_inventory.get('cli_version') == inventory['cli_version'], 'Mac signer dropped or changed CLI inventory')
         n.require(sha(args.archive) == args.unsigned_sha256, 'original unsigned build bytes changed during signing')
         final = sha(output)
         if args.platform != 'linux-x86_64': n.require(final != args.unsigned_sha256, 'signing did not change package; unsigned fallback refused')

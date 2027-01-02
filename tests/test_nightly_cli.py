@@ -48,6 +48,21 @@ class NightlyCliTests(unittest.TestCase):
             build.assert_called_once_with('studio', '')
             copy.assert_called_once()
 
+    def test_freebsd_cli_build_can_be_handed_to_the_packaging_guest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / 'studio-cli'
+            binary.write_bytes(b'compiled cli fixture')
+            binary.chmod(0o755)
+            output = root / 'studio-version-freebsd-aarch64-cli'
+            with patch.object(sys, 'argv', ['nightly_cli.py', 'freebsd', '--freebsd-output', str(output)]), \
+                    patch.dict(os.environ, {'APP': 'studio', 'NIGHTLY_CLI': 'true', 'CARGO_BUILD_TARGET': 'aarch64-unknown-freebsd'}, clear=True), \
+                    patch.object(cli, 'build_cli', return_value=(binary, '1.2.3')) as build:
+                cli.main()
+            build.assert_called_once_with('studio', 'aarch64-unknown-freebsd')
+            self.assertEqual(output.read_bytes(), binary.read_bytes())
+            self.assertTrue(os.access(output, os.X_OK))
+
     def test_ordinary_archives_keep_the_gui_and_one_current_cli_across_rebuilds(self):
         for suffix, location in (('.tar.gz', ''), ('.zip', ''), ('.zip', 'Studio Nightly.app/Contents/MacOS/')):
             with self.subTest(suffix=suffix, location=location), tempfile.TemporaryDirectory() as temporary:

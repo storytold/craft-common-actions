@@ -34,7 +34,7 @@ class FreeBSDRunTests(unittest.TestCase):
     def run_vm(self, *, command="", fail_test=0, package="valid", package_check=True,
                skip_tests=False, fonts=False, require_fonts=False, fail_build=False, arch="x86_64", restore_failed=False, checkpoint_failed=False,
                cross_env=None, root=False, build_extra_args="", test_extra_args="", build_jobs="4",
-               runner=None, members=None, git_cli="false"):
+               runner=None, members=None, git_cli="false", package_app="", programs=("app", "app-cli")):
         if cross_env is None:
             cross_env = arch == "aarch64"
         inputs = {key: value.get("default", "") for key, value in DATA["on"]["workflow_call"]["inputs"].items()}
@@ -47,6 +47,7 @@ class FreeBSDRunTests(unittest.TestCase):
             "cargo-build-extra-args": build_extra_args,
             "cargo-test-extra-args": test_extra_args,
             "cargo-git-fetch-with-cli": git_cli,
+            "package-app": package_app,
         })
         if runner is not None:
             inputs["test-runner"] = runner
@@ -67,7 +68,7 @@ class FreeBSDRunTests(unittest.TestCase):
             return script.replace('. "$HOME/.cargo/env"', ': # isolated cargo/rustc shims')
 
         with tempfile.TemporaryDirectory(prefix="shared-freebsd-test-") as directory:
-            work = Path(directory)
+            work = Path(directory).resolve()
             tools = work / "tools"
             tools.mkdir()
             if fonts:
@@ -111,6 +112,14 @@ fi
                 path = tools / tool
                 path.write_text("#!/bin/sh\nexit 0\n")
                 path.chmod(0o755)
+            # Like strip(1), it writes the same bytes for the same program each time.
+            strip = tools / "strip"
+            strip.write_text("""#!/bin/sh
+set -eu
+for file; do tr -d p < "$file" > "$file.stripped"; mv "$file.stripped" "$file"; done
+case "$PACKAGE_MODE" in strip-fails*) exit 1 ;; esac
+""")
+            strip.chmod(0o755)
             if root:
                 # A root guest: record the user switch, then run the tests as before.
                 shims = {"id": '[ "$1" = -u ] && echo 0 || exit 1',
@@ -127,6 +136,8 @@ fi
                 path.write_text("""#!/bin/bash
 set -euo pipefail
 touch package-ran
+echo "$*" > package-args
+if [ "$PACKAGE_MODE" = recompiled ]; then echo again >> guest/craft-target/release/app-cli; fi
 printf '%s\\n' "$CARGO_BUILD_JOBS" >> "$PWD/jobs.log"
 printf 'package|%s|%s|%s\\n' "${CRAFT_FONTS_DIR-}" "${CRAFT_FONTS_REQUIRED-}" package >> "$PWD/package.log"
 case "$PACKAGE_MODE" in
@@ -136,7 +147,33 @@ esac
 mkdir -p dist/release stage/bin
 echo fixture > stage/bin/app
 target_arch="${TARGET_ARCH:-x86_64}"
+if [ "${1-}" = --skip-build ]; then
+  compiled=guest/craft-target/release
+  cp "$compiled/app" "$compiled/app-cli" stage/bin/
+  case "$PACKAGE_MODE" in
+    stripped|strip-fails-packaged) strip stage/bin/app stage/bin/app-cli || true ;;
+    wrong-program) echo other > stage/bin/app ;;
+    wrong-cli) echo other > stage/bin/app-cli ;;
+    swapped) cp "$compiled/app" stage/bin/app-cli; cp "$compiled/app-cli" stage/bin/app ;;
+    no-cli) rm stage/bin/app-cli ;;
+    cli-folder) rm stage/bin/app-cli; mkdir stage/bin/app-cli ;;
+    cli-symlink) ln -sf app stage/bin/app-cli ;;
+    hard-link) mkdir stage/lib; ln stage/bin/app stage/lib/app; ln stage/bin/app-cli stage/lib/app-cli ;;
+    launcher) mkdir stage/lib; mv stage/bin/app stage/lib/app; echo 'exec ../lib/app' > stage/bin/app ;;
+    other-elf) mkdir stage/lib; printf '\\177ELF other' > stage/lib/app ;;
+  esac
+fi
 tar -czf "dist/release/app-freebsd-$target_arch.tar.gz" stage
+if [ "$PACKAGE_MODE" = replaced-entry ]; then
+  tar -cf twice.tar stage
+  echo 'exec other' > stage/bin/app
+  tar -rf twice.tar stage/bin/app
+  gzip -c twice.tar > "dist/release/app-freebsd-$target_arch.tar.gz"
+fi
+if [ "$PACKAGE_MODE" = second-no-cli ]; then
+  rm stage/bin/app-cli
+  tar -czf "dist/release/other-freebsd-$target_arch.tar.gz" stage
+fi
 if [ "$PACKAGE_MODE" = corrupt ]; then
   echo corrupt > "dist/release/app-freebsd-$target_arch.tar.gz"
 elif [ "$PACKAGE_MODE" = second-corrupt ]; then
@@ -164,6 +201,9 @@ fi
                 path = work / "guest/craft-target" / profile
                 path.mkdir(parents=True)
                 (path / "partial").write_text("incomplete cache transfer")
+            if package_app:
+                for name in programs:
+                    (work / "guest/craft-target/release" / name).write_text(name)
             result = subprocess.run(["/bin/sh", "-c", render(BUILD_TEMPLATE)], cwd=work, env=env,
                                     text=True, capture_output=True, timeout=15)
             if result.returncode == 0 and package_check:
@@ -181,7 +221,8 @@ fi
             transports = (work / "transport.log").read_text().splitlines() if (work / "transport.log").exists() else []
             metadata_log = work / "metadata-args.jsonl"
             metadata = [json.loads(line) for line in metadata_log.read_text().splitlines()] if metadata_log.exists() else []
-            outcome = dict(jobs=jobs, transports=transports, metadata=metadata, admin=admin, work=str(work), targets=targets, package_log=package_log, remaining=remaining, code=result.returncode, packaged=(work / "package-ran").exists(),
+            package_args = (work / "package-args").read_text().strip() if (work / "package-args").exists() else None
+            outcome = dict(package_args=package_args, jobs=jobs, transports=transports, metadata=metadata, admin=admin, work=str(work), targets=targets, package_log=package_log, remaining=remaining, code=result.returncode, packaged=(work / "package-ran").exists(),
                            log=log, args=args, injected=(work / "injected").exists(), output=result.stdout + result.stderr)
             return outcome
 
@@ -373,22 +414,54 @@ fi
         self.assertIn("arch", matrix)
         expression = matrix["arch"].removeprefix("${{").removesuffix("}}").strip()
         expression = expression.replace("&&", "and").replace("||", "or").replace("inputs.host-build", "inputs.host_build")
+        expression = expression.replace("inputs.nightly-app", "inputs.nightly_app")
         for event in ("pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch"):
             for override in ("", '["aarch64"]', '["x86_64","aarch64"]'):
-                for host_build in (False, True):
-                    with self.subTest(event=event, override=override, host_build=host_build):
+                for host_build, nightly in ((False, ""), (True, ""), (False, "app"), (True, "app")):
+                    with self.subTest(event=event, override=override, host_build=host_build, nightly=nightly):
                         result = eval(expression, {"__builtins__": {}}, {
-                            "fromJSON": json.loads, "inputs": SimpleNamespace(architectures=override, host_build=host_build),
-                            "github": SimpleNamespace(event_name=event),
+                            "fromJSON": json.loads, "github": SimpleNamespace(event_name=event),
+                            "inputs": SimpleNamespace(architectures=override, host_build=host_build, nightly_app=nightly),
                         })
                         expected = json.loads(override) if override else (["x86_64"] if event.startswith("pull_request") else ["x86_64", "aarch64"])
-                        # With host-build, only the x86_64 tests and package need the guest.
-                        self.assertEqual(result, ["x86_64"] if host_build else expected)
+                        # With host-build, only the x86_64 tests and package need the guest. A nightly has a package for each.
+                        self.assertEqual(result, ["x86_64"] if host_build and not nightly else expected)
 
     def test_packaging_works_for_x86_64(self):
         result = self.run_vm(package="multiple")
         self.assertEqual(result["code"], 0, result)
         self.assertEqual(result["output"].count("stage/bin/app"), 2, result)
+
+    def test_programs_compiled_on_linux_are_packaged_and_not_compiled_again(self):
+        for app, package, programs, code, arguments in (
+                ("", "valid", (), 0, ""), ("app", "valid", ("app", "app-cli"), 0, "--skip-build"),
+                ("app", "recompiled", ("app", "app-cli"), 1, "--skip-build"), ("app", "valid", ("app",), 1, None),
+                ("app", "failed", ("app", "app-cli"), 43, "--skip-build"), ("app", "absent", ("app", "app-cli"), 1, "--skip-build")):
+            with self.subTest(app=app, package=package, programs=programs):
+                result = self.run_vm(package_app=app, package=package, programs=programs)
+                self.assertEqual((result["code"], result["package_args"]), (code, arguments), result)
+                self.assertEqual("changed the programs compiled on Linux" in result["output"], package == "recompiled", result)
+
+    def test_each_archive_has_to_contain_both_programs_compiled_on_linux(self):
+        missing = "error: dist/release/%s-freebsd-x86_64.tar.gz does not contain the %s compiled on Linux"
+        for package, errors in (
+                ("valid", []), ("stripped", []), ("strip-fails", []), ("multiple", []), ("hard-link", []), ("launcher", []),
+                ("strip-fails-packaged", [missing % ("app", "app"), missing % ("app", "app-cli")]),
+                ("wrong-program", [missing % ("app", "app")]), ("replaced-entry", [missing % ("app", "app")]), ("wrong-cli", [missing % ("app", "app-cli")]),
+                ("swapped", [missing % ("app", "app"), missing % ("app", "app-cli")]),
+                ("no-cli", [missing % ("app", "app-cli")]), ("cli-folder", [missing % ("app", "app-cli")]),
+                ("cli-symlink", [missing % ("app", "app-cli")]), ("second-no-cli", [missing % ("other", "app-cli")]),
+                ("other-elf", ["error: stage/lib/app in dist/release/app-freebsd-x86_64.tar.gz is not the program compiled on Linux"])):
+            with self.subTest(package=package):
+                result = self.run_vm(package_app="app", package=package)
+                self.assertEqual(result["code"], 1 if errors else 0, result)
+                self.assertEqual([line for line in result["output"].splitlines() if line.startswith("error:")], errors, result)
+
+    def test_archives_of_programs_compiled_in_the_vm_are_only_listed(self):
+        result = self.run_vm()
+        self.assertEqual(result["code"], 0, result)
+        self.assertIn("stage/bin/app", result["output"], result)
+        self.assertNotIn("app-cli", result["output"], result)
 
     def test_packaging_is_skipped_for_cross_compiled_aarch64(self):
         # package.sh builds for the guest's own architecture, which is always x86_64.
@@ -397,7 +470,8 @@ fi
                                  ("Build and validate the FreeBSD package", "")):
             with self.subTest(step=name):
                 step = next(step for step in STEPS if step.get("name") == name)
-                self.assertEqual(step["if"], "inputs.run-package-check && matrix.arch != 'aarch64'" + host_build)
+                self.assertEqual(step["if"].removesuffix(" && (matrix.part == 'all' || matrix.part == 'package')"),
+                                 "inputs.run-package-check && matrix.arch != 'aarch64'" + host_build)
 
     def test_vm_is_always_x86_64(self):
         # An emulated aarch64 guest compiles about 23 times slower than the KVM-accelerated x86_64 one (#33).
@@ -603,7 +677,8 @@ fi
         install = next(step for step in STEPS if step.get("name") == "Install cargo-nextest in the guest")
         names = [step.get("name") for step in STEPS]
         self.assertLess(names.index(install["name"]), names.index("Build and test"))
-        self.assertEqual(install["if"], "matrix.arch == 'x86_64' && !inputs.skip-tests && inputs.test-runner == 'nextest'")
+        self.assertEqual(install["if"],
+                         "matrix.arch == 'x86_64' && matrix.part != 'package' && !inputs.skip-tests && inputs.test-runner == 'nextest'")
 
     def run_install(self, digest):
         install = next(step for step in STEPS if step.get("name") == "Install cargo-nextest in the guest")

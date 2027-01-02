@@ -202,13 +202,20 @@ class ScaffoldFlatpakOciTests(unittest.TestCase):
         self.assertIn("--repo-url=oci+https://getartcraft.com", signed[1])
         waiting = self.bundle_commands(VERSION="1.2.3", SIGNING_FPR="ABCD", SIGNING_PUBKEY="/k.gpg", GNUPGHOME="/g")
         self.assertFalse(any(a.startswith("--repo-url") for a in waiting[1]))
-        unsigned = self.bundle_commands(VERSION="1.2.3")
-        self.assertEqual([c[0] for c in unsigned], ["build-bundle"])
-        self.assertFalse(any(a.startswith("--gpg-keys") for a in unsigned[0]))
         # A prerelease is still signed, with no update source.
         pre = self.bundle_commands(VERSION="1.3.0-rc.1", SIGNING_FPR="ABCD", SIGNING_PUBKEY="/k.gpg", GNUPGHOME="/g")
         self.assertIn("--gpg-keys=/k.gpg", pre[1])
         self.assertFalse(any(a.startswith("--repo-url") for a in pre[1]))
+
+    def test_the_scaffolded_script_leaves_a_build_without_a_key_unsigned(self):
+        # Flatpak bundles are built on Linux, so the script may expand an empty array as bash 4.4 does.
+        version = subprocess.run(["bash", "-c", 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"'],
+                                 capture_output=True, text=True, check=True).stdout.split()
+        self.assertGreaterEqual([int(part) for part in version], [4, 4], "bash 4.4 or newer is needed")
+        self.run_script()
+        unsigned = self.bundle_commands(VERSION="1.2.3")
+        self.assertEqual([c[0] for c in unsigned], ["build-bundle"])
+        self.assertFalse(any(a.startswith("--gpg-keys") for a in unsigned[0]))
 
     def test_a_commented_out_bundle_command_is_left_alone(self):
         commented = '# flatpak build-bundle --runtime-repo="$FLATHUB" "$WORK/old" "$OUT" "$APP_ID" stable\n'

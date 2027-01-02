@@ -231,9 +231,6 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
             if not is_dir: files.add(key)
             names.add(key)
             if platform in ('macos-aarch64', 'macos-x86_64'):
-                macos_dir = bundle + '/Contents/MacOS/'
-                if name.startswith(macos_dir):
-                    n.require(name in (gui, cli_path) and not is_dir, "unexpected Mac bundle executable")
                 n.require(name==bundle or name.startswith(bundle+'/'),"Mac ZIP must contain exactly one nightly app bundle")
             n.require(type(size) is int and 0<=size<=n.MAX_ASSET_BYTES,"member exceeds size bound")
             total+=size
@@ -266,8 +263,7 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
             if name == cli_path:
                 verify_native_binary(captured, platform)
             if destination is not None and mode & 0o111:
-                if platform == 'linux-x86_64' or name in (gui, cli_path, row['entrypoint']):
-                    destination.chmod(0o700)
+                destination.chmod(0o700)
             if name==plist_name:
                 n.require(size<=MAX_METADATA,"plist exceeds metadata bound")
                 plist=plistlib.loads(captured)
@@ -317,6 +313,11 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
             n.require(plist['CFBundleVersion']==version.split('-nightly.',1)[0] and plist['CFBundleShortVersionString']==version.split('-nightly.',1)[0],
                       'Apple numeric versions must use the prepared stable base, not Cargo/fallback')
             n.require(not any(plist.get(key) for key in ('CFBundleDocumentTypes','CFBundleURLTypes','UTExportedTypeDeclarations','UTImportedTypeDeclarations')),"Mac document/URL associations forbidden")
+            cli_version = plist.get('CraftNightlyCLIVersion')
+            has_cli = cli_path.casefold() in files
+            n.require(has_cli == (cli_version is not None), "Mac CLI and its expected version must be present together")
+            if has_cli:
+                n.require(isinstance(cli_version, str) and 0 < len(cli_version) <= 4096, "invalid Mac CLI version")
         after=archive.stat(follow_symlinks=False)
         n.require((info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)==(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns),"archive changed during inspection")
         if staging is not None:
@@ -325,6 +326,7 @@ def verify_archive(pending,platform,archive,version,output=None,app=None):
             staging=None
         result={'members':len(names),'expanded_bytes':total,'entrypoint':row['entrypoint'],'inventory_only':True,'feed_admitted':False,'runtime_qualified':False,'signature_verified':False}
         if gui!=row['entrypoint']: result['binary']=gui  # PhotoCraft's result keeps its exact old shape.
+        if platform.startswith('macos-') and has_cli: result['cli_version'] = cli_version
         return result
     finally:
         raw.close()

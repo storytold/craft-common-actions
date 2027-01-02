@@ -16,6 +16,9 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+import gnu_tools  # noqa: E402
+
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 ACTION_YML = ROOT / "actions/arch-package/action.yml"
 ARCH_SCRIPT = ROOT / "actions/arch-package/arch-package.sh"
@@ -35,10 +38,7 @@ class ArchWorkflowTests(unittest.TestCase):
         jobs = self.data["jobs"]
         self.assertIn("arch", jobs)
         arch_job = jobs["arch"]
-        self.assertEqual(
-            arch_job["if"],
-            "${{ inputs.photocraft-024-draft-id == '' && (inputs.has-arch) }}",
-        )
+        self.assertEqual(arch_job["if"], "inputs.has-arch")
         self.assertEqual(arch_job["needs"], ["version", "linux"])
         self.assertEqual(arch_job["runs-on"], "ubuntu-24.04")
         self.assertEqual(arch_job["strategy"]["matrix"]["arch"], ["x86_64", "aarch64"])
@@ -516,6 +516,10 @@ exit 0
                 (tar_root / "share/applications/aaa.myapp.tools.desktop").write_text(
                     "[Desktop Entry]\nName=More Tools\nExec=myapp-cli --help\n"
                 )
+                # Modes that the package has to change.
+                (tar_root / "bin/myapp").chmod(0o700)
+                (tar_root / "bin/myapp-cli").chmod(0o610)
+                (tar_root / "share/icons/hicolor/256x256/apps/ai.storyteller.myapp.png").chmod(0o600)
                 if conflict:
                     extra = tar_root / conflict
                     if conflict.startswith("share/doc/"):
@@ -546,23 +550,21 @@ exit 0
                     "#!/bin/bash\n"
                     "set -euo pipefail\n"
                     "cp PKGBUILD \"$MOCK_CAPTURE/PKGBUILD\"\n"
-                    "source PKGBUILD\n"
+                    "source ./PKGBUILD\n"
                     "pkgdir=\"$MOCK_CAPTURE/pkgdir\"\n"
                     "package\n"
                     "touch \"myapp-1.2.3-1-x86_64.pkg.tar.zst\"\n"
                 )
                 tools = self._setup_mock_tools(tmp_path / f"tools-{name_tag}", makepkg_body=makepkg_body)
                 (tools / "tar").unlink()
-                # macOS BSD realpath lacks GNU -e; shim it for local test runs.
-                if subprocess.run(["realpath", "-e", "/"], capture_output=True).returncode != 0:
-                    rp = tools / "realpath"
-                    rp.write_text("#!/usr/bin/env python3\nimport os, sys\nargs=[a for a in sys.argv[1:] if a not in ('-e','-m','--')]\nprint(os.path.realpath(args[0]))\n")
-                    os.chmod(rp, 0o755)
+                gnu_tools.add_missing(tools, "cp", "realpath")
                 res = subprocess.run(
                     [str(ARCH_SCRIPT), str(tarball), "x86_64", str(tmp_path / f"out-{name_tag}")],
                     capture_output=True,
                     text=True,
                     env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "MOCK_CAPTURE": str(capture)},
+                    # A stricter umask takes the group's execute bit from the unpacked bin/myapp-cli.
+                    umask=0o022,
                 )
                 if reject:
                     self.assertNotEqual(res.returncode, 0, res.stdout)
@@ -586,6 +588,9 @@ exit 0
             self.assertIn("provides=(myapp-nightly=0.24.0nightly.20261124.100.1.gaaaaaaaaaaaa-1)", nightly_pkgbuild)
             self.assertIn("conflicts=(myapp-nightly myapp-nightly-bin myapp-nightly-git)", nightly_pkgbuild)
             self.assertEqual(stable_files & nightly_files, set(), f"colliding files: {stable_files & nightly_files}")
+            for name, mode in (("bin/myapp-nightly", 0o755), ("bin/myapp-nightly-cli", 0o755),
+                               ("share/icons/hicolor/256x256/apps/ai.storyteller.myapp.nightly.png", 0o644)):
+                self.assertEqual((nightly_pkgdir / "usr" / name).stat().st_mode & 0o777, mode, name)
             self.assertIn("usr/share/icons/hicolor/256x256/apps/ai.storyteller.myapp.nightly.png.attribution", nightly_files)
             self.assertIn("usr/share/icons/hicolor/scalable/apps/ai.storyteller.myapp.nightly.svg.attribution", nightly_files)
 
@@ -690,7 +695,7 @@ exit 0
             # Use mock makepkg that sources PKGBUILD and executes package() with a symlinked lic_dir
             makepkg_script = """#!/bin/bash
 set -e
-source PKGBUILD
+source ./PKGBUILD
 # Test 1: symlinked licenses directory
 pkgdir="$(mktemp -d /tmp/pkgdir.XXXXXX)"
 trap 'rm -rf "$pkgdir"' EXIT
@@ -706,6 +711,7 @@ touch "myapp-1.2.3-1-x86_64.pkg.tar.zst"
 exit 0
 """
             tools = self._setup_mock_tools(tmp_path, makepkg_body=makepkg_script)
+            gnu_tools.add_missing(tools, "cp", "realpath")
             res = subprocess.run(
                 [str(ARCH_SCRIPT), str(tarball), "x86_64", str(tmp_path / "out")],
                 capture_output=True,
@@ -714,6 +720,7 @@ exit 0
             )
             self.assertEqual(res.returncode, 0, f"{res.stderr}\n{res.stdout}")
             self.assertIn("SUCCESS: package() rejected symlinked licenses dir", res.stdout)
+            self.assertIn("error: refusing symlinked directory", res.stderr)
 
     def _metainfo_tarball(self, tmp_path, add_metainfo):
         """A release tarball whose share/metainfo entry is written by add_metainfo(tar, arcname)."""

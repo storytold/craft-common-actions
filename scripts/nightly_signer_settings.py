@@ -253,7 +253,8 @@ def callee_problems(callee, ref, seen, depth=1, nightly=False, signer=False):
         uses = job.get("uses")
         if uses is None:
             continue
-        local = re.fullmatch(r"\./\.github/workflows/([A-Za-z0-9_.-]+\.ya?ml)", uses)
+        # `./` and `$/` both name a workflow file of the callee's own repository at the commit being read.
+        local = re.fullmatch(r"[.$]/\.github/workflows/([A-Za-z0-9_.-]+\.ya?ml)", uses)
         nested = (local.group(1), ref) if local else (CCA_CALL.fullmatch(uses).groups() if CCA_CALL.fullmatch(uses) else None)
         if nested is None:
             problems.append(f"{where} job {name} calls {uses!r}, outside {CCA}")

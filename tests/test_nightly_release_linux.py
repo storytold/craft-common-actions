@@ -109,7 +109,9 @@ class LinuxReleasePluginTests(unittest.TestCase):
         cls.keys.cleanup()
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='nightly-linux-'); self.addCleanup(self.temp.cleanup)
+        # The path of an agent socket has room for about 100 characters, and the temporary folder of macOS uses half of them.
+        self.temp = tempfile.TemporaryDirectory(prefix='nightly-linux-', dir='/tmp' if sys.platform == 'darwin' else None)
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         owned = patch.dict(os.environ, {'GITHUB_WORKSPACE': str(ROOT), 'RUNNER_TEMP': str(self.root)})
         owned.start(); self.addCleanup(owned.stop)
@@ -423,12 +425,12 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('bash packaging/linux/nightly.sh --arch x86_64', build)
         # The app's <PREFIX>_BUILD_CHANNEL comes from its registry row, scoped to the compile step.
         self.assertIn('nightly_app.py env --app-name "$NIGHTLY_APP" --export', build)
-        self.assertIn('main-plan --platform linux-x86_64', build)
+        self.assertIn('main-reuse-plan --platform linux-x86_64', build)
         self.assertIn('main-seal --platform linux-x86_64', build)
         self.assertIn('name: nightly-unsigned-linux-x86_64-${{ github.run_id }}-${{ github.run_attempt }}', build)
         self.assertLess(build.index('unpack-private'), build.index('main-seal'))
         attest = job_block(self.unsigned, 'attest-linux')
-        self.assertIn('needs: build-linux', attest)
+        self.assertIn('needs: [git-sources, select-platforms, build-linux]', attest)
         self.assertNotIn('ref: ${{ github.sha }}', attest)  # No application checkout beside OIDC.
         self.assertIn('id-token: write', attest); self.assertIn('main-subject --platform linux-x86_64', attest)
         self.assertIn('EXPECTED_COMPILER_SHA256: ${{ needs.build-linux.outputs.unsigned-sha256 }}', attest)

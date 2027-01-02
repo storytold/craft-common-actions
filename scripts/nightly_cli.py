@@ -101,12 +101,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('platform', choices=('freebsd', 'linux-x86_64', 'macos-aarch64',
                                               'macos-x86_64', 'windows-x86_64'))
+    parser.add_argument("--freebsd-output", type=Path)
     args = parser.parse_args()
     if args.platform == 'freebsd':
         built = enabled() and build_cli(os.environ['APP'], os.environ.get('CARGO_BUILD_TARGET', ''))
         if built:
             binary, _ = built
-            destination = Path('.craft-nightly/stage/bin') / (os.environ['APP'] + '-nightly-cli')
+            destination = args.freebsd_output or Path('.craft-nightly/stage/bin') / (os.environ['APP'] + '-nightly-cli')
             shutil.copy2(binary, destination)
         return
 

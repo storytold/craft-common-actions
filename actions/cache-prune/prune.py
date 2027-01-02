@@ -506,18 +506,30 @@ def replace_rolling(api, ref, job, run, dry_run, run_ref):
 
 def main():
     env = os.environ
+    # Checked before anything is read from the API: a value that is not true or false must not
+    # fall through to a real deletion.
+    # A blank value is the input's default (false), as a caller forwarding an unset string input sends.
+    dry_text = env.get('PRUNE_DRY_RUN', '').strip().lower() or 'false'
+    if dry_text not in ('true', 'false'):
+        print(f"::error::dry-run must be true or false, not {env.get('PRUNE_DRY_RUN')!r}; nothing deleted")
+        return 1
+    dry_run = dry_text == 'true'
     api = Api(env['PRUNE_REPO'], env['GH_TOKEN'])
     ref = env['PRUNE_REF']
     content_names = env.get('PRUNE_CONTENT_KEYS', '').split()
-    dry_run = env.get('PRUNE_DRY_RUN', 'false') == 'true'
     try:
         replace = env.get('PRUNE_REPLACE_ROLLING', '').strip()
         if replace:
             return replace_rolling(api, ref, replace, env['PRUNE_RUN'], dry_run, env.get('PRUNE_RUN_REF', ''))
         clear = env.get('PRUNE_CLEAR_ROLLING_ON_SAVE', '').strip()
+        family = env.get('PRUNE_ROLLING_FAMILY', '').strip()
+        if family and not clear:
+            # Without clear-rolling-on-save this would fall through to the general prune: refuse instead.
+            print('::error::rolling-family needs clear-rolling-on-save; nothing deleted')
+            return 1
         if clear:
             tolerated = [line.strip() for line in env.get('PRUNE_TOLERATED_STEPS', '').splitlines() if line.strip()]
-            return clear_rolling(api, ref, env.get('PRUNE_ROLLING_FAMILY', '').strip(),
+            return clear_rolling(api, ref, family,
                                  env['PRUNE_RUN'], env['PRUNE_ATTEMPT'], re.compile(clear),
                                  env.get('PRUNE_SAVE_STEP') or 'Post Setup', dry_run, env.get('RUNNER_NAME'),
                                  float(env.get('PRUNE_WATCH_MINUTES') or 110), env.get('PRUNE_RUN_REF', ''),

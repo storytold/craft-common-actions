@@ -147,11 +147,15 @@ class SigningTests(unittest.TestCase):
         script.write_text('#!/bin/sh\n')
         with patch.object(s, 'command', side_effect=AssertionError('process forbidden')):
             self.assertTrue(s.producer_adapter('macos-aarch64', self.root))
-            with self.assertRaisesRegex(ValueError, 'entitlements.plist'):
+            with self.assertRaisesRegex(ValueError, 'nightly-sign.sh'):
                 s.adapter('macos-aarch64', self.root)
-            script.unlink()
             (packaging / 'entitlements.plist').write_text('fixture')
+            with self.assertRaisesRegex(ValueError, 'nightly-sign.sh'):
+                s.adapter('macos-aarch64', self.root)
+            (packaging / 'nightly-sign.sh').write_text('#!/bin/sh\n')
+            (packaging / 'import-cert.sh').write_text('#!/bin/sh\n')
             self.assertTrue(s.adapter('macos-aarch64', self.root))
+            script.unlink()
             with self.assertRaisesRegex(ValueError, 'nightly.sh'):
                 s.producer_adapter('macos-aarch64', self.root)
 
@@ -241,6 +245,13 @@ class SigningTests(unittest.TestCase):
             self.assertEqual(argv[0],'pwsh')
             self.assertIn('nightly_signing_windows.ps1',str(argv[3]))
             if argv[argv.index('-Mode')+1]=='sign':
+                # The shared script signs, under the app's own name and repository; nothing of the
+                # app checkout (self.root here, which has no sign.ps1) runs beside the keys.
+                signer=Path(argv[argv.index('-Signer')+1])
+                self.assertEqual(signer,ROOT/'actions/setup-windows-signing/sign.ps1')
+                self.assertTrue(signer.is_file())
+                self.assertEqual(kwargs['env']['CRAFT_SIGN_PRODUCT'],'PhotoCraft')
+                self.assertEqual(kwargs['env']['CRAFT_SIGN_URL'],'https://github.com/storytold/photocraft')
                 path=Path(argv[argv.index('-Root')+1])/'photocraft.exe'
                 path.write_bytes(path.read_bytes()+b'SYNTHETIC-SIGNATURE-NOT-A-SIGNATURE')
                 return ''
@@ -267,8 +278,7 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(error.exception.code,1)
 
     def test_real_sign_cli_uses_final_hash_and_exact_unsigned_handoff_name(self):
-        source=self.root/'source'; (source/'packaging/windows').mkdir(parents=True)
-        (source/'packaging/windows/sign.ps1').write_text('# never executed mock')
+        source=self.root/'source'; source.mkdir()
         (source/'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.0.0"\n')
         final=self.root/'signed'/self.asset; receipts=self.root/'cli-receipt'; output=self.root/'github-output'
         args=['fixture','sign','--platform','windows-x86_64','--source',str(source),
@@ -288,8 +298,7 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(s.sha(self.archive),self.unsigned)
 
     def test_real_sign_cli_refuses_foreign_or_linked_receipt_directory_before_signing(self):
-        source=self.root/'source'; (source/'packaging/windows').mkdir(parents=True)
-        (source/'packaging/windows/sign.ps1').write_text('# never executed mock')
+        source=self.root/'source'; source.mkdir()
         (source/'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.0.0"\n')
         with tempfile.TemporaryDirectory() as outside:
             link=self.root/'receipt-link'; link.symlink_to(Path(outside),target_is_directory=True)
@@ -306,20 +315,16 @@ class SigningTests(unittest.TestCase):
                 self.assertEqual(error.exception.code,1); self.assertFalse(final.parent.exists())
             self.assertEqual(list(Path(outside).iterdir()),[]); self.assertEqual(list(self.receipt_dir.iterdir()),[])
 
-    def test_mac_timeout_cleans_up_the_imported_keychain(self):
-        created = []
-        def stalled_signer(argv, **kwargs):
-            work = Path(argv[-1])
-            key = work/'craft-signing.fixture'/'signing.keychain-db'
-            key.parent.mkdir()
-            key.touch()
-            created.append(key)
-            raise s.subprocess.TimeoutExpired(argv[0], 1)
-        with patch.object(s, 'command', side_effect=stalled_signer), patch.object(s.subprocess, 'run') as cleanup:
+    def test_mac_signer_timeout_propagates_from_the_app_owned_adapter(self):
+        packaging = self.root / 'packaging/macos'
+        packaging.mkdir(parents=True)
+        for name in ('nightly.sh', 'nightly-sign.sh', 'import-cert.sh'):
+            (packaging / name).write_text('#!/bin/sh\n')
+        with patch.object(s, 'command', side_effect=s.subprocess.TimeoutExpired('/bin/bash', 1)) as command:
             with self.assertRaises(s.subprocess.TimeoutExpired):
                 s.sign_mac('macos-aarch64', self.root, self.archive, self.root/'final', self.env)
-        self.assertEqual(cleanup.call_args.args[0], ['/usr/bin/security', 'delete-keychain', str(created[0])])
-        self.assertFalse(created[0].parent.parent.exists())
+        self.assertEqual(command.call_args.args[0][:2], ['/bin/bash', packaging/'nightly-sign.sh'])
+        self.assertEqual(command.call_args.kwargs['timeout'], s.MAC_SIGN_TIMEOUT)
 
     def test_apple_lookup_retries_failed_lookups_and_gives_up_after_the_limit(self):
         failures=[s.subprocess.CalledProcessError(68,['stapler']),s.subprocess.TimeoutExpired(['spctl'],120)]
@@ -469,6 +474,13 @@ class SigningTests(unittest.TestCase):
         cli = str(output/'PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli')
         self.assertEqual(calls[2:6],[['/usr/bin/codesign', '--verify', '--strict', '--deep', app],['/usr/bin/codesign', '-d', '--verbose=4', app],
                                      ['/usr/bin/codesign', '--verify', '--strict', cli],['/usr/bin/codesign', '-d', '--verbose=4', cli]])
+        def invalid_cli_tool(argv, **kwargs):
+            if argv[:3] == ['/usr/bin/codesign', '--verify', '--strict'] and str(argv[-1]).endswith('/photocraft-cli'):
+                raise s.subprocess.CalledProcessError(1, argv)
+            return tool(argv, **kwargs)
+        with patch.object(s.u,'verify_archive',return_value={}), patch.object(s,'command',side_effect=invalid_cli_tool), \
+             patch.object(s.subprocess,'run',side_effect=system), self.assertRaises(s.subprocess.CalledProcessError):
+            s.mac_verify(self.archive,'v',{},{'NIGHTLY_APPLE_TEAM_ID':'ABCDE12345'},self.root/'unsigned-cli')
         link=self.root/'mac-link'; link.symlink_to(self.root,target_is_directory=True)
         with patch.object(s.u,'verify_archive',return_value={}),patch.object(s,'command',side_effect=AssertionError('no tool')),\
              self.assertRaises(ValueError):
@@ -476,8 +488,7 @@ class SigningTests(unittest.TestCase):
 
     def test_real_sign_cli_refuses_backend_unsigned_noop(self):
         # Final-byte change is mandatory even if a mocked backend claims success.
-        source=self.root/'source'; (source/'packaging/windows').mkdir(parents=True)
-        (source/'packaging/windows/sign.ps1').write_text('# mock')
+        source=self.root/'source'; source.mkdir()
         (source/'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.0.0"\n')
         args=['fixture','sign','--platform','windows-x86_64','--source',str(source),
               '--registry',str(ROOT/'nightly-apps.json'),'--version',self.case.prepared['version'],

@@ -484,7 +484,7 @@ jobs:
           path: .nightly-unsigned
           merge-multiple: true
           digest-mismatch: error
-      - name: Sign with the existing app backend and independently verify final ZIP
+      - name: Sign with the shared signing script and independently verify final ZIP
         id: sign
         shell: pwsh
         env:

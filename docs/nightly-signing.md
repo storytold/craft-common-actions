@@ -22,7 +22,8 @@ unsigned upload may be consumed; old 8db/f0 archives are not modified. A separat
 protected job checks out exact trusted application source and the defining job's
 own immutable shared-tooling SHA, downloads exact identity/build artifact IDs,
 and checks independently produced hashes. It bounds and extracts a flat
-GUI-only ZIP, calls the actual Photo signing backend:
+GUI-only ZIP, calls the shared signing script (`actions/setup-windows-signing/sign.ps1`
+in the tooling checkout) under the app's name and repository URL:
 
 ```
 sign.ps1 -Required -CheckOnly
@@ -86,15 +87,18 @@ fails closed. A partially configured PFX must not silently select Azure instead.
 ## macOS aarch64: admitted, behind production signing
 
 The native Arm build job runs the app’s `packaging/macos/nightly.sh --arch aarch64`
-and, when the caller sets `nightly-cli`, adds the matching CLI the workspace
-provides. The protected source checkout must supply
-`packaging/macos/entitlements.plist` for the GUI and bundle.
+and, when the caller sets `nightly-cli: true`, adds the matching CLI the workspace
+provides. The protected source checkout keeps its reviewed app-owned
+`nightly-sign.sh`, `nightly-verify.sh` and `import-cert.sh`. These adapters own
+the nested helper inventory and app-specific entitlements; no generic signer
+selects a credentials-bearing route based on a producer input.
 
-The shared signer imports the certificate into a temporary keychain, signs the
-CLI and GUI before the enclosing bundle with hardened runtime and secure
-timestamps, submits the bundle for notarization, and staples the accepted ticket
-before writing the final ZIP. The Python caller owns cleanup of the keychain
-and working directory, including when signing times out.
+Apps must update the protected adapter to preserve and sign the CLI before
+enabling it. Signing must reuse the stable certificate import, hardened-runtime
+and timestamp signatures, notarize (Accepted only), staple before the final
+ZIP, and clean up the temporary keychain on every exit. Do not invoke the
+existing stable `package.sh`/`verify.sh` with signing keys: those scripts execute
+bundled CLI code and are not this isolation boundary.
 
 The shared clean job independently verifies the final ZIP's exact thin arm64
 entrypoint, nightly bundle/plist identity, Developer ID authority, configured

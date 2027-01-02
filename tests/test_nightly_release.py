@@ -1,6 +1,8 @@
 """Synthetic bridge integration only; no hosted, native, key or provider qualification."""
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -124,8 +126,9 @@ class BridgeTests(unittest.TestCase):
         self.registry = json.loads((ROOT/"nightly-apps.json").read_text())
         self.plan = b.identity_plan(self.registry, self.request["producer"], {"release_id": 2, "tag": "v1.2.3", "version": "1.2.3"})
         self.state = {"request": self.request, "quality": {"synthetic": "not provider proof"}, "plan": self.plan}
-        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        # The path of an agent socket has room for about 100 characters, and the temporary folder of macOS uses half of them.
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp" if sys.platform == "darwin" else None); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}).start()
         self.env["RUNNER_TEMP"] = str(self.root)
@@ -784,6 +787,62 @@ class BridgeTests(unittest.TestCase):
                      ".github/workflows/nightly.yml@refs/heads/main"):
             with self.subTest(path=path), self.assertRaises(ValueError): plan(path)
 
+    def test_every_producer_builds_the_original_plan_when_a_stable_release_lands_in_between(self):
+        platforms = [WINDOWS, MAC, "macos-x86_64", LINUX]
+        env = {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "storytold/photocraft",
+            "GITHUB_SHA": "a"*40, "GITHUB_RUN_ID": "100", "GITHUB_RUN_NUMBER": "10", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_WORKFLOW_REF": "storytold/photocraft/.github/workflows/nightly.yml@refs/heads/main",
+            "TOOLING_REVISION": "b"*40, "NIGHTLY_APP": "photocraft", "NIGHTLY_PLATFORMS": json.dumps(platforms)}
+        def stable(release_id, version):
+            return {"id": release_id, "tag_name": "v"+version, "draft": False, "prerelease": False,
+                "published_at": "2026-11-21T00:00:00Z"}
+        run = copy.deepcopy(self.fx.api.rows["/actions/runs/100"])
+        listing = "/releases?per_page=20&page=1"
+        api = fixtures.API({"/actions/runs/100": run, listing: [stable(2, "1.2.3")]})
+        def main(*argv, **extra):
+            """Run one workflow step's command and return the outputs it writes."""
+            output = self.root/"github-output"; output.write_text("")
+            with patch.object(sys, "argv", ["nightly_release.py", *argv]), \
+                 patch.dict(os.environ, {**env, "GITHUB_OUTPUT": str(output), **extra}), \
+                 patch.object(b.pub, "HTTPTransport", return_value=api), patch("nightly_invocation.require_invocation"):
+                b.main()
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+        original = main("main-plan")
+        # The next stable release is published while the producers wait for their runners.
+        api.rows[listing] = [stable(3, "1.3.0"), stable(2, "1.2.3")]
+        api.calls.clear()
+        for platform in platforms:
+            with self.subTest(platform=platform):
+                directory = self.root/("plan-"+platform)
+                reused = main("main-reuse-plan", "--platform", platform, "--output", str(directory), ORIGINAL_PLAN=original["plan"])
+                self.assertEqual({key: reused[key] for key in ("version", "build-date", "source-commit")},
+                                 {key: original[key] for key in ("version", "build-date", "source-commit")})
+                self.assertIn(platform, reused["asset"])
+                self.assertEqual(json.loads((directory/"plan.json").read_text()), json.loads(original["plan"]))
+        self.assertNotIn(("GET", listing), api.calls)
+        # The seal reads the stable releases itself: it refuses the older base and accepts an unchanged one.
+        built = self.root/"built"; built.mkdir()
+        (built/json.loads(original["plan"])["platforms"][LINUX]["built_asset"]).write_bytes(b"synthetic")
+        def seal(name):
+            return main("main-seal", "--platform", LINUX, "--directory", str(built),
+                "--plan", str(self.root/("plan-"+LINUX)/"plan.json"), "--output", str(self.root/name))
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+            seal("refused")
+        self.assertIn("stable identity changed", errors.getvalue())
+        api.rows[listing] = [stable(2, "1.2.3")]
+        self.assertIn("unsigned-sha256", seal("sealed"))
+        # A partial rerun keeps the plan of the first attempt, and a missing plan is never computed again.
+        run.update(run_attempt=2); api.rows["/actions/runs/100"] = run
+        for plan, reason in ((original["plan"], "Re-run all jobs"), ("", "JSON required"), ("{}", "no stable base")):
+            errors = io.StringIO()
+            with self.subTest(reason=reason):
+                with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+                    main("main-reuse-plan", "--platform", LINUX, "--output", str(self.root/"rerun"),
+                        ORIGINAL_PLAN=plan, GITHUB_RUN_ATTEMPT="2")
+                self.assertIn(reason, errors.getvalue())
+                self.assertFalse((self.root/"rerun").exists())
+
     def test_previous_publication_lineage_after_a_long_gap_uses_the_bounded_compare_page(self):
         api, release = self.history()
         current = copy.deepcopy(self.request); current["signer"]["source_commit"] = "e"*40
@@ -876,7 +935,8 @@ class BridgeTests(unittest.TestCase):
         calls = {}
         source = self.root/"release-source"
         (source/"packaging/macos").mkdir(parents=True, exist_ok=True)
-        (source/"packaging/macos/entitlements.plist").write_text("# synthetic")
+        for name in ("nightly.sh", "nightly-sign.sh", "import-cert.sh"):
+            (source/"packaging/macos"/name).write_text("# synthetic")
         def command(argv, *, env=None, timeout=3900, stdin=None):
             calls.update(argv=[str(value) for value in argv], env=dict(env), timeout=timeout)
             output = Path(argv[argv.index("--output")+1]); source_zip = Path(argv[argv.index("--input")+1])
@@ -897,7 +957,7 @@ class BridgeTests(unittest.TestCase):
              patch("nightly_unix.verify_archive", return_value={}) as inventory:
             digest = b.native_sign(self.policy, state, MAC, directory, source, self.root/"signed-mac", env)
         names = self.plan["platforms"][MAC]
-        self.assertEqual(calls["argv"][:2], ["/bin/bash", str(ROOT/"scripts/nightly_signing_macos.sh")])
+        self.assertEqual(calls["argv"][:2], ["/bin/bash", str(source/"packaging/macos/nightly-sign.sh")])
         self.assertEqual(Path(calls["argv"][calls["argv"].index("--input")+1]).name, names["asset"])
         self.assertEqual(calls["timeout"], b.plat.MAC_SIGN_TIMEOUT); self.assertGreaterEqual(b.plat.MAC_SIGN_TIMEOUT, 5400)
         for name in b.plat.signing.APPLE_SECRETS: self.assertIn(name, calls["env"])
@@ -912,6 +972,13 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(receipt["artifact"], self.request["artifacts"][MAC])
         self.assertEqual(sorted(path.name for path in (self.root/"signed-mac").iterdir()),
                          sorted(b.BUNDLE_FILES | {"signing.json", names["asset"]}))
+
+    def test_mac_signer_refuses_to_drop_the_optional_cli(self):
+        state, directory, source, env, calls, command, verify = self.mac_signer_fixture()
+        with patch.object(b.plat.signing, "command", side_effect=command), patch.object(b.plat.signing, "mac_verify", side_effect=verify), \
+             patch("nightly_unix.verify_archive", side_effect=[{"cli_version": "fixture CLI"}, {}]), \
+             self.assertRaisesRegex(ValueError, "Mac signer dropped or changed CLI"):
+            b.native_sign(self.policy, state, MAC, directory, source, self.root/"signed-mac", env)
 
     def test_mac_signer_refuses_extra_output_unchanged_bytes_or_other_team(self):
         for kwargs, reason in (({"extra": True}, "unexpected files"), ({"unchanged": True}, "unsigned fallback"),

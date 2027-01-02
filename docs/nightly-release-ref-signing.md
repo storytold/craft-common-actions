@@ -50,11 +50,22 @@ keylessly before a receipt exists. The trust value is the identity native
 verification must report; a plug-in's claim alone is never accepted.
 
 Producer (`nightly-unsigned.yml`, main): the caller lists `platforms`
-(default `["windows-x86_64"]`). macOS builds on `macos-15-xlarge` with
+(default `["windows-x86_64"]`). `nightly-identity` computes the plan of the run (version,
+build date and asset names) once, and every build job uses that plan. The seal steps and
+the attest jobs compute the plan again from the current stable release and refuse a
+difference. macOS builds on `macos-15` with
 `bash packaging/macos/nightly.sh --arch aarch64`, no secrets or environment, runs
 the inventory and the ad-hoc `--version` smoke there, then hands off the ZIP as
-`<asset>.unsigned.zip` to a fresh Ubuntu attester. The release signer requires every
-admitted platform's artifact from the one producer run.
+`<asset>.unsigned.zip` to a fresh Ubuntu attester. The x86_64 app is compiled on
+`macos-15` too (`compile-macos-intel`, with `nightly.sh --arch x86_64` under Rosetta
+and cargo running natively). `build-macos-intel` then requires the plan and the ZIP that
+were compiled, runs the inventory and the smoke, and seals the ZIP on `macos-15-intel`.
+
+If any build or attest job fails, use "Re-run all jobs". The release signer requires every
+admitted platform's artifact from one attempt of one producer run. After "Re-run failed
+jobs", the build and attest jobs stop at their first step, unless `git-sources` or
+`select-platforms` ran again too. The FreeBSD packages are built before
+`attest-linux-packages` refuses such a rerun.
 
 Signer (`nightly-release.yml`, release branch):
 
@@ -62,9 +73,9 @@ Signer (`nightly-release.yml`, release branch):
 | --- | --- | --- | --- |
 | validate | windows-latest | none | admits once, downloads each platform's exact artifact ID into `.unsigned/<platform>`, runs trusted `gh attestation verify` per payload |
 | sign-windows | windows-latest | `release`: PFX/Azure names | unchanged Authenticode route |
-| sign-macos | macos-15 | `release`: the six stable `APPLE_*`/`KEYCHAIN_PASSWORD` names | shared signer with the release checkout’s GUI entitlements and shared certificate import, `codesign --options runtime --timestamp`, `notarytool submit --apple-id --password --team-id --wait` (Accepted only), `stapler staple`; 5400 s budget |
+| sign-macos | macos-15 | `release`: the six stable `APPLE_*`/`KEYCHAIN_PASSWORD` names | app-owned `packaging/macos/nightly-sign.sh` from the protected checkout (including any app-specific helpers and entitlements), `codesign --options runtime --timestamp`, `notarytool submit --apple-id --password --team-id --wait` (Accepted only), `stapler staple`; 5400 s budget |
 | verify-macos | macos-15 | none | keyless: thin arm64, `Identifier=ai.storyteller.photocraft.nightly`, Developer ID authority, exact team, hardened runtime, secure timestamp, `codesign --verify --strict --deep`, `stapler validate`, Gatekeeper `source=Notarized Developer ID` from the reviewed team |
-| smoke-macos | macos-15 | none, contents read only | after the digest equals verify-macos's output, runs the shared `nightly_macos_smoke.py` (`--version` of the shipped, hardened-runtime bytes) |
+| smoke-macos | macos-15 | none, contents read only | after the digest equals verify-macos's output, runs the app’s `nightly-verify.sh` and, for an optional CLI, the shared `nightly_macos_smoke.py` version check |
 | sign-linux | ubuntu-22.04 | `release`: `LINUX_SIGNING_KEY` in the sign step only | stable OpenPGP detached `<asset>.asc`, tar bytes unchanged |
 | verify-linux | ubuntu-22.04 | none | keyless gpgv against the reviewed source key, bound to the policy fingerprint |
 | publish | windows-latest | none | runs unless the workflow is cancelled (`!cancelled()`); requires every admitted platform's jobs to succeed, rechecks each per-platform bundle digest and receipt, verifies Windows natively, binds macOS to verify-macos's exact digest, attests every final asset and publishes one release |
@@ -76,8 +87,11 @@ stable's. Final ZIPs are created without resource forks or extended attributes s
 a Launcher extractor cannot break the seal.
 
 The producer checkout must provide PhotoCraft’s `packaging/macos/nightly.sh`.
-The protected release checkout must provide `packaging/macos/entitlements.plist`.
-The shared workflow supplies certificate import, signing and smoke verification.
+The protected release checkout must provide `packaging/macos/nightly.sh`,
+`nightly-sign.sh`, `nightly-verify.sh` and `import-cert.sh`. Apps opting into
+`nightly-cli: true` must first update their reviewed signers and verifiers to
+preserve and sign the CLI. The shared verifier additionally requires its exact
+team, hardened runtime and signature.
 The reviewed v3 policy must carry the Apple team and the caller must list the
 macOS target it builds.
 
@@ -85,7 +99,8 @@ macOS target it builds.
 
 - `nightly-unsigned.yml` is reusable only. A credentialless main compiler preserves
   the existing Git-dependency guard, builds `package.ps1 -Nightly -BuildOnly`, and
-  smokes only in that compiler job. A fresh Ubuntu attester has no app checkout,
+  smokes only in that compiler job. The Intel macOS app is smoked in the equally
+  credentialless `build-macos-intel`. A fresh Ubuntu attester has no app checkout,
   platform secrets, payload execution or cache. It recomputes the exact source/run
   identity and hashes the payload against the independent compiler-job output.
 - `nightly-release.yml` is reusable only and serializes the entire PhotoCraft signer
@@ -103,7 +118,7 @@ macOS target it builds.
   stdout file is parsed, never downloaded verification JSON or a boolean claim.
 - A fresh Windows signer alone uses the existing `release` environment. It checks
   admission before the sole leaf step exports the existing PFX/Azure values. The
-  protected release checkout supplies `sign.ps1`; shared existing ZIP/PE/inventory,
+  tooling checkout supplies the shared `sign.ps1`; shared existing ZIP/PE/inventory,
   mandatory configuration, adapter and native verification helpers handle data.
   No payload or main compiler/package script is executed beside keys.
 - A fresh Windows publisher has no release environment/platform keys. It checks

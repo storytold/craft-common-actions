@@ -3,9 +3,13 @@ description: "Runs the caller's ast-grep rule tests and scan with a pinned, chec
 
 inputs:
   config:
-    description: "The repository's sgconfig.yml (its ruleDirs, and testConfigs if any), relative to the repository root"
+    description: "The repository's sgconfig.yml (its ruleDirs, and testConfigs if any), relative to the repository root. Empty with shared-rules set: the shared rules are the only ones"
     required: false
     default: "sgconfig.yml"
+  shared-rules:
+    description: "Rule sets from this repository's actions/ast-grep/shared, separated by spaces: rfc-0018 (args-os, clap-error-message, clap-error-message-variable) and rfc-0018-string-error (string-error, which an app turns on once it has no Result<_, String> left). Their tests run before the scan"
+    required: false
+    default: ""
   paths:
     description: "Paths to scan, relative to the repository root, separated by spaces or newlines"
     required: false
@@ -52,9 +56,11 @@ runs:
         "$bin/ast-grep" --version
 
     - name: Rule tests and scan
+      id: app
       shell: bash
       env:
         CONFIG: ${{ inputs.config }}
+        SHARED: ${{ inputs.shared-rules }}
         PATHS: ${{ inputs.paths }}
       run: |
         set -euo pipefail
@@ -63,13 +69,9 @@ runs:
         inside() {
           [[ "$1" != /* && "/$1/" != */../* ]] || return 1
           local real
-          real=$(realpath -e -- "$1" 2>/dev/null) || return 1
+          real=$(realpath -- "$1" 2>/dev/null) || return 1
           [[ "$real" == "$root" || "$real" == "$root"/* ]]
         }
-        if ! inside "$CONFIG" || [ ! -f "$CONFIG" ]; then
-          echo "::error::config: '$CONFIG' is not a file inside the repository"
-          exit 1
-        fi
         read -r -d '' -a paths <<< "$PATHS" || true
         for p in "${paths[@]}"; do
           if ! inside "$p" || [ ! -e "$p" ]; then
@@ -77,13 +79,105 @@ runs:
             exit 1
           fi
         done
-        # Rules are checked against their tests before they judge the code (with no testConfigs
-        # there are none to run).
-        ast-grep test --config "$CONFIG" --skip-snapshot-tests
-        # GitHub shows only the first few annotations of a step, so a failing scan also prints
-        # every finding as file:line in the log. "--" ends option parsing: a checked path whose
-        # name looks like an option (a file called --update-all, say) stays a path.
-        if ! ast-grep scan --config "$CONFIG" --format github -- "${paths[@]}"; then
-          ast-grep scan --config "$CONFIG" --report-style short -- "${paths[@]}" || true
+        # Blank is not a rule set: a value of spaces names none, so it is refused here.
+        read -r -d '' -a sets <<< "$SHARED" || true
+        if [[ -n "$SHARED" && ${#sets[@]} -eq 0 ]]; then
+          echo "::error::shared-rules names no rule set: list set names separated by spaces, or leave it empty"
           exit 1
         fi
+        if [ -z "$CONFIG" ]; then
+          if [ ${#sets[@]} -eq 0 ]; then
+            echo "::error::config is empty and shared-rules names no rule set: nothing to scan with"
+            exit 1
+          fi
+          echo "No repository config: only the shared rules apply."
+          echo "status=0" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if ! inside "$CONFIG" || [ ! -f "$CONFIG" ]; then
+          echo "::error::config: '$CONFIG' is not a file inside the repository"
+          exit 1
+        fi
+        # Rules are checked against their tests before they judge the code (with no testConfigs
+        # there are none to run). A failure is recorded rather than raised, so the shared rules
+        # still run; the Result step fails the job once both have run.
+        status=0
+        if ast-grep test --config "$CONFIG" --skip-snapshot-tests; then
+          # GitHub shows only the first few annotations of a step, so a failing scan also prints
+          # every finding as file:line in the log. "--" ends option parsing: a checked path whose
+          # name looks like an option (a file called --update-all, say) stays a path.
+          if ! ast-grep scan --config "$CONFIG" --format github -- "${paths[@]}"; then
+            ast-grep scan --config "$CONFIG" --report-style short -- "${paths[@]}" || true
+            status=1
+          fi
+        else
+          status=1
+        fi
+        echo "status=$status" >> "$GITHUB_OUTPUT"
+
+    - name: Shared rules
+      id: shared
+      if: steps.app.outcome == 'success' && inputs.shared-rules != ''
+      shell: bash
+      env:
+        SHARED: ${{ inputs.shared-rules }}
+        PATHS: ${{ inputs.paths }}
+      run: |
+        set -euo pipefail
+        # Each named set is a directory of this action with rules/ and rule-tests/. One generated
+        # config lists them, so the sets' own tests run before they judge the caller's code.
+        # The caller's paths were checked in the step above, which also ran when config is empty.
+        shared_dir="$GITHUB_ACTION_PATH/shared"
+        config="$RUNNER_TEMP/shared-sgconfig.yml"
+        read -r -d '' -a sets <<< "$SHARED" || true
+        if [ ${#sets[@]} -eq 0 ]; then
+          echo "::error::shared-rules names no rule set"
+          exit 1
+        fi
+        {
+          echo "ruleDirs:"
+          for name in "${sets[@]}"; do
+            if [[ ! "$name" =~ ^[a-z0-9][a-z0-9-]*$ || ! -d "$shared_dir/$name/rules" ]]; then
+              echo "::error::shared-rules: '$name' is not a rule set of this action" >&2
+              exit 1
+            fi
+            echo "  - $shared_dir/$name/rules"
+          done
+          echo "testConfigs:"
+          for name in "${sets[@]}"; do
+            echo "  - testDir: $shared_dir/$name/rule-tests"
+          done
+        } > "$config"
+        read -r -d '' -a paths <<< "$PATHS" || true
+        status=0
+        if ast-grep test --config "$config" --skip-snapshot-tests; then
+          if ! ast-grep scan --config "$config" --format github -- "${paths[@]}"; then
+            ast-grep scan --config "$config" --report-style short -- "${paths[@]}" || true
+            status=1
+          fi
+        else
+          status=1
+        fi
+        echo "status=$status" >> "$GITHUB_OUTPUT"
+
+    - name: Result
+      if: always() && steps.app.outcome != 'skipped'
+      shell: bash
+      env:
+        APP_OUTCOME: ${{ steps.app.outcome }}
+        APP_STATUS: ${{ steps.app.outputs.status }}
+        SHARED_OUTCOME: ${{ steps.shared.outcome }}
+        SHARED_STATUS: ${{ steps.shared.outputs.status }}
+      run: |
+        set -euo pipefail
+        # Both scans have run by now; the job fails if either one did not pass.
+        failed=0
+        if [[ "$APP_OUTCOME" != success || "$APP_STATUS" != 0 ]]; then
+          echo "::error::the repository's rule tests or scan did not pass"
+          failed=1
+        fi
+        if [[ "$SHARED_OUTCOME" != skipped ]] && [[ "$SHARED_OUTCOME" != success || "$SHARED_STATUS" != 0 ]]; then
+          echo "::error::the shared rules' tests or scan did not pass"
+          failed=1
+        fi
+        exit "$failed"
