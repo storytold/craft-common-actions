@@ -179,5 +179,6 @@ try {
   }
 }
 finally {
-  Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  # -LiteralPath: a temporary directory such as 'temp[1]' must not be read as a wildcard pattern.
+  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

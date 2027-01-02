@@ -123,6 +123,17 @@ class WindowsSigningScriptTests(unittest.TestCase):
         self.assertIn("signtool sign failed", result.stdout + result.stderr)
         self.assertEqual(list(tmp.iterdir()), [], "the decoded certificate must not outlive the script")
 
+    @unittest.skipUnless(POSIX and BASH, "the stand-in signtool is a bash script")
+    def test_the_certificate_is_removed_from_a_temporary_directory_with_wildcard_characters(self):
+        signtool = self.root / "signtool"
+        executable(signtool, FAKE_SIGNTOOL)
+        tmp = self.root / "temp[1]"
+        tmp.mkdir()
+        result = self.sign(SIGNTOOL=str(signtool), TMPDIR=str(tmp),
+                           WINDOWS_CERTIFICATE=base64.b64encode(b"pfx").decode())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(list(tmp.iterdir()), [], "the decoded certificate must not outlive the script")
+
     def test_azure_signing_refuses_a_signtool_that_is_not_x64(self):
         # The x64 dlib cannot load into an x86 or ARM64 signtool; the script must say so before
         # downloading the client, not leave signtool to fail obscurely.
