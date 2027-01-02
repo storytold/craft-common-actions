@@ -268,7 +268,8 @@ jobs:
           # Same gate as the scan job: an untrusted origin, no token or no Rust workspace means no
           # coverage to shard. A token on an untrusted run is not even checked for.
           if [ "$trusted_origin" = true ] && [ -n "$SONAR_TOKEN" ] && [ -f Cargo.toml ]; then
-            echo "matrix={\"shard\":[$(seq -s, 1 "$SHARDS")]}" >>"$GITHUB_OUTPUT"
+            # The seq of macOS ends the output of -s with a separator; paste does not.
+            echo "matrix={\"shard\":[$(seq 1 "$SHARDS" | paste -sd, -)]}" >>"$GITHUB_OUTPUT"
           else
             echo 'matrix={"shard":[]}' >>"$GITHUB_OUTPUT"
           fi
@@ -1121,8 +1122,9 @@ jobs:
           fi
           extra=()
           for object in "${objects[@]:1}"; do extra+=(-object "$object"); done
+          # With set -u, bash before 4.4 reports a plain "${extra[@]}" as unbound when it is empty.
           "$llvm_bin/llvm-cov" export -format=lcov -instr-profile=coverage.profdata \
-            "${objects[0]}" "${extra[@]}" -ignore-filename-regex="$ignore" >lcov.info
+            "${objects[0]}" ${extra[@]+"${extra[@]}"} -ignore-filename-regex="$ignore" >lcov.info
           rm -f coverage.profdata
       # Both Rust coverage paths write llvm-cov's LCOV, which lists a #[path] source once per crate and
       # can hold counts above the sensor's 32-bit limit.

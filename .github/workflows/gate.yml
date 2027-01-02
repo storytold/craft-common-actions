@@ -498,7 +498,8 @@ jobs:
             echo "::error::shard-archives uploads at most 8 archives, got test-shards: $SHARDS"
             exit 1
           fi
-          shards="[$(seq -s, 1 "$SHARDS")]"
+          # The seq of macOS ends the output of -s with a separator; paste does not.
+          shards="[$(seq 1 "$SHARDS" | paste -sd, -)]"
           if [ -n "$SHARD_MEMBERS" ]; then
             lines=$(printf '%s\n' "$SHARD_MEMBERS" | grep -c '[^[:space:]]' || true)
             if [ "$lines" != "$SHARDS" ]; then
@@ -1464,7 +1465,8 @@ jobs:
                       for alias in mates[profile].get((stat.st_dev, stat.st_ino), []):
                           add(alias)
           PY
-          tar --no-recursion --null -C "$target" -T "$RUNNER_TEMP/gate-warm-files" -cf - > "$ARCHIVE"
+          # COPYFILE_DISABLE: macOS tar would add a ._ file for each file with extended attributes.
+          COPYFILE_DISABLE=1 tar --no-recursion --null -C "$target" -T "$RUNNER_TEMP/gate-warm-files" -cf - > "$ARCHIVE"
           echo "$(tr -cd '\0' < "$RUNNER_TEMP/gate-warm-files" | wc -c) files, $(du -h "$ARCHIVE" | cut -f1)"
 
       # The warm and merge legs name the artifacts with this step. Without a cache name, and with a
