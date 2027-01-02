@@ -112,6 +112,14 @@ fi
                 path = tools / tool
                 path.write_text("#!/bin/sh\nexit 0\n")
                 path.chmod(0o755)
+            # Like strip(1), it writes the same bytes for the same program each time.
+            strip = tools / "strip"
+            strip.write_text("""#!/bin/sh
+set -eu
+for file; do tr -d p < "$file" > "$file.stripped"; mv "$file.stripped" "$file"; done
+case "$PACKAGE_MODE" in strip-fails*) exit 1 ;; esac
+""")
+            strip.chmod(0o755)
             if root:
                 # A root guest: record the user switch, then run the tests as before.
                 shims = {"id": '[ "$1" = -u ] && echo 0 || exit 1',
@@ -139,7 +147,33 @@ esac
 mkdir -p dist/release stage/bin
 echo fixture > stage/bin/app
 target_arch="${TARGET_ARCH:-x86_64}"
+if [ "${1-}" = --skip-build ]; then
+  compiled=guest/craft-target/release
+  cp "$compiled/app" "$compiled/app-cli" stage/bin/
+  case "$PACKAGE_MODE" in
+    stripped|strip-fails-packaged) strip stage/bin/app stage/bin/app-cli || true ;;
+    wrong-program) echo other > stage/bin/app ;;
+    wrong-cli) echo other > stage/bin/app-cli ;;
+    swapped) cp "$compiled/app" stage/bin/app-cli; cp "$compiled/app-cli" stage/bin/app ;;
+    no-cli) rm stage/bin/app-cli ;;
+    cli-folder) rm stage/bin/app-cli; mkdir stage/bin/app-cli ;;
+    cli-symlink) ln -sf app stage/bin/app-cli ;;
+    hard-link) mkdir stage/lib; ln stage/bin/app stage/lib/app; ln stage/bin/app-cli stage/lib/app-cli ;;
+    launcher) mkdir stage/lib; mv stage/bin/app stage/lib/app; echo 'exec ../lib/app' > stage/bin/app ;;
+    other-elf) mkdir stage/lib; printf '\\177ELF other' > stage/lib/app ;;
+  esac
+fi
 tar -czf "dist/release/app-freebsd-$target_arch.tar.gz" stage
+if [ "$PACKAGE_MODE" = replaced-entry ]; then
+  tar -cf twice.tar stage
+  echo 'exec other' > stage/bin/app
+  tar -rf twice.tar stage/bin/app
+  gzip -c twice.tar > "dist/release/app-freebsd-$target_arch.tar.gz"
+fi
+if [ "$PACKAGE_MODE" = second-no-cli ]; then
+  rm stage/bin/app-cli
+  tar -czf "dist/release/other-freebsd-$target_arch.tar.gz" stage
+fi
 if [ "$PACKAGE_MODE" = corrupt ]; then
   echo corrupt > "dist/release/app-freebsd-$target_arch.tar.gz"
 elif [ "$PACKAGE_MODE" = second-corrupt ]; then
@@ -407,6 +441,27 @@ fi
                 result = self.run_vm(package_app=app, package=package, programs=programs)
                 self.assertEqual((result["code"], result["package_args"]), (code, arguments), result)
                 self.assertEqual("changed the programs compiled on Linux" in result["output"], package == "recompiled", result)
+
+    def test_each_archive_has_to_contain_both_programs_compiled_on_linux(self):
+        missing = "error: dist/release/%s-freebsd-x86_64.tar.gz does not contain the %s compiled on Linux"
+        for package, errors in (
+                ("valid", []), ("stripped", []), ("strip-fails", []), ("multiple", []), ("hard-link", []), ("launcher", []),
+                ("strip-fails-packaged", [missing % ("app", "app"), missing % ("app", "app-cli")]),
+                ("wrong-program", [missing % ("app", "app")]), ("replaced-entry", [missing % ("app", "app")]), ("wrong-cli", [missing % ("app", "app-cli")]),
+                ("swapped", [missing % ("app", "app"), missing % ("app", "app-cli")]),
+                ("no-cli", [missing % ("app", "app-cli")]), ("cli-folder", [missing % ("app", "app-cli")]),
+                ("cli-symlink", [missing % ("app", "app-cli")]), ("second-no-cli", [missing % ("other", "app-cli")]),
+                ("other-elf", ["error: stage/lib/app in dist/release/app-freebsd-x86_64.tar.gz is not the program compiled on Linux"])):
+            with self.subTest(package=package):
+                result = self.run_vm(package_app="app", package=package)
+                self.assertEqual(result["code"], 1 if errors else 0, result)
+                self.assertEqual([line for line in result["output"].splitlines() if line.startswith("error:")], errors, result)
+
+    def test_archives_of_programs_compiled_in_the_vm_are_only_listed(self):
+        result = self.run_vm()
+        self.assertEqual(result["code"], 0, result)
+        self.assertIn("stage/bin/app", result["output"], result)
+        self.assertNotIn("app-cli", result["output"], result)
 
     def test_packaging_is_skipped_for_cross_compiled_aarch64(self):
         # package.sh builds for the guest's own architecture, which is always x86_64.

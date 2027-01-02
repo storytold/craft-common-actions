@@ -1361,6 +1361,63 @@ jobs:
             fi
             tar -tzf "$archive"
           done
+          if [ -n "${CRAFT_PACKAGE_APP:-}" ]; then
+            # Each archive has to hold both programs compiled on Linux, unchanged or as strip(1) without
+            # options leaves them. Another ELF file with the name of a program is an error. A file that is
+            # not ELF is not, because an app can start its program from a script with the same name.
+            python3 - "$program" "$program-cli" dist/release/*-freebsd-"$ARCH".tar.gz <<'PY'
+          import hashlib
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+
+
+          def read(file):
+              """The digest of the file, and whether it is an ELF file."""
+              digest = hashlib.sha256()
+              first = chunk = file.read(1 << 20)
+              while chunk:
+                  digest.update(chunk)
+                  chunk = file.read(1 << 20)
+              return digest.digest(), first.startswith(b"\x7fELF")
+
+
+          accepted = {}
+          for path in sys.argv[1:3]:
+              with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as folder:
+                  stripped = shutil.copy(path, folder)
+                  # When strip fails, only the unchanged program is accepted.
+                  done = subprocess.run(["strip", stripped]).returncode == 0
+                  digests = set()
+                  for candidate in (path, stripped) if done else (path,):
+                      with open(candidate, "rb") as file:
+                          digests.add(read(file)[0])
+              accepted[os.path.basename(path)] = digests
+
+          failed = False
+          for archive in sys.argv[3:]:
+              missing = set(accepted)
+              with tarfile.open(archive) as package:
+                  # Of the entries with the same path, tar leaves the last one on the disk.
+                  for member in {os.path.normpath(entry.name): entry for entry in package}.values():
+                      name = os.path.basename(member.name)
+                      if name not in accepted or not (member.isreg() or member.islnk()):
+                          continue
+                      digest, elf = read(package.extractfile(member))
+                      if digest in accepted[name]:
+                          missing.discard(name)
+                      elif elf:
+                          print(f"error: {member.name} in {archive} is not the program compiled on Linux", file=sys.stderr)
+                          failed = True
+              for name in sorted(missing):
+                  print(f"error: {archive} does not contain the {name} compiled on Linux", file=sys.stderr)
+                  failed = True
+          sys.exit(failed)
+          PY
+          fi
       # The build guest has every build dependency installed, so a binary that needs a library
       # missing from a user's system still starts there. This step extracts the package into a
       # root that holds only FreeBSD's base.txz and the caller's runtime-packages, and runs

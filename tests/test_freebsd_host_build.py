@@ -443,6 +443,19 @@ class WorkflowTests(unittest.TestCase):
                     with self.subTest(step=name, part=part):
                         self.assertEqual(bool(self.evaluate(step(HOST, name)["if"], part=part, **package)), part == owner)
 
+    def test_the_guest_packages_with_the_version_and_date_of_the_compiled_programs(self):
+        values = {"steps.version.outputs.version": "1.2.3", "steps.version.outputs.date": "2026-03-04", "inputs.package-app": "app"}
+
+        def resolve(text):
+            """The text with each output of the Linux job replaced by what that job resolved."""
+            text = re.sub(r"needs\.host-build\.outputs\.([\w-]+)", lambda match: HOST["outputs"][match[1]][3:-2].strip(), text)
+            return re.sub(r"\$\{\{ (.*?) \}\}", lambda match: values[match[1]], text)
+
+        expected = {"app-name": "app", "version": "1.2.3", "date": "2026-03-04"}
+        for job, name in ((HOST, "Export the app's build variables"), (GUEST, "Export the build variables of the compiled programs")):
+            with self.subTest(step=name):
+                self.assertEqual({key: resolve(value) for key, value in step(job, name)["with"].items()}, expected)
+
     def test_compiled_programs_reach_the_guest_unchanged_and_executable(self):
         for missing in (False, True):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:

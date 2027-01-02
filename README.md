@@ -674,7 +674,11 @@ one without `host-build`, or together with `nightly-app`, fails the job:
   `FreeBSD 15 x86_64 (compile the package on Linux)` builds the Cargo packages `<app>` and `<app>-cli`
   as `freebsd-host-build` in `release.yml` does, with 16 codegen units. The VM then runs
   `packaging/freebsd/package.sh --skip-build`. The script has to accept that option and leave the
-  programs unchanged, or the job fails. `packaging/env.sh` or `packaging/common.sh` has to set
+  programs unchanged, or the job fails. Each archive has to contain both programs, unchanged or as
+  `strip` without options leaves them, in any folder. The job fails when one is missing or when the
+  archive has another ELF file with the name of a program. The Linux runner compiles with the default
+  Cargo features, so `package-app` does not fit an app whose `package.sh` passes `--features` to Cargo.
+  `packaging/env.sh` or `packaging/common.sh` has to set
   `VERSION`, and `package.sh` gets the version, date and commit of the compiled programs as
   `<PREFIX>_VERSION`, `<PREFIX>_BUILD_DATE` and `<PREFIX>_BUILD_SHA`. Without `package-app`,
   `package.sh` compiles the programs in the VM.
