@@ -142,6 +142,52 @@ class ReusableLockfileVerifierTests(unittest.TestCase):
             wf.write_text(wf.read_text().replace(sha, 'v7'))
             self.assertIn('inline commit SHAs', verify().stderr)
 
+    def test_workflow_with_a_transitive_shared_step_stays_unlocked(self):
+        steps = _verifier()['jobs']['lockfile']['steps']
+        run = next(step['run'] for step in steps if step.get('name') == 'Verify the lockfile')
+        parser = run.split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / '.github/workflows'
+            folder.mkdir(parents=True)
+            lock = folder / 'actions.lock'
+            lock.write_text('dependencies: {}\nworkflows: {}\n')
+            wf = folder / 'ci.yml'
+            sha = 'a' * 40
+            main = 'storytold/craft-common-actions/actions/install-nfpm@main'
+            yaml_text = (f'jobs:\n  test:\n    steps:\n'
+                         f'      - uses: actions/checkout@{sha}\n'
+                         f'      - uses: ./outer\n')
+            wf.write_text(yaml_text)
+            outer, inner = root / 'outer', root / 'inner'
+            outer.mkdir()
+            inner.mkdir()
+            (outer / 'action.yml').write_text('runs:\n  using: composite\n  steps:\n    - uses: $/inner\n')
+            spec = inner / 'action.yaml'
+            inner_text = (f'runs:\n  using: composite\n  steps:\n'
+                          f'    - uses: {main}\n'
+                          f'    - uses: vendor/action@{sha}\n')
+            spec.write_text(inner_text)
+
+            def verify():
+                return subprocess.run([sys.executable, '-c', parser, 'unused'], cwd=root,
+                                      capture_output=True, text=True)
+
+            # No direct live shared step in the workflow. The local composites reach one.
+            result = verify()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # An onboarded workflow would pin its live shared step.
+            lock.write_text('dependencies: {}\nworkflows:\n  .github/workflows/ci.yml: []\n')
+            self.assertIn('Regenerate actions.lock', verify().stderr)
+            lock.write_text('dependencies: {}\nworkflows: {}\n')
+            wf.write_text(yaml_text.replace(sha, 'v7'))
+            self.assertIn('inline commit SHAs', verify().stderr)
+            wf.write_text(yaml_text)
+            spec.write_text(inner_text.replace(sha, 'v1'))
+            self.assertIn('inline commit SHAs', verify().stderr)
+            spec.write_text(inner_text.replace('@main', '@' + sha))
+            self.assertIn('craft-common-actions at main', verify().stderr)
+
     def test_tool_is_pinned_by_version_and_checksum(self):
         steps = [s for job in _verifier()['jobs'].values() for s in job['steps']]
         downloads = [s for s in steps if s.get('uses', '').endswith('/actions/verified-tool-download')]

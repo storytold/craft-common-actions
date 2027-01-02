@@ -18,10 +18,10 @@ gh actions-lock
 Commit `.github/workflows/actions.lock` with the workflow change. `gh actions-lock --verify`
 reproduces the CI check locally and exits non-zero when the lockfile is stale.
 
-A workflow that runs `storytold/craft-common-actions/actions/<name>@main` steps stays out of the
-lockfile, because an entry would hold those steps at one commit instead of `main`. Do not onboard
-it. Pass the other workflows to `gh actions-lock` by path and pin that workflow's other actions
-inline to full commit SHAs. `storytold/craft-common-actions` must never appear in the lockfile.
+A workflow that runs `storytold/craft-common-actions/actions/<name>@main` steps directly or
+through repository-local composite actions stays out of the lockfile, because an entry would hold
+those steps at one commit instead of `main`. Do not onboard it. Pass the other workflows to
+`gh actions-lock` by path and pin the excluded workflow's other actions inline to full commit SHAs. `storytold/craft-common-actions` must never appear in the lockfile.
 
 When a workflow is renamed, deleted, or starts using shared action steps, a scoped update can
 leave stale workflow entries and unused dependencies. In a clean checkout, remove the generated
@@ -74,9 +74,9 @@ unless the file matches the SHA-256 pinned in the workflow, so neither the tag n
 change which binary runs. `--verify` runs on the workflows listed in the lockfile and writes nothing; it fails on drift
 between those workflows and the lockfile and on a locked commit the runner would reject. Before
 it, the same step fails when the lockfile records `storytold/craft-common-actions`, and when a
-workflow outside the lockfile has step actions but no
-`storytold/craft-common-actions/actions/<name>@main` step, or has another repository's action
-that is not at a full commit SHA.
+workflow outside the lockfile has step actions but reaches no
+`storytold/craft-common-actions/actions/<name>@main` step (directly or through local composites),
+or has another repository's action that is not at a full commit SHA.
 
 To move to a newer release, change `version`, `url` and `sha256` together in `lockfile.yml`, taking
 the checksum from the release asset's digest

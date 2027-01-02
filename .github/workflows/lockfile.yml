@@ -82,8 +82,7 @@ jobs:
               if path.suffix not in ('.yml', '.yaml'):
                   continue
               workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-              remote = []
-              shared_step = False
+              refs = []
               for job in workflow['jobs'].values():
                   call = job.get('uses', '')
                   if call.lower().startswith(shared + '/') and not call.endswith('@main'):
@@ -91,39 +90,45 @@ jobs:
                   if call and not call.lower().startswith((shared + '/', './', '$/')):
                       if not re.fullmatch(r'[^@]+@[0-9a-f]{40}', call):
                           raise SystemExit(f'{path} needs a full commit SHA for external workflow calls')
-                  for step in steps_in(job.get('steps', [])):
-                      ref = step.get('uses', '')
-                      if not ref:
+                  refs.extend(step['uses'] for step in steps_in(job.get('steps', [])) if step.get('uses'))
+
+              # The live shared dependency may be inside a local composite, not directly in the
+              # workflow. Inspect the static action chain before deciding whether to lock.
+              remote = []
+              shared_step = False
+              checked = set()
+              missing = []
+              while refs:
+                  ref = refs.pop()
+                  if ref.startswith(('./', '$/')):
+                      local = (Path.cwd() / ref[2:]).resolve()
+                      local.relative_to(Path.cwd())
+                      if local in checked:
                           continue
-                      if ref.lower().startswith(shared + '/'):
-                          if not ref.endswith('@main'):
-                              raise SystemExit(f'{path} must use craft-common-actions at main')
-                          shared_step = True
-                      else:
-                          remote.append(ref)
+                      checked.add(local)
+                      spec = local / 'action.yml'
+                      if not spec.is_file():
+                          spec = local / 'action.yaml'
+                      spec.resolve().relative_to(Path.cwd())
+                      if not spec.is_file():
+                          # The lock tool handles workspace-local steps in a locked workflow.
+                          # An unlocked workflow must be statically inspectable instead.
+                          missing.append(ref)
+                          continue
+                      runs = yaml.load(spec.read_text(), Loader=yaml.BaseLoader)['runs']
+                      refs.extend(step['uses'] for step in steps_in(runs.get('steps', [])) if step.get('uses'))
+                  elif ref.lower().startswith(shared + '/'):
+                      if not ref.endswith('@main'):
+                          raise SystemExit(f'{path} must use craft-common-actions at main')
+                      shared_step = True
+                  else:
+                      remote.append(ref)
+
               if shared_step:
-                  # A local composite can itself use remote steps. Check the entire chain
-                  # without running any code or following a path outside the checkout.
-                  checked = set()
-                  while remote:
-                      ref = remote.pop()
-                      if ref.startswith(('./', '$/')):
-                          local = (Path.cwd() / ref[2:]).resolve()
-                          local.relative_to(Path.cwd())
-                          if local in checked:
-                              continue
-                          checked.add(local)
-                          spec = local / 'action.yml'
-                          if not spec.is_file():
-                              spec = local / 'action.yaml'
-                          spec.resolve().relative_to(Path.cwd())
-                          runs = yaml.load(spec.read_text(), Loader=yaml.BaseLoader)['runs']
-                          remote.extend(step['uses'] for step in steps_in(runs.get('steps', [])) if 'uses' in step)
-                      elif ref.lower().startswith(shared + '/'):
-                          if not ref.endswith('@main'):
-                              raise SystemExit(f'{path} must use craft-common-actions at main')
-                      elif not re.fullmatch(r'(?:docker://[^@]+@sha256:[0-9a-f]{64}|[^@]+@[0-9a-f]{40})', ref):
-                          raise SystemExit(f'{path} needs inline commit SHAs for third-party actions')
+                  if missing:
+                      raise SystemExit(f'{path} cannot inspect local actions: {", ".join(missing)}')
+                  if any(not re.fullmatch(r'(?:docker://[^@]+@sha256:[0-9a-f]{64}|[^@]+@[0-9a-f]{40})', ref) for ref in remote):
+                      raise SystemExit(f'{path} needs inline commit SHAs for third-party actions')
               else:
                   locked.append(str(path))
 

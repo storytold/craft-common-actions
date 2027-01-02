@@ -41,7 +41,7 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: false
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -66,15 +66,15 @@ jobs:
             packages.microsoft.com:443
             security.ubuntu.com:80
             security.ubuntu.com:443
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest@0.9.150
       - name: Set up the Windows build
-        uses: ./actions/windows-cross-build
+        uses: $/actions/windows-cross-build
         env:
           APT_NETWORK_TIMEOUT: 90
           APT_NETWORK_LAST_TIMEOUT: 180
@@ -84,7 +84,7 @@ jobs:
       - name: Compile the tests
         working-directory: tests/fixtures/windows-cross-build
         run: cargo nextest archive --locked --target x86_64-pc-windows-msvc --archive-file "$RUNNER_TEMP/tests.tar.zst"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: windows-cross-build-tests
           path: ${{ runner.temp }}/tests.tar.zst
@@ -98,17 +98,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest@0.9.150
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: windows-cross-build-tests
           path: ${{ runner.temp }}
