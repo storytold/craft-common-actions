@@ -9,6 +9,9 @@ download. Read the result of the upload step first:
 
 The outcome is enough only for an upload step with `if-no-files-found: error`. Without it, the step
 also succeeds when it found no file and stored no artifact.
+
+Only names that contain a step output are checked. A name made of text and of `env`, `github`,
+`inputs`, `matrix` or `needs` is not.
 """
 from pathlib import Path
 import re

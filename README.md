@@ -2308,9 +2308,11 @@ not installed: `dpkg-deb` (two tests), an `rsync` that compares the nanoseconds 
 bash 4.4 or newer. `tests/test_shell_portability.py` reports shell in the workflows, actions and
 scripts that the tools of macOS run differently, and lists the form to use instead.
 
-`tests/test_artifact_outputs.py` reports a job or action output that gives the name of an artifact
-also when its upload failed. Such an output has to read the `artifact-id` of the upload step first, as
-the top of the test shows. The `outcome` of an upload step with `if-no-files-found: error` is enough too.
+`tests/test_artifact_outputs.py` reports a job or action output that takes the name of an artifact from
+a step output and gives it also when the upload failed. Such an output has to read the `artifact-id` of
+the upload step first, as the top of the test shows. The `outcome` of an upload step with
+`if-no-files-found: error` is enough too. The test does not check a name that contains no step output,
+such as `contributor-snapshot-${{ github.run_id }}`.
 
 The tests execute the FreeBSD run template under the host's POSIX shell with
 fixture build/test commands and real tar archives. They cover failures in each
