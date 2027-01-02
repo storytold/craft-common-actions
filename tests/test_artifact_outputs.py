@@ -33,9 +33,9 @@ UPLOAD = re.compile(r"(?:^|/)(upload-artifact(?:/merge)?|build-stage-handover)$"
 STEP_OUTPUT = re.compile(r"\bsteps\.[\w-]+\.outputs\.[\w-]+")
 EXPRESSION = re.compile(r"\$\{\{((?:'[^']*'|[^'])*?)\}\}")
 PLACEHOLDER = re.compile(r"\{\d+\}")
-# What can stand beside a whole name in the template of format(): an end of the text, another
-# placeholder, which can be empty, a character that no artifact name has, and a separator of a list.
-BESIDE_A_NAME = re.compile(r"|\{\d+\}|[\":<>|*?\\/\s,;]")
+# What can stand beside a whole name in the template of format(): another placeholder, which can be
+# empty, a character that no artifact name has, and a separator of a list.
+BESIDE_A_NAME = re.compile(r"\{\d+\}|[\":<>|*?\\/\s,;]")
 COMPARISONS = (("==", "!="), ("<", "<=", ">", ">="))
 PRECEDENCE = {operator: level for level, operators in enumerate((("||",), ("&&",), *COMPARISONS), 1)
               for operator in operators}
@@ -95,16 +95,18 @@ def arguments(expression):
     return []
 
 
-def whole_values(expression):
-    """The values that a call of format() puts into its text without more text right beside them."""
+def placed_values(expression, ends):
+    """The values that a call of format() puts into its text. Each comes with `ends`: whether a name can begin where the
+    value begins, and end where it ends. `ends` of the call itself counts where a value is at an end of the text."""
     template, *values = arguments(expression) or [""]
     if not re.fullmatch(r"'[0-9a-f]*'", template):
-        return values
+        return [(value, (True, True)) for value in values]
     # {{ and }} are single braces of the text.
     parts = ["", *re.findall(r"\{\{|\}\}|\{\d+\}|.", bytes.fromhex(template[1:-1]).decode(), re.DOTALL), ""]
-    whole = {int(part[1:-1]) for before, part, after in zip(parts, parts[1:], parts[2:])
-             if PLACEHOLDER.fullmatch(part) and BESIDE_A_NAME.fullmatch(before) and BESIDE_A_NAME.fullmatch(after)}
-    return [value for index, value in enumerate(values) if index in whole]
+    return [(values[int(part[1:-1])], tuple(bool(BESIDE_A_NAME.fullmatch(text)) if text else end
+                                            for text, end in zip((before, after), ends)))
+            for before, part, after in zip(parts, parts[1:], parts[2:])
+            if PLACEHOLDER.fullmatch(part) and int(part[1:-1]) < len(values)]
 
 
 def canonical(expression, minimum_precedence=0):
@@ -140,10 +142,11 @@ def needs_upload(expression, proofs):
     return expression in proofs or expression in ("''", "false")
 
 
-def exposes(expression, uploads, conditions=()):
+def exposes(expression, uploads, conditions=(), ends=(True, True)):
     """Whether the value of the expression can hold a name of `uploads` while none of its proofs is true.
 
-    `uploads` has the proofs of each name. `conditions` are true whenever the expression is selected.
+    `uploads` has the proofs of each name. `conditions` are true whenever the expression is selected. `ends`
+    tells for the start and the end of the value that no more text of a name stands beside it.
     """
     expression = bare(expression)
     operator, operands = split(expression)
@@ -153,17 +156,17 @@ def exposes(expression, uploads, conditions=()):
         matched = False
         for index in range(len(operands)):
             name = bare("&&".join(operands[index:]))
-            if name in uploads:
+            if all(ends) and name in uploads:
                 matched = True
                 if any(needs_upload(condition, uploads[name]) for condition in (*conditions, *operands[:index])):
                     return False
-        return matched or exposes(operands[-1], uploads, (*conditions, *operands[:-1]))
-    if expression in uploads:
+        return matched or exposes(operands[-1], uploads, (*conditions, *operands[:-1]), ends)
+    if all(ends) and expression in uploads:
         return not any(needs_upload(condition, uploads[expression]) for condition in conditions)
     if operator == "||":
-        return any(exposes(operand, uploads, conditions) for operand in operands)
+        return any(exposes(operand, uploads, conditions, ends) for operand in operands)
     # A comparison or another function gives no name.
-    return any(exposes(value, uploads, conditions) for value in whole_values(expression))
+    return any(exposes(value, uploads, conditions, placed) for value, placed in placed_values(expression, ends))
 
 
 def findings(steps, outputs):
@@ -325,6 +328,15 @@ class ArtifactOutputTests(unittest.TestCase):
             # A value beside the name can be empty, and a text that is not known can be the name alone.
             (f"${{{{ inputs.prefix }}}}{name}", True),
             ("${{ format(inputs.text, steps.a.outputs.name) }}", True),
+            # One text inside another: what stands beside the inner text counts only at its ends.
+            ("${{ format('{0}.zip', format('{0}', steps.a.outputs.name)) }}", False),
+            ("${{ format('{0}.zip', format('dist/{0}', steps.a.outputs.name)) }}", False),
+            ("${{ format('web-{0}', inputs.keep && steps.a.outputs.name || 'x') }}", False),
+            ("${{ format('{0}', format('{0}.zip', steps.a.outputs.name)) }}", False),
+            ("${{ format('{0}.zip', format('dist/{0}/', steps.a.outputs.name)) }}", True),
+            ("${{ format('{0}.zip', inputs.keep && format('dist/{0}/', steps.a.outputs.name) || 'x') }}", True),
+            ("${{ format('{0}/', format('dist/{0}', steps.a.outputs.name)) }}", True),
+            ("${{ format('{0}.zip', format('dist/{0}/', steps.up.outputs.artifact-id && steps.a.outputs.name)) }}", False),
         ):
             with self.subTest(output=output):
                 self.assertEqual(findings([step], {"o": output}), {"o"} if found else set())
