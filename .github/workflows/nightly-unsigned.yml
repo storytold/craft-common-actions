@@ -7,8 +7,9 @@ on:
         type: string
         required: true
       app-name:
+        description: "The app's nightly-apps.json name; its row must be reviewed and name this repository"
         type: string
-        default: photocraft
+        required: true
       manual-actors:
         type: string
         default: '[]'

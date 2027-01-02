@@ -681,14 +681,16 @@ class GeneralizedWorkflowTests(unittest.TestCase):
     RELEASE = yaml.load((ROOT / '.github/workflows/nightly-release.yml').read_text(), Loader=yaml.BaseLoader)
 
     def test_admit_app_gates_every_producer_job(self):
+        inputs = self.UNSIGNED['on']['workflow_call']['inputs']
+        self.assertEqual((inputs['app-name']['type'], inputs['app-name']['required']), ('string', 'true'))
+        self.assertNotIn('default', inputs['app-name'])
         jobs = self.UNSIGNED['jobs']
         self.assertEqual(self.UNSIGNED['env']['NIGHTLY_APP'], '${{ inputs.app-name }}')
         admit = jobs['admit-app']
         self.assertIn('nightly_app.py admit --app-name "$NIGHTLY_APP"', admit['steps'][-1]['run'])
         self.assertEqual(admit['outputs']['ok'], '${{ steps.admit.outputs.ok }}')
         text = (ROOT / '.github/workflows/nightly-unsigned.yml').read_text()
-        self.assertNotIn("inputs.app-name == 'photocraft'", text)
-        self.assertNotIn("storytold/photocraft", text)
+        self.assertNotIn('photocraft', text)
         self.assertNotIn('PHOTOCRAFT_', text)
         for name, job in jobs.items():
             if name == 'admit-app' or 'if' not in job or 'needs.admit-app' not in job['if']:
