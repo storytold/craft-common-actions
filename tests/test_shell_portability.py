@@ -15,12 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 FORMS = {
     # BSD seq also writes the separator after the last number: seq 1 3 | paste -sd, -
-    "seq -s": re.compile(r"\bseq\s+(?:-\w+\s+)*-\w*s"),
+    "seq -s": re.compile(r"\bseq\s+(?:--?\w[-\w]*\s+)*-(?:\w*s|-separator)"),
     # Bash 4: tr '[:upper:]' '[:lower:]' <<< "$name"
     "case change": re.compile(r"\$\{\w+(?:,,?|\^\^?)[^}]*\}"),
     "mktemp --suffix": re.compile(r"\bmktemp\b[^;|&]*--suffix"),
-    "mv -T": re.compile(r"\bmv\s+(?:-\w+\s+)*-\w*T"),
-    "realpath option": re.compile(r"\brealpath\s+(?:-\w*[ems]|--\w)"),
+    "mv -T": re.compile(r"\bmv\s+(?:--?\w[-\w]*\s+)*-(?:\w*T|-no-target-directory)"),
+    "realpath option": re.compile(r"\brealpath\s+(?:-\w+\s+)*(?:-\w*[ems]|--\w)"),
     # BSD sed reads the next argument as the suffix of a backup.
     "sed -i": re.compile(r"\bsed\s+(?:-[-\w]+\s+)*-(?:[a-zA-Z]*i|-in-place)"),
 }
@@ -108,7 +108,14 @@ class ShellPortabilityTests(unittest.TestCase):
             ('mv -f -T -- "$a" "$b"', {"mv -T"}),
             ('mv -f -- "$a" "$b"', set()),
             ('realpath -ms --relative-to=/ x', {"realpath option"}),
+            ("realpath -q -m x", {"realpath option"}),
+            ("realpath -q --relative-to=/ x", {"realpath option"}),
+            ("realpath -q x", set()),
             ('realpath -- "$1"', set()),
+            ('mv --force --no-target-directory "$a" "$b"', {"mv -T"}),
+            ('mv --force "$a" "$b"', set()),
+            ("seq --equal-width --separator=, 1 3", {"seq -s"}),
+            ("seq --equal-width 1 3", set()),
             ("sed -E -i 's/a/b/' file", {"sed -i"}),
             ("sed -Ei 's/a/b/' file", {"sed -i"}),
             ("sed --in-place 's/a/b/' file", {"sed -i"}),
