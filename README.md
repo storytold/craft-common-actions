@@ -2246,6 +2246,77 @@ limit is 360 minutes, and the ARM64 package limit is 180 minutes. Treat these as
 successful cold builds after rollout and lower them when the evidence supports it.
 These are per-job limits, not a total workflow duration or spend budget.
 
+## SonarCloud scanner entry point (`sonarcloud-scan.yml`)
+
+`sonarcloud-scan.yml` is a small reusable scanner for a caller that runs its tests and coverage in
+its own jobs. It authenticates without a stored secret: the run's GitHub OIDC identity is exchanged,
+immediately before the scan, for a short-lived token bound to one SonarCloud project. It does not
+replace `sonarcloud.yml`, which is unchanged and keeps its token contract. A caller opts in by
+calling this workflow explicitly.
+
+Inputs:
+
+- `project-key` (required): the project. The token must be bound to it, or the job fails before the scan.
+- `organization` (default `storytold`): the organization. The token must belong to it.
+- `coverage-artifact` (default empty): the name of an artifact this same run uploaded. Empty scans without coverage.
+- `lcov-path` (default `lcov.info`): the report's path inside that artifact, passed as `sonar.rust.lcov.reportPaths`. Used only when `coverage-artifact` is set, and then the file must exist.
+- `cpd-exclusions` (default `**/i18n/**`): passed on the scanner command line, which replaces the same key in `sonar-project.properties`. Repeat any exclusions that file holds.
+- `qualitygate-wait` (default `false`): passed explicitly either way, so `sonar-project.properties`
+  cannot silently enable it. When `true`, the scan waits for the quality gate and a red gate fails the job.
+
+There are no secrets. The workflow declares no `secrets` input. Do not pass `secrets: inherit`:
+the entry point needs none, and inheriting would hand this job's caller every secret the caller holds
+for no benefit. Pass no `secrets:` block at all.
+Its only grants are on its one job: `contents: read` and `id-token: write`. The calling job must grant
+both, or GitHub refuses the call:
+
+```yaml
+jobs:
+  sonarcloud:
+    permissions:
+      contents: read
+      id-token: write
+    uses: storytold/craft-common-actions/.github/workflows/sonarcloud-scan.yml@main
+    with:
+      project-key: storytold_example
+      coverage-artifact: coverage
+```
+
+Trust: `push`, `workflow_dispatch`, `workflow_run`, `merge_group`, `schedule`, and a `pull_request`
+from this repository are trusted. A fork pull request, a pull request with no head repository, any
+other event, and every Dependabot run are summary-only. They request no token, check out no code and
+scan nothing, and the job succeeds with a summary that says so. Summary-only runs are not evidence of a scan.
+
+Repository-wide trust is accepted. A SonarCloud token is bound to a project, not to a workflow, so any
+workflow in a repository that requests `id-token: write` can obtain a token for that repository's
+project. This entry point does not narrow that: the boundary is the repository's own workflows.
+
+Coverage: the producer must upload the artifact in the same run, because this job may read only that
+run's artifacts. Do not call this entry point from `workflow_run` with a `coverage-artifact`; it checks out
+the default branch and cannot see the triggering run's artifact. The workflow does not rewrite LCOV.
+The producer must prepare it, as the `sonar-lcov` action does for `sonarcloud.yml`, before upload.
+The report is copied to `coverage-reports/` and never written over the checked-out source.
+
+Before the first CI scan of a project, turn off Automatic Analysis for it in SonarCloud. Two analyses of
+one project would otherwise race, and the gate would not describe the code a pull request changed.
+
+The gate stays advisory until its outcome is calibrated: `qualitygate-wait` defaults to `false`. The
+scan still runs and uploads, and the job does not read the gate. Set `qualitygate-wait: true` on a
+project only after its gate has been calibrated. Until then, a red gate is information, not a failed job.
+
+Egress: the job runs `harden-runner` in `audit` mode during the pilot. The destinations of a live OIDC run
+are not yet observed, and a block policy built from a guessed list would fail the scan on its first
+missing host. The candidate `allowed-endpoints` list in the workflow is the set to promote to
+`egress-policy: block`, after an audit run has confirmed the real destinations.
+
+Licences: `SonarSource/sonarqube-auth-action` and `SonarSource/sonarqube-scan-action` identify LGPL-3.0,
+and the scan step uses StepSecurity's distribution of the scan action. This is a pending governance
+disposition. No licence exception exists yet, and this entry point does not claim one.
+
+Status: the workflow is covered by `tests/test_sonarcloud_scan.py`, which checks its permissions,
+pins, trust decision, binding check, input and report checks, and the absence of stored secrets. No
+live OIDC exchange, upload or gate wait has yet been run against SonarCloud.
+
 ## Windows code signing
 
 Every app used to carry its own copy of `packaging/windows/sign.ps1`, and the copies drifted: some

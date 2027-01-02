@@ -1,0 +1,245 @@
+name: SonarCloud Scan (OIDC)
+
+# A small scanner entry point. It builds and runs nothing from the repository beyond checkout, reads
+# coverage reports that a producer in the same run uploaded as an artifact, and authenticates with
+# a short-lived token exchanged from the run's GitHub OIDC identity. It accepts no secrets. The
+# legacy sonarcloud.yml is unchanged and does not call this workflow.
+
+on:
+  workflow_call:
+    inputs:
+      project-key:
+        description: "SonarCloud project key. The token is requested for this project and the run fails unless it is bound to it."
+        type: string
+        required: true
+      organization:
+        description: "SonarCloud organization key that owns the project. The run fails unless the token belongs to it."
+        type: string
+        required: false
+        default: storytold
+      coverage-artifact:
+        description: >-
+          Name of an artifact that this same workflow run uploaded, holding coverage reports. It is
+          downloaded to coverage-reports/. Empty means the scan has no coverage reports.
+        type: string
+        required: false
+        default: ""
+      lcov-path:
+        description: >-
+          LCOV report path inside coverage-artifact, passed to the scanner as sonar.rust.lcov.reportPaths.
+          Used only when coverage-artifact is set; then it must name a regular file in the artifact.
+        type: string
+        required: false
+        default: lcov.info
+      cpd-exclusions:
+        description: >-
+          sonar.cpd.exclusions, passed on the scanner command line, which replaces the same key in
+          sonar-project.properties. Repeat any exclusions that file holds.
+        type: string
+        required: false
+        default: "**/i18n/**"
+      qualitygate-wait:
+        description: >-
+          Wait for the SonarCloud quality gate and fail the job when it is red. false (the default)
+          keeps the gate advisory: the scan still runs, and the job does not read the gate outcome.
+        type: boolean
+        required: false
+        default: false
+
+# The caller's grant is the ceiling. This workflow requests permissions only on the scanner job.
+permissions: {}
+
+env:
+  # Ends a stalled git transfer instead of waiting on it, as in sonarcloud.yml.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
+jobs:
+  scan:
+    name: SonarCloud scan
+    runs-on: ubuntu-latest
+    # The scanner waits for SonarCloud's background task and, with qualitygate-wait, for the gate.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Audit for the pilot. Without a live OIDC run the destinations are unverified, and a block
+          # policy built from a guessed list would fail the scan on the first missing host. The audit
+          # records the real destinations; promote to egress-policy: block with the observed list
+          # before CI cutover. The list below is the candidate set for that promotion.
+          egress-policy: audit
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            *.githubusercontent.com:443
+            *.actions.githubusercontent.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            sonarcloud.io:443
+            *.sonarcloud.io:443
+            scanner.sonarcloud.io:443
+            binaries.sonarsource.com:443
+      # Decides once whether this run may authenticate. Default-deny: only events that run trusted
+      # code, or a pull request from this repository, are trusted. Dependabot runs are never trusted
+      # here, whatever the event. Untrusted runs are summary-only: no checkout, artifact, token or scan.
+      - name: Decide whether this run may authenticate
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          # Only a pull_request event has a head repository; push and the other events leave it empty.
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          trusted_origin=false
+          case "$EVENT_NAME" in
+            push|workflow_dispatch|workflow_run|merge_group|schedule) trusted_origin=true ;;
+            pull_request)
+              if [ -n "$HEAD_REPOSITORY" ] && [ "$HEAD_REPOSITORY" = "$BASE_REPOSITORY" ]; then trusted_origin=true; fi ;;
+          esac
+          if [ "$ACTOR" = "dependabot[bot]" ]; then trusted_origin=false; fi
+          if [ "$trusted_origin" = true ]; then
+            echo "available=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "available=false" >>"$GITHUB_OUTPUT"
+          echo "::notice::This $EVENT_NAME run is not trusted to authenticate, so the SonarCloud scan did not run."
+          {
+            echo "### SonarCloud did not run"
+            echo
+            echo "This $EVENT_NAME run by '$ACTOR' is not a trusted origin: a pull request from a fork or with no head repository, a Dependabot run, or an event this workflow does not treat as trusted. No token was requested and nothing was scanned. This check is not evidence of a scan."
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Validate inputs
+        id: inputs
+        if: ${{ success() && steps.scope.outputs.available == 'true' }}
+        shell: bash
+        env:
+          PROJECT_KEY: ${{ inputs.project-key }}
+          ORGANIZATION: ${{ inputs.organization }}
+          COVERAGE_ARTIFACT: ${{ inputs.coverage-artifact }}
+          LCOV_PATH: ${{ inputs.lcov-path }}
+          CPD_EXCLUSIONS: ${{ inputs.cpd-exclusions }}
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          # The scan action splits its arguments, so every value is checked before it reaches one.
+          if [[ ! "$PROJECT_KEY" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$ || ${#PROJECT_KEY} -gt 400 ]]; then
+            echo "::error::Invalid SonarCloud project key: must start with an alphanumeric character or underscore and contain only letters, digits, dash, underscore, period or colon (max 400 characters)."
+            exit 1
+          fi
+          if [[ ! "$ORGANIZATION" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ || ${#ORGANIZATION} -gt 100 ]]; then
+            echo "::error::Invalid SonarCloud organization: letters, digits and dashes, starting with a letter or digit."
+            exit 1
+          fi
+          if [[ ! "$CPD_EXCLUSIONS" =~ ^[a-zA-Z0-9_.*?/,-]+$ ]]; then
+            echo "::error::Invalid cpd-exclusions: only letters, digits, and _ . * ? / , - are allowed, and it must not be empty."
+            exit 1
+          fi
+          if [[ -n "$COVERAGE_ARTIFACT" ]]; then
+            if [[ ! "$COVERAGE_ARTIFACT" =~ ^[a-zA-Z0-9._-]{1,200}$ ]]; then
+              echo "::error::Invalid coverage-artifact name: letters, digits, and . _ - only."
+              exit 1
+            fi
+            if [[ ! "$LCOV_PATH" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,254}$ || "$LCOV_PATH" == *..* ]]; then
+              echo "::error::Invalid lcov-path: a relative path inside the artifact, with letters, digits, and . _ / - only, and no '..'. Set it, because a coverage artifact needs its report path."
+              exit 1
+            fi
+          fi
+      - name: Check out the exact revision
+        if: ${{ success() && steps.scope.outputs.available == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The same revision the producer checked out in this run, so the reports match the source.
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Refuse a pre-existing coverage directory
+        if: ${{ success() && steps.scope.outputs.available == 'true' && inputs.coverage-artifact != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The artifact must land in a directory this job creates. A checked-out coverage-reports,
+          # or a symlink by that name, could redirect extraction over the source tree.
+          if [[ -e coverage-reports || -L coverage-reports ]]; then
+            echo "::error::coverage-reports already exists in the checkout. Nothing was scanned: remove it from the repository so the coverage artifact extracts into a fresh directory."
+            exit 1
+          fi
+      - name: Download the coverage artifact
+        if: ${{ success() && steps.scope.outputs.available == 'true' && inputs.coverage-artifact != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # Only artifacts from this run can be named: this job holds no permission to read other runs.
+          name: ${{ inputs.coverage-artifact }}
+          # A separate directory, so the artifact cannot replace files of the checked-out source.
+          path: coverage-reports
+      - name: Check the coverage report
+        if: ${{ success() && steps.scope.outputs.available == 'true' && inputs.coverage-artifact != '' }}
+        shell: bash
+        env:
+          LCOV_PATH: ${{ inputs.lcov-path }}
+        run: |
+          set -euo pipefail
+          report="coverage-reports/$LCOV_PATH"
+          if [[ ! -f "$report" || -L "$report" ]]; then
+            echo "::error::The coverage artifact has no regular file at '$LCOV_PATH'. Nothing was scanned: check lcov-path and that the producer uploaded this report."
+            exit 1
+          fi
+      # Secretless authentication, immediately before the scan. The token exists only in the scan
+      # step's environment. export-env is false, so no later step of this job sees it as SONAR_TOKEN.
+      - name: Authenticate with SonarCloud
+        id: sonar-auth
+        if: ${{ success() && steps.scope.outputs.available == 'true' }}
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2.0
+        with:
+          project-key: ${{ inputs.project-key }}
+          export-env: false
+      # A token bound to another project or organization, or an empty token, fails the job before the
+      # scan. The token is not passed here: only whether it is present is.
+      - name: Check the bound SonarCloud project
+        id: binding
+        if: ${{ success() && steps.scope.outputs.available == 'true' }}
+        shell: bash
+        env:
+          EXPECTED_KEY: ${{ inputs.project-key }}
+          EXPECTED_ORGANIZATION: ${{ inputs.organization }}
+          BOUND_KEY: ${{ steps.sonar-auth.outputs.project-key }}
+          BOUND_ORGANIZATION: ${{ steps.sonar-auth.outputs.organization }}
+          # Empty means the EU region, which is the host the scan targets. Any other region is refused.
+          BOUND_REGION: ${{ steps.sonar-auth.outputs.sonar-region }}
+          TOKEN_PRESENT: ${{ steps.sonar-auth.outputs.sonar-token != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$TOKEN_PRESENT" != true ]]; then
+            echo "::error::SonarCloud authentication returned no token. Nothing was scanned, and no other credential is tried."
+            exit 1
+          fi
+          if [[ "$BOUND_KEY" != "$EXPECTED_KEY" ]]; then
+            echo "::error::The SonarCloud token is bound to project '$BOUND_KEY', but this workflow scans '$EXPECTED_KEY'. Nothing was scanned."
+            exit 1
+          fi
+          if [[ "$BOUND_ORGANIZATION" != "$EXPECTED_ORGANIZATION" ]]; then
+            echo "::error::The SonarCloud token belongs to organization '$BOUND_ORGANIZATION', but this workflow scans organization '$EXPECTED_ORGANIZATION'. Nothing was scanned."
+            exit 1
+          fi
+          if [[ -n "$BOUND_REGION" ]]; then
+            echo "::error::The SonarCloud token is for region '$BOUND_REGION', but this workflow scans sonarcloud.io (EU). Nothing was scanned."
+            exit 1
+          fi
+      - name: SonarCloud scan
+        if: ${{ success() && steps.scope.outputs.available == 'true' }}
+        uses: step-security/sonarqube-scan-action@c2312f8888f2bff4220bd815febb9d4a7cb32433 # v8.2.1
+        env:
+          SONAR_TOKEN: ${{ steps.sonar-auth.outputs.sonar-token }}
+          SONAR_HOST_URL: https://sonarcloud.io
+        with:
+          args: >
+            "-Dsonar.projectKey=${{ inputs.project-key }}"
+            "-Dsonar.organization=${{ inputs.organization }}"
+            "-Dsonar.cpd.exclusions=${{ inputs.cpd-exclusions }}"
+            ${{ inputs.coverage-artifact != '' && format('"-Dsonar.rust.lcov.reportPaths=coverage-reports/{0}"', inputs.lcov-path) || '' }}
+            -Dsonar.qualitygate.wait=${{ inputs.qualitygate-wait }}
