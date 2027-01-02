@@ -67,12 +67,19 @@ class CleanSourceExcludeTests(unittest.TestCase):
 
 
 def resolved_runners(job):
-    """Every runner label a job can use, with ${{ matrix.<key> }} expanded from its strategy matrix."""
+    """Every runner label a job can use, including both sides of an app choice and all matrix values."""
     raw = job.get("runs-on", "")
     labels = raw if isinstance(raw, list) else [raw]
     out = []
     matrix = (job.get("strategy") or {}).get("matrix") or {}
     for label in map(str, labels):
+        choice = re.fullmatch(
+            r"\$\{\{\s*inputs\.app-name\s*==\s*'[a-z0-9-]+'\s*&&\s*'([A-Za-z0-9_.-]+)'\s*\|\|\s*'([A-Za-z0-9_.-]+)'\s*\}\}",
+            label.strip(),
+        )
+        if choice:
+            out.extend(choice.groups())
+            continue
         m = re.fullmatch(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}", label.strip())
         if not m:
             assert "${{" not in label, f"unsupported runner expression {label!r}"
@@ -91,6 +98,11 @@ class NightlyRunnerTests(unittest.TestCase):
         job = {"runs-on": "${{ matrix.runner }}", "strategy": {"matrix": {"include": [{"runner": "ubuntu-22.04"}, {"runner": "macos-15-xlarge"}]}}}
         self.assertEqual(resolved_runners(job), ["ubuntu-22.04", "macos-15-xlarge"])
         self.assertEqual(resolved_runners(jobs()["build-linux-packages"]) != [], True)
+
+    def test_both_intel_compile_runner_choices_are_checked(self):
+        self.assertEqual(resolved_runners(jobs()["compile-macos-intel"]), ["macos-15-intel", "macos-15"])
+        with self.assertRaisesRegex(AssertionError, "unsupported runner expression"):
+            resolved_runners({"runs-on": "${{ inputs.app-name == 'loopcraft' && inputs.runner || 'macos-15' }}"})
 
     def test_no_nightly_workflow_uses_a_larger_paid_runner(self):
         # Larger macOS runners bill at a higher rate and aren't used anywhere else; nightlies stay on standard runners.

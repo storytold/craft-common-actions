@@ -56,9 +56,11 @@ the attest jobs compute the plan again from the current stable release and refus
 difference. macOS builds on `macos-15` with
 `bash packaging/macos/nightly.sh --arch aarch64`, no secrets or environment, runs
 the inventory and the ad-hoc `--version` smoke there, then hands off the ZIP as
-`<asset>.unsigned.zip` to a fresh Ubuntu attester. The x86_64 app is compiled on
+`<asset>.unsigned.zip` to a fresh Ubuntu attester. The x86_64 app normally compiles on
 `macos-15` too (`compile-macos-intel`, with `nightly.sh --arch x86_64` under Rosetta
-and cargo running natively). `build-macos-intel` then requires the plan and the ZIP that
+and cargo running natively). LoopCraft's packaging script rejects Rosetta, so its
+Intel build runs directly on `macos-15-intel` with the native shell and Cargo.
+For every app, `build-macos-intel` then requires the plan and the ZIP that
 were compiled, runs the inventory and the smoke, and seals the ZIP on `macos-15-intel`.
 
 If any build or attest job fails, use "Re-run all jobs". The release signer requires every
