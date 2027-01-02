@@ -47,6 +47,18 @@ download_cached_tool_file() {
   fi
 }
 
+# Puts the file $1 in the place of $2 in one step. It fails and moves nothing when $2 is a folder;
+# mv without the GNU option -T would move the file into that folder.
+replace_file() {
+  python3 -I -c '
+import os, sys
+try:
+    os.replace(sys.argv[1], sys.argv[2])
+except OSError as error:
+    sys.exit(f"::error::Cannot put the tool archive in place: {error}")
+' "$1" "$2"
+}
+
 fetch_verified_tool_archive() {
   local archive="$1" digest="$2" url="$3" retry_http_618="$4" temporary status quarantine
   shift 4
@@ -69,17 +81,15 @@ fetch_verified_tool_archive() {
   fi
   mkdir -p -- "${archive%/*}" || return
   temporary=$(mktemp "${archive}.XXXXXX") || return
-  # mv moves the file into a folder that appears at the archive path, so the path is checked again after it.
+  # The last check reads the file at the archive path, which another job can replace too.
   if download_cached_tool_file "$retry_http_618" "$temporary" "$url" "$@" &&
     check_tool_archive "$digest" "$temporary" &&
-    [[ ! -d "$archive" ]] && mv -f -- "$temporary" "$archive" && [[ -f "$archive" ]]; then
+    replace_file "$temporary" "$archive" &&
+    [[ -f "$archive" && ! -L "$archive" ]] && check_tool_archive "$digest" "$archive"; then
     return
   else
     status=$?
     rm -f -- "$temporary"
-    if [[ -d "$archive" ]]; then
-      rm -f -- "$archive/${temporary##*/}"
-    fi
     return "$status"
   fi
 }

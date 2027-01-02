@@ -198,14 +198,42 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         self.assertEqual(list(self.archive.iterdir()), [])
         self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
 
-        # The folder appears between the last check and the move.
+        # The folder appears just before the archive is put in place.
         self.archive.rmdir()
-        racing = FAKE_CURL + 'mv() { mkdir "$ARCHIVE_PATH"; command mv "$@"; }\n'
+        racing = FAKE_CURL + 'python3() { mkdir "$ARCHIVE_PATH"; command python3 "$@"; }\n'
         result = self.run_helper(racing + script, ARCHIVE=self.relative_archive, ARCHIVE_PATH=self.relative_archive,
                                  DIGEST=DIGEST, URL=URL, RETRY_DOWNLOAD="true", RETRY_HTTP_618="false")
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::Cannot put the tool archive in place", result.stderr)
         self.assertEqual(list(self.archive.iterdir()), [])
         self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+
+    def test_only_the_verified_file_is_accepted_at_the_archive_path(self):
+        script = action_script("Verify or fetch the archive") + "\nprintf 'verified\\n' > ready\n"
+        (self.workspace / "folder").mkdir()
+        (self.workspace / "response").write_bytes(ARCHIVE)
+        # Another job writes to the archive path just before or just after the archive is put in place.
+        for before, after, accepted in (
+            ('printf other > "$ARCHIVE_PATH"', ":", True),
+            ('ln -s ../folder "$ARCHIVE_PATH"', ":", True),
+            (":", 'printf other > "$ARCHIVE_PATH"', False),
+            (":", 'ln -sf ../response "$ARCHIVE_PATH"', False),
+        ):
+            with self.subTest(before=before, after=after):
+                self.archive.unlink(missing_ok=True)
+                (self.workspace / "ready").unlink(missing_ok=True)
+                racing = FAKE_CURL + f'python3() {{ {before}; command python3 "$@" || return; {after}; }}\n'
+                result = self.run_helper(racing + script, ARCHIVE=self.relative_archive,
+                                         ARCHIVE_PATH=self.relative_archive, DIGEST=DIGEST, URL=URL,
+                                         RETRY_DOWNLOAD="true", RETRY_HTTP_618="false")
+                if accepted:
+                    self.assert_archive_ready(result)
+                    self.assertFalse(self.archive.is_symlink())
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse((self.workspace / "ready").exists())
+                self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+                self.assertEqual(list((self.workspace / "folder").iterdir()), [])
 
     def test_a_file_that_replaces_an_invalid_folder_stays_and_is_used_when_it_is_the_archive(self):
         script = action_script("Verify or fetch the archive")

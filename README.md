@@ -1760,7 +1760,7 @@ Individual actions are also available for composing custom pipelines:
 ### Verified release archives
 
 Add another tool by calling `actions/verified-tool-download` in an existing Linux job or composite.
-No central tool list needs updating. The action needs Bash, curl and GNU coreutils. On GitHub.com,
+No central tool list needs updating. The action needs Bash, curl, Python 3 and GNU coreutils. On GitHub.com,
 the shared callers use `$/actions/verified-tool-download` to load it at their own commit
 (Actions Runner 2.336.0 or newer). Callers in other repositories use a full reviewed commit SHA.
 

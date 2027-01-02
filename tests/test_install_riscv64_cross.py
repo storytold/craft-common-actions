@@ -117,7 +117,7 @@ class SelectMirrorsTests(unittest.TestCase):
                          'CRAFT_CLOUD_INIT': str(bin_dir / 'cloud-init') if cloud_init else 'no-cloud-init-here'},
                     capture_output=True, text=True, timeout=60)
                 self.assertEqual(res.returncode, 1 if failing_tool else 0, res.stdout + res.stderr)
-            parts =root / 'etc/apt/sources.list.d'
+            parts = root /'etc/apt/sources.list.d'
             written = {name: (parts / name).read_text() for name in UBUNTU}
             image = {name: (root / name).read_text() for name in files}
             for name, link in old.items():

@@ -15,21 +15,33 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # One argument of a command. Quoted parts can contain a shell separator.
 WORD = r'''(?:[^\s;|&<>()'"\\]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*"|\\[^\n])+'''
-# The arguments before an option, up to a comment or the -- that ends the options, and the option's quote.
-BEFORE = rf"""[ \t]+(?:(?!["']?--["']?[ \t]|\#){WORD}[ \t]+)*["']?"""
+
+
+def before(short="", *long):
+    """A pattern for the arguments between a command and one of its options, with the option's opening quote.
+
+    It ends at a comment and at the -- that ends the options. `short` has the letters and `long` the
+    names of the options that take the next word as their argument, which can be -- or look like an option.
+    """
+    names = [rf"-[^\W{short}]*[{short}]"] if short else []
+    names += [f"--{name}" for name in long]
+    takes = rf"""["']?(?:{"|".join(names) or "(?!)"})["']?[ \t]+"""
+    return rf"""[ \t]+(?:(?:{takes}(?!\#)|(?!{takes}|["']?--["']?[ \t]|\#)){WORD}[ \t]+)*["']?"""
+
+
 # Parts of an array's start value that can give no element: "$@", "${a[@]}", $list and $(command).
 NOTHING = r'''"\$(?:@|\{(?:@|\w+\[@\])[^}"]*\})"|\$(?:[@*]|\w+|\{(?!\#)[^}]*\}|\([^()\n]*\))'''
 
 FORMS = {
     # BSD seq also writes the separator after the last number: seq 1 3 | paste -sd, -
-    "seq -s": re.compile(rf"\bseq{BEFORE}-(?:\w*s|-separator)"),
+    "seq -s": re.compile(rf"\bseq{before('fs', 'format', 'separator')}-(?:\w*s|-separator)"),
     # Bash 4: tr '[:upper:]' '[:lower:]' <<< "$name"
     "case change": re.compile(r"\$\{\w+(?:,,?|\^\^?)[^}]*\}"),
-    "mktemp --suffix": re.compile(rf"\bmktemp{BEFORE}--suffix"),
-    "mv -T": re.compile(rf"\bmv{BEFORE}-(?:\w*T|-no-target-directory)"),
-    "realpath option": re.compile(rf"\brealpath{BEFORE}(?:-\w*[ems]|--\w)"),
+    "mktemp --suffix": re.compile(rf"\bmktemp{before('p', 'suffix')}--suffix"),
+    "mv -T": re.compile(rf"\bmv{before('St', 'suffix', 'target-directory')}-(?:\w*T|-no-target-directory)"),
+    "realpath option": re.compile(rf"\brealpath{before()}(?:-\w*[ems]|--\w)"),
     # BSD sed reads the next argument as the suffix of a backup.
-    "sed -i": re.compile(rf"\bsed{BEFORE}-(?:[a-zA-Z]*i|-in-place)"),
+    "sed -i": re.compile(rf"\bsed{before('efl', 'expression', 'file', 'line-length')}-(?:[a-zA-Z]*i|-in-place)"),
 }
 
 LINUX = "runs on Linux only"
@@ -78,7 +90,7 @@ def findings(script, shell="bash"):
             start += r"|[^()\n]*\*[^()\n]*\)"
         names = re.findall(rf"(?:^|[\s;(])(\w+)=\(\s*(?:{start})", text)
         # read -a leaves an empty array after a blank line.
-        names += re.findall(rf"\bread{BEFORE}-\w*a[ \t]+(\w+)", text)
+        names += re.findall(rf"\bread{before('adinNptu')}-[^\WadinNptu]*a[ \t]+(\w+)", text)
         for name in set(names):
             array = rf"\$\{{{name}\[[@*]\]"
             rest = re.sub(rf'{array}(?:\+"?{array}[^}}]*\}}"?|-)\}}', "", text)
@@ -159,6 +171,20 @@ class ShellPortabilityTests(unittest.TestCase):
             ('printf a\\\\\nset -u\na=()\nrun "${a[@]}"', {"empty array a"}),
             ('true; \\\nset -u\na=()\nrun "${a[@]}"', {"empty array a"}),
             (strict + 'read -r -d \';\' -a fields <<< ";"\nrun "${fields[@]}"', {"empty array fields"}),
+            # The word after an option that takes an argument is that argument, also when it is -- or an option.
+            ('set -u; read -r -d "--" -a a < file\nrun "${a[@]}"', {"empty array a"}),
+            (strict + 'read -rd -- -a a < file\nrun "${a[@]}"', {"empty array a"}),
+            (strict + 'read -p -- -- -a a\nrun "${a[@]}"', set()),
+            (strict + 'read -d -a a < file\nrun "${a[@]}"', set()),
+            (strict + 'read -dx -- -a a < file\nrun "${a[@]}"', set()),
+            (strict + 'read x -d # -a a\nrun "${a[@]}"', set()),
+            ('seq -f "--" -s, 1 3', {"seq -s"}),
+            ("mktemp -p -- --suffix=.list", {"mktemp --suffix"}),
+            ("mv -t '--' -T b", {"mv -T"}),
+            ("mv --target-directory -- -T b", {"mv -T"}),
+            ("mv -S -T a b", set()),
+            ("sed -e -- -i file", {"sed -i"}),
+            ("sed -n -e -i file", set()),
             (strict + 'IFS=, read -ra a <<< "$list"\nrun ${a[@]+"${a[@]}"}', set()),
             (strict + 'a=()\nrun "${a[@]}"', {"empty array a"}),
             (strict + 'local b=1 a=()\necho "${a[*]}"', {"empty array a"}),
