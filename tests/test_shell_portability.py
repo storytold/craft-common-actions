@@ -15,17 +15,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # One argument of a command. Quoted parts can contain a shell separator.
 WORD = r'''(?:[^\s;|&<>()'"\\]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*"|\\[^\n])+'''
-# The arguments before an option, up to the -- that ends the options.
-BEFORE = rf"[ \t]+(?:(?!--[ \t]){WORD}[ \t]+)*"
+# The arguments before an option, up to a comment or the -- that ends the options.
+BEFORE = rf"""[ \t]+(?:(?!["']?--["']?[ \t]|\#){WORD}[ \t]+)*"""
 # Parts of an array's start value that can give no element: "$@", "${a[@]}", $list and $(command).
-NOTHING = r'''"\$(?:@|\{(?:@|\w+\[@\])[^}"]*\})"|\$(?:[@*]|\w+|\{[^}]*\}|\([^()\n]*\))'''
+NOTHING = r'''"\$(?:@|\{(?:@|\w+\[@\])[^}"]*\})"|\$(?:[@*]|\w+|\{(?!\#)[^}]*\}|\([^()\n]*\))'''
 
 FORMS = {
     # BSD seq also writes the separator after the last number: seq 1 3 | paste -sd, -
     "seq -s": re.compile(rf"\bseq{BEFORE}-(?:\w*s|-separator)"),
     # Bash 4: tr '[:upper:]' '[:lower:]' <<< "$name"
     "case change": re.compile(r"\$\{\w+(?:,,?|\^\^?)[^}]*\}"),
-    "mktemp --suffix": re.compile(r"\bmktemp\b[^;|&]*--suffix"),
+    "mktemp --suffix": re.compile(rf"\bmktemp{BEFORE}--suffix"),
     "mv -T": re.compile(rf"\bmv{BEFORE}-(?:\w*T|-no-target-directory)"),
     "realpath option": re.compile(rf"\brealpath{BEFORE}(?:-\w*[ems]|--\w)"),
     # BSD sed reads the next argument as the suffix of a backup.
@@ -78,7 +78,7 @@ def findings(script, shell="bash"):
             start += r"|[^()\n]*\*[^()\n]*\)"
         names = re.findall(rf"(?:^|[\s;(])(\w+)=\(\s*(?:{start})", text)
         # read -a leaves an empty array after a blank line.
-        names += re.findall(rf"\bread[ \t]+(?:{WORD}[ \t]+)*-\w*a[ \t]+(\w+)", text)
+        names += re.findall(rf"\bread{BEFORE}-\w*a[ \t]+(\w+)", text)
         for name in set(names):
             array = rf"\$\{{{name}\[[@*]\]"
             rest = re.sub(rf'{array}(?:\+"?{array}[^}}]*\}}"?|-)\}}', "", text)
@@ -130,6 +130,13 @@ class ShellPortabilityTests(unittest.TestCase):
             ('mv -t "$(dirname "$a")" -T "$b"', {"mv -T"}),
             ("mv a b; test -T", set()),
             ("mv -- -T b", set()),
+            ('mv "--" -T b', set()),
+            ("mv '--' -T b", set()),
+            ("mv a b # -T is an option of GNU", set()),
+            ('seq -f "#" -s, 1 3', {"seq -s"}),
+            ("mktemp -d # not --suffix", set()),
+            ("mktemp -d --suffix=.list", {"mktemp --suffix"}),
+            (strict + 'b=(x)\na=(${#b[@]})\nrun "${a[@]}"', set()),
             ("sed -e 's/;/|/' -i file", {"sed -i"}),
             ("sed -e 's/ -i / /' file", set()),
             (strict + 'a=("$@")\nrun "${a[@]}"', {"empty array a"}),
