@@ -77,6 +77,8 @@ def parser():
     baseline.add_argument("--checkout-baseline", help="trusted baseline report relative to the app checkout")
     check.add_argument("--runner-class")
     check.add_argument("--output", type=Path, required=True)
+    check.add_argument("--restore-executable-modes", action="store_true",
+                       help="restore owner execute permission for verified staged executables")
     check.add_argument("--summary", type=Path, help="append a Markdown release summary")
     check.add_argument("--github-output", action="store_true",
                        help="write the approved candidate to the GitHub Actions step output file")
@@ -184,7 +186,8 @@ def check_release(args):
         candidate = candidate_inventory(manifest, revision(root), artifacts, entries)
         suite_started = time.monotonic()
         report = run(manifest, root, output, "release", args.target, planned,
-                     candidate=candidate, artifact_root=artifacts, baseline=baseline, runner_class=runner_class)
+                     candidate=candidate, artifact_root=artifacts, baseline=baseline, runner_class=runner_class,
+                     restore_executable_modes=args.restore_executable_modes)
     except (Invalid, OSError, subprocess.CalledProcessError) as error:
         if output.exists():
             raise
