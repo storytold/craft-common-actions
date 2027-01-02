@@ -13,39 +13,48 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# One argument of a command. Quoted parts can contain a shell separator.
+WORD = r'''(?:[^\s;|&<>()'"\\]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*"|\\[^\n])+'''
+# The arguments before an option, up to the -- that ends the options.
+BEFORE = rf"[ \t]+(?:(?!--[ \t]){WORD}[ \t]+)*"
+# Parts of an array's start value that can give no element: "$@", "${a[@]}", $list and $(command).
+NOTHING = r'''"\$(?:@|\{(?:@|\w+\[@\])[^}"]*\})"|\$(?:[@*]|\w+|\{[^}]*\}|\([^()\n]*\))'''
+
 FORMS = {
     # BSD seq also writes the separator after the last number: seq 1 3 | paste -sd, -
-    "seq -s": re.compile(r"\bseq\s+(?:--?\w[-\w]*\s+)*-(?:\w*s|-separator)"),
+    "seq -s": re.compile(rf"\bseq{BEFORE}-(?:\w*s|-separator)"),
     # Bash 4: tr '[:upper:]' '[:lower:]' <<< "$name"
     "case change": re.compile(r"\$\{\w+(?:,,?|\^\^?)[^}]*\}"),
     "mktemp --suffix": re.compile(r"\bmktemp\b[^;|&]*--suffix"),
-    "mv -T": re.compile(r"\bmv\s+(?:--?\w[-\w]*\s+)*-(?:\w*T|-no-target-directory)"),
-    "realpath option": re.compile(r"\brealpath\s+(?:-\w+\s+)*(?:-\w*[ems]|--\w)"),
+    "mv -T": re.compile(rf"\bmv{BEFORE}-(?:\w*T|-no-target-directory)"),
+    "realpath option": re.compile(rf"\brealpath{BEFORE}(?:-\w*[ems]|--\w)"),
     # BSD sed reads the next argument as the suffix of a backup.
-    "sed -i": re.compile(r"\bsed\s+(?:-[-\w]+\s+)*-(?:[a-zA-Z]*i|-in-place)"),
+    "sed -i": re.compile(rf"\bsed{BEFORE}-(?:[a-zA-Z]*i|-in-place)"),
 }
 
 LINUX = "runs on Linux only"
 FILLED = "has an element where it is expanded"
 ALLOWED = {
     (".github/workflows/docker-build.yml", "empty array refs"): LINUX,
-    (".github/workflows/docker-build.yml", "empty array tag_args"): FILLED,
     (".github/workflows/nightly-unsigned.yml", "empty array arch_tar_args"): LINUX,
     (".github/workflows/nightly-unsigned.yml", "empty array tarballs"): LINUX,
-    (".github/workflows/sonarcloud.yml", "empty array objects"): FILLED,
     ("actions/ast-grep/action.yml", "empty array paths"): LINUX,
-    ("actions/ast-grep/action.yml", "empty array sets"): FILLED,
-    ("actions/cli-package-check/action.yml", "empty array more"): FILLED,
-    ("actions/configure-apt-mirrors/configure-apt-mirrors.sh", "empty array sources"): FILLED,
-    ("actions/draft-release/sign-linux.sh", "empty array rpms"): FILLED,
     ("actions/freebsd-host-build/action.yml", "empty array packages"): LINUX,
     ("actions/install-riscv64-cross/match-versions.sh", "empty array args"): LINUX,
-    ("actions/install-riscv64-cross/select-mirrors.sh", "empty array order"): FILLED,
-    ("actions/sign-rpms/action.yml", "empty array rpms"): FILLED,
-    ("scripts/scaffold-flatpak-oci.sh", "empty array TARGETS"): FILLED,
 }
 # One call each: the same form in another call is reported.
 ALLOWED_CALLS = {
+    (".github/workflows/docker-build.yml", 'create "${tag_args[@]}"'): FILLED,
+    (".github/workflows/sonarcloud.yml", 'for object in "${objects[@]:1}"; do'): FILLED,
+    ("actions/ast-grep/action.yml", 'for name in "${sets[@]}"; do\n    if [[ ! "$name" =~'): FILLED,
+    ("actions/ast-grep/action.yml", 'for name in "${sets[@]}"; do\n    echo "  - testDir:'): FILLED,
+    ("actions/cli-package-check/action.yml", 'subs+=("${more[@]}")'): FILLED,
+    ("actions/configure-apt-mirrors/configure-apt-mirrors.sh", 'for file in "${sources[@]}"; do'): FILLED,
+    ("actions/draft-release/sign-linux.sh", '"${rpms[@]}" >/dev/null'): FILLED,
+    ("actions/draft-release/sign-linux.sh", 'for f in "${rpms[@]}"; do'): FILLED,
+    ("actions/install-riscv64-cross/select-mirrors.sh", 'for p in "${order[@]}"; do'): FILLED,
+    ("actions/sign-rpms/action.yml", 'for pkg in "${rpms[@]}"; do'): FILLED,
+    ("scripts/scaffold-flatpak-oci.sh", 'for target in "${TARGETS[@]}"; do'): FILLED,
     ("actions/arch-package/arch-package.sh", 'realpath -m -- "\\$lic_dir"'): LINUX,
     ("actions/rust-cache/action.yml", 'realpath -m "$GITHUB_WORKSPACE"'): LINUX,
     ("actions/verified-tool-download/download.sh",
@@ -63,13 +72,13 @@ def findings(script, shell="bash"):
     # With set -u, bash before 4.4 ends at a plain "${name[@]}" when the array is empty.
     if re.search(r"(?:^|[;&|])\s*set\s+(?:[-+](?:\w*o[ \t]+\w+|\w+)[ \t]+)*-(?:\w*u|\w*o\s+nounset)|^bash\b.*\s-\w*u", "\n".join([shell, *lines]), re.M):
         text = "\n".join(lines)
-        # An array starts empty as name=(), and with nullglob also as name=(*.txt) without a match.
-        start = r"\)|[^()\n]*\*[^()\n]*\)" if "nullglob" in text else r"\)"
+        # An array can start empty as name=() or name=("$@"), and with nullglob also as name=(*.txt).
+        start = rf"(?:(?:{NOTHING})\s*)*\)"
+        if "nullglob" in text:
+            start += r"|[^()\n]*\*[^()\n]*\)"
         names = re.findall(rf"(?:^|[\s;(])(\w+)=\(\s*(?:{start})", text)
         # read -a leaves an empty array after a blank line.
-        # Keep quoted option arguments together even when they contain a shell separator.
-        word = r'''(?:[^\s;|&<>()'"\\]|'[^'\n]*'|"(?:[^"\\\n]|\\[^\n])*"|\\[^\n])+'''
-        names += re.findall(rf"\bread[ \t]+(?:{word}[ \t]+)*-\w*a[ \t]+(\w+)", text)
+        names += re.findall(rf"\bread[ \t]+(?:{WORD}[ \t]+)*-\w*a[ \t]+(\w+)", text)
         for name in set(names):
             array = rf"\$\{{{name}\[[@*]\]"
             rest = re.sub(rf'{array}(?:\+"?{array}[^}}]*\}}"?|-)\}}', "", text)
@@ -116,6 +125,19 @@ class ShellPortabilityTests(unittest.TestCase):
             ('mv --force "$a" "$b"', set()),
             ("seq --equal-width --separator=, 1 3", {"seq -s"}),
             ("seq --equal-width 1 3", set()),
+            ("seq -f %g -s, 1 3", {"seq -s"}),
+            ("mv --backup=none -T a b", {"mv -T"}),
+            ('mv -t "$(dirname "$a")" -T "$b"', {"mv -T"}),
+            ("mv a b; test -T", set()),
+            ("mv -- -T b", set()),
+            ("sed -e 's/;/|/' -i file", {"sed -i"}),
+            ("sed -e 's/ -i / /' file", set()),
+            (strict + 'a=("$@")\nrun "${a[@]}"', {"empty array a"}),
+            (strict + 'a=("${@:2}")\nrun "${a[@]}"', {"empty array a"}),
+            (strict + 'b=(x)\na=("${b[@]}" $list $(find .))\nrun "${a[@]}"', {"empty array a"}),
+            (strict + 'a=("$1")\nrun "${a[@]}"', set()),
+            (strict + 'a=("$*" "$@")\nrun "${a[@]}"', set()),
+            (strict + 'a=(run "$@")\n"${a[@]}"', set()),
             ("sed -E -i 's/a/b/' file", {"sed -i"}),
             ("sed -Ei 's/a/b/' file", {"sed -i"}),
             ("sed --in-place 's/a/b/' file", {"sed -i"}),
@@ -169,7 +191,7 @@ class ShellPortabilityTests(unittest.TestCase):
         found, calls = set(), set()
         for path, shell, text in scripts():
             for key in ALLOWED_CALLS:
-                if key[0] == path and key[1] in text:
+                if key not in calls and key[0] == path and key[1] in text:
                     text = text.replace(key[1], "", 1)
                     calls.add(key)
             found |= {(path, name) for name in findings(text, shell)}
