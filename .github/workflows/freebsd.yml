@@ -147,6 +147,8 @@ jobs:
       # Only one x86_64 leg sets each of them. A failed upload leaves its name empty.
       tests: ${{ steps.upload-tests.outputs.artifact-id && steps.archive.outputs.artifact }}
       programs: ${{ steps.upload-programs.outputs.artifact-id && steps.programs.outputs.artifact }}
+      # `success` when every step of the `tests` part for x86_64 passed, otherwise empty.
+      x86_64-build: ${{ steps.x86_64-build.outputs.result }}
       package-version: ${{ steps.version.outputs.version }}
       package-date: ${{ steps.version.outputs.date }}
       package-variables: ${{ steps.app-env.outputs.names }}
@@ -209,6 +211,7 @@ jobs:
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
+          ARCHITECTURES: ${{ toJSON(fromJSON(inputs.architectures || '[]')) }}
           TEST_RUNNER: ${{ inputs.test-runner }}
           CUSTOM_TESTS: ${{ inputs.custom-test-command != '' }}
           NIGHTLY_APP: ${{ inputs.nightly-app }}
@@ -221,6 +224,10 @@ jobs:
             x86_64|aarch64) ;;
             *) echo "::error::unsupported architecture '$ARCH' (use x86_64 or aarch64)"; exit 1 ;;
           esac
+          if [[ "$ARCHITECTURES" == *"\"$ARCH\""*"\"$ARCH\""* ]]; then
+            echo "::error::architectures lists '$ARCH' more than once"
+            exit 1
+          fi
           case "$CARGO_BUILD_JOBS" in
             1|2|3|4) ;;
             *) echo "::error::build-jobs must be an integer from 1 to 4"; exit 1 ;;
@@ -533,6 +540,13 @@ jobs:
                               "--target", os.environ["CARGO_BUILD_TARGET"], "-E", "platform(host)", "--no-tests=pass",
                               *json.loads(os.environ["ARCHIVE_ARGS"]), *json.loads(os.environ["RUN_ARGS"])])
           PY
+      # After every step of this part that can fail. The result of the whole job also covers the
+      # aarch64 build and the `programs` part.
+      - name: Record that the x86_64 build passed
+        id: x86_64-build
+        if: matrix.arch == 'x86_64' && matrix.part == 'tests'
+        shell: bash
+        run: echo "result=success" >> "$GITHUB_OUTPUT"
       - name: Report final resources
         if: always() && !cancelled()
         continue-on-error: true
@@ -1264,18 +1278,25 @@ jobs:
           PY
           # Free the disk for the release build.
           rm -rf /var/tmp/craft-tests
-      # The guest runs its tests even when the Linux job failed after the upload, but builds no
-      # package: a failed procedural macro test or a refused input stops the package steps here. Each
-      # job that runs tests fails then, because those tests are part of the same suite. A package job
-      # checked what it needs from Linux before the VM started.
+      # The guest runs its tests even when the x86_64 build on Linux failed after the upload, but builds
+      # no package: a failed procedural macro test stops the package steps here. Each job that runs
+      # tests fails then, because those tests are part of the same suite. A failed aarch64 build or a
+      # failed compile of the package fails its own job on Linux, and here only a job that packages the
+      # missing programs. A nightly needs the builds of all architectures. A package job checked what
+      # it needs from Linux before the VM started.
       - name: Check the Linux build
         if: inputs.host-build && matrix.part != 'package'
         shell: bash
         env:
-          RESULT: ${{ needs.host-build.result }}
+          RESULT: ${{ inputs.nightly-app != '' && needs.host-build.result || needs.host-build.outputs.x86_64-build }}
+          PROGRAMS_MISSING: ${{ inputs.run-package-check && inputs.package-app != '' && matrix.part == 'all' && needs.host-build.outputs.programs == '' }}
         run: |
           if [ "$RESULT" != success ]; then
-            echo "::error title=FreeBSD host-build::the Linux build ended with '$RESULT'; see its jobs. This job builds no package"
+            echo "::error title=FreeBSD host-build::the build on Linux did not pass; see its job. This job builds no package"
+            exit 1
+          fi
+          if [ "$PROGRAMS_MISSING" = true ]; then
+            echo "::error title=FreeBSD host-build::the compile of the package on Linux uploaded no programs; see its job. This job builds no package"
             exit 1
           fi
       # package.sh builds for the guest's own architecture, so the cross-compiled aarch64
