@@ -782,7 +782,8 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
     # Release inputs that do not change what the FreeBSD job compiles, so they stay out of the
     # cache key. contributors-artifact names the run itself, and a key that held it could never
     # be restored by a later run; dry-run must share the release's entry so a dry run warms it;
-    # publish only decides whether the finished draft is published.
+    # publish only decides whether the finished draft is published;
+    # attest only adds a job after the draft, which builds nothing.
     RELEASE_INPUTS_OUTSIDE_THE_KEY = {
         "app-title", "web-craft-fonts", "web-defer-wasm-opt", "version", "tag-commit", "contributors-artifact", "has-web",
         "has-riscv64", "has-freebsd", "has-arch", "wix-version", "nfpm-version", "trunk-version",
@@ -791,6 +792,7 @@ class WorkflowCacheIntegrationTests(unittest.TestCase):
         "macos-runner", "macos-architectures", "macos-split-build", "macos-cargo-features", "macos-regression-manifest",
         "macos-regression-runner-class", "macos-regression-baseline", "save-cargo-cache", "stage-flatpak-oci",
         "egress-policy", "allowed-endpoints",  # Harden-Runner's network policy; a build that passes is the same build.
+        "attest",
     }
 
     def test_release_cache_key_names_every_input_that_changes_the_freebsd_build(self):
