@@ -563,6 +563,8 @@ exit 0
                     capture_output=True,
                     text=True,
                     env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "MOCK_CAPTURE": str(capture)},
+                    # A stricter umask takes the group's execute bit from the unpacked bin/myapp-cli.
+                    umask=0o022,
                 )
                 if reject:
                     self.assertNotEqual(res.returncode, 0, res.stdout)

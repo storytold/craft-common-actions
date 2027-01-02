@@ -59,7 +59,8 @@ pairs=(
 )
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+staged=
+trap 'rm -rf "$tmp" ${staged:+"$staged"}' EXIT
 
 # Every InRelease of every pair at once, so dead mirrors cost one timeout in all.
 for p in "${!pairs[@]}"; do
@@ -157,12 +158,12 @@ for suite in "${suites[@]}"; do
 done > "$apt_dir/sources.list.d/riscv64.list"
 
 # Puts $tmp/image in the place of the file $1 in one step, with the owner and the mode of $1.
+# The EXIT trap removes the staged file when a command here fails.
 replace_source() {
-  local new
-  new=$(mktemp "$1.XXXXXX")
-  cp -p -- "$1" "$new"
-  cat "$tmp/image" > "$new"
-  mv -f -- "$new" "$1"
+  staged=$(mktemp "$1.XXXXXX")
+  cp -p -- "$1" "$staged"
+  cat "$tmp/image" > "$staged"
+  mv -f -- "$staged" "$1"
 }
 
 # The image's Ubuntu sources: deb822 stanzas get Enabled: no, one-line entries are commented out.

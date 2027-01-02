@@ -307,7 +307,7 @@ runs:
           # or packaging script can write any other file with a fixed archive mtime, so the
           # second pass compares the rest of the profile by content.
           if [ "$status" = 0 ] && [ "${#filters[@]}" -gt 0 ]; then
-            rsync -a --checksum --timeout=1800 "${filters[@]}" --exclude /deps/ --exclude /.fingerprint/ \
+            rsync -a --checksum --timeout=1800 ${filters[@]+"${filters[@]}"} --exclude /deps/ --exclude /.fingerprint/ \
               -e "$ssh_args" --rsync-path="$remote_rsync" "freebsd:$2/" "$cache/$1/" || status=$?
           fi
           if [ "$status" = 0 ]; then

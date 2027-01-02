@@ -57,7 +57,12 @@ fetch_verified_tool_archive() {
     echo "::warning::Invalid tool archive in cache; downloading the official archive"
     if [[ -d "$archive" && ! -L "$archive" ]]; then
       quarantine=$(mktemp -d "${archive}.invalid.XXXXXX") || return
-      mv -- "$archive" "$quarantine/" || return
+      # With the slash, mv refuses a file that another job has put in the place of the folder.
+      if ! mv -- "$archive/" "$quarantine/"; then
+        rmdir -- "$quarantine" || return
+        [[ -f "$archive" && ! -L "$archive" ]] && check_tool_archive "$digest" "$archive"
+        return
+      fi
     else
       rm -f -- "$archive" || return
     fi

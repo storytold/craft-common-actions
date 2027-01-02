@@ -207,6 +207,22 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         self.assertEqual(list(self.archive.iterdir()), [])
         self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
 
+    def test_a_file_that_replaces_an_invalid_folder_stays_and_is_used_when_it_is_the_archive(self):
+        script = action_script("Verify or fetch the archive")
+        # Another job puts a file in the place of the folder just before the move.
+        racing = FAKE_CURL + 'mv() { rmdir "$ARCHIVE_PATH"; cp response "$ARCHIVE_PATH"; command mv "$@"; }\n'
+        for content, status in ((ARCHIVE, 0), (b"another file", 1)):
+            with self.subTest(content=content):
+                (self.workspace / "response").write_bytes(content)
+                self.archive.unlink(missing_ok=True)
+                self.archive.mkdir(parents=True)
+                result = self.run_helper(racing + script, ARCHIVE=self.relative_archive,
+                                         ARCHIVE_PATH=self.relative_archive, DIGEST=DIGEST, URL=URL,
+                                         RETRY_DOWNLOAD="true", RETRY_HTTP_618="false")
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(self.archive.read_bytes(), content)
+                self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+
     def test_version_digest_platform_and_relative_layout_separate_cache_keys(self):
         def prepare(version, digest, home, workspace, arch="X64", before=""):
             output = self.workspace / "output"

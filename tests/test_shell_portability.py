@@ -6,6 +6,7 @@ an array that cannot be empty where it is expanded.
 """
 from pathlib import Path
 import re
+import tempfile
 import unittest
 
 import yaml
@@ -37,7 +38,6 @@ ALLOWED = {
     ("actions/cli-package-check/action.yml", "empty array more"): FILLED,
     ("actions/configure-apt-mirrors/configure-apt-mirrors.sh", "empty array sources"): FILLED,
     ("actions/draft-release/sign-linux.sh", "empty array rpms"): FILLED,
-    ("actions/freebsd-cargo-cache/action.yml", "empty array filters"): FILLED,
     ("actions/freebsd-host-build/action.yml", "empty array packages"): LINUX,
     ("actions/install-riscv64-cross/match-versions.sh", "empty array args"): LINUX,
     ("actions/install-riscv64-cross/select-mirrors.sh", "empty array order"): FILLED,
@@ -61,7 +61,7 @@ def findings(script, shell="bash"):
     lines = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", "\n".join(lines)).splitlines()
     found = {name for name, form in FORMS.items() if any(form.search(line) for line in lines)}
     # With set -u, bash before 4.4 ends at a plain "${name[@]}" when the array is empty.
-    if re.search(r"(?:^|[;&|])\s*set\s+-(?:\w*u|\w*o\s+nounset)|^bash\b.*\s-\w*u", "\n".join([shell, *lines]), re.M):
+    if re.search(r"(?:^|[;&|])\s*set\s+(?:[-+](?:\w*o[ \t]+\w+|\w+)[ \t]+)*-(?:\w*u|\w*o\s+nounset)|^bash\b.*\s-\w*u", "\n".join([shell, *lines]), re.M):
         text = "\n".join(lines)
         # An array starts empty as name=(), and with nullglob also as name=(*.txt) without a match.
         start = r"\)|[^()\n]*\*[^()\n]*\)" if "nullglob" in text else r"\)"
@@ -78,17 +78,18 @@ def findings(script, shell="bash"):
     return found
 
 
-def scripts():
+def scripts(root=ROOT):
     """(path, shell, text) of each bash script in the workflows, the actions and the scripts folder."""
-    for path in sorted([*ROOT.glob(".github/workflows/*.yml"), *ROOT.glob("actions/**/action.yml")]):
+    for path in sorted(path for pattern in (".github/workflows/*", "actions/**/action")
+                       for suffix in (".yml", ".yaml") for path in root.glob(pattern + suffix)):
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         jobs = [data["runs"]] if "runs" in data else data["jobs"].values()
         for step in (step for job in jobs for step in job.get("steps", []) if "run" in step):
             shell = step.get("shell", "bash")
             if shell.startswith("bash"):
-                yield path.relative_to(ROOT).as_posix(), shell, step["run"]
-    for path in sorted([*ROOT.glob("actions/**/*.sh"), *ROOT.glob("scripts/**/*.sh")]):
-        yield path.relative_to(ROOT).as_posix(), "bash", path.read_text(encoding="utf-8")
+                yield path.relative_to(root).as_posix(), shell, step["run"]
+    for path in sorted([*root.glob("actions/**/*.sh"), *root.glob("scripts/**/*.sh")]):
+        yield path.relative_to(root).as_posix(), "bash", path.read_text(encoding="utf-8")
 
 
 class ShellPortabilityTests(unittest.TestCase):
@@ -132,10 +133,30 @@ class ShellPortabilityTests(unittest.TestCase):
             (strict + 'shopt -s nullglob\na=(dist/*.tar)\necho "${a[*]}"', {"empty array a"}),
             (strict + 'a=(dist/*.tar)\necho "${a[*]}"', set()),
             ('a=()\nrun "${a[@]}"', set()),
+            ('set -e -u\na=()\nrun "${a[@]}"', {"empty array a"}),
+            ('set -e -o pipefail -o nounset\na=()\nrun "${a[@]}"', {"empty array a"}),
+            ('set -e -o pipefail\na=()\nrun "${a[@]}"', set()),
+            ('set -e +x -u\na=()\nrun "${a[@]}"', {"empty array a"}),
+            # After the first argument that is no option, -u is an argument too.
+            ('set -e value -u\na=()\nrun "${a[@]}"', set()),
+            ('set -- -u\na=()\nrun "${a[@]}"', set()),
         ):
             with self.subTest(script=script):
                 self.assertEqual(findings(script), expected)
         self.assertEqual(findings('a=()\nrun "${a[@]}"', "bash -euo pipefail {0}"), {"empty array a"})
+
+    def test_both_extensions_of_workflows_and_actions_are_read(self):
+        files = {".github/workflows/a.yml": "jobs: {j: {steps: [{run: one}]}}",
+                 ".github/workflows/b.yaml": "jobs: {j: {steps: [{run: two}]}}",
+                 "actions/c/action.yml": "runs: {steps: [{run: three, shell: bash}]}",
+                 "actions/d/action.yaml": "runs: {steps: [{run: four, shell: bash}]}"}
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in files.items():
+                path = Path(directory) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            self.assertEqual({path: text for path, _, text in scripts(Path(directory))},
+                             dict(zip(files, ("one", "two", "three", "four"))))
 
     def test_the_scripts_use_the_forms_that_work_on_macos(self):
         found, calls = set(), set()

@@ -45,6 +45,8 @@ class StandInRoot(unittest.TestCase):
     rpm that records any call."""
 
     def setUp(self):
+        # The script adds nothing below folders that other users cannot read.
+        self.addCleanup(os.umask, os.umask(0o022))
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.root = self.tmp / "root"
@@ -350,10 +352,11 @@ class StandInRoot(unittest.TestCase):
     def test_a_job_that_is_stopped_leaves_no_lock(self):
         self.make("etc/yum.repos.d", "run")
         self.installed.write_text(self.STABLE + " " + self.SIGNED)
+        killed = self.tmp / "killed"
         # The import's parent is timeout; its parent is the job's shell, which gets SIGKILL.
         self.replace_tool("rpm", 'case "$1" in --import) if [ -r /proc/$PPID/stat ]; '
                                  'then read -r _ _ _ job _ </proc/$PPID/stat; else job=$(/bin/ps -o ppid= -p $PPID); fi; '
-                                 'kill -KILL $job; exit 1;; *) real "$@";; esac')
+                                 f'kill -KILL $job && : >{killed}; exit 1;; *) real "$@";; esac')
         self.run_script("1")
         # The killed shell can exit before timeout and rpm close their
         # inherited descriptors. Require release within a bounded wait.
@@ -367,6 +370,7 @@ class StandInRoot(unittest.TestCase):
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(0.01)
+        self.assertTrue(killed.exists(), "the job was not stopped")
         self.assertNotIn("etc/yum.repos.d/artcraft.repo", self.tree())
         (self.bin / "rpm").unlink()
         (self.tmp / "real-rpm").rename(self.bin / "rpm")
