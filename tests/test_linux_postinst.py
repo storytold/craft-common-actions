@@ -8,11 +8,16 @@ import shutil
 import subprocess
 import tempfile
 from threading import Thread
+import sys
 import time
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+import gnu_tools  # noqa: E402
+
+
 SCRIPT = ROOT / "scripts/linux-postinst.sh"
 FINGERPRINT = "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"
 TOOLS = ("sh", "cat", "sed", "base64", "mktemp", "grep", "chmod", "mv", "rm", "install", "cmp", "sleep", "timeout", "ln", "date", "mkdir", "rmdir", "stat", "flock")
@@ -40,13 +45,15 @@ class StandInRoot(unittest.TestCase):
     rpm that records any call."""
 
     def setUp(self):
+        # The script adds nothing below folders that other users cannot read.
+        self.addCleanup(os.umask, os.umask(0o022))
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.root = self.tmp / "root"
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         for tool in TOOLS:
-            (self.bin / tool).symlink_to(shutil.which(tool))
+            self.add_tool(tool)
         # A full scan includes siblings. An exact query only returns the requested build.
         self.rpm_calls = self.tmp / "rpm-calls"
         self.installed = self.tmp / "rpm-installed"
@@ -56,6 +63,15 @@ class StandInRoot(unittest.TestCase):
                        f'case "$1" in -q) grep -F -- "$4 " {self.installed};; '
                        f'-qa) cat {self.installed};; esac\n')
         rpm.chmod(0o755)
+
+    def add_tool(self, name):
+        """Put the real tool on the PATH of the script, or a stand-in where the computer has none."""
+        if name in gnu_tools.PROBES:
+            gnu_tools.add_missing(self.bin, name)
+        if not (self.bin / name).exists():
+            real = shutil.which(name)
+            self.assertIsNotNone(real, f"{name} is needed")
+            (self.bin / name).symlink_to(real)
 
     def fake(self, name):
         tool = self.bin / name
@@ -237,7 +253,7 @@ class StandInRoot(unittest.TestCase):
         self.assertFalse((self.root / "etc/pki").exists())
         self.installed.write_text(self.STABLE + " " + self.SIGNED)
         (self.bin / "flock").unlink()
-        (self.bin / "flock").symlink_to(shutil.which("flock"))
+        self.add_tool("flock")
         disabled = self.root / "etc/yum.repos.d/admin.repo"
         self.replace_tool("rpm", f'if [ "$1" = --import ]; then echo "[artcraft]" >{disabled}; '
                                  f'echo "enabled=0" >>{disabled}; fi; real "$@"')
@@ -336,9 +352,11 @@ class StandInRoot(unittest.TestCase):
     def test_a_job_that_is_stopped_leaves_no_lock(self):
         self.make("etc/yum.repos.d", "run")
         self.installed.write_text(self.STABLE + " " + self.SIGNED)
+        killed = self.tmp / "killed"
         # The import's parent is timeout; its parent is the job's shell, which gets SIGKILL.
-        self.replace_tool("rpm", 'case "$1" in --import) read -r _ _ _ job _ </proc/$PPID/stat; '
-                                 'kill -KILL "$job"; exit 1;; *) real "$@";; esac')
+        self.replace_tool("rpm", 'case "$1" in --import) if [ -r /proc/$PPID/stat ]; '
+                                 'then read -r _ _ _ job _ </proc/$PPID/stat; else job=$(/bin/ps -o ppid= -p $PPID); fi; '
+                                 f'kill -KILL $job && : >{killed}; exit 1;; *) real "$@";; esac')
         self.run_script("1")
         # The killed shell can exit before timeout and rpm close their
         # inherited descriptors. Require release within a bounded wait.
@@ -352,6 +370,7 @@ class StandInRoot(unittest.TestCase):
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(0.01)
+        self.assertTrue(killed.exists(), "the job was not stopped")
         self.assertNotIn("etc/yum.repos.d/artcraft.repo", self.tree())
         (self.bin / "rpm").unlink()
         (self.tmp / "real-rpm").rename(self.bin / "rpm")

@@ -8,21 +8,27 @@ fetch_release_asset() (
     temporary=$(mktemp -- "$destination.download.XXXXXXXX") || return
     trap 'rm -f -- "$temporary"' EXIT
 
-    local -a options=(--proto '=https' --proto-redir '=https' -fsSL --output "$temporary")
-    if status=$(curl "$@" "${options[@]}" --write-out '%{response_code}' -- "$url"); then
-        mv -f -- "$temporary" "$destination"
-        return
-    else
-        rc=$?
-    fi
+    local -a options=(--proto '=https' --proto-redir '=https' -fsSL --output "$temporary" --write-out '%{response_code}')
+    # Sets rc to the exit status of curl and status to the last response code.
+    request() {
+        rc=0
+        status=$(curl "$@" "${options[@]}" -- "$url") || rc=$?
+        status=${status: -3}
+        # curl 8.14.1, the curl of macOS, ends with status 0 after an HTTP error when --retry is set.
+        if [[ $rc == 0 && $status == [4-9][0-9][0-9] ]]; then
+            rc=22
+        fi
+    }
 
-    if [[ $rc != 22 || $status != 618 ]]; then
+    request "$@"
+    if [[ $rc == 22 && $status == 618 ]]; then
+        printf '%s\n' 'Release asset returned HTTP 618. Retrying once from the original release URL.' >&2
+        : > "$temporary" || return
+        # A caller's transfer timeout takes precedence over the recovery default.
+        request --max-time 120 "$@"
+    fi
+    if [[ $rc != 0 ]]; then
         return "$rc"
     fi
-
-    printf '%s\n' 'Release asset returned HTTP 618. Retrying once from the original release URL.' >&2
-    : > "$temporary" || return
-    # A caller's transfer timeout takes precedence over the recovery default.
-    curl --max-time 120 "$@" "${options[@]}" -- "$url" || return
     mv -f -- "$temporary" "$destination"
 )

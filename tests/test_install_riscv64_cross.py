@@ -82,7 +82,7 @@ KERNEL = lists('https://mirrors.edge.kernel.org/ubuntu', 'https://mirrors.edge.k
 
 
 class SelectMirrorsTests(unittest.TestCase):
-    def select(self, files=None, down='', stale='', calls=((),), cloud_init=False):
+    def select(self, files=None, down='', stale='', calls=((),), cloud_init=False, failing_tool=None):
         files = {'etc/apt/sources.list.d/ubuntu.sources': NOBLE_SOURCES} if files is None else files
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / 'root'
@@ -90,12 +90,21 @@ class SelectMirrorsTests(unittest.TestCase):
             for name, body in files.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(body, newline='\n')
+            # A second name for each file: it keeps the old text when the script replaces the file as a whole.
+            old = {name: Path(tmpdir) / f'old-{i}' for i, name in enumerate(files)}
+            for name, link in old.items():
+                (root / name).chmod(0o600)
+                os.link(root / name, link)
             bin_dir = Path(tmpdir) / 'bin'
             bin_dir.mkdir()
             (bin_dir / 'curl').write_text(FAKE_CURL, newline='\n')
             (bin_dir / 'curl').chmod(0o755)
             (bin_dir / 'cloud-init').write_text(FAKE_CLOUD_INIT, newline='\n')
             (bin_dir / 'cloud-init').chmod(0o755)
+            if failing_tool:
+                (bin_dir / failing_tool).write_text('#!/bin/bash\necho "no $(basename "$0") here" >&2\nexit 1\n',
+                                                    newline='\n')
+                (bin_dir / failing_tool).chmod(0o755)
             image_sources = Path(tmpdir) / 'image.sources'
             image_sources.write_text(NOBLE_SOURCES, newline='\n')
             for i, args in enumerate(calls):
@@ -107,10 +116,18 @@ class SelectMirrorsTests(unittest.TestCase):
                          'IMAGE_SOURCES': str(image_sources),
                          'CRAFT_CLOUD_INIT': str(bin_dir / 'cloud-init') if cloud_init else 'no-cloud-init-here'},
                     capture_output=True, text=True, timeout=60)
-                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            parts = root / 'etc/apt/sources.list.d'
+                self.assertEqual(res.returncode, 1 if failing_tool else 0, res.stdout + res.stderr)
+            parts = root /'etc/apt/sources.list.d'
             written = {name: (parts / name).read_text() for name in UBUNTU}
             image = {name: (root / name).read_text() for name in files}
+            for name, link in old.items():
+                self.assertEqual((root / name).stat().st_mode, link.stat().st_mode, name)
+                if not cloud_init:
+                    self.assertEqual(link.read_text(), files[name], name)
+            apt = root / 'etc/apt'
+            staging_files = [path.relative_to(apt) for pattern in ('ubuntu.sources.*', 'sources.list.*')
+                             for path in apt.rglob(pattern) if path.is_file()]
+            self.assertEqual(staging_files, [])
             return res, written, image
 
     def test_ubuntu_itself_when_it_answers(self):
@@ -170,6 +187,16 @@ class SelectMirrorsTests(unittest.TestCase):
         self.assertEqual(image['etc/apt/sources.list'], '# comment\n'
                          '# install-riscv64-cross: deb mirror+file:/etc/apt/apt-mirrors.txt noble main\n'
                          '# install-riscv64-cross: deb-src mirror+file:/etc/apt/apt-mirrors.txt noble main\n')
+
+    def test_a_failed_replacement_keeps_the_image_sources_and_leaves_no_staged_file(self):
+        for name, body in (('etc/apt/sources.list.d/ubuntu.sources', NOBLE_SOURCES),
+                           ('etc/apt/sources.list', 'deb mirror+file:/etc/apt/apt-mirrors.txt noble main\n')):
+            for tool in ('cp', 'cat', 'mv'):
+                with self.subTest(name=name, tool=tool):
+                    res, written, image = self.select({name: body}, failing_tool=tool)
+                    self.assertEqual(res.stderr, f'no {tool} here\n')
+                    self.assertEqual(written, UBUNTU)
+                    self.assertEqual(image[name], body)
 
     def test_a_failed_pair_comes_after_the_others_for_the_rest_of_the_job(self):
         failed = ['--pair-failed']

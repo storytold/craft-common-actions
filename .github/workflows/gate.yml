@@ -1746,7 +1746,7 @@ jobs:
           if [ -n "${RAN:-}" ]; then
             ran=" $(tr -d '[] ' <<< "$RAN" | tr ',' ' ') "
           else
-            ran=" $(seq -s ' ' 1 "$SHARDS") "
+            ran=" $(seq 1 "$SHARDS" | paste -sd ' ' -) "
           fi
           if [[ "$ran" = *[0-9]* ]] && [ "${BUILD:-false}" = true ] && [ "$(cat "$RESULT/gate-build-$OS" 2>/dev/null)" != success ]; then
             echo "::error::build ($OS) did not pass"

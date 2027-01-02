@@ -126,8 +126,9 @@ class BridgeTests(unittest.TestCase):
         self.registry = json.loads((ROOT/"nightly-apps.json").read_text())
         self.plan = b.identity_plan(self.registry, self.request["producer"], {"release_id": 2, "tag": "v1.2.3", "version": "1.2.3"})
         self.state = {"request": self.request, "quality": {"synthetic": "not provider proof"}, "plan": self.plan}
-        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        # The path of an agent socket has room for about 100 characters, and the temporary folder of macOS uses half of them.
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp" if sys.platform == "darwin" else None); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}).start()
         self.env["RUNNER_TEMP"] = str(self.root)

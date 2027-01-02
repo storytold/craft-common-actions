@@ -380,7 +380,7 @@ jobs:
           shopt -s nullglob
           layouts=(staged/*-"$RELEASE_VERSION"-linux-"$ARCH".oci-layout.tar)
           if [ "${#layouts[@]}" -ne 1 ]; then
-            echo "::error::expected one staged layout for $RELEASE_VERSION $ARCH, found ${#layouts[@]}: ${layouts[*]}"
+            echo "::error::expected one staged layout for $RELEASE_VERSION $ARCH, found ${#layouts[@]}: ${layouts[*]-}"
             exit 1
           fi
           base="$(basename "${layouts[0]}" .oci-layout.tar)"
@@ -408,7 +408,7 @@ jobs:
               exit 1
             fi
           }
-          registry_lc="${REGISTRY,,}"
+          registry_lc=$(tr '[:upper:]' '[:lower:]' <<< "$REGISTRY")
           registries=("$registry_lc|${GITHUB_ACTOR:-storytold}:$GITHUB_TOKEN")
           if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
             registries+=("docker.io/storytold/${registry_lc##*/}|$DOCKERHUB_USERNAME:$DOCKERHUB_TOKEN")

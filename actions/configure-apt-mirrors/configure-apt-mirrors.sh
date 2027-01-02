@@ -169,7 +169,8 @@ level=warning
 if [[ "${#ordered[@]}" -gt 0 ]]; then
   level=notice
 fi
-for i in "${late[@]}"; do
+# With set -u, bash before 4.4 reports a plain "${late[@]}" as unbound when it is empty.
+for i in ${late[@]+"${late[@]}"}; do
   reason=$(tr '\n' ' ' < "$results/$i.err")
   echo "::$level::configure-apt-mirrors: ${mirrors[$i]} did not serve $codename/InRelease (${reason:-no answer}); apt tries it last"
   ordered+=("${mirrors[$i]}")

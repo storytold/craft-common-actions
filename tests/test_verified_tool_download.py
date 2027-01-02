@@ -37,7 +37,7 @@ curl() {
   done
   [[ -n "$destination" && "$destination" != "$ARCHIVE_PATH" ]] || return 1
   [[ ! -e "$ARCHIVE_PATH" && ! -L "$ARCHIVE_PATH" ]] || return 1
-  if [[ "${FAIL_FIRST_WITH_618:-false}" == 'true' && $(wc -l < curl-attempts) == 1 ]]; then
+  if [[ "${FAIL_FIRST_WITH_618:-false}" == 'true' && $(wc -l < curl-attempts) -eq 1 ]]; then
     printf partial > "$destination"
     if [[ "$report_status" == 'true' ]]; then printf 618; fi
     return 22
@@ -178,12 +178,85 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         self.assertFalse(self.archive.is_symlink())
         self.assertEqual(target.read_bytes(), ARCHIVE)
 
+    def test_an_http_error_fails_also_when_curl_ends_with_status_0(self):
+        for codes, status in (("404", 22), ("503503404", 22), ("618", 22), ("200", 0), ("503200", 0), ("", 0)):
+            with self.subTest(codes=codes):
+                result = self.run_helper(
+                    f'source "$GITHUB_ACTION_PATH/download.sh"\ncurl() {{ printf "{codes}"; }}\n'
+                    f'download_tool_file --retry 3 -o archive "{URL}"\n')
+                self.assertEqual((result.returncode, result.stdout), (status, ""), result.stderr)
+
+    def test_an_archive_path_that_becomes_a_folder_is_an_error(self):
+        script = action_script("Verify or fetch the archive")
+        # Another process makes the folder while the archive is downloaded.
+        racing = FAKE_CURL.replace('  cp -- response "$destination"', '  cp -- response "$destination"; mkdir "$ARCHIVE_PATH"')
+        self.assertNotEqual(racing, FAKE_CURL)
+        (self.workspace / "response").write_bytes(ARCHIVE)
+        result = self.run_helper(racing + script, ARCHIVE=self.relative_archive, ARCHIVE_PATH=self.relative_archive,
+                                 DIGEST=DIGEST, URL=URL, RETRY_DOWNLOAD="true", RETRY_HTTP_618="false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(self.archive.iterdir()), [])
+        self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+
+        # The folder appears just before the archive is put in place.
+        self.archive.rmdir()
+        racing = FAKE_CURL + 'python3() { mkdir "$ARCHIVE_PATH"; command python3 "$@"; }\n'
+        result = self.run_helper(racing + script, ARCHIVE=self.relative_archive, ARCHIVE_PATH=self.relative_archive,
+                                 DIGEST=DIGEST, URL=URL, RETRY_DOWNLOAD="true", RETRY_HTTP_618="false")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::Cannot put the tool archive in place", result.stderr)
+        self.assertEqual(list(self.archive.iterdir()), [])
+        self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+
+    def test_only_the_verified_file_is_accepted_at_the_archive_path(self):
+        script = action_script("Verify or fetch the archive") + "\nprintf 'verified\\n' > ready\n"
+        (self.workspace / "folder").mkdir()
+        (self.workspace / "response").write_bytes(ARCHIVE)
+        # Another job writes to the archive path just before or just after the archive is put in place.
+        for before, after, accepted in (
+            ('printf other > "$ARCHIVE_PATH"', ":", True),
+            ('ln -s ../folder "$ARCHIVE_PATH"', ":", True),
+            (":", 'printf other > "$ARCHIVE_PATH"', False),
+            (":", 'ln -sf ../response "$ARCHIVE_PATH"', False),
+        ):
+            with self.subTest(before=before, after=after):
+                self.archive.unlink(missing_ok=True)
+                (self.workspace / "ready").unlink(missing_ok=True)
+                racing = FAKE_CURL + f'python3() {{ {before}; command python3 "$@" || return; {after}; }}\n'
+                result = self.run_helper(racing + script, ARCHIVE=self.relative_archive,
+                                         ARCHIVE_PATH=self.relative_archive, DIGEST=DIGEST, URL=URL,
+                                         RETRY_DOWNLOAD="true", RETRY_HTTP_618="false")
+                if accepted:
+                    self.assert_archive_ready(result)
+                    self.assertFalse(self.archive.is_symlink())
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse((self.workspace / "ready").exists())
+                self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+                self.assertEqual(list((self.workspace / "folder").iterdir()), [])
+
+    def test_a_file_that_replaces_an_invalid_folder_stays_and_is_used_when_it_is_the_archive(self):
+        script = action_script("Verify or fetch the archive")
+        # Another job puts a file in the place of the folder just before the move.
+        racing = FAKE_CURL + 'mv() { rmdir "$ARCHIVE_PATH"; cp response "$ARCHIVE_PATH"; command mv "$@"; }\n'
+        for content, status in ((ARCHIVE, 0), (b"another file", 1)):
+            with self.subTest(content=content):
+                (self.workspace / "response").write_bytes(content)
+                self.archive.unlink(missing_ok=True)
+                self.archive.mkdir(parents=True)
+                result = self.run_helper(racing + script, ARCHIVE=self.relative_archive,
+                                         ARCHIVE_PATH=self.relative_archive, DIGEST=DIGEST, URL=URL,
+                                         RETRY_DOWNLOAD="true", RETRY_HTTP_618="false")
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(self.archive.read_bytes(), content)
+                self.assertEqual(list(self.archive.parent.iterdir()), [self.archive])
+
     def test_version_digest_platform_and_relative_layout_separate_cache_keys(self):
-        def prepare(version, digest, home, workspace, arch="X64"):
+        def prepare(version, digest, home, workspace, arch="X64", before=""):
             output = self.workspace / "output"
             output.unlink(missing_ok=True)
             result = self.run_helper(
-                'export HOME="$TEST_HOME"\n' + action_script("Prepare the archive request"),
+                'export HOME="$TEST_HOME"\n' + before + action_script("Prepare the archive request"),
                 GITHUB_OUTPUT="output",
                 RUNNER_OS="Linux",
                 RUNNER_ARCH=arch,
@@ -210,6 +283,13 @@ class VerifiedToolDownloadTests(unittest.TestCase):
         self.assertNotEqual(original["key"], arm["key"])
         nested = prepare("1.2.3", DIGEST, "/arc-home", "/arc-home/_work/nested/fixture/fixture")
         self.assertNotEqual(original["key"], nested["key"])
+        self.assertEqual(prepare("1.2.3", DIGEST.upper(), "/arc-home", arc_workspace), original)
+        # The realpath of macOS refuses the options; the key is the same without it.
+        refused = "realpath() { echo 'realpath: illegal option' >&2; return 1; }\n"
+        self.assertEqual(prepare("1.2.3", DIGEST, "/arc-home", arc_workspace, before=refused), original)
+        layout = "../../../.cache/craft-tool-archives"
+        identity = hashlib.sha256("\n".join(["fixture", "1.2.3", "archive.tar.gz", DIGEST, layout, ""]).encode())
+        self.assertEqual(original["key"], f"craft-tool-archive-v1-Linux-X64-{identity.hexdigest()}")
 
         changed_digest = hashlib.sha256(b"next release contents").hexdigest()
         for version, digest in (("1.2.4", DIGEST), ("1.2.3", changed_digest)):

@@ -175,11 +175,14 @@ class PackagingDownloadTests(unittest.TestCase):
         self.assertFalse(extracted)
 
     def test_refused_connection_is_retried(self):
-        """A bound but non-listening loopback socket produces four refused attempts."""
-        with socket.socket() as closed_port, tempfile.TemporaryDirectory() as directory:
-            # Reserve the port without listening, so another process cannot claim it.
-            closed_port.bind(("127.0.0.1", 0))
-            port = closed_port.getsockname()[1]
+        """The port of a connected client socket produces four refused attempts."""
+        with socket.create_server(("127.0.0.1", 0)) as server, socket.socket() as client, \
+                tempfile.TemporaryDirectory() as directory:
+            # The open connection keeps the port from other processes. macOS refuses a second connection to
+            # it, but drops one to a port that is only bound.
+            client.bind(("127.0.0.1", 0))
+            client.connect(server.getsockname())
+            port = client.getsockname()[1]
             script = loopback_install_script(Path(directory))
             source_helper = next(line for line in script.splitlines() if line.startswith("source "))
             download = next(

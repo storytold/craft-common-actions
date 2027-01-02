@@ -1172,7 +1172,7 @@ jobs:
           TARBALL: ${{ steps.flatpak_bundle.outputs.tarball }}
         run: |
           if [ -x packaging/linux/flatpak-oci.sh ]; then
-            REGISTRY="${REGISTRY,,}"
+            REGISTRY=$(tr '[:upper:]' '[:lower:]' <<< "$REGISTRY")
             creds="${GITHUB_ACTOR:-storytold}:$GITHUB_TOKEN"
             # The app's script only builds the layout; the tags are pushed here. Older copies of
             # flatpak-oci.sh move stable-<arch> on every --push, so a prerelease or a test run

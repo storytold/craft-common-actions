@@ -18,7 +18,7 @@ class NativePackageTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.work = Path(temp.name)
+        self.work = Path(temp.name).resolve()
         self.archive = self.work / 'studio-1.2.3-freebsd-x86_64.tar.gz'
 
     def stage(self, files):

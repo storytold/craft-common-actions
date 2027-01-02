@@ -68,7 +68,7 @@ class FreeBSDRunTests(unittest.TestCase):
             return script.replace('. "$HOME/.cargo/env"', ': # isolated cargo/rustc shims')
 
         with tempfile.TemporaryDirectory(prefix="shared-freebsd-test-") as directory:
-            work = Path(directory)
+            work = Path(directory).resolve()
             tools = work / "tools"
             tools.mkdir()
             if fonts:

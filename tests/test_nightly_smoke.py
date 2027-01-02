@@ -14,7 +14,7 @@ import nightly_smoke as s
 class SmokeTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
-        self.root=Path(self.temp.name); self.exe=self.root/'install'/'photocraft.exe'; self.exe.parent.mkdir(); self.exe.write_bytes(b'SYNTHETIC-NONEXECUTABLE')
+        self.root=Path(self.temp.name).resolve(); self.exe=self.root/'install'/'photocraft.exe'; self.exe.parent.mkdir(); self.exe.write_bytes(b'SYNTHETIC-NONEXECUTABLE')
         self.profile=self.root/'new-nightly-profile'; self.version='0.23.1-nightly.20261120.1234.1.g'+'a'*12
         self.stdout=('PhotoCraft '+self.version+' (nightly-v1)\n').encode(); self.stderr=b''; self.code=0; self.argv=None
     def fake(self,argv,stdout,stderr,env):
