@@ -151,7 +151,9 @@ class CheckRepinHoldsTests(unittest.TestCase):
             "in a macro": f"macro_rules! tests {{\n    () => {{\n{TEST}}};\n}}\n",
             "a condition that cfg_attr adds": TEST.replace("#[test]\n", "#[test]\n    #[cfg_attr(unix, cfg(windows))]\n"),
         }
-        for condition in ("any()", "windows", "not(test)", 'target_os = "macos"', "all(test, windows)", "not(any(unix, windows))",
+        for condition in ("any()", "windows", "not(test)", "not()", "not(windows, test)",
+                          "any(test, not())", "any(test, not(,))", "any(test, not(windows, unix))",
+                          'target_os = "macos"', "all(test, windows)", "not(any(unix, windows))",
                           'feature = "slow"', 'not(feature = "slow")', 'target_os = r"linux"', 'not(target_os = r"linux")',
                           'not(target_os = r#"linux"#)', 'not(target_os = "lin\\x75x")', 'not(all(target_os = r"linux"))'):
             off[condition] = TEST.replace("#[test]\n", f"#[test]\n    #[cfg({condition})]\n")
@@ -161,8 +163,8 @@ class CheckRepinHoldsTests(unittest.TestCase):
         self.assert_lifts(False, off)
 
     def test_a_condition_that_holds_in_the_linux_test_build_lifts_the_hold(self):
-        conditions = ("all()", "unix", 'target_os = "linux"', 'all(test, not(target_arch = "wasm32"))', "any(windows, test)",
-                      'any(test, feature = "slow")')
+        conditions = ("all()", "unix", "not(windows,)", 'target_os = "linux"', 'all(test, not(target_arch = "wasm32"))',
+                      "any(windows, test)", 'any(test, feature = "slow")')
         lifted = {each: TEST.replace("#[cfg(test)]", f"#[cfg({each})]") for each in conditions}
         for condition in ('not(target_arch = "wasm32")', "all(unix, test)"):
             for added in ("test", "tokio::test", "must_use, test", "cfg_attr(unix, test)"):

@@ -260,7 +260,7 @@ def holds(condition):
     rest = re.findall(r'\w+|"[^"]*"|\S', condition)
     try:
         return cfg_value(rest) is True and not rest
-    except IndexError:
+    except (IndexError, ValueError):
         return False  # Not a condition that Rust accepts.
 
 
@@ -272,6 +272,8 @@ def cfg_value(words):
         words.pop(0)
         values = []
         while words[0] != ")":
+            if words[0] == ",":
+                raise ValueError("Missing cfg condition")
             values.append(cfg_value(words))
             if words[0] == ",":
                 words.pop(0)
@@ -279,7 +281,9 @@ def cfg_value(words):
                 return None
         words.pop(0)
         if name == "not":
-            return None if values[0] is None else not values[0]
+            # Rust requires exactly one condition. A malformed not invalidates even an enclosing any.
+            value, = values
+            return None if value is None else not value
         if name not in ("all", "any"):
             return None
         decisive = name == "any"
