@@ -11,7 +11,10 @@ The outcome is enough only for an upload step with `if-no-files-found: error`. W
 also succeeds when it found no file and stored no artifact.
 
 Only names that contain a step output are checked. A name made of text and of `env`, `github`,
-`inputs`, `matrix` or `needs` is not.
+`inputs`, `matrix` or `needs` is not. An output with more text beside the name, such as
+`${{ steps.archive.outputs.artifact }}.sha256`, names something else. Names are compared as they are
+written: an upload with the name `${{ format('{0}', steps.archive.outputs.artifact) }}` is not
+matched with the output `${{ steps.archive.outputs.artifact }}`.
 """
 from pathlib import Path
 import re
@@ -29,6 +32,10 @@ ROOT = Path(__file__).resolve().parents[1]
 UPLOAD = re.compile(r"(?:^|/)(upload-artifact(?:/merge)?|build-stage-handover)$")
 STEP_OUTPUT = re.compile(r"\bsteps\.[\w-]+\.outputs\.[\w-]+")
 EXPRESSION = re.compile(r"\$\{\{((?:'[^']*'|[^'])*?)\}\}")
+PLACEHOLDER = re.compile(r"\{\d+\}")
+# What can stand beside a whole name in the template of format(): an end of the text, another
+# placeholder, which can be empty, a character that no artifact name has, and a separator of a list.
+BESIDE_A_NAME = re.compile(r"|\{\d+\}|[\":<>|*?\\/\s,;]")
 COMPARISONS = (("==", "!="), ("<", "<=", ">", ">="))
 PRECEDENCE = {operator: level for level, operators in enumerate((("||",), ("&&",), *COMPARISONS), 1)
               for operator in operators}
@@ -88,6 +95,18 @@ def arguments(expression):
     return []
 
 
+def whole_values(expression):
+    """The values that a call of format() puts into its text without more text right beside them."""
+    template, *values = arguments(expression) or [""]
+    if not re.fullmatch(r"'[0-9a-f]*'", template):
+        return values
+    # {{ and }} are single braces of the text.
+    parts = ["", *re.findall(r"\{\{|\}\}|\{\d+\}|.", bytes.fromhex(template[1:-1]).decode(), re.DOTALL), ""]
+    whole = {int(part[1:-1]) for before, part, after in zip(parts, parts[1:], parts[2:])
+             if PLACEHOLDER.fullmatch(part) and BESIDE_A_NAME.fullmatch(before) and BESIDE_A_NAME.fullmatch(after)}
+    return [value for index, value in enumerate(values) if index in whole]
+
+
 def canonical(expression, minimum_precedence=0):
     """The expression without the parentheses that change nothing, also inside operands and format()."""
     operator, operands = split(expression)
@@ -144,7 +163,7 @@ def exposes(expression, uploads, conditions=()):
     if operator == "||":
         return any(exposes(operand, uploads, conditions) for operand in operands)
     # A comparison or another function gives no name.
-    return any(exposes(value, uploads, conditions) for value in arguments(expression))
+    return any(exposes(value, uploads, conditions) for value in whole_values(expression))
 
 
 def findings(steps, outputs):
@@ -285,6 +304,29 @@ class ArtifactOutputTests(unittest.TestCase):
         ):
             with self.subTest(name=name, output=output):
                 step = {"id": "up", "uses": "actions/upload-artifact@v7", "with": {"name": name}}
+                self.assertEqual(findings([step], {"o": output}), {"o"} if found else set())
+
+    def test_an_output_with_text_beside_the_name_names_something_else(self):
+        name = "${{ steps.a.outputs.name }}"
+        step = {"id": "up", "uses": "actions/upload-artifact@v7", "with": {"name": name}}
+        for output, found in (
+            (f"{name}-sha256", False),
+            (f"{name}.zip", False),
+            (f"web-{name}", False),
+            (f"{{{name}}}", False),
+            ("${{ format('{0}.zip', steps.a.outputs.name) }}", False),
+            (f"{name}.zip/web-{name}", False),
+            # The whole name is in these, alone or in a list.
+            (f"dist/{name}", True),
+            (f"{name}.zip/{name}", True),
+            (f"{name}, report", True),
+            (f'["{name}", "report"]', True),
+            (f"report\n{name}\n", True),
+            # A value beside the name can be empty, and a text that is not known can be the name alone.
+            (f"${{{{ inputs.prefix }}}}{name}", True),
+            ("${{ format(inputs.text, steps.a.outputs.name) }}", True),
+        ):
+            with self.subTest(output=output):
                 self.assertEqual(findings([step], {"o": output}), {"o"} if found else set())
 
     def test_upload_guard_applies_to_a_conjunction_used_as_the_name(self):
