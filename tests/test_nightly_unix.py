@@ -293,6 +293,41 @@ class UnixProducerTests(unittest.TestCase):
                           ('CFBundleExecutable','photocraft'),('CFBundleURLTypes',[{'CFBundleURLSchemes':['photocraft']}])]:
             with self.subTest(key=key),self.assertRaises(n.InvalidNightly): u.verify_archive(self.pending,'macos-aarch64',self.mac({key:value}),self.version)
 
+    def test_mac_empty_association_arrays_stay_accepted(self):
+        # Existing GUI-only nightlies declare the keys with empty arrays; only declared associations are refused.
+        u.verify_archive(self.pending,'macos-aarch64',self.mac({'CFBundleDocumentTypes':[],'CFBundleURLTypes':[]}),self.version)
+
+    def test_ordinary_unix_archive_extracts_the_matching_executable_cli(self):
+        linux_cli = 'photocraft-cli'
+        mac_cli = 'PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli'
+        for platform, archive, cli, data in (
+            ('linux-x86_64', self.tar(extra=[(linux_cli, self.elf, 'file')]), linux_cli, self.elf),
+            ('macos-aarch64', self.mac({'CraftNightlyCLIVersion':'fixture version'}, extra=[(mac_cli, self.macho, 0o100755)]), mac_cli, self.macho),
+        ):
+            output = self.root / platform
+            u.verify_archive(self.pending, platform, archive, self.version, output)
+            self.assertEqual((output / cli).read_bytes(), data)
+            self.assertTrue(os.access(output / cli, os.X_OK))
+
+    def test_gui_only_mac_keeps_nested_helpers_executable_without_cli(self):
+        helper = 'PhotoCraft Nightly.app/Contents/MacOS/boxcraft-vz'
+        resource = 'PhotoCraft Nightly.app/Contents/Resources/qemu/helper'
+        output = self.root / 'gui-only'
+        archive = self.mac(extra=[(helper, self.macho, 0o100755), (resource, b'fixture helper', 0o100755)])
+        result = u.verify_archive(self.pending, 'macos-aarch64', archive, self.version, output)
+        self.assertNotIn('cli_version', result)
+        self.assertTrue(os.access(output / helper, os.X_OK))
+        self.assertTrue(os.access(output / resource, os.X_OK))
+        self.assertEqual((output / helper).read_bytes(), self.macho)
+
+    def test_mac_cli_version_marker_cannot_survive_without_the_cli(self):
+        cli = 'PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli'
+        for changes, extra in (({'CraftNightlyCLIVersion':'fixture version'}, []),
+                               ({}, [(cli, self.macho, 0o100755)])):
+            with self.assertRaisesRegex(n.InvalidNightly, 'CLI and its expected version'):
+                u.verify_archive(self.pending, 'macos-aarch64', self.mac(changes, extra=extra), self.version)
+
+
     def test_mac_other_bundle_cli_link_or_arch_is_refused(self):
         for name,data,mode in [('Other.app/Contents/Info.plist',b'x',0o100644),('PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli',b'x',0o100755),
                                ('PhotoCraft Nightly.app/link',b'/tmp',0o120777)]:

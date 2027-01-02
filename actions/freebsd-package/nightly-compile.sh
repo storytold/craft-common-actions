@@ -11,6 +11,10 @@ export CRAFT_FONTS_DIR="$PWD/craft-fonts" CRAFT_FONTS_REQUIRED=1
 if [ -f craft-i18n.rev ]; then export CRAFT_I18N_DIR="$PWD/craft-i18n" CRAFT_I18N_REQUIRED=1; fi
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 cargo build --locked --release --bin "$APP" "$@"
+# Compile an opted-in CLI under the same prepared identity, target and font/i18n environment.
+if [ "${NIGHTLY_CLI:-false}" = true ]; then
+  python3 -I -B .craft-nightly/nightly_cli.py freebsd --freebsd-output .craft-nightly/program-cli
+fi
 program="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/$APP"
 folder_id=$(python3 -I .craft-nightly/font_folder.py id "$APP" "$program")
 if [ -n "$folder_id" ]; then

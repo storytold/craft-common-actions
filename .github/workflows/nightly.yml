@@ -69,6 +69,10 @@ on:
         description: "Reviewed literal exact Authenticode publisher subject in caller source (public); empty refuses Windows signing"
         type: string
         default: ''
+      nightly-cli:
+        description: "Add the app's <app>-cli to the nightly packages. Off until the released Launcher installs CLI-bearing nightlies"
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
@@ -193,6 +197,7 @@ jobs:
       identity-artifact-id: ${{ needs.identity.outputs.artifact-id }}
       identity-sha256: ${{ needs.identity.outputs.sha256 }}
       craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
+      nightly-cli: ${{ inputs.nightly-cli }}
       windows-publisher-subject: ${{ inputs.windows-publisher-subject }}
     secrets:
       WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
@@ -221,6 +226,7 @@ jobs:
       identity-sha256: ${{ needs.identity.outputs.sha256 }}
       platform: linux-x86_64
       craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
+      nightly-cli: ${{ inputs.nightly-cli }}
       linux-signing-fingerprint: ${{ inputs.linux-signing-fingerprint }}
     secrets:
       LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
@@ -241,6 +247,7 @@ jobs:
       identity-sha256: ${{ needs.identity.outputs.sha256 }}
       platform: macos-aarch64
       craft-fonts-ref: ${{ inputs.craft-fonts-ref }}
+      nightly-cli: ${{ inputs.nightly-cli }}
       apple-team-id: ${{ inputs.apple-team-id }}
     secrets:
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}

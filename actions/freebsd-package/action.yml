@@ -16,6 +16,9 @@ inputs:
   nightly-date:
     description: Prepared build date
     default: ""
+  nightly-cli:
+    description: Add the app's <app>-cli as <app>-nightly-cli (true or false)
+    default: "false"
   nightly-compile:
     description: With nightly-app, only compile the program on this Linux runner, after actions/freebsd-host-build, and write it to .craft-nightly/output/, with a tar archive of its font folder, font licenses and their SHA-256 list when the app has one (true or false)
     default: "false"
@@ -31,6 +34,7 @@ runs:
         APP: ${{ inputs.nightly-app }}
         VERSION: ${{ inputs.nightly-version }}
         BUILD_DATE: ${{ inputs.nightly-date }}
+        NIGHTLY_CLI: ${{ inputs.nightly-cli }}
         ARCH: ${{ inputs.arch }}
         COMPILE: ${{ inputs.nightly-compile }}
         PROGRAM: ${{ inputs.nightly-program }}
@@ -49,6 +53,8 @@ runs:
         if [[ -n "$APP" ]]; then
           [[ "$GITHUB_REPOSITORY" == "storytold/$APP" && "$APP" =~ ^[a-z0-9-]+$ ]]
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+\.[0-9]+\.g[0-9a-f]{12}$ ]]
+          NIGHTLY_CLI="${NIGHTLY_CLI:-false}"
+          [[ "$NIGHTLY_CLI" == true || "$NIGHTLY_CLI" == false ]]
           tools="$GITHUB_ACTION_PATH/../../scripts"
           mkdir .craft-nightly
           python3 -I -B "$tools/nightly_app.py" env --app-name "$APP" --version "$VERSION" \
@@ -58,10 +64,11 @@ runs:
           identity=$(sed -n 's/^identity=//p' .craft-nightly/admission)
           [[ "$identity" =~ ^[a-zA-Z0-9.-]+\.nightly$ ]]
           [[ "$display" =~ ^[a-zA-Z0-9\ -]+$ ]]
-          printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' IDENTITY='%s' SOURCE_COMMIT='%s'\n" \
-            "$APP" "$ARCH" "$VERSION" "$display" "$identity" "$GITHUB_SHA" >> .craft-nightly/env
+          printf "export APP='%s' ARCH='%s' VERSION='%s' APP_DISPLAY='%s' IDENTITY='%s' SOURCE_COMMIT='%s' NIGHTLY_CLI='%s'\n" \
+            "$APP" "$ARCH" "$VERSION" "$display" "$identity" "$GITHUB_SHA" "$NIGHTLY_CLI" >> .craft-nightly/env
           cp "$GITHUB_ACTION_PATH/nightly-compile.sh" .craft-nightly/compile.sh
           cp "$GITHUB_ACTION_PATH/font_folder.py" .craft-nightly/
+          cp "$tools/nightly_cli.py" .craft-nightly/
           # The name keeps the program of another version or architecture out of the package.
           program="$APP-$VERSION-freebsd-$ARCH"
           if [[ "$COMPILE" == true ]]; then
@@ -73,11 +80,13 @@ runs:
             sh .craft-nightly/compile.sh
             mkdir .craft-nightly/output
             cp "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/$APP" ".craft-nightly/output/$program"
+            if [[ -f .craft-nightly/program-cli ]]; then cp .craft-nightly/program-cli ".craft-nightly/output/$program-cli"; fi
             if [[ -d .craft-nightly/fonts ]]; then tar -C .craft-nightly/fonts -cf ".craft-nightly/output/$program-fonts.tar" .; fi
             exit 0
           fi
           if [[ -n "$PROGRAM" ]]; then
             cp "$PROGRAM/$program" .craft-nightly/program
+            if [[ -f "$PROGRAM/$program-cli" ]]; then cp "$PROGRAM/$program-cli" .craft-nightly/program-cli; fi
             if [[ -f "$PROGRAM/$program-fonts.tar" ]]; then
               mkdir .craft-nightly/fonts
               tar -C .craft-nightly/fonts -xf "$PROGRAM/$program-fonts.tar"

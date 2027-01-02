@@ -180,9 +180,20 @@ def adapter(platform, source):
     return True
 
 
+def producer_adapter(platform, source):
+    """Check the app packaging script in the secret-free macOS producer checkout."""
+    n.require(platform in ('macos-aarch64', 'macos-x86_64'), 'unsupported macOS producer adapter')
+    source = n.owned_path(source)
+    script = n.owned_path(source / 'packaging/macos/nightly.sh')
+    n.require(script.is_file() and not script.is_symlink() and source in script.resolve().parents,
+              'missing macOS producer packaging/macos/nightly.sh')
+    return True
+
+
 def windows_unpack(archive, output):
-    """Flat GUI-only archive, no scripts/DLLs/links, bounded before ZipFile allocation."""
+    """Validate the app and optional console CLI before signing the flat ZIP."""
     exe = windows_names()[0]
+    cli = apps.current_name() + "-cli.exe"
     archive, output = n.owned_path(archive), n.owned_path(output)
     n.require(not output.exists() and not output.is_symlink(), 'unpack output must be new')
     stream, info = n.regular_file(archive.parent, archive.name)
@@ -199,7 +210,7 @@ def windows_unpack(archive, output):
                           stat.S_IFMT(mode) in (0, stat.S_IFREG), 'non-regular/encrypted Windows ZIP member')
                 n.require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,127}', name) and
                           name.casefold() not in names, 'unsafe/duplicate Windows ZIP member')
-                n.require(name in {exe, 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE',
+                n.require(name in {exe, cli, 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE',
                                   'NOTICE', 'ATTRIBUTION.md', 'ASSETS.md', 'COPYRIGHT'} or re.fullmatch('OFL-[A-Za-z0-9._-]+[.]txt', name),
                           'unexpected Windows ZIP payload')
                 names.add(name.casefold()); total += member.file_size
@@ -215,7 +226,13 @@ def windows_unpack(archive, output):
                         n.require(count <= member.file_size, 'Windows ZIP member exceeds size')
                         dst.write(block)
                     n.require(count == member.file_size, 'truncated Windows ZIP member')
-    pe = output/exe
+    verify_windows_binary(output/exe, 2)
+    if (output/cli).is_file():
+        verify_windows_binary(output/cli, 3)
+    return output
+
+
+def verify_windows_binary(pe, subsystem):
     with pe.open('rb') as stream:
         header = stream.read(64)
         n.require(len(header) == 64 and header[:2] == b'MZ', 'not a PE executable')
@@ -223,8 +240,8 @@ def windows_unpack(archive, output):
         n.require(64 <= offset <= pe.stat().st_size-94, 'invalid PE header offset')
         stream.seek(offset); header = stream.read(94)
         n.require(header[:4] == b'PE\0\0' and header[4:6] == b'\x64\x86' and
-                  header[92:94] == b'\x02\x00', 'nightly executable must be x86_64 Windows GUI')
-    return output
+                  int.from_bytes(header[92:94], 'little') == subsystem,
+                  f'{pe.name} must be an x86_64 PE with subsystem {subsystem}')
 
 
 def windows_verify(root, environment, version):
@@ -234,7 +251,7 @@ def windows_verify(root, environment, version):
     exe, product = windows_names()
     return command(['pwsh', '-NoProfile', '-File', script, '-Mode', 'verify', '-Root', n.owned_path(root),
                     '-ExpectedPublisher', publisher, '-ExpectedVersion', version,
-                    '-ExeName', exe, '-ProductName', product], env=verification_env(environment))
+                    '-ExeName', exe, '-CliName', apps.current_name() + '-cli.exe', '-ProductName', product], env=verification_env(environment))
 
 
 def repack_windows(root, archive):
@@ -260,6 +277,30 @@ def hardened_runtime(details):
     return False
 
 
+MAC_SIGN_TIMEOUT = 5400
+
+
+def sign_mac(platform, source, archive, output, environment):
+    """Use only the protected app's reviewed signer, including nested helpers and entitlements."""
+    adapter(platform, source)
+    command(['/bin/bash', Path(source).resolve()/'packaging/macos/nightly-sign.sh',
+             '--arch', apps.PLATFORMS[platform][1], '--input', Path(archive).resolve(),
+             '--output', Path(output).resolve()], env=environment, timeout=MAC_SIGN_TIMEOUT)
+
+
+def verify_mac_signature(signed_path, identifier, team, clean):
+    # codesign -d writes details to stderr, merged explicitly in this one tool.
+    details = subprocess.run(['/usr/bin/codesign', '-d', '--verbose=4', str(signed_path)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=60, env=clean).stdout.decode()
+    n.require(len(details) <= n.MAX_JSON_BYTES and
+              (identifier is None or '\nIdentifier='+identifier+'\n' in '\n'+details+'\n') and
+              '\nAuthority=Developer ID Application:' in '\n'+details and
+              '\nTeamIdentifier='+team+'\n' in '\n'+details and
+              re.search(r'^Timestamp=.+$', details, re.M) and
+              hardened_runtime(details),
+              'Mac requires nightly identifier, Developer ID, exact team, secure timestamp and hardened runtime')
+
+
 def mac_verify(archive, version, pending, environment, output, platform='macos-aarch64'):
     # Inventory is not signature proof; system tools below verify separately.
     u.verify_archive(pending, platform, archive, version, app=apps.current_name(environment))
@@ -278,16 +319,11 @@ def mac_verify(archive, version, pending, environment, output, platform='macos-a
     cpu = {'macos-aarch64': 'arm64', 'macos-x86_64': 'x86_64'}[platform]
     n.require(command(['/usr/bin/lipo', '-archs', executable], env=clean) == cpu, f'Mac GUI must be thin {cpu}')
     command(['/usr/bin/codesign', '--verify', '--strict', '--deep', app], env=clean)
-    # codesign -d writes details to stderr, merged explicitly in this one tool.
-    details = subprocess.run(['/usr/bin/codesign', '-d', '--verbose=4', str(app)],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=60, env=clean).stdout.decode()
-    n.require(len(details) <= n.MAX_JSON_BYTES and
-              '\nIdentifier='+names.identity+'\n' in '\n'+details+'\n' and
-              '\nAuthority=Developer ID Application:' in '\n'+details and
-              '\nTeamIdentifier='+team+'\n' in '\n'+details and
-              re.search(r'^Timestamp=.+$', details, re.M) and
-              hardened_runtime(details),
-              'Mac requires nightly identifier, Developer ID, exact team, secure timestamp and hardened runtime')
+    verify_mac_signature(app, names.identity, team, clean)
+    cli = executable.with_name(name + '-cli')
+    if cli.is_file():
+        command(['/usr/bin/codesign', '--verify', '--strict', cli], env=clean)
+        verify_mac_signature(cli, None, team, clean)
     deadline = time.monotonic() + LOOKUP_BUDGET
     apple_lookup(lambda timeout: command(['/usr/bin/xcrun', 'stapler', 'validate', app], env=clean, timeout=timeout),
                  deadline=deadline)
@@ -476,13 +512,16 @@ def sign_windows(source, archive, output, environment, version):
     app = apps.current()
     with tempfile.TemporaryDirectory(prefix='nightly-sign-', dir=n.owned_path(environment['RUNNER_TEMP'])) as temporary:
         payload = windows_unpack(archive, Path(temporary)/'payload')
+        unsigned_members = {path.name for path in payload.iterdir()}
         command(['pwsh', '-NoProfile', '-File', Path(__file__).with_name('nightly_signing_windows.ps1').resolve(),
                  '-Mode', 'sign', '-Root', payload, '-Signer', WINDOWS_SIGNER,
                  '-ExpectedPublisher', environment['NIGHTLY_WINDOWS_PUBLISHER_SUBJECT'], '-ExpectedVersion', version,
-                 '-ExeName', windows_names()[0], '-ProductName', windows_names()[1]],
+                 '-ExeName', windows_names()[0], '-CliName', apps.current_name() + '-cli.exe', '-ProductName', windows_names()[1]],
                 # signtool /d and /du, as each app's own script had them: its name and repository.
                 env={**environment, 'CRAFT_SIGN_PRODUCT': app.display,
                      'CRAFT_SIGN_URL': 'https://github.com/'+app.repository})
+        n.require({path.name for path in payload.iterdir()} == unsigned_members,
+                  'Windows signing changed the package inventory')
         signer = windows_verify(payload, environment, version)
         repack_windows(payload, output)
         # Verify signatures in final repacked package as well, without execution.
@@ -521,7 +560,7 @@ def sign_linux(source, archive, output, environment):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('config', 'adapter', 'hash', 'sign', 'verify-receipt'))
+    parser.add_argument('mode', choices=('config', 'adapter', 'producer-adapter', 'hash', 'sign', 'verify-receipt'))
     parser.add_argument('--platform', required=True, choices=tuple(PLATFORMS))
     parser.add_argument('--source', default='.')
     parser.add_argument('--archive'); parser.add_argument('--output'); parser.add_argument('--asset')
@@ -533,6 +572,7 @@ def main():
     try:
         if args.mode == 'config': require_config(args.platform, os.environ); return
         if args.mode == 'adapter': adapter(args.platform, args.source); return
+        if args.mode == 'producer-adapter': producer_adapter(args.platform, args.source); return
         if args.mode == 'hash':
             n.require(Path(args.archive).name == args.asset and n.NAME.fullmatch(args.asset), 'exact archive name required')
             digest = sha(args.archive)
@@ -562,8 +602,9 @@ def main():
                   'unsigned bytes differ from independent build output')
         # Optional: without --pending the app's registry row is the producer contract.
         pending = pending_metadata(args.pending)
+        inventory = {}
         if args.platform in ('linux-x86_64', 'macos-aarch64', 'macos-x86_64'):
-            u.verify_archive(pending, args.platform, args.archive, args.version, app=apps.current_name())
+            inventory = u.verify_archive(pending, args.platform, args.archive, args.version, app=apps.current_name())
         output = n.owned_path(args.output)
         receipt_directory = n.owned_path(args.receipt_directory)
         n.require(not output.exists() and output.name == asset, 'final signed output must be new and exact-named')
@@ -571,13 +612,12 @@ def main():
         if args.platform == 'windows-x86_64': signer = sign_windows(args.source, args.archive, output, dict(os.environ), args.version)
         elif args.platform == 'linux-x86_64': signer = sign_linux(args.source, args.archive, output, dict(os.environ))
         else:
-            # App owns reuse of import-cert.sh + release codesign/notarytool/stapler;
-            # this never invokes stable package.sh (it executes bundled CLI code).
-            command(['/bin/bash', str(Path(args.source).resolve()/'packaging/macos/nightly-sign.sh'),
-                     '--arch', apps.PLATFORMS[args.platform][1], '--input', Path(args.archive).resolve(), '--output', output.resolve()], env=dict(os.environ),
-                    timeout=5400)
+            sign_mac(args.platform, args.source, args.archive, output, dict(os.environ))
             with tempfile.TemporaryDirectory(prefix='nightly-mac-verify-', dir=n.owned_path(os.environ['RUNNER_TEMP'])) as temporary:
                 signer = mac_verify(output, args.version, pending, os.environ, Path(temporary)/'payload', args.platform)
+            if 'cli_version' in inventory:
+                final_inventory = u.verify_archive(pending, args.platform, output, args.version, app=apps.current_name())
+                n.require(final_inventory.get('cli_version') == inventory['cli_version'], 'Mac signer dropped or changed CLI inventory')
         n.require(sha(args.archive) == args.unsigned_sha256, 'original unsigned build bytes changed during signing')
         final = sha(output)
         if args.platform != 'linux-x86_64': n.require(final != args.unsigned_sha256, 'signing did not change package; unsigned fallback refused')

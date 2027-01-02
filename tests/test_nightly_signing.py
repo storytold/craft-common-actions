@@ -140,6 +140,25 @@ class SigningTests(unittest.TestCase):
         with self.assertRaises(ValueError): s.require_config('linux-x86_64',{})
         self.assertTrue(s.require_config('linux-x86_64',{'LINUX_SIGNING_KEY':'fixture','NIGHTLY_LINUX_SIGNING_FINGERPRINT':'A'*40}))
 
+    def test_mac_producer_and_signer_require_their_own_checkout_inputs(self):
+        packaging = self.root / 'packaging/macos'
+        packaging.mkdir(parents=True)
+        script = packaging / 'nightly.sh'
+        script.write_text('#!/bin/sh\n')
+        with patch.object(s, 'command', side_effect=AssertionError('process forbidden')):
+            self.assertTrue(s.producer_adapter('macos-aarch64', self.root))
+            with self.assertRaisesRegex(ValueError, 'nightly-sign.sh'):
+                s.adapter('macos-aarch64', self.root)
+            (packaging / 'entitlements.plist').write_text('fixture')
+            with self.assertRaisesRegex(ValueError, 'nightly-sign.sh'):
+                s.adapter('macos-aarch64', self.root)
+            (packaging / 'nightly-sign.sh').write_text('#!/bin/sh\n')
+            (packaging / 'import-cert.sh').write_text('#!/bin/sh\n')
+            self.assertTrue(s.adapter('macos-aarch64', self.root))
+            script.unlink()
+            with self.assertRaisesRegex(ValueError, 'nightly.sh'):
+                s.producer_adapter('macos-aarch64', self.root)
+
     def test_missing_mac_actual_adapter_refuses_without_any_process(self):
         with patch.object(s,'command',side_effect=AssertionError('process forbidden')),self.assertRaisesRegex(ValueError,'missing actual'):
             s.adapter('macos-aarch64',self.root)
@@ -190,6 +209,21 @@ class SigningTests(unittest.TestCase):
             with zipfile.ZipFile(archive,'w') as z:
                 z.writestr('photocraft.exe',self.pe); z.writestr(name,'fixture')
             with self.subTest(name=name),self.assertRaises(ValueError): s.windows_unpack(archive,self.root/f'bad-out{index}')
+
+    def test_optional_cli_must_be_a_console_executable(self):
+        cli = self.pe.copy()
+        cli[156:158] = (3).to_bytes(2, 'little')
+        for index, data in enumerate((cli, self.pe)):
+            with zipfile.ZipFile(self.archive, 'w') as archive:
+                archive.writestr('photocraft.exe', self.pe)
+                archive.writestr('photocraft-cli.exe', data)
+            output = self.root / f'unpacked-{index}'
+            if data == cli:
+                s.windows_unpack(self.archive, output)
+                self.assertEqual((output / 'photocraft-cli.exe').read_bytes(), cli)
+            else:
+                with self.assertRaisesRegex(ValueError, 'subsystem'):
+                    s.windows_unpack(self.archive, output)
 
     def test_windows_link_and_invalid_pe_refuse(self):
         archive = self.root/'link.zip'; member=zipfile.ZipInfo('photocraft.exe'); member.create_system=3
@@ -280,6 +314,17 @@ class SigningTests(unittest.TestCase):
                      contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit) as error: s.main()
                 self.assertEqual(error.exception.code,1); self.assertFalse(final.parent.exists())
             self.assertEqual(list(Path(outside).iterdir()),[]); self.assertEqual(list(self.receipt_dir.iterdir()),[])
+
+    def test_mac_signer_timeout_propagates_from_the_app_owned_adapter(self):
+        packaging = self.root / 'packaging/macos'
+        packaging.mkdir(parents=True)
+        for name in ('nightly.sh', 'nightly-sign.sh', 'import-cert.sh'):
+            (packaging / name).write_text('#!/bin/sh\n')
+        with patch.object(s, 'command', side_effect=s.subprocess.TimeoutExpired('/bin/bash', 1)) as command:
+            with self.assertRaises(s.subprocess.TimeoutExpired):
+                s.sign_mac('macos-aarch64', self.root, self.archive, self.root/'final', self.env)
+        self.assertEqual(command.call_args.args[0][:2], ['/bin/bash', packaging/'nightly-sign.sh'])
+        self.assertEqual(command.call_args.kwargs['timeout'], s.MAC_SIGN_TIMEOUT)
 
     def test_apple_lookup_retries_failed_lookups_and_gives_up_after_the_limit(self):
         failures=[s.subprocess.CalledProcessError(68,['stapler']),s.subprocess.TimeoutExpired(['spctl'],120)]
@@ -408,21 +453,34 @@ class SigningTests(unittest.TestCase):
         gatekeeper='/x: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Fixture (ABCDE12345)\n'
         calls=[]
         def tool(argv,**kwargs):
-            calls.append(Path(str(argv[0])).name)
+            calls.append([str(arg) for arg in argv])
             if argv[0]=='/usr/bin/ditto':
                 app=Path(argv[-1])/'PhotoCraft Nightly.app'; (app/'Contents/MacOS').mkdir(parents=True)
                 (app/'Contents/MacOS/PhotoCraft').write_bytes(b'synthetic')
+                (app/'Contents/MacOS/photocraft-cli').write_bytes(b'synthetic cli')
                 versions=app/'Contents/Frameworks/Fixture.framework/Versions'; (versions/'A').mkdir(parents=True)
                 (versions/'Current').symlink_to('A',target_is_directory=True)
             return 'arm64' if argv[0]=='/usr/bin/lipo' else ''
         def system(argv,**kwargs):
-            calls.append(Path(str(argv[0])).name)
+            calls.append([str(arg) for arg in argv])
             return s.subprocess.CompletedProcess(argv,0,(gatekeeper if argv[0]=='/usr/sbin/spctl' else details).encode(),b'')
         with patch.object(s.u,'verify_archive',return_value={}),patch.object(s,'command',side_effect=tool),\
              patch.object(s.subprocess,'run',side_effect=system):
             self.assertEqual(s.mac_verify(self.archive,'v',{},{'NIGHTLY_APPLE_TEAM_ID':'ABCDE12345'},output),'ABCDE12345')
         self.assertTrue((output/'PhotoCraft Nightly.app/Contents/Frameworks/Fixture.framework/Versions/Current').is_symlink())
-        self.assertEqual(calls,['ditto','lipo','codesign','codesign','xcrun','spctl'])
+        # Every GUI check main required still runs, with the two nested CLI codesign calls between them.
+        self.assertEqual([Path(call[0]).name for call in calls],['ditto','lipo','codesign','codesign','codesign','codesign','xcrun','spctl'])
+        app = str(output/'PhotoCraft Nightly.app')
+        cli = str(output/'PhotoCraft Nightly.app/Contents/MacOS/photocraft-cli')
+        self.assertEqual(calls[2:6],[['/usr/bin/codesign', '--verify', '--strict', '--deep', app],['/usr/bin/codesign', '-d', '--verbose=4', app],
+                                     ['/usr/bin/codesign', '--verify', '--strict', cli],['/usr/bin/codesign', '-d', '--verbose=4', cli]])
+        def invalid_cli_tool(argv, **kwargs):
+            if argv[:3] == ['/usr/bin/codesign', '--verify', '--strict'] and str(argv[-1]).endswith('/photocraft-cli'):
+                raise s.subprocess.CalledProcessError(1, argv)
+            return tool(argv, **kwargs)
+        with patch.object(s.u,'verify_archive',return_value={}), patch.object(s,'command',side_effect=invalid_cli_tool), \
+             patch.object(s.subprocess,'run',side_effect=system), self.assertRaises(s.subprocess.CalledProcessError):
+            s.mac_verify(self.archive,'v',{},{'NIGHTLY_APPLE_TEAM_ID':'ABCDE12345'},self.root/'unsigned-cli')
         link=self.root/'mac-link'; link.symlink_to(self.root,target_is_directory=True)
         with patch.object(s.u,'verify_archive',return_value={}),patch.object(s,'command',side_effect=AssertionError('no tool')),\
              self.assertRaises(ValueError):
@@ -592,7 +650,8 @@ class SigningWorkflowTests(unittest.TestCase):
             self.assertNotIn('${{ false }}',block)
             self.assertIn('inputs.production-signing == true',block)
             self.assertIn("inputs.platform == '"+platform+"'",block)
-        self.assertIn('nightly_signing.py adapter --platform macos-aarch64',self.unix)
+        self.assertIn('nightly_signing.py producer-adapter --platform macos-aarch64',self.unix)
+        self.assertIn('nightly_signing.py adapter --platform macos-aarch64',self.sign_unix)
         self.assertNotIn('schedule:',self.main)
 
     def test_public_signer_identities_are_reviewed_caller_source_never_repository_variables(self):

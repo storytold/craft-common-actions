@@ -15,9 +15,16 @@ SHA = "abcdefabcdef" + "0" * 28
 VERSION = "1.2.3-nightly.20261214.4.1.gabcdefabcdef"
 CARGO = """#!/bin/sh
 if [ -n "${CARGO_STATUS:-}" ]; then exit "$CARGO_STATUS"; fi
+if [ "$1" = metadata ]; then
+  printf '{"packages":[{"id":"cli","name":"photocraft-cli","version":"1.2.3","targets":[{"name":"photocraft-cli","kind":["bin"]}]}],"workspace_members":["cli"],"target_directory":"%s"}\n' "$CARGO_TARGET_DIR"
+  exit
+fi
 echo "$CARGO_PROFILE_RELEASE_CODEGEN_UNITS $PHOTOCRAFT_VERSION $*" >> "$LOG"
 out="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
 mkdir -p "$out"
+case "$*" in
+  *"--bin photocraft-cli"*) echo "CLI $SYSTEM $PHOTOCRAFT_VERSION" > "$out/photocraft-cli"; chmod 755 "$out/photocraft-cli"; exit ;;
+esac
 if [ "$1" = run ]; then
   while [ "$1" != -- ]; do shift; done
   test "$2 $3" = "font-folder --packaged" && test -f "$5" && mkdir -p "$4/bundled" && chmod 700 "$4/bundled" || exit 1
@@ -138,6 +145,23 @@ class NightlyProgramTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("# Linux", self.packaged(app, arch))
                 self.assertEqual(len(self.log.read_text().splitlines()), 1, "the guest compiled the program again")
+
+    def test_the_optional_cli_is_compiled_with_the_program_and_handed_to_the_guest(self):
+        for arch in ("x86_64", "aarch64"):
+            with self.subTest(arch=arch):
+                self.log.unlink(missing_ok=True)
+                self.cross(arch)
+                result, app = self.action(arch, COMPILE="true", NIGHTLY_CLI="true", CARGO_BUILD_TARGET=f"{arch}-unknown-freebsd")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                program = shutil.copytree(app / ".craft-nightly/output", self.root / arch, copy_function=shutil.copyfile)
+                self.assertEqual(len(self.log.read_text().splitlines()), 2)
+                result, app = self.action(arch, PROGRAM=str(program), NIGHTLY_CLI="true")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with tarfile.open(app / f".craft-nightly/output/photocraft-{VERSION}-freebsd-{arch}.tar.gz") as archive:
+                    cli = archive.getmember("bin/photocraft-nightly-cli")
+                    self.assertTrue(cli.mode & 0o111)
+                    self.assertIn(f"CLI Linux {VERSION}".encode(), archive.extractfile(cli).read())
+                self.assertEqual(len(self.log.read_text().splitlines()), 2, "the guest rebuilt the CLI")
 
     def test_without_a_program_the_guest_compiles_it(self):
         for arch in ("x86_64", "aarch64"):

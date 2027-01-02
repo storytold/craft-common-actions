@@ -73,9 +73,9 @@ Signer (`nightly-release.yml`, release branch):
 | --- | --- | --- | --- |
 | validate | windows-latest | none | admits once, downloads each platform's exact artifact ID into `.unsigned/<platform>`, runs trusted `gh attestation verify` per payload |
 | sign-windows | windows-latest | `release`: PFX/Azure names | unchanged Authenticode route |
-| sign-macos | macos-15 | `release`: the six stable `APPLE_*`/`KEYCHAIN_PASSWORD` names | app `packaging/macos/nightly-sign.sh` from the release checkout: stable `import-cert.sh`, `codesign --options runtime --timestamp`, `notarytool submit --apple-id --password --team-id --wait` (Accepted only), `stapler staple`; 5400 s budget |
+| sign-macos | macos-15 | `release`: the six stable `APPLE_*`/`KEYCHAIN_PASSWORD` names | app-owned `packaging/macos/nightly-sign.sh` from the protected checkout (including any app-specific helpers and entitlements), `codesign --options runtime --timestamp`, `notarytool submit --apple-id --password --team-id --wait` (Accepted only), `stapler staple`; 5400 s budget |
 | verify-macos | macos-15 | none | keyless: thin arm64, `Identifier=ai.storyteller.photocraft.nightly`, Developer ID authority, exact team, hardened runtime, secure timestamp, `codesign --verify --strict --deep`, `stapler validate`, Gatekeeper `source=Notarized Developer ID` from the reviewed team |
-| smoke-macos | macos-15 | none, contents read only | after the digest equals verify-macos's output, runs the app's `nightly-verify.sh --expect signed` (`--version` of the shipped, hardened-runtime bytes) |
+| smoke-macos | macos-15 | none, contents read only | after the digest equals verify-macos's output, runs the app’s `nightly-verify.sh` and, for an optional CLI, the shared `nightly_macos_smoke.py` version check |
 | sign-linux | ubuntu-22.04 | `release`: `LINUX_SIGNING_KEY` in the sign step only | stable OpenPGP detached `<asset>.asc`, tar bytes unchanged |
 | verify-linux | ubuntu-22.04 | none | keyless gpgv against the reviewed source key, bound to the policy fingerprint |
 | publish | windows-latest | none | runs unless the workflow is cancelled (`!cancelled()`); requires every admitted platform's jobs to succeed, rechecks each per-platform bundle digest and receipt, verifies Windows natively, binds macOS to verify-macos's exact digest, attests every final asset and publishes one release |
@@ -86,11 +86,14 @@ bundle ID differs (`ai.storyteller.photocraft.nightly`) but the team must be
 stable's. Final ZIPs are created without resource forks or extended attributes so
 a Launcher extractor cannot break the seal.
 
-Activation prerequisites added by macOS: Photo's `packaging/macos/nightly.sh`,
-`nightly-sign.sh`, `nightly-verify.sh` and `import-cert.sh` must exist in both the
-main producer source and the protected release checkout; the reviewed v3 policy
-must carry the real Apple team; the caller must list `macos-aarch64`. None of this
-has run on a Mac or against Apple's services from this repository.
+The producer checkout must provide PhotoCraft’s `packaging/macos/nightly.sh`.
+The protected release checkout must provide `packaging/macos/nightly.sh`,
+`nightly-sign.sh`, `nightly-verify.sh` and `import-cert.sh`. Apps opting into
+`nightly-cli: true` must first update their reviewed signers and verifiers to
+preserve and sign the CLI. The shared verifier additionally requires its exact
+team, hardened runtime and signature.
+The reviewed v3 policy must carry the Apple team and the caller must list the
+macOS target it builds.
 
 ## Trust boundaries
 

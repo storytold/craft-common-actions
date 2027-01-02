@@ -934,8 +934,9 @@ class BridgeTests(unittest.TestCase):
         state = b.verify_bundle(directory, digest, b.validated_names(self.plan, policy=self.policy))
         calls = {}
         source = self.root/"release-source"
+        (source/"packaging/macos").mkdir(parents=True, exist_ok=True)
         for name in ("nightly.sh", "nightly-sign.sh", "import-cert.sh"):
-            (source/"packaging/macos").mkdir(parents=True, exist_ok=True); (source/"packaging/macos"/name).write_text("# synthetic")
+            (source/"packaging/macos"/name).write_text("# synthetic")
         def command(argv, *, env=None, timeout=3900, stdin=None):
             calls.update(argv=[str(value) for value in argv], env=dict(env), timeout=timeout)
             output = Path(argv[argv.index("--output")+1]); source_zip = Path(argv[argv.index("--input")+1])
@@ -956,7 +957,7 @@ class BridgeTests(unittest.TestCase):
              patch("nightly_unix.verify_archive", return_value={}) as inventory:
             digest = b.native_sign(self.policy, state, MAC, directory, source, self.root/"signed-mac", env)
         names = self.plan["platforms"][MAC]
-        self.assertEqual(calls["argv"][:2], ["/bin/bash", str(source.resolve()/"packaging/macos/nightly-sign.sh")])
+        self.assertEqual(calls["argv"][:2], ["/bin/bash", str(source/"packaging/macos/nightly-sign.sh")])
         self.assertEqual(Path(calls["argv"][calls["argv"].index("--input")+1]).name, names["asset"])
         self.assertEqual(calls["timeout"], b.plat.MAC_SIGN_TIMEOUT); self.assertGreaterEqual(b.plat.MAC_SIGN_TIMEOUT, 5400)
         for name in b.plat.signing.APPLE_SECRETS: self.assertIn(name, calls["env"])
@@ -971,6 +972,13 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(receipt["artifact"], self.request["artifacts"][MAC])
         self.assertEqual(sorted(path.name for path in (self.root/"signed-mac").iterdir()),
                          sorted(b.BUNDLE_FILES | {"signing.json", names["asset"]}))
+
+    def test_mac_signer_refuses_to_drop_the_optional_cli(self):
+        state, directory, source, env, calls, command, verify = self.mac_signer_fixture()
+        with patch.object(b.plat.signing, "command", side_effect=command), patch.object(b.plat.signing, "mac_verify", side_effect=verify), \
+             patch("nightly_unix.verify_archive", side_effect=[{"cli_version": "fixture CLI"}, {}]), \
+             self.assertRaisesRegex(ValueError, "Mac signer dropped or changed CLI"):
+            b.native_sign(self.policy, state, MAC, directory, source, self.root/"signed-mac", env)
 
     def test_mac_signer_refuses_extra_output_unchanged_bytes_or_other_team(self):
         for kwargs, reason in (({"extra": True}, "unexpected files"), ({"unchanged": True}, "unsigned fallback"),

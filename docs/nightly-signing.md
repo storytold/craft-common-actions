@@ -86,25 +86,20 @@ fails closed. A partially configured PFX must not silently select Azure instead.
 
 ## macOS aarch64: admitted, behind production signing
 
-The pending Mac build job remains on the native Arm runner and validates the
-pending aarch64 bundle inventory. Before compilation it explicitly requires
-actual app-owned `packaging/macos/nightly.sh`, `nightly-sign.sh` and
-`import-cert.sh`. Missing adapters fail closed. The proposed app interface is:
+The native Arm build job runs the app’s `packaging/macos/nightly.sh --arch aarch64`
+and, when the caller sets `nightly-cli: true`, adds the matching CLI the workspace
+provides. The protected source checkout keeps its reviewed app-owned
+`nightly-sign.sh`, `nightly-verify.sh` and `import-cert.sh`. These adapters own
+the nested helper inventory and app-specific entitlements; no generic signer
+selects a credentials-bearing route based on a producer input.
 
-```
-bash packaging/macos/nightly.sh --arch aarch64
-bash packaging/macos/nightly-sign.sh --arch aarch64 --input <unsigned.zip> --output <final.zip>
-```
+Apps must update the protected adapter to preserve and sign the CLI before
+enabling it. Signing must reuse the stable certificate import, hardened-runtime
+and timestamp signatures, notarize (Accepted only), staple before the final
+ZIP, and clean up the temporary keychain on every exit. Do not invoke the
+existing stable `package.sh`/`verify.sh` with signing keys: those scripts execute
+bundled CLI code and are not this isolation boundary.
 
-The build produces a GUI-only `PhotoCraft Nightly.app` ZIP without secrets. The
-sign adapter must reuse the stable `import-cert.sh` certificate import and
-release `codesign` hardened-runtime/secure-timestamp, `notarytool submit --wait`
-(Accepted only), and `stapler staple` route, staple the app *before* final ZIP,
-and clean up its temporary keychain on every exit. It must never run cargo,
-package hooks or downloaded executable code with credentials available.
-
-Do **not** invoke the existing stable `package.sh`/`verify.sh` with signing keys:
-those scripts execute bundled CLI code and are not this isolation boundary.
 The shared clean job independently verifies the final ZIP's exact thin arm64
 entrypoint, nightly bundle/plist identity, Developer ID authority, configured
 team, hardened runtime, secure timestamp, signature integrity, stapled ticket

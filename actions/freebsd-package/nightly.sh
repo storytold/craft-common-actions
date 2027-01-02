@@ -16,7 +16,7 @@ test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
 if [ -f .craft-nightly/program ]; then
   binary=.craft-nightly/program  # Compiled on a Linux runner.
 else
-  export CARGO_TARGET_DIR=/var/tmp/craft-target CARGO_HOME=/var/tmp/craft-cargo
+  export CARGO_TARGET_DIR=/var/tmp/craft-target CARGO_HOME=/var/tmp/craft-cargo CARGO_BUILD_JOBS=2
   # The 20 GB guest runs on a 16 GB host whose swap backs it. At the default -j 4 the host
   # swapped so hard that the runner lost contact (photocraft x86_64, 2026-12-20 and 12-23).
   sh .craft-nightly/compile.sh -j 2
@@ -25,6 +25,9 @@ fi
 prefix=".craft-nightly/stage"
 mkdir -p "$prefix/bin" "$prefix/libexec/$APP-nightly" "$prefix/share/doc/$APP-nightly" dist/release
 install -m 755 "$binary" "$prefix/libexec/$APP-nightly/gui"
+if [ "${NIGHTLY_CLI:-false}" = true ] && [ -f .craft-nightly/program-cli ]; then
+  install -m 755 .craft-nightly/program-cli "$prefix/bin/$APP-nightly-cli"
+fi
 install -m 755 .craft-nightly/launcher "$prefix/bin/$APP-nightly"
 if [ "$ARCH" = x86_64 ]; then
   test "$("$prefix/bin/$APP-nightly" --version)" = "$APP_DISPLAY $VERSION (nightly-v1)"

@@ -37,7 +37,7 @@ SECRET_NAMES = frozenset(signing.WINDOWS_SECRETS + signing.AZURE_SECRETS + signi
                          ("LINUX_SIGNING_KEY", "GH_TOKEN", "GITHUB_TOKEN", "ACTIONS_RUNTIME_TOKEN",
                           "ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
 # notarytool --wait --timeout 1h plus stapler/spctl retries, as the stable route allows.
-MAC_SIGN_TIMEOUT = 5400
+MAC_SIGN_TIMEOUT = signing.MAC_SIGN_TIMEOUT
 PENDING = Path(__file__).resolve().parent.parent/"nightly-unix-pending.json"
 
 
@@ -134,16 +134,12 @@ def _mac_inventory(platform, archive, version, temporary):
     import nightly_unix as u
     copy = Path(temporary)/_mac_assets(platform, version)["asset"]
     shutil.copyfile(archive, copy)
-    u.verify_archive(None, platform, copy, version, app=apps.current_name())
-    return copy
+    inventory = u.verify_archive(None, platform, copy, version, app=apps.current_name())
+    return copy, inventory
 
 
 def _mac_sign(platform, trust, unsigned, output, source, environment, version):
-    """Stable route: import-cert.sh, codesign runtime+timestamp, notarytool, stapler.
-
-    The app-owned nightly-sign.sh does the Apple work with only the six stable
-    APPLE_*/KEYCHAIN_PASSWORD values; it never builds or runs payload code.
-    """
+    """Sign using the app-owned protected adapter, which owns nested code and entitlements."""
     team = trust["apple_team_id"]
     env = {**credentialed(environment, signing.APPLE_SECRETS), "NIGHTLY_APPLE_TEAM_ID": team}
     signing.adapter(platform, source)
@@ -152,12 +148,15 @@ def _mac_sign(platform, trust, unsigned, output, source, environment, version):
     final = n.owned_path(Path(output)/asset)
     n.require(not final.exists() and not final.is_symlink(), "final Mac output must be new")
     with tempfile.TemporaryDirectory(prefix="nightly-mac-sign-", dir=n.owned_path(env["RUNNER_TEMP"])) as temporary:
-        staged = _mac_inventory(platform, unsigned, version, temporary)
-        signing.command(["/bin/bash", Path(source).resolve()/"packaging/macos/nightly-sign.sh",
-                         "--arch", apps.PLATFORMS[platform][1], "--input", staged.resolve(), "--output", final.resolve()], env=env,
-                        timeout=MAC_SIGN_TIMEOUT)
+        staged, inventory = _mac_inventory(platform, unsigned, version, temporary)
+        signing.sign_mac(platform, source, staged, final, env)
     n.require(sorted(path.name for path in Path(output).iterdir()) == [asset], "Mac signer wrote unexpected files")
     signer = _mac_verify(platform, trust, output, asset, {}, source, keyless(environment), version)
+    if 'cli_version' in inventory:
+        # A protected signer must preserve the optional compiled CLI, not drop it to pass verification.
+        import nightly_unix as u
+        final_inventory = u.verify_archive(None, platform, final, version, app=apps.current_name())
+        n.require(final_inventory.get('cli_version') == inventory['cli_version'], "Mac signer dropped or changed CLI inventory")
     return {"verified_signer": signer, "support": {}}
 
 
