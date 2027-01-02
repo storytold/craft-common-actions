@@ -81,7 +81,7 @@ jobs:
       ok: ${{ steps.admit.outputs.ok }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Keep GitHub reachable even when domain discovery is unavailable.
           egress-policy: block
@@ -126,7 +126,7 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'false'
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
           egress-policy: block
@@ -196,7 +196,7 @@ jobs:
       run-attempt: ${{ github.run_attempt }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - name: Require a JSON array of distinct supported platform IDs
@@ -272,7 +272,7 @@ jobs:
             exit 1
           fi
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -323,7 +323,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
           targets: x86_64-pc-windows-msvc
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -388,7 +388,7 @@ jobs:
     steps:
       - *refuse-partial-rerun
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
@@ -455,7 +455,7 @@ jobs:
           python-version: '3.13'
       - &build-macos-harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -525,7 +525,7 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - &build-macos-step-security-dtolnay-rust-toolchain
-        uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -592,7 +592,7 @@ jobs:
     steps:
       - *refuse-partial-rerun
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
@@ -827,7 +827,7 @@ jobs:
     steps:
       - *refuse-partial-rerun
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
@@ -912,7 +912,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -992,7 +992,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
           targets: x86_64-unknown-linux-gnu
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -1055,7 +1055,7 @@ jobs:
     steps:
       - *refuse-partial-rerun
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.
@@ -1123,7 +1123,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -1216,7 +1216,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/rust-channel@main
         with:
           targets: ${{ matrix.target }}
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
         with:
           toolchain: ${{ steps.rust.outputs.toolchain }}
           targets: ${{ steps.rust.outputs.targets }}
@@ -1377,7 +1377,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -1555,7 +1555,7 @@ jobs:
       - *refuse-partial-rerun
       - &build-linux-arch-harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -1841,7 +1841,7 @@ jobs:
       # workflow has no steps of its own.
       - *refuse-partial-rerun
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       # Fresh runner: no app checkout, hooks, payload execution or restored cache.

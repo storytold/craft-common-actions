@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c
         with:
           # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
           egress-policy: block
@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c
         with:
           # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
           egress-policy: block
@@ -83,7 +83,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare the native fixture host
-        uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128
+        uses: step-security/freebsd-vm@cfe1b592ca3f249ca75921abbe711d5dde670427
         with:
           release: '15.1'
           usesh: 'true'

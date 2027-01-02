@@ -361,7 +361,7 @@ jobs:
       decision: ${{ steps.turn.outputs.decision }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Keep GitHub reachable even when domain discovery is unavailable.
           egress-policy: block
@@ -397,7 +397,7 @@ jobs:
       warm-namespace: ${{ steps.warm-namespace.outputs.namespace }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Keep GitHub reachable even when domain discovery is unavailable.
           egress-policy: block
@@ -647,7 +647,7 @@ jobs:
     steps:
       - &harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           # Linux callers can opt into blocking and extend this list. Other runners always audit.
           egress-policy: ${{ runner.os == 'Linux' && inputs.egress-policy || 'audit' }}
@@ -1702,7 +1702,7 @@ jobs:
         os: ${{ fromJSON(needs.select.outputs.os || inputs.os) }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
       # Each marker is a file named after its leg, so the markers merge into one directory however
