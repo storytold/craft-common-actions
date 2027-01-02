@@ -39,10 +39,10 @@ jobs:
         shell: bash
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: restore-mtimes unit tests
@@ -50,11 +50,11 @@ jobs:
           python=$(command -v python || command -v python3)
           "$python" -m unittest tests/test_restore_mtimes.py -v
       - name: Record this commit
-        uses: ./actions/restore-mtimes
+        uses: $/actions/restore-mtimes
         with:
           mode: record
       - name: Restore at the same commit
-        uses: ./actions/restore-mtimes
+        uses: $/actions/restore-mtimes
         with:
           mode: restore
       - name: Every tracked file and directory is old

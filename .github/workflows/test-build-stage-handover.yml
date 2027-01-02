@@ -53,11 +53,11 @@ jobs:
     steps:
       - &harden-runner
         name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
       - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - &toolchain
@@ -80,7 +80,7 @@ jobs:
           echo 'fn main() {}' >src/main.rs
           cargo generate-lockfile
       - name: Prepare the sources
-        uses: ./actions/build-stage-handover
+        uses: $/actions/build-stage-handover
         with:
           mode: prepare
           restored-build: true
@@ -89,7 +89,7 @@ jobs:
         run: cargo build --locked -v
       - name: Save the target folder
         id: save
-        uses: ./actions/build-stage-handover
+        uses: $/actions/build-stage-handover
         with:
           mode: save
           name: handover-fixture-${{ matrix.os }}
@@ -116,11 +116,11 @@ jobs:
       - *toolchain
       - *fixture
       - name: Prepare the sources
-        uses: ./actions/build-stage-handover
+        uses: $/actions/build-stage-handover
         with:
           mode: prepare
       - name: Restore the target folder
-        uses: ./actions/build-stage-handover
+        uses: $/actions/build-stage-handover
         with:
           mode: restore
           artifact-id: ${{ needs.first.outputs[runner.os] }}

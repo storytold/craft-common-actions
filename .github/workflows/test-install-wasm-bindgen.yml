@@ -49,7 +49,7 @@ jobs:
       VERSION: ${{ matrix.version }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
           egress-policy: block
@@ -62,7 +62,7 @@ jobs:
             sh.rustup.rs:443
             static.crates.io:443
             static.rust-lang.org:443
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Test the script
@@ -97,8 +97,8 @@ jobs:
           }
           ''')
           EOF
-      - uses: ./actions/install-trunk
-      - uses: ./actions/install-wasm-bindgen
+      - uses: $/actions/install-trunk
+      - uses: $/actions/install-wasm-bindgen
         with:
           lockfile: ${{ runner.temp }}/app/Cargo.lock
       - name: Download the released wasm-bindgen

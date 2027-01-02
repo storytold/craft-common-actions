@@ -1674,6 +1674,25 @@ example; the caller keeps its triggers, concurrency and the `if` that decides wh
 - `release-rpm-smoke.yml`: installs a release run's Linux RPMs on Fedora, Rocky Linux and openSUSE
   (x86_64 and aarch64) under Xvfb and runs the caller's `check-script` in each container.
 
+### 13. `lockfile.yml`
+
+Fails when `.github/workflows/actions.lock` disagrees with the workflows, or when a locked pin no
+longer resolves upstream. It runs `gh actions-lock --verify` from a release binary pinned by version
+and SHA-256, with read-only permissions. It checks this repository on its own pull requests and
+pushes, and the caller's checkout when called; it takes no inputs or secrets. Dependabot regenerates
+the lockfile in its own action-update pull requests. See
+[Keeping `actions.lock` current](docs/actions-lock.md) for the local command, the pinning rules and
+what the lockfile does and does not cover.
+
+#### Caller Example:
+```yaml
+jobs:
+  lockfile:
+    permissions:
+      contents: read
+    uses: storytold/craft-common-actions/.github/workflows/lockfile.yml@main
+```
+
 ## Download a nightly web build
 
 Apps with a working web packager can opt in by setting `web-packages: true` on

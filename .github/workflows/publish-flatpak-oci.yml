@@ -51,7 +51,7 @@ jobs:
       skip: ${{ steps.find.outputs.skip }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           # Keep GitHub reachable even when domain discovery is unavailable.
           egress-policy: block
@@ -319,7 +319,7 @@ jobs:
         arch: [x86_64, aarch64]
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
           egress-policy: block
@@ -345,7 +345,7 @@ jobs:
             release-assets.githubusercontent.com:443
             security.ubuntu.com:80
             security.ubuntu.com:443
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ needs.locate.outputs.artifact }}-${{ matrix.arch }}
           path: staged

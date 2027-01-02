@@ -1,0 +1,147 @@
+name: Lockfile
+
+# Fails when .github/workflows/actions.lock is out of sync with the workflows, or when a locked pin
+# no longer verifies upstream, so a moved tag cannot slip a different commit into a run.
+# Docs: https://gh.io/actions-lockfile and docs/actions-lock.md.
+#
+# It checks this repository on its own pull requests and pushes. App repositories call it beside
+# their gate, and it then checks the caller's lockfile:
+#
+#   lockfile:
+#     permissions:
+#       contents: read
+#     uses: storytold/craft-common-actions/.github/workflows/lockfile.yml@main
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # git ends a transfer that stays under 10,000 bytes a second for 60 s; actions/checkout then retries.
+  GIT_HTTP_LOW_SPEED_LIMIT: 10000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
+jobs:
+  lockfile:
+    name: Lockfile is in sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # This repository's actions.lock pins these steps, also when an app calls this workflow: a
+      # reusable workflow's steps are locked by the repository that defines it, not by the caller.
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.24.0
+        with:
+          egress-policy: audit
+      # The caller's repository when called; this one otherwise.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the pinned gh-actions-lock
+        id: tool
+        uses: $/actions/verified-tool-download
+        with:
+          tool: gh-actions-lock
+          version: v0.5.1
+          asset: linux-amd64
+          url: https://github.com/github/gh-actions-lock/releases/download/v0.5.1/linux-amd64
+          sha256: 94009f287cfcc046ff371824824c203a8a44c981ca2dac344052744897c29c3a
+          retry-http-618: 'true'
+      - name: Verify the lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.tool.outputs.archive }}
+        run: |
+          install -m 0755 "$ARCHIVE" "$RUNNER_TEMP/gh-actions-lock"
+          "$RUNNER_TEMP/gh-actions-lock" --version
+          /usr/bin/python3 -I - "$RUNNER_TEMP/gh-actions-lock" <<'PY'
+          import sys
+          from pathlib import Path
+          import re
+          import subprocess
+          import shlex
+          import yaml
+
+          root = Path('.github/workflows')
+          shared = 'storytold/craft-common-actions'
+          lock = yaml.load((root / 'actions.lock').read_text(), Loader=yaml.BaseLoader)
+
+          def steps_in(steps):
+              for step in steps:
+                  yield step
+                  if 'parallel' in step:
+                      yield from steps_in(step['parallel'])
+
+          locked = []
+          for path in sorted(root.iterdir()):
+              if path.suffix not in ('.yml', '.yaml'):
+                  continue
+              workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+              refs = []
+              for job in workflow['jobs'].values():
+                  call = job.get('uses', '')
+                  if call.lower().startswith(shared + '/') and not call.endswith('@main'):
+                      raise SystemExit(f'{path} must call craft-common-actions at main')
+                  if call and not call.lower().startswith((shared + '/', './', '$/')):
+                      if not re.fullmatch(r'[^@]+@[0-9a-f]{40}', call):
+                          raise SystemExit(f'{path} needs a full commit SHA for external workflow calls')
+                  refs.extend(step['uses'] for step in steps_in(job.get('steps', [])) if step.get('uses'))
+
+              # The live shared dependency may be inside a local composite, not directly in the
+              # workflow. Inspect the static action chain before deciding whether to lock.
+              remote = []
+              shared_step = False
+              checked = set()
+              missing = []
+              while refs:
+                  ref = refs.pop()
+                  if ref.startswith(('./', '$/')):
+                      local = (Path.cwd() / ref[2:]).resolve()
+                      local.relative_to(Path.cwd())
+                      if local in checked:
+                          continue
+                      checked.add(local)
+                      spec = local / 'action.yml'
+                      if not spec.is_file():
+                          spec = local / 'action.yaml'
+                      spec.resolve().relative_to(Path.cwd())
+                      if not spec.is_file():
+                          # The lock tool handles workspace-local steps in a locked workflow.
+                          # An unlocked workflow must be statically inspectable instead.
+                          missing.append(ref)
+                          continue
+                      runs = yaml.load(spec.read_text(), Loader=yaml.BaseLoader)['runs']
+                      refs.extend(step['uses'] for step in steps_in(runs.get('steps', [])) if step.get('uses'))
+                  elif ref.lower().startswith(shared + '/'):
+                      if not ref.endswith('@main'):
+                          raise SystemExit(f'{path} must use craft-common-actions at main')
+                      shared_step = True
+                  else:
+                      remote.append(ref)
+
+              if shared_step:
+                  if missing:
+                      raise SystemExit(f'{path} cannot inspect local actions: {", ".join(missing)}')
+                  if any(not re.fullmatch(r'(?:docker://[^@]+@sha256:[0-9a-f]{64}|[^@]+@[0-9a-f]{40})', ref) for ref in remote):
+                      raise SystemExit(f'{path} needs inline commit SHAs for third-party actions')
+              else:
+                  locked.append(str(path))
+
+          # Print the exact selection so local regeneration never pins shared steps.
+          if set(lock['workflows']) - set(locked):
+              print('Remove .github/workflows/actions.lock before regenerating to drop stale workflows '
+                    'and unused dependencies. Review all regenerated commits before committing.', flush=True)
+          if locked:
+              print('Regenerate from the repo root with ' + shlex.join(['gh', 'actions-lock', *locked]), flush=True)
+          if any(dep.lower().startswith(shared + '@') for dep in (lock.get('dependencies') or {})):
+              raise SystemExit('Remove craft-common-actions from actions.lock so callers follow main')
+          if set(locked) != set(lock['workflows']):
+              raise SystemExit('Regenerate actions.lock for the workflows without shared action steps')
+          if locked:
+              subprocess.run([sys.argv[1], '--verify', *locked], check=True)
+          PY

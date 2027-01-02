@@ -34,7 +34,7 @@ jobs:
         outage: [false, true]
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           # Include GitHub explicitly alongside the hosts seen in Nov and Dec 2026.
           egress-policy: block
@@ -56,7 +56,7 @@ jobs:
             ports.ubuntu.com:443
             security.ubuntu.com:80
             security.ubuntu.com:443
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Take ubuntu.com offline
@@ -73,7 +73,7 @@ jobs:
         run: |
           echo 'deb [arch=amd64] file:/unavailable-feed noble main' | sudo tee /etc/apt/sources.list.d/unrelated.list
       - name: Install the riscv64 cross toolchain
-        uses: ./actions/install-riscv64-cross
+        uses: $/actions/install-riscv64-cross
         env:
           APT_NETWORK_TIMEOUT: 90
           APT_NETWORK_LAST_TIMEOUT: 180

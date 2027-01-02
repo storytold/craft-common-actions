@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -32,7 +32,7 @@ jobs:
             motd.ubuntu.com:443
             api.github.com:443
             github.com:443
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: CLI package check unit tests
@@ -54,13 +54,13 @@ jobs:
           printf '#!/bin/sh\nprintf "Usage: demo-cli <COMMAND>\\n\\nCommands:\\n  run   Run it,\\n        wrapped\\n\\n  convert\\n          Convert it\\n  help  Print help\\n\\nOptions:\\n  -h, --help\\n"\n' > "$RUNNER_TEMP/demo-cli"
           chmod +x "$RUNNER_TEMP/demo-cli"
       - name: A complete package passes
-        uses: ./actions/cli-package-check
+        uses: $/actions/cli-package-check
         with:
           package: ${{ runner.temp }}/demo-full.tar.gz
           cli: demo-cli
           subcommands: run
       - name: The subcommands come from the binary's --help
-        uses: ./actions/cli-package-check
+        uses: $/actions/cli-package-check
         with:
           package: ${{ runner.temp }}/demo-full.tar.gz
           cli: demo-cli
@@ -68,7 +68,7 @@ jobs:
       - name: A missing subcommand man page fails
         id: no-man
         continue-on-error: true
-        uses: ./actions/cli-package-check
+        uses: $/actions/cli-package-check
         with:
           package: ${{ runner.temp }}/demo-no-run-page.tar.gz
           cli: demo-cli
@@ -76,7 +76,7 @@ jobs:
       - name: A missing completion fails
         id: no-zsh
         continue-on-error: true
-        uses: ./actions/cli-package-check
+        uses: $/actions/cli-package-check
         with:
           package: ${{ runner.temp }}/demo-no-zsh.tar.gz
           cli: demo-cli

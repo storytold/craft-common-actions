@@ -2,10 +2,14 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_commit
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.load((ROOT / '.github/workflows/changed-paths.yml').read_text(), Loader=yaml.BaseLoader)
@@ -63,7 +67,10 @@ class ChangedPathsTests(unittest.TestCase):
 
     def test_checkout_is_pinned_and_keeps_no_credentials(self):
         checkout = next(s for s in STEPS if s.get('uses', '').startswith('actions/checkout@'))
-        self.assertRegex(checkout['uses'], r'^actions/checkout@[0-9a-f]{40}$')
+        self.assertIsNotNone(
+            resolve_pinned_commit(checkout['uses'], workflow='.github/workflows/changed-paths.yml'),
+            checkout['uses'],
+        )
         self.assertEqual(checkout['with']['persist-credentials'], 'false')
         self.assertEqual(checkout['with']['fetch-depth'], '2')
 

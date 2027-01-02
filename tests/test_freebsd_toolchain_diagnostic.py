@@ -1,7 +1,11 @@
 """The toolchain probe preserves setup guards and cannot pass an app build gate."""
 from pathlib import Path
+import sys
 import unittest
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from actions_lock import resolve_pinned_ref
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / '.github/workflows'
@@ -26,7 +30,10 @@ class ToolchainDiagnosticTests(unittest.TestCase):
         steps = DATA['jobs']['setup']['steps']
         original_vm = next(step for step in baseline if 'freebsd-vm@' in step.get('uses', ''))
         vm = next(step for step in steps if 'freebsd-vm@' in step.get('uses', ''))
-        self.assertEqual(vm['uses'], original_vm['uses'])
+        # Compare the exact action and commit even when only the probe is lock-covered.
+        pinned = resolve_pinned_ref(vm['uses'], workflow='.github/workflows/freebsd-toolchain-diagnostic.yml')
+        self.assertIsNotNone(pinned)
+        self.assertEqual(pinned, original_vm['uses'])
         self.assertEqual(vm['with']['release'], '15.1')
         self.assertEqual(vm['with']['prepare'], original_vm['with']['prepare'].replace('${{ matrix.arch }}', 'aarch64'))
         original_cross = next(step for step in baseline if step.get('name') == 'Set up the aarch64 cross toolchain')

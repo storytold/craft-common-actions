@@ -26,10 +26,10 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Reject a MySQL version the fixture does not expect
@@ -45,7 +45,7 @@ jobs:
           [[ $status -ne 0 ]]
           grep -Fq 'MySQL version mismatch' <<<"$output"
           test ! -e /tmp/mysql.sock
-      - uses: ./actions/mysql-test-fixture
+      - uses: $/actions/mysql-test-fixture
         with:
           expected-mysql-version: ${{ matrix.mysql }}
       - name: Exercise the socket with no database network listener
@@ -74,13 +74,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: ./actions/mysql-test-fixture
+      - uses: $/actions/mysql-test-fixture
       - name: Exercise the socket with no database network listener
         shell: bash
         run: |
