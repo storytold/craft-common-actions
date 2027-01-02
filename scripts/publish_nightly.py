@@ -42,9 +42,21 @@ class APIError(Exception):
         self.status = status
         super().__init__(f"GitHub API status {status}")
 
+
+# http.client returns a reply that was cut short without an error, so it fails as JSON or as UTF-8.
+REQUEST_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError, APIError)
+
+
+def refused(error):
+    """Whether GitHub answered with a refusal. After any other request error its answer is unknown."""
+    return isinstance(error, APIError) and error.status < 500
+
 # GitHub can take minutes to answer a 100-200 MB asset upload; a 30 s reply wait left nightlies
 # as drafts ("The read operation timed out") that the signer may never retry.
 UPLOAD_TIMEOUT = 600
+
+READ_ATTEMPTS = 3
+READ_PAUSE = 10  # seconds before a failed read is sent again
 
 class HTTPTransport:
     """Fixed hosts, no redirects, bounded replies and streamed finite payloads."""
@@ -78,19 +90,29 @@ class HTTPTransport:
                     connection.send(block); remaining -= len(block)
                 n.require(file.read(1) == b"", "upload source grew")
             response = connection.getresponse()
+            if not 200 <= response.status < 300:
+                raise APIError(response.status)  # Only explicit404 means absent.
             # Full release-list pages include unused asset inventories.
             reply_limit=8*1024*1024 if method=='GET' and (path.startswith(self.prefix+'/releases?') or path.startswith(self.prefix+'/actions/') or path.startswith(self.prefix+'/commits/')) else n.MAX_JSON_BYTES
             raw = response.read(reply_limit + 1)
             n.require(len(raw) <= reply_limit, "API reply exceeds bound")
-            if not 200 <= response.status < 300:
-                raise APIError(response.status)  # Only explicit404 means absent.
             n.require(expected_status is None or response.status == expected_status, "unexpected API success status")
             return json.loads(raw.decode("utf-8"))
         finally:
             connection.close()
 
-    def request(self, method, suffix, data=None):
-        return self.exchange("api.github.com", method, self.prefix + suffix, data=data)
+    def request(self, method, suffix, data=None, sleep=None):
+        """A GET changes nothing, so one without an answer is sent again. Once the tag exists, one failed
+        read would end the publication and leave the tag and a draft behind."""
+        import time
+        sleep = sleep or time.sleep
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            try:
+                return self.exchange("api.github.com", method, self.prefix + suffix, data=data)
+            except REQUEST_ERRORS as error:
+                if method != "GET" or attempt == READ_ATTEMPTS or refused(error):
+                    raise
+            sleep(READ_PAUSE)
 
     def create_ref(self, tag, source_commit):
         return self.exchange("api.github.com", "POST", self.prefix + "/git/refs",
@@ -185,8 +207,8 @@ def upload_asset(api, release_id, name, directory, size, digest, sleep=None):
             n.require(isinstance(reply, dict) and reply.get("name") == name and reply.get("size") == size,
                       "release asset name/size mismatch")
             n.require(reply.get("digest") in (None, "", "sha256:" + digest), "release asset digest is absent/mismatched")
-        except (OSError, http.client.HTTPException, APIError) as error:
-            if isinstance(error, APIError) and error.status < 500:
+        except REQUEST_ERRORS as error:
+            if refused(error):
                 raise
             failure = error
         for read in range(1, ASSET_READS + 1):
@@ -196,7 +218,7 @@ def upload_asset(api, release_id, name, directory, size, digest, sleep=None):
             if not same:
                 break
             n.require(len(same) == 1, "duplicate release asset")
-            if settled(same[0], digest) or read == ASSET_READS or same[0].get("digest") not in (None, ""):
+            if settled(same[0], digest) or read == ASSET_READS or same[0].get("digest") not in (None, "", "sha256:" + digest):
                 return verify_asset(same[0], name, size, digest)
             sleep(ASSET_PAUSE)
         if attempt == UPLOAD_ATTEMPTS:

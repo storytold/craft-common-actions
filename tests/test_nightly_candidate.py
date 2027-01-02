@@ -762,11 +762,15 @@ class CandidateTests(unittest.TestCase):
         with patch.object(c, '_admit_once', side_effect=late), patch.object(c.time, 'sleep') as sleep:
             self.assertEqual(c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0), 'admitted')
         self.assertEqual(len(calls), 3); self.assertEqual(sleep.call_count, 2)
-        clock = iter(range(0, 10 ** 6, c.ANALYSIS_POLL))
-        with patch.object(c, '_admit_once', side_effect=c.NotAnalysed('no Sonar main analysis of exact candidate C')), \
-             patch.object(c.time, 'sleep'), patch.object(c.time, 'monotonic', side_effect=lambda: next(clock)), \
+        # Time passes only in the pauses, so the last look comes at the end of the wait.
+        clock = [500]
+        def pause(seconds): clock[0] += seconds
+        with patch.object(c, '_admit_once', side_effect=[c.NotAnalysed('no Sonar main analysis of exact candidate C')] * 9) as looks, \
+             patch.object(c, 'ANALYSIS_WAIT', 150), patch.object(c, 'ANALYSIS_POLL', 60), \
+             patch.object(c.time, 'sleep', side_effect=pause), patch.object(c.time, 'monotonic', side_effect=lambda: clock[0]), \
              self.assertRaisesRegex(ValueError, 'no Sonar main analysis'):
             c.admit_candidate(self.f.policy, self.f.producer, self.f.github, self.f.sonar, now=0)
+        self.assertEqual([look.kwargs['now'] for look in looks.call_args_list], [0, 60, 120, 150])
         # Any other refusal is not waited on.
         with patch.object(c, '_admit_once', side_effect=c.n.InvalidNightly('gate failed')), patch.object(c.time, 'sleep') as sleep, \
              self.assertRaisesRegex(ValueError, 'gate failed'):

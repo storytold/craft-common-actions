@@ -210,24 +210,34 @@ class PublisherTests(unittest.TestCase):
             api.upload = reset
             with self.assertRaises(n.InvalidNightly):
                 p.upload_asset(api, release, name, "UNUSED", *self.metadata[name], sleep=lambda s: None)
-            # A reply whose digest GitHub has not filled in yet waits for the draft's copy to settle.
-            api = FakeAPI(self.ident, self.metadata); size, digest = self.metadata[name]; reads = []
-            pending = {"name": name, "size": size, "state": "uploaded", "digest": None}
-            def pending_upload(*args): api.assets.append(dict(pending)); return dict(pending)
-            def settle(method, suffix, data=None):
-                reads.append(suffix)
-                if len(reads) == 2: api.assets[0]["digest"] = "sha256:" + digest
-                return api.assets
-            api.upload = pending_upload; api.request = settle
-            p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
-            self.assertEqual(len(api.assets), 1)
-            # A digest that is present but different refuses at once, with no second upload.
-            api = FakeAPI(self.ident, self.metadata); uploads = []
-            def wrong(*args): uploads.append(args); return {**pending, "digest": "sha256:" + "0" * 64}
-            api.upload = wrong
-            with self.assertRaises(n.InvalidNightly):
-                p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
-            self.assertEqual(len(uploads), 1)
+            # A reply whose digest or state GitHub has not filled in yet waits for the draft's copy to settle.
+            size, digest = self.metadata[name]
+            exact = {"name": name, "size": size, "state": "uploaded", "digest": "sha256:" + digest}
+            for missing in ({"digest": None}, {"state": "starter"}):
+                with self.subTest(missing=missing):
+                    api = FakeAPI(self.ident, self.metadata); reads = []
+                    def pending_upload(*args): api.assets.append({**exact, **missing}); return {**exact, **missing}
+                    def settle(method, suffix, data=None):
+                        reads.append(suffix)
+                        if len(reads) == 2: api.assets[0].update(exact)
+                        return api.assets
+                    api.upload = pending_upload; api.request = settle
+                    p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
+                    self.assertEqual(len(api.assets), 1)
+            # A digest that is present but different refuses at once, in the reply and in the draft.
+            other = {**exact, "digest": "sha256:" + "0" * 64}
+            for in_draft in (False, True):
+                with self.subTest(in_draft=in_draft):
+                    api = FakeAPI(self.ident, self.metadata); uploads, reads = [], []
+                    def wrong(*args):
+                        uploads.append(args)
+                        if in_draft: raise ConnectionResetError(10054, "forcibly closed")
+                        return other
+                    def listed(method, suffix, data=None): reads.append(suffix); return [other]
+                    api.upload = wrong; api.request = listed
+                    with self.assertRaises(n.InvalidNightly):
+                        p.upload_asset(api, release, name, "UNUSED", size, digest, sleep=lambda s: None)
+                    self.assertEqual((len(uploads), len(reads)), (1, int(in_draft)))
             # A client error is not a lost reply: no retry.
             api = FakeAPI(self.ident, self.metadata); calls = []
             def denied(*args): calls.append(args); raise p.APIError(422)
@@ -235,6 +245,39 @@ class PublisherTests(unittest.TestCase):
             with self.assertRaises(p.APIError):
                 p.upload_asset(api, release, name, "UNUSED", *self.metadata[name], sleep=lambda s: None)
             self.assertEqual(len(calls), 1)
+            # Without an answer about the draft, nothing is uploaded again.
+            api = FakeAPI(self.ident, self.metadata); uploads = []
+            def lost(*args): uploads.append(args); raise ConnectionResetError(10054, "forcibly closed")
+            def no_answer(method, suffix, data=None): raise p.APIError(502)
+            api.upload = lost; api.request = no_answer
+            with self.assertRaises(p.APIError):
+                p.upload_asset(api, release, name, "UNUSED", *self.metadata[name], sleep=lambda s: None)
+            self.assertEqual(len(uploads), 1)
+
+    def test_only_a_read_is_sent_again_when_its_answer_is_missing(self):
+        transport = p.HTTPTransport("storytold/photocraft", "FAKE_TOKEN_NOT_A_SECRET")
+        whole = '{"ok": 1, "name": "é"}'.encode()
+        def reply(status, body=whole): return types.SimpleNamespace(status=status, read=lambda limit: body)
+        reset = ConnectionResetError(10054, "forcibly closed")
+        for method, replies, sent, error in (
+            ("GET", [reset, reply(502), reply(200)], 3, None),
+            ("GET", [reply(200, whole[:-9]), reply(200, whole[:-3]), reply(200)], 3, None),
+            ("GET", [reply(503)] * (p.READ_ATTEMPTS + 1), p.READ_ATTEMPTS, p.APIError),
+            ("GET", [reply(200, b"no JSON")] * (p.READ_ATTEMPTS + 1), p.READ_ATTEMPTS, ValueError),
+            ("GET", [reply(200, b" " * (n.MAX_JSON_BYTES + 1)), reply(200)], 1, n.InvalidNightly),
+            ("GET", [reply(404), reply(200)], 1, p.APIError),
+            ("POST", [reply(502), reply(200)], 1, p.APIError),
+            ("PATCH", [reset, reply(200)], 1, ConnectionResetError),
+        ):
+            pauses = []
+            with self.subTest(method=method, error=error), patch.object(p.http.client, "HTTPSConnection") as connection:
+                connection.return_value.getresponse.side_effect = replies
+                if error is None:
+                    self.assertEqual(transport.request(method, "/releases/7", sleep=pauses.append)["ok"], 1)
+                else:
+                    with self.assertRaises(error): transport.request(method, "/releases/7", sleep=pauses.append)
+                self.assertEqual(connection.return_value.request.call_count, sent)
+                self.assertEqual(pauses, [p.READ_PAUSE] * (sent - 1))
 
     def test_just_created_tag_is_read_again_only_after_404(self):
         replies = [p.APIError(404), p.APIError(404), {"ok": 1}]
