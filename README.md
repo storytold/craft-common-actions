@@ -606,7 +606,9 @@ craft-fonts ref and FreeBSD release), not on all its inputs: `contributors-artif
 names the run, so a key that held it could never be restored, and a `dry-run` shares
 the release's entry, so a dry run restores the cache a release saved and saves none. Non-PR runs save caches on a
 best-effort basis, after a failed build too; PRs only restore. A run whose restore failed and whose build then failed saves
-nothing. The build step stops when it has run for 260 minutes (the job's limit is 300 minutes in `release.yml` and 360 in `freebsd.yml`), and a step then kills the process groups of `cargo`
+nothing. A caller that passes `cache-save: false` to `freebsd.yml` restores but saves nothing (and skips the
+package step's debug checkpoint), for example to save only on a weekly scheduled run; the input is left out of
+the cache key, so such a run restores the entries a saving run wrote. The build step stops when it has run for 260 minutes (the job's limit is 300 minutes in `release.yml` and 360 in `freebsd.yml`), and a step then kills the process groups of `cargo`
 and `rustc` in the guest, linkers and build scripts included, so the save can copy what the build compiled; the next run continues from it. Restore, checkpoint and save
 failures are non-blocking. In `freebsd.yml` the restore has a 20-minute time budget, the
 checkpoint 10 minutes and the save step 25 minutes; `release.yml` keeps 10 minutes for each. A failed

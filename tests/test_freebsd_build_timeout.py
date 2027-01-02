@@ -33,14 +33,14 @@ class StepStatus(Expression):
         return super().call(name, args)
 
 
-def runs(step, event="push", failed=False, cancelled=False, restore="success", key="k", hit="false", dry_run=False):
+def runs(step, event="push", failed=False, cancelled=False, restore="success", key="k", hit="false", dry_run=False, cache_save=True):
     """Whether GitHub runs the step: an `if` without a status function gets an implicit success()."""
     condition = step.get("if", "")
     if not STATUS.search(condition):
         condition = f"success() && ({condition})" if condition else "success()"
     context = {
         "github": {"event_name": event},
-        "inputs": {"dry-run": dry_run},
+        "inputs": {"dry-run": dry_run, "cache-save": cache_save},
         "steps": {"cargo-cache": {"outcome": restore, "outputs": {"key": key, "cache-hit": hit}}},
         "failure": failed,
         "cancelled": cancelled,
@@ -94,6 +94,8 @@ class SaveAfterFailureTests(unittest.TestCase):
                     self.assertFalse(runs(save, failed=failed, key=""))
                     self.assertFalse(runs(save, failed=failed, hit="true"))
                     self.assertEqual(runs(save, failed=failed, dry_run=True), workflow == "freebsd.yml")
+                    # freebsd.yml's caller can turn saving off (release.yml has no such input).
+                    self.assertEqual(runs(save, failed=failed, cache_save=False), workflow == "release.yml")
 
 
 class StopGuestBuildTests(unittest.TestCase):
