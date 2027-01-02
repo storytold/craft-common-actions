@@ -86,6 +86,21 @@ on:
         type: boolean
         required: false
         default: false
+      test-vms:
+        description: "With host-build, the number of VMs that share the x86_64 tests (1-4). Above 1, each VM runs its part of the same test archive in a job of its own, and the package check gets a job of its own too"
+        type: number
+        required: false
+        default: 1
+      package-check-job:
+        description: "With host-build and run-package-check, check the package in a job of its own beside the tests instead of after them"
+        type: boolean
+        required: false
+        default: false
+      package-app:
+        description: "With host-build and run-package-check, the app whose package programs are compiled on a Linux runner. Its packaging/env.sh or packaging/common.sh has to set VERSION. As with release.yml's freebsd-host-build, the runner compiles the Cargo packages <package-app> and <package-app>-cli, and the VM packages them with a packaging/freebsd/package.sh that accepts --skip-build. Empty compiles them in the VM"
+        type: string
+        required: false
+        default: ""
       cargo-git-fetch-with-cli:
         description: "Fetch git dependencies with the git command instead of cargo's own transport, for a repository that needs git's credentials or configuration. Sets CARGO_NET_GIT_FETCH_WITH_CLI"
         type: boolean
@@ -121,19 +136,29 @@ jobs:
   # With host-build, the Linux runner compiles the workspace for both architectures, and the
   # `freebsd` job runs the x86_64 tests from the archive this job uploads. The runner's compilers
   # get all of its memory, which the 20 GB guest shares with the host's swap file. For a nightly
-  # this job compiles only the app's program, and the `freebsd` job packages it.
+  # this job compiles only the app's program, and the `freebsd` job packages it. With package-app,
+  # the `programs` part compiles the programs of the x86_64 package on a runner of its own.
   host-build:
-    name: FreeBSD 15 ${{ matrix.arch }} (build on Linux)
+    name: FreeBSD 15 ${{ matrix.arch }} (${{ matrix.part == 'programs' && 'compile the package' || 'build' }} on Linux)
     if: inputs.host-build
     runs-on: ubuntu-latest
     timeout-minutes: 240
     outputs:
-      # Only the x86_64 leg sets it.
-      tests: ${{ steps.archive.outputs.artifact }}
+      # Only one x86_64 leg sets each of them. A failed upload leaves its name empty.
+      tests: ${{ steps.upload-tests.outputs.artifact-id && steps.archive.outputs.artifact }}
+      programs: ${{ steps.upload-programs.outputs.artifact-id && steps.programs.outputs.artifact }}
+      package-version: ${{ steps.version.outputs.version }}
+      package-date: ${{ steps.version.outputs.date }}
+      package-variables: ${{ steps.app-env.outputs.names }}
     strategy:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.architectures != '' && inputs.architectures || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["x86_64"]' || '["x86_64","aarch64"]')) }}
+        part: ${{ fromJSON(inputs.nightly-app == '' && inputs.run-package-check && inputs.package-app != '' && '["tests","programs"]' || '["tests"]') }}
+        exclude:
+          # The package check is for x86_64 only.
+          - arch: aarch64
+            part: programs
     env:
       CARGO_BUILD_EXTRA_ARGS: ${{ inputs.cargo-build-extra-args }}
       CARGO_INCREMENTAL: 0
@@ -188,6 +213,9 @@ jobs:
           CUSTOM_TESTS: ${{ inputs.custom-test-command != '' }}
           NIGHTLY_APP: ${{ inputs.nightly-app }}
           SKIP_TESTS: ${{ inputs.skip-tests }}
+          TEST_VMS: ${{ inputs.test-vms }}
+          PACKAGE_CHECK_JOB: ${{ inputs.package-check-job }}
+          PACKAGE_APP: ${{ inputs.package-app }}
         run: |
           case "$ARCH" in
             x86_64|aarch64) ;;
@@ -205,9 +233,29 @@ jobs:
             echo "::error::host-build with nightly-app needs skip-tests"
             exit 1
           fi
+          case "$TEST_VMS" in
+            1|2|3|4) ;;
+            *) echo "::error::test-vms must be an integer from 1 to 4"; exit 1 ;;
+          esac
+          if [ -n "$PACKAGE_APP" ] && ! [[ "$PACKAGE_APP" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+            echo "::error::package-app must be the name of a Cargo package"
+            exit 1
+          fi
+          if [ -n "$NIGHTLY_APP" ] && { [ "$TEST_VMS" != 1 ] || [ "$PACKAGE_CHECK_JOB" = true ] || [ -n "$PACKAGE_APP" ]; }; then
+            echo "::error::test-vms, package-check-job and package-app do not apply to nightly-app"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check that package.sh can package compiled programs
+        if: matrix.part == 'programs'
+        shell: bash
+        run: |
+          if ! grep -qs -e --skip-build packaging/freebsd/package.sh; then
+            echo "::error::package-app needs a packaging/freebsd/package.sh that accepts --skip-build"
+            exit 1
+          fi
       - name: Check out craft-fonts
         if: inputs.craft-fonts-ref != ''
         uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
@@ -273,8 +321,49 @@ jobs:
           if-no-files-found: error
           # A second attempt of this job replaces the program of the first.
           overwrite: true
+      # The app's own build variables, which mark a packaged build, as in release.yml.
+      - name: Resolve the version of the package
+        id: version
+        if: matrix.part == 'programs'
+        uses: $/actions/resolve-version
+        with:
+          app-title: ${{ inputs.package-app }}
+      - name: Export the app's build variables
+        id: app-env
+        if: matrix.part == 'programs'
+        uses: $/actions/export-app-build-env
+        with:
+          app-name: ${{ inputs.package-app }}
+          version: ${{ steps.version.outputs.version }}
+          date: ${{ steps.version.outputs.date }}
+      - name: Compile the programs of the package
+        id: programs
+        if: matrix.part == 'programs'
+        timeout-minutes: 180
+        shell: bash
+        env:
+          PACKAGE_APP: ${{ inputs.package-app }}
+        run: |
+          set -euo pipefail
+          # The codegen units of the FreeBSD release, unless the app's environment sets them.
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+          cargo build --release --locked --target "$CARGO_BUILD_TARGET" -p "$PACKAGE_APP" -p "$PACKAGE_APP-cli"
+          # An artifact does not keep the executable bit, and a tar archive does.
+          mkdir -p ~/craft-freebsd-programs
+          tar -C "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release" -cf ~/craft-freebsd-programs/programs.tar "$PACKAGE_APP" "$PACKAGE_APP-cli"
+          # A caller can use this workflow more than once in a run, so each archive gets its own name.
+          echo "artifact=freebsd-programs-x86_64-$(uuidgen)" >> "$GITHUB_OUTPUT"
+      - name: Upload the programs of the package
+        id: upload-programs
+        if: matrix.part == 'programs'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.programs.outputs.artifact }}
+          path: ~/craft-freebsd-programs/
+          retention-days: 3
+          if-no-files-found: error
       - name: Build the workspace and its tests
-        if: inputs.nightly-app == ''
+        if: inputs.nightly-app == '' && matrix.part == 'tests'
         timeout-minutes: 180
         shell: bash
         run: |
@@ -299,7 +388,7 @@ jobs:
           echo "::notice title=FreeBSD aarch64::cross-compiled on x86_64: tests built, not run"
       # The release's checksum is pinned, as in the guest.
       - name: Install cargo-nextest
-        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        if: matrix.arch == 'x86_64' && matrix.part == 'tests' && !inputs.skip-tests
         timeout-minutes: 10
         shell: bash
         run: |
@@ -314,7 +403,7 @@ jobs:
       # rustdoc compiles and runs doc tests in one command, which a Linux runner cannot do for
       # FreeBSD. The check lists them, so that a workspace that has some does not pass without them.
       - name: Check for doc tests
-        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        if: matrix.arch == 'x86_64' && matrix.part == 'tests' && !inputs.skip-tests
         timeout-minutes: 60
         shell: bash
         env:
@@ -383,7 +472,7 @@ jobs:
           PY
       - name: Archive the tests
         id: archive
-        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        if: matrix.arch == 'x86_64' && matrix.part == 'tests' && !inputs.skip-tests
         timeout-minutes: 60
         shell: bash
         env:
@@ -417,7 +506,8 @@ jobs:
           PY
           ls -l ~/craft-freebsd-tests
       - name: Upload the tests
-        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        id: upload-tests
+        if: matrix.arch == 'x86_64' && matrix.part == 'tests' && !inputs.skip-tests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.archive.outputs.artifact }}
@@ -428,7 +518,7 @@ jobs:
       # Cargo compiles the tests of procedural macros for Linux, so they run here and not in the
       # guest. They run after the upload, so the guest runs the other tests when one of them fails.
       - name: Run the tests of procedural macros
-        if: matrix.arch == 'x86_64' && !inputs.skip-tests
+        if: matrix.arch == 'x86_64' && matrix.part == 'tests' && !inputs.skip-tests
         timeout-minutes: 60
         shell: bash
         env:
@@ -456,8 +546,11 @@ jobs:
   # for x86_64 only. It starts when the aarch64 build failed too; without the x86_64 archive it
   # stops before the download. For a nightly it packages the program of each architecture, once
   # `host-build` has compiled them all.
+  #
+  # `part` is the work of one VM: `all` is the tests and then the package check, `tests` the tests,
+  # `1/3` the first of three parts of the tests, and `package` the package check.
   freebsd:
-    name: FreeBSD 15 ${{ matrix.arch }} (${{ inputs.host-build && (inputs.nightly-app != '' && 'package' || 'test') || 'build + test' }})
+    name: FreeBSD 15 ${{ matrix.arch }} (${{ inputs.host-build && ((inputs.nightly-app != '' || matrix.part == 'package') && 'package' || (matrix.part == 'all' || matrix.part == 'tests') && 'test' || format('test {0}', matrix.part)) || 'build + test' }})
     needs: host-build
     if: ${{ !cancelled() && (!inputs.host-build || (inputs.nightly-app != '' && needs.host-build.result == 'success') || (inputs.nightly-app == '' && (!inputs.skip-tests || inputs.run-package-check) && (inputs.architectures == '' || contains(inputs.architectures, 'x86_64')))) }}
     runs-on: ubuntu-latest
@@ -468,6 +561,14 @@ jobs:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.host-build && inputs.nightly-app == '' && '["x86_64"]' || inputs.architectures != '' && inputs.architectures || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && '["x86_64"]' || '["x86_64","aarch64"]')) }}
+        part: >-
+          ${{ fromJSON((!inputs.host-build || inputs.nightly-app != '' || inputs.skip-tests) && '["all"]' || format('[{0}{1}]',
+          inputs.test-vms == 2 && '"1/2","2/2"'
+          || inputs.test-vms == 3 && '"1/3","2/3","3/3"'
+          || inputs.test-vms == 4 && '"1/4","2/4","3/4","4/4"'
+          || inputs.run-package-check && inputs.package-check-job && '"tests"'
+          || '"all"',
+          inputs.run-package-check && (inputs.package-check-job || inputs.test-vms > 1) && ',"package"' || '')) }}
     env:
       CARGO_BUILD_EXTRA_ARGS: ${{ inputs.cargo-build-extra-args }}
       CARGO_TEST_EXTRA_ARGS: ${{ inputs.cargo-test-extra-args }}
@@ -475,6 +576,7 @@ jobs:
       CRAFT_TEST_RUNNER: ${{ inputs.test-runner }}
       CRAFT_RUNTIME_PACKAGES: ${{ inputs.runtime-packages }}
       CRAFT_RUNTIME_LIBRARY_CHECK: ${{ inputs.runtime-library-check }}
+      CRAFT_PACKAGE_APP: ${{ inputs.package-app }}
       CARGO_HOME: /var/tmp/craft-cargo
       CARGO_TARGET_DIR: /var/tmp/craft-target
       CARGO_INCREMENTAL: 0
@@ -539,9 +641,22 @@ jobs:
             x86_64|aarch64) ;;
             *) echo "::error::unsupported architecture '$ARCH' (use x86_64 or aarch64)"; exit 1 ;;
           esac
+      - name: Check for options that need host-build
+        if: ${{ !inputs.host-build }}
+        shell: bash
+        env:
+          TEST_VMS: ${{ inputs.test-vms }}
+          PACKAGE_CHECK_JOB: ${{ inputs.package-check-job }}
+        run: |
+          if [ "$TEST_VMS" != 1 ] || [ "$PACKAGE_CHECK_JOB" = true ] || [ -n "$CRAFT_PACKAGE_APP" ]; then
+            echo "::error::test-vms, package-check-job and package-app need host-build"
+            exit 1
+          fi
       # download-artifact without a name would fetch every artifact of the run.
+      # A package job that compiles in the VM starts only after a Linux build that got as far as the
+      # test archive, because the same compile would fail in the VM too.
       - name: Check that the Linux build has tests
-        if: inputs.host-build && !inputs.skip-tests
+        if: inputs.host-build && !inputs.skip-tests && (matrix.part != 'package' || inputs.package-app == '')
         shell: bash
         env:
           TESTS: ${{ needs.host-build.outputs.tests }}
@@ -550,9 +665,20 @@ jobs:
             echo "::error::the x86_64 build on Linux uploaded no tests; see its job"
             exit 1
           fi
+      # A job that also runs the tests runs them first, and stops at "Check the Linux build".
+      - name: Check that the Linux build has the programs
+        if: inputs.package-app != '' && matrix.part == 'package'
+        shell: bash
+        env:
+          PROGRAMS: ${{ needs.host-build.outputs.programs }}
+        run: |
+          if [ -z "$PROGRAMS" ]; then
+            echo "::error::the compile of the package on Linux uploaded no programs; see its job"
+            exit 1
+          fi
       # Downloaded before the VM starts, and outside ~/work, which every guest step copies to the VM.
       - name: Download the tests built on Linux
-        if: inputs.host-build && !inputs.skip-tests
+        if: inputs.host-build && !inputs.skip-tests && matrix.part != 'package'
         timeout-minutes: 15
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -656,7 +782,7 @@ jobs:
           # A pull request run neither restores nor saves the VM image and apt caches, so it adds
           # no entry scoped to its merge ref.
           disable-cache: ${{ inputs.nightly-app != '' || github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
-          envs: "HTTP_TIMEOUT GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME CARGO_NET_GIT_FETCH_WITH_CLI CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK ARCH"
+          envs: "HTTP_TIMEOUT GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME ${{ needs.host-build.outputs.package-variables }} CARGO_NET_GIT_FETCH_WITH_CLI CARGO_HOME CARGO_TARGET_DIR CARGO_INCREMENTAL CARGO_BUILD_JOBS CARGO_BUILD_EXTRA_ARGS CARGO_TEST_EXTRA_ARGS CUSTOM_TEST_COMMAND CRAFT_TEST_RUNNER CRAFT_RUNTIME_PACKAGES CRAFT_RUNTIME_LIBRARY_CHECK CRAFT_PACKAGE_APP CRAFT_TEST_PART ARCH"
           prepare: |
             # Keep rustup/proxies outside the Cargo data cache.
             unset CARGO_HOME CARGO_TARGET_DIR
@@ -810,7 +936,8 @@ jobs:
           # Compile and link a program against the installed standard library.
           printf 'fn main() {}\n' > "$X/std-check.rs"
           rustc --edition 2021 --target "$target" -C linker="$X/cc" -o "$X/std-check" "$X/std-check.rs"
-      # Keep the previous JSON layout and input order for compatible cache entries.
+      # Keep the previous JSON layout and input order for compatible cache entries. The options that
+      # need host-build are left out too: a build on Linux uses no entry.
       - name: Exclude network settings from the FreeBSD build configuration
         id: cache-config
         shell: bash
@@ -819,7 +946,7 @@ jobs:
         run: |
           {
             echo 'configuration<<EOF'
-            jq 'del(."egress-policy", ."allowed-endpoints", ."cargo-git-fetch-with-cli")' <<< "$BUILD_INPUTS"
+            jq 'del(."egress-policy", ."allowed-endpoints", ."cargo-git-fetch-with-cli", ."test-vms", ."package-check-job", ."package-app")' <<< "$BUILD_INPUTS"
             echo EOF
           } >> "$GITHUB_OUTPUT"
       # The restore copies the debug profile's dependency artifacts into the guest. A restore that
@@ -852,7 +979,7 @@ jobs:
       # leaves allocated until the binary ends; a large UI test binary grew past the guest's memory
       # and swap. nextest runs every test in a process of its own. The release's checksum is pinned.
       - name: Install cargo-nextest in the guest
-        if: matrix.arch == 'x86_64' && !inputs.skip-tests && inputs.test-runner == 'nextest'
+        if: matrix.arch == 'x86_64' && matrix.part != 'package' && !inputs.skip-tests && inputs.test-runner == 'nextest'
         timeout-minutes: 10
         shell: freebsd {0}
         run: |
@@ -1090,7 +1217,7 @@ jobs:
       # paths compiled into them hold. The tests run as an ordinary user, as in "Build and test",
       # and find the same Rust toolchain: some tests start cargo or rustc.
       - name: Copy the tests to the guest
-        if: inputs.host-build && !inputs.skip-tests
+        if: inputs.host-build && !inputs.skip-tests && matrix.part != 'package'
         timeout-minutes: 15
         shell: bash
         run: |
@@ -1099,9 +1226,11 @@ jobs:
             ssh freebsd 'mkdir -p /var/tmp/craft-tests && tar -xf - -C /var/tmp/craft-tests'
           rm -rf ~/craft-freebsd-tests
       - name: Run the tests built on Linux
-        if: inputs.host-build && !inputs.skip-tests
+        if: inputs.host-build && !inputs.skip-tests && matrix.part != 'package'
         timeout-minutes: 180
         shell: freebsd {0}
+        env:
+          CRAFT_TEST_PART: ${{ matrix.part }}
         run: |
           set -eu
           [ ! -f "$HOME/.cargo/env" ] || . "$HOME/.cargo/env"
@@ -1125,23 +1254,28 @@ jobs:
           tests = "/var/tmp/craft-tests"
           with open(f"{tests}/run-args.json", encoding="utf-8") as file:
               arguments = json.load(file)
+          # `1/3` is this VM's part of the tests. The hash of its name puts a test in one part only.
+          part = os.environ["CRAFT_TEST_PART"]
+          partition = ["--partition", f"hash:{part}"] if "/" in part else []
           # Through cargo, which sets CARGO for the tests that start it.
           os.execvp("cargo", ["cargo", "nextest", "run", "--archive-file", f"{tests}/tests.tar.zst",
                               "--extract-to", tests, "--workspace-remap", os.getcwd(), "--no-tests=warn",
-                              "-E", "platform(target)", *arguments])
+                              "-E", "platform(target)", *partition, *arguments])
           PY
           # Free the disk for the release build.
           rm -rf /var/tmp/craft-tests
       # The guest runs its tests even when the Linux job failed after the upload, but builds no
-      # package: a failed procedural macro test or a refused input stops the package steps here.
+      # package: a failed procedural macro test or a refused input stops the package steps here. Each
+      # job that runs tests fails then, because those tests are part of the same suite. A package job
+      # checked what it needs from Linux before the VM started.
       - name: Check the Linux build
-        if: inputs.host-build
+        if: inputs.host-build && matrix.part != 'package'
         shell: bash
         env:
           RESULT: ${{ needs.host-build.result }}
         run: |
           if [ "$RESULT" != success ]; then
-            echo "::error title=FreeBSD host-build::the Linux job ended with '$RESULT', so the package steps do not run"
+            echo "::error title=FreeBSD host-build::the Linux build ended with '$RESULT'; see its jobs. This job builds no package"
             exit 1
           fi
       # package.sh builds for the guest's own architecture, so the cross-compiled aarch64
@@ -1160,8 +1294,34 @@ jobs:
           target: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-freebsd' || '' }}
           configuration: ${{ steps.cache-config.outputs.configuration }}
           source-hash: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/build.rs', '.cargo/**', 'rust-toolchain*', 'packaging/**', '.github/workflows/freebsd.yml') }}
+      # After the tests, so a failed download does not stop them. The folder is outside ~/work, which
+      # every guest step copies to the VM.
+      - name: Download the programs compiled on Linux
+        if: needs.host-build.outputs.programs != '' && (matrix.part == 'all' || matrix.part == 'package')
+        timeout-minutes: 15
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.host-build.outputs.programs }}
+          path: ~/craft-freebsd-programs
+      # package.sh writes the version, date and commit that the programs were compiled with. The
+      # tests before this step do not see these variables.
+      - name: Export the build variables of the compiled programs
+        if: needs.host-build.outputs.programs != '' && (matrix.part == 'all' || matrix.part == 'package')
+        uses: $/actions/export-app-build-env
+        with:
+          app-name: ${{ inputs.package-app }}
+          version: ${{ needs.host-build.outputs.package-version }}
+          date: ${{ needs.host-build.outputs.package-date }}
+      - name: Copy the programs compiled on Linux to the guest
+        if: needs.host-build.outputs.programs != '' && (matrix.part == 'all' || matrix.part == 'package')
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh freebsd 'mkdir -p /var/tmp/craft-target/release && tar -xf - -C /var/tmp/craft-target/release' < ~/craft-freebsd-programs/programs.tar
+          rm -rf ~/craft-freebsd-programs
       - name: Build and validate the FreeBSD package
-        if: inputs.run-package-check && matrix.arch != 'aarch64'
+        if: inputs.run-package-check && matrix.arch != 'aarch64' && (matrix.part == 'all' || matrix.part == 'package')
         shell: freebsd {0}
         env:
           ARCH: ${{ matrix.arch }}
@@ -1180,7 +1340,18 @@ jobs:
             echo "error: requested FreeBSD packaging script is missing" >&2
             exit 1
           fi
-          bash packaging/freebsd/package.sh
+          if [ -n "${CRAFT_PACKAGE_APP:-}" ]; then
+            # A script that compiles or links again would package other programs than the compiled ones.
+            program=/var/tmp/craft-target/release/$CRAFT_PACKAGE_APP
+            compiled=$(cksum "$program" "$program-cli")
+            bash packaging/freebsd/package.sh --skip-build
+            if [ "$(cksum "$program" "$program-cli")" != "$compiled" ]; then
+              echo "error: packaging/freebsd/package.sh --skip-build changed the programs compiled on Linux" >&2
+              exit 1
+            fi
+          else
+            bash packaging/freebsd/package.sh
+          fi
           # Check every produced archive; an unmatched glob or unreadable tarball
           # must fail instead of turning a requested package check into a no-op.
           for archive in dist/release/*-freebsd-$ARCH.tar.gz; do
@@ -1190,6 +1361,63 @@ jobs:
             fi
             tar -tzf "$archive"
           done
+          if [ -n "${CRAFT_PACKAGE_APP:-}" ]; then
+            # Each archive has to hold both programs compiled on Linux, unchanged or as strip(1) without
+            # options leaves them. Another ELF file with the name of a program is an error. A file that is
+            # not ELF is not, because an app can start its program from a script with the same name.
+            python3 - "$program" "$program-cli" dist/release/*-freebsd-"$ARCH".tar.gz <<'PY'
+          import hashlib
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+
+
+          def read(file):
+              """The digest of the file, and whether it is an ELF file."""
+              digest = hashlib.sha256()
+              first = chunk = file.read(1 << 20)
+              while chunk:
+                  digest.update(chunk)
+                  chunk = file.read(1 << 20)
+              return digest.digest(), first.startswith(b"\x7fELF")
+
+
+          accepted = {}
+          for path in sys.argv[1:3]:
+              with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as folder:
+                  stripped = shutil.copy(path, folder)
+                  # When strip fails, only the unchanged program is accepted.
+                  done = subprocess.run(["strip", stripped]).returncode == 0
+                  digests = set()
+                  for candidate in (path, stripped) if done else (path,):
+                      with open(candidate, "rb") as file:
+                          digests.add(read(file)[0])
+              accepted[os.path.basename(path)] = digests
+
+          failed = False
+          for archive in sys.argv[3:]:
+              missing = set(accepted)
+              with tarfile.open(archive) as package:
+                  # Of the entries with the same path, tar leaves the last one on the disk.
+                  for member in {os.path.normpath(entry.name): entry for entry in package}.values():
+                      name = os.path.basename(member.name)
+                      if name not in accepted or not (member.isreg() or member.islnk()):
+                          continue
+                      digest, elf = read(package.extractfile(member))
+                      if digest in accepted[name]:
+                          missing.discard(name)
+                      elif elf:
+                          print(f"error: {member.name} in {archive} is not the program compiled on Linux", file=sys.stderr)
+                          failed = True
+              for name in sorted(missing):
+                  print(f"error: {archive} does not contain the {name} compiled on Linux", file=sys.stderr)
+                  failed = True
+          sys.exit(failed)
+          PY
+          fi
       # The build guest has every build dependency installed, so a binary that needs a library
       # missing from a user's system still starts there. This step extracts the package into a
       # root that holds only FreeBSD's base.txz and the caller's runtime-packages, and runs
@@ -1199,7 +1427,7 @@ jobs:
       # (https://man.freebsd.org/cgi/man.cgi?query=pkg-which&sektion=8). ldd lists the libraries
       # a binary links; libraries it opens at run time with dlopen(3) are not checked.
       - name: Check the package's shared libraries on a base system
-        if: inputs.run-package-check && matrix.arch != 'aarch64' && inputs.runtime-library-check != 'off'
+        if: inputs.run-package-check && matrix.arch != 'aarch64' && inputs.runtime-library-check != 'off' && (matrix.part == 'all' || matrix.part == 'package')
         timeout-minutes: 20
         shell: freebsd {0}
         env:
@@ -1464,7 +1692,7 @@ jobs:
         shell: freebsd {0}
         run: test -f Cargo.lock && test -d craft-fonts
       - name: Create FreeBSD 15.1 native packages
-        if: inputs.nightly-app != '' || (inputs.run-package-check && matrix.arch != 'aarch64')
+        if: inputs.nightly-app != '' || (inputs.run-package-check && matrix.arch != 'aarch64' && (matrix.part == 'all' || matrix.part == 'package'))
         uses: $/actions/freebsd-package
         with:
           arch: ${{ matrix.arch }}
