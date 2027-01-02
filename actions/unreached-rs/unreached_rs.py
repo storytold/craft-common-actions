@@ -23,12 +23,32 @@ import tomllib
 HINT = ("no module reaches this file, so it never compiles. Add a `mod` line (or `#[path]`) for it, "
         "or delete it. List it in unreached-rs-allow only if it is unreached on purpose.")
 MOD_RS = {"mod.rs", "lib.rs", "main.rs"}
+WORD = re.compile(r"\w+")
+# The words of the language. Written as a raw identifier, such a word is a name like any other.
+KEYWORDS = frozenset((
+    "Self abstract as async await become box break const continue crate do dyn else enum extern false final fn for gen if impl "
+    "in let loop macro match mod move mut override priv pub ref return self static struct super trait true try type typeof "
+    "union unsafe unsized use virtual where while yield").split())
+# A decimal point with no fractional digits cannot start a range or a field access.
+NUMBER = re.compile(
+    r"0(?:x[0-9a-fA-F_]*|[bo][0-9_]*)"
+    r"|[0-9][0-9_]*(?:\.(?![.\w])|(?:\.[0-9][0-9_]*)?(?:[eE][+-]?_*[0-9][0-9_]*)?)"
+)
 
 
 def tokens(src):
-    """Identifiers, punctuation and string values; comments and char literals are dropped."""
-    i, n, out = 0, len(src), []
+    """Identifiers, lifetimes, punctuation, numbers, char literals and string values; comments are dropped."""
+    return lex(src)[0]
+
+
+def lex(src):
+    """The tokens of a source text, and the start and end offset of each one."""
+    i, n, out, spans = 0, len(src), [], []
+    start = 0
     while i < n:
+        if len(spans) < len(out):
+            spans.append((start, i))
+        start = i
         c = src[i]
         if c.isspace():
             i += 1
@@ -67,42 +87,57 @@ def tokens(src):
             m = re.match(r"'(?:\\.[^']*|[^\\'])'", src[i:i + 16])
             if m:
                 i += m.end()
+                out.append(("c", m.group()))
             else:
                 i += 1
+                if src[i:i + 1].isidentifier():
+                    if src.startswith("r#", i) and src[i + 2:i + 3].isidentifier():
+                        i += 2
+                    i = WORD.match(src, i).end()
+                    out.append(("l", src[start:i]))
+                else:
+                    out.append(("p", c))
         elif c.isidentifier():
-            m = re.compile(r"\w+").match(src, i)
-            i = m.end()
-            if m.group() == "r" and src.startswith("#", i) and src[i + 1:i + 2].isidentifier():
-                i += 1  # raw identifier `r#name` is the identifier `name`
-                m = re.compile(r"\w+").match(src, i)
-                i = m.end()
-            out.append(("i", m.group()))
-        elif c.isdigit():
-            i = re.compile(r"[\w.]+").match(src, i).end()
+            i = WORD.match(src, i).end()
+            word = src[start:i]
+            if word == "r" and src.startswith("#", i) and src[i + 1:i + 2].isidentifier():
+                i = WORD.match(src, i + 1).end()
+                word = src[start + 2:i]  # `r#cfg` is the name `cfg`
+                if word in KEYWORDS:  # `r#async` is no keyword
+                    word = src[start:i]
+            out.append(("i", word))
+        elif "0" <= c <= "9":
+            i = NUMBER.match(src, i).end()
+            if src[i:i + 1].isidentifier():
+                i = WORD.match(src, i).end()  # literal suffix
+            out.append(("n", src[start:i]))
         else:
             out.append(("p", c))
             i += 1
-    return out
+    if len(spans) < len(out):
+        spans.append((start, min(i, n)))
+    return out, spans
 
 
 def path_attrs(attr):
-    """The `path = "..."` strings in an attribute's tokens, and whether `cfg_attr` makes them conditional."""
-    found = [attr[k + 2][1] for k in range(len(attr) - 2)
+    """The index and the string of each `path = "..."` in an attribute's tokens, and whether `cfg_attr` makes them
+    conditional."""
+    found = [(k, attr[k + 2][1]) for k in range(len(attr) - 2)
              if attr[k] == ("i", "path") and attr[k + 1] == ("p", "=") and attr[k + 2][0] == "s"]
     return found, attr[:1] == [("i", "cfg_attr")] or attr[1:2] == [("i", "cfg_attr")]
 
 
 def inline_dirs(stack, mod_dir, file_dir):
-    """Directories `mod x;` can resolve in, given the enclosing inline modules. Each inline module is a list
-    of alternatives: its name, or its `#[path]` values, which replace the implicit directory above it
-    when it is the outermost one and otherwise extend it."""
-    dirs = [mod_dir]
+    """Directories `mod x;` can resolve in, given the enclosing inline modules, each with the indexes of the
+    tokens that select it. Each inline module is a list of alternatives: its name, or its `#[path]` values,
+    which replace the implicit directory above it when it is the outermost one and otherwise extend it."""
+    dirs = [(mod_dir, ())]
     outer = True
     for entry in stack:
         if entry is None:
             continue
-        dirs = [(file_dir if outer else d) / seg if kind == "path" else d / seg
-                for d in dirs for kind, seg in entry]
+        dirs = [((file_dir if outer else d) / seg if kind == "path" else d / seg, (*by, at))
+                for d, by in dirs for kind, seg, at in entry]
         outer = False
     return dirs
 
@@ -116,8 +151,17 @@ def scan(file, mod_dir, reached, seen):
     seen.add((file, mod_dir))
     reached.add(file)
     toks = tokens(file.read_text(encoding="utf-8", errors="replace"))
+    for _, target, directory in declared(toks, file, mod_dir):
+        scan(target, directory, reached, seen)
+
+
+def declared(toks, file, mod_dir):
+    """Each file the tokens of `file` load: the indexes of the tokens that name it, its path, and the
+    directory where `mod x;` in it resolves. The tokens are the `mod`, the `include` or the `path` in an
+    attribute, and for each inline module around a `mod` the one that gives its directory. A module without a
+    file gives both places where its file can be."""
     stack = []  # inline module directory components, None for any other block
-    sure, maybe = [], []  # `#[path]` values before the next item; maybe = inside cfg_attr
+    sure, maybe = [], []  # `#[path]` values before the next item, as (token index, value); maybe = inside cfg_attr
     k = 0
     while k < len(toks):
         t = toks[k]
@@ -134,39 +178,38 @@ def scan(file, mod_dir, reached, seen):
                         break
                     e += 1
                 found, conditional = path_attrs(toks[j + 1:e])
-                (maybe if conditional else sure).extend(found)
+                (maybe if conditional else sure).extend((j + 1 + at, rel) for at, rel in found)
                 k = e + 1
                 continue
         elif t == ("i", "mod") and k + 2 < len(toks) and toks[k + 1][0] == "i":
-            name, after = toks[k + 1][1], toks[k + 2]
+            name, after = toks[k + 1][1].removeprefix("r#"), toks[k + 2]
             dirs = inline_dirs(stack, mod_dir, file.parent)
             inline = any(e is not None for e in stack)
             if after == ("p", ";"):
-                for rel in sure or maybe:
-                    for base in dirs if inline else [file.parent]:
+                for at, rel in sure or maybe:
+                    for base, by in dirs if inline else [(file.parent, ())]:
                         target = base / rel
-                        scan(target, target.resolve().parent, reached, seen)
+                        yield (*by, at), target, target.resolve().parent
                 if not sure:
-                    for base in dirs:
-                        for cand, child in ((base / f"{name}.rs", base / name), (base / name / "mod.rs", base / name)):
-                            if cand.is_file():
-                                scan(cand, child if cand.name != "mod.rs" else cand.parent, reached, seen)
-                                break
+                    for base, by in dirs:
+                        places = [base / f"{name}.rs", base / name / "mod.rs"]
+                        for cand in [p for p in places if p.is_file()][:1] or places:
+                            yield (*by, k), cand, base / name
                 sure, maybe = [], []
                 k += 3
                 continue
             if after == ("p", "{"):
                 if sure:
-                    stack.append([("path", sure[0])])
+                    stack.append([("path", sure[0][1], sure[0][0])])
                 else:
-                    stack.append([("name", name)] + [("path", m) for m in maybe])
+                    stack.append([("name", name, k)] + [("path", rel, at) for at, rel in maybe])
                 sure, maybe = [], []
                 k += 3
                 continue
         elif t == ("i", "include") and toks[k + 1:k + 2] == [("p", "!")] and \
                 len(toks) > k + 3 and toks[k + 2][1] in "([{" and toks[k + 3][0] == "s":
             target = (file.parent / toks[k + 3][1]).resolve()
-            scan(target, target.parent, reached, seen)
+            yield (k,), target, target.parent
         elif t == ("p", "{"):
             stack.append(None)
         elif t == ("p", "}"):
@@ -232,6 +275,12 @@ def edition_of(package, ws_package):
     return str(edition)
 
 
+def build_script(crate, package):
+    """The file of the crate's build script, also when a default one does not exist, or None for `build = false`."""
+    build = package.get("build", True)
+    return None if build is False else crate / (build if isinstance(build, str) else "build.rs")
+
+
 def crate_roots(crate, ws_package=None):
     """Every target root Cargo builds: explicit targets, and the conventional files unless the
     manifest overrides them, turns auto-discovery off, or names a target of the same name."""
@@ -245,9 +294,9 @@ def crate_roots(crate, ws_package=None):
         roots.append(crate / lib["path"])
     elif isinstance(lib, dict) or package.get("autolib", True):
         roots.append(crate / "src/lib.rs")
-    build = package.get("build", True)
-    if build is not False:
-        roots.append(crate / (build if isinstance(build, str) else "build.rs"))
+    script = build_script(crate, package)
+    if script is not None:
+        roots.append(script)
     for kind, folder, auto in (("bin", "src/bin", "autobins"), ("test", "tests", "autotests"),
                                ("bench", "benches", "autobenches"), ("example", "examples", "autoexamples")):
         explicit = manifest.get(kind, [])

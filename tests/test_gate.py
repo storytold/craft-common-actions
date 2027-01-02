@@ -843,7 +843,7 @@ class GitStallTests(unittest.TestCase):
                     ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=directory,
                     capture_output=True, text=True, timeout=60,
                     env={**os.environ, 'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}', 'CALLS': str(log),
-                         'FAILURES': str(failures), 'HEAD_SHA': '1' * 40, 'BRANCH': 'main'})
+                         'FAILURES': str(failures), 'HEAD_SHA': '1' * 40, 'BASE_SHA': '2' * 40, 'BRANCH': 'main'})
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                 fetches = log.read_text(encoding='utf-8').splitlines()
                 self.assertEqual(fetches, [fetches[0]] * calls)
@@ -852,6 +852,8 @@ class GitStallTests(unittest.TestCase):
     def test_the_pull_request_lint_recovers_when_the_failed_fetch_completed_the_history(self):
         workflow = yaml.load((ROOT / '.github/workflows/pr-lint.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
         run = next(s for s in workflow['jobs']['lint']['steps'] if s.get('id') == 'merge')['run']
+        # Bash before 4.4 ends the step at an empty array under `set -u`. Newer versions do not show it.
+        self.assertNotRegex(run, r'(?<!\+)"\$\{unshallow\[@\]\}"')
         real = shutil.which('git')
         # The real git, but the first fetch reports a failure after it has fetched everything. The
         # command after the fetch ends the script with 7.
@@ -883,7 +885,8 @@ class GitStallTests(unittest.TestCase):
                 ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=clone,
                 capture_output=True, text=True, timeout=60,
                 env={**env, 'PATH': f'{tools}{os.pathsep}{env["PATH"]}', 'CALLS': str(log), 'REAL_GIT': real,
-                     'HEAD_SHA': call('-C', str(source), 'rev-parse', 'HEAD'), 'BRANCH': 'main'})
+                     'HEAD_SHA': call('-C', str(source), 'rev-parse', 'HEAD'),
+                     'BASE_SHA': call('-C', str(source), 'rev-parse', 'HEAD'), 'BRANCH': 'main'})
             self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
             self.assertEqual(['--unshallow' in line.split() for line in log.read_text(encoding='utf-8').splitlines()],
                              [True, False])
