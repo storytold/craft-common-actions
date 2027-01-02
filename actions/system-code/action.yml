@@ -14,11 +14,8 @@ inputs:
 
 outputs:
   matrix:
-    description: "JSON array of the systems with such a change, each with `system` and `runner`; [] when there is none"
+    description: "JSON array of the systems with such a change, each with `system`, `runner` and `command`, the cargo command that checks the crates; [] when there is none"
     value: ${{ steps.find.outputs.matrix }}
-  command:
-    description: "With one system: the cargo command that checks the crates with such a change, or nothing"
-    value: ${{ steps.find.outputs.command }}
 
 runs:
   using: composite

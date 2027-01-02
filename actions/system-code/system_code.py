@@ -18,9 +18,8 @@ features. The command is one run with all of the features, so code under a `not(
 of them is not compiled. The features that an earlier branch of a `cfg_if!` or `cfg_select!` or a
 dependency needs are not enabled.
 
-Writes to $GITHUB_OUTPUT: `matrix`, a JSON array with the `system` and `runner` of each system that has
-such a change, and `command`, the cargo command that checks the crates when one system is asked for, or
-nothing.
+Writes `matrix` to $GITHUB_OUTPUT: a JSON array with the `system`, the `runner` and the `command` of each
+system that has such a change. `command` is the cargo command that checks the crates.
 
 Usage: system_code.py --systems "windows macos" --base REV [--directory DIR]
 """
@@ -662,12 +661,12 @@ def main(argv=None):
         print("::notice::no Cargo.toml at the top of the repository, so no system-only code is looked for")
         found = {name: {} for name in names}
     hits = [name for name in names if found[name]]
-    matrix = json.dumps([{"system": name, "runner": SYSTEMS[name]["runner"]} for name in hits])
-    check = command(hits[0], found[hits[0]]) if len(names) == 1 and hits else ""
+    matrix = json.dumps([{"system": name, "runner": SYSTEMS[name]["runner"], "command": command(name, found[name])}
+                         for name in hits])
     print(f"Systems to check: {' '.join(hits) or 'none'}")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-            out.write(f"matrix={matrix}\ncommand={check}\n")
+            out.write(f"matrix={matrix}\n")
     return 0
 
 

@@ -843,7 +843,7 @@ class GitStallTests(unittest.TestCase):
                     ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=directory,
                     capture_output=True, text=True, timeout=60,
                     env={**os.environ, 'PATH': f'{directory}{os.pathsep}{os.environ["PATH"]}', 'CALLS': str(log),
-                         'FAILURES': str(failures), 'HEAD_SHA': '1' * 40, 'BRANCH': 'main'})
+                         'FAILURES': str(failures), 'HEAD_SHA': '1' * 40, 'BASE_SHA': '2' * 40, 'BRANCH': 'main'})
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                 fetches = log.read_text(encoding='utf-8').splitlines()
                 self.assertEqual(fetches, [fetches[0]] * calls)
@@ -885,7 +885,8 @@ class GitStallTests(unittest.TestCase):
                 ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', run], cwd=clone,
                 capture_output=True, text=True, timeout=60,
                 env={**env, 'PATH': f'{tools}{os.pathsep}{env["PATH"]}', 'CALLS': str(log), 'REAL_GIT': real,
-                     'HEAD_SHA': call('-C', str(source), 'rev-parse', 'HEAD'), 'BRANCH': 'main'})
+                     'HEAD_SHA': call('-C', str(source), 'rev-parse', 'HEAD'),
+                     'BASE_SHA': call('-C', str(source), 'rev-parse', 'HEAD'), 'BRANCH': 'main'})
             self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
             self.assertEqual(['--unshallow' in line.split() for line in log.read_text(encoding='utf-8').splitlines()],
                              [True, False])

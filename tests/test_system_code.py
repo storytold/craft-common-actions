@@ -292,10 +292,17 @@ class ChangeTests(unittest.TestCase):
         self.commit(files)
         done, outputs = self.run_script(system)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        words = outputs["command"].split()
+        matrix = json.loads(outputs["matrix"])
+        self.assertIn([each["system"] for each in matrix], ([], [system]))
+        words = matrix[0]["command"].split() if matrix else []
         crates = [words[i + 1] for i, word in enumerate(words) if word == "-p"]
-        self.assertEqual([each["system"] for each in json.loads(outputs["matrix"])], [system] if crates else [])
+        self.assertEqual(bool(crates), bool(matrix))
         return crates
+
+    def check_command(self, system):
+        """The command that checks the only system with a change."""
+        (entry,) = json.loads(self.run_script(system)[1]["matrix"])
+        return entry["command"]
 
     def test_a_change_in_an_item(self):
         lib = "crates/a/src/lib.rs"
@@ -389,7 +396,7 @@ class ChangeTests(unittest.TestCase):
                                     ("src/lib.rs", "five()", ""), ("src/lib.rs", "six()", " --features c/y")):
             with self.subTest(name=name, old=old):
                 self.commit(self.replace(f"crates/c/{name}", old, "other()"))
-                self.assertTrue(self.run_script("windows")[1]["command"].endswith("-p c@1.0.0" + features))
+                self.assertTrue(self.check_command("windows").endswith("-p c@1.0.0" + features))
 
     def test_a_change_of_a_dependency_that_the_workspace_shares(self):
         top = WORKSPACE["Cargo.toml"] + '[workspace.dependencies]\nw = "1"\nv = "1"\n'
@@ -442,18 +449,22 @@ class ChangeTests(unittest.TestCase):
         self.assertEqual(self.crates(self.replace(name, "one() {}", "two() {}")), [A])
         self.assertEqual(self.crates(self.replace(name, "fn u() {}", "fn v() {}")), [])
 
-    def test_several_systems_give_a_matrix_and_no_command(self):
-        self.commit(self.replace("crates/a/src/lib.rs", "only_mac() {}", "only_mac() { one() }"))
-        done, outputs = self.run_script("windows, macos windows")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual([each["system"] for each in json.loads(outputs["matrix"])], ["macos"])
-        self.assertEqual(outputs["command"], "")
-
-    def test_the_command_compiles_for_the_system(self):
-        self.commit(self.replace("crates/a/src/lib.rs", "two();", "three();"))
-        command = self.run_script("windows")[1]["command"]
-        self.assertIn("--target x86_64-pc-windows-msvc", command)
-        self.assertIn("--target aarch64-apple-darwin", system_code.command("macos", {A: set()}))
+    def test_the_matrix_has_each_changed_system_with_its_command(self):
+        mac = self.replace("crates/a/src/lib.rs", "only_mac() {}", "only_mac() { one() }")
+        both = {**mac, "crates/b/src/lib.rs": "#[cfg(windows)]\nfn f() {}\n"}
+        for files, systems in ((mac, [("macos", "macos-15", "aarch64-apple-darwin", A)]),
+                               (both, [("windows", "ubuntu-24.04", "x86_64-pc-windows-msvc", B),
+                                       ("macos", "macos-15", "aarch64-apple-darwin", A)])):
+            with self.subTest(systems=systems):
+                self.git("reset", "-q", "--hard", self.base)
+                self.commit(files)
+                done, outputs = self.run_script("windows, macos windows")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(list(outputs), ["matrix"])
+                self.assertEqual(json.loads(outputs["matrix"]), [
+                    {"system": system, "runner": runner,
+                     "command": f"cargo check --locked --keep-going --all-targets --target {triple} -p {crate}"}
+                    for system, runner, triple, crate in systems])
 
     def test_a_feature_name_with_other_characters_never_reaches_the_command(self):
         with self.assertRaises(SystemExit):
@@ -475,43 +486,146 @@ class ChangeTests(unittest.TestCase):
     def test_a_repository_without_a_manifest_has_nothing_to_check(self):
         self.commit({"Cargo.toml": None})
         done, outputs = self.run_script("windows")
-        self.assertEqual((done.returncode, outputs), (0, {"matrix": "[]", "command": ""}), done.stderr)
+        self.assertEqual((done.returncode, outputs), (0, {"matrix": "[]"}), done.stderr)
 
 
 class PullRequestLintTests(unittest.TestCase):
     JOBS = yaml.load((ROOT / ".github/workflows/pr-lint.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]
 
+    def step(self, job, name):
+        return next(s["run"] for s in self.JOBS[job]["steps"] if s.get("name") == name)
+
+    def bash(self, script, folder, **env):
+        """Runs a step as the runner does. Programs in `folder` come before the others."""
+        return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=folder,
+                              capture_output=True, text=True,
+                              env={**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", **env})
+
+    def program(self, folder, name, text):
+        Path(folder, name).write_text(text, encoding="utf-8")
+        Path(folder, name).chmod(0o755)
+
     def test_the_status_covers_the_lint_and_the_system_checks(self):
-        run = next(s["run"] for s in self.JOBS["report"]["steps"] if "run" in s)
-        for lint, systems, check, state, text in (
-            ("success", "success", "success", "success", "Passed"),
-            ("success", "success", "skipped", "success", "Passed"),
-            ("success", "skipped", "skipped", "success", "Passed"),
-            ("success", "success", "failure", "failure", "Lint passed"),
-            ("success", "failure", "skipped", "failure", "Lint passed"),
-            ("success", "success", "cancelled", "failure", "Canceled"),
-            ("success", "cancelled", "skipped", "failure", "Canceled"),
-            ("failure", "success", "success", "failure", "Failed"),
-            ("failure", "success", "cancelled", "failure", "Failed"),
-            ("cancelled", "success", "success", "failure", "Canceled"),
-            ("skipped", "skipped", "skipped", "failure", "Canceled"),
+        run = self.step("report", "Set the status to the result")
+        some, one, two = '[{"system": "windows"}]', "1" * 40, "2" * 40
+        for lint, systems, check, wanted, matrix, searched, state, text in (
+            ("success", "success", "success", "windows", some, one, "success", "Passed"),
+            ("success", "success", "skipped", "windows", "[]", one, "success", "Passed"),
+            ("success", "skipped", "skipped", "", "", "", "success", "Passed"),
+            # A system that was selected, or a list that is missing, needs a check that ran.
+            ("success", "success", "skipped", "windows", some, one, "failure", "Lint passed; the check for other systems did not run"),
+            ("success", "success", "skipped", "windows", "", one, "failure", "Lint passed; the check for other systems did not run"),
+            ("success", "skipped", "skipped", "windows", "", "", "failure", "Canceled"),
+            # The jobs had different commits, or one did not name its commit.
+            ("success", "success", "success", "windows", some, two, "failure", "The lint and the search"),
+            ("success", "success", "skipped", "windows", "[]", "", "failure", "The lint and the search"),
+            ("success", "success", "failure", "windows", some, one, "failure", "Lint passed; the check for other systems failed"),
+            ("success", "failure", "skipped", "windows", "", "", "failure", "Lint passed; the check for other systems failed"),
+            ("success", "success", "cancelled", "windows", some, one, "failure", "Canceled"),
+            ("success", "cancelled", "skipped", "windows", "", "", "failure", "Canceled"),
+            ("failure", "success", "success", "windows", some, one, "failure", "Failed"),
+            ("failure", "success", "cancelled", "windows", some, one, "failure", "Failed"),
+            ("cancelled", "success", "success", "windows", some, one, "failure", "Canceled"),
+            ("skipped", "skipped", "skipped", "windows", "", "", "failure", "Canceled"),
         ):
-            with self.subTest(lint=lint, systems=systems, check=check), tempfile.TemporaryDirectory() as folder:
-                Path(folder, "gh").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS"\n', encoding="utf-8")
-                Path(folder, "gh").chmod(0o755)
+            with self.subTest(lint=lint, systems=systems, check=check, matrix=matrix, searched=searched), \
+                    tempfile.TemporaryDirectory() as folder:
+                self.program(folder, "gh", '#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS"\n')
                 calls = Path(folder, "calls")
-                done = subprocess.run(
-                    ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run], capture_output=True, text=True,
-                    env={**os.environ, "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}", "CALLS": str(calls),
-                         "GITHUB_REPOSITORY": "o/r", "GITHUB_SERVER_URL": "https://example.invalid", "GITHUB_RUN_ID": "1",
-                         "HEAD_SHA": "1" * 40, "CONTEXT": "lint", "RESULT": lint, "SYSTEMS": systems, "SYSTEM_CHECK": check,
-                         "WHAT": "head alone: it conflicts with the base branch"})
+                done = self.bash(
+                    run, folder, CALLS=str(calls), GITHUB_REPOSITORY="o/r", GITHUB_SERVER_URL="https://example.invalid",
+                    GITHUB_RUN_ID="1", HEAD_SHA=one, CONTEXT="lint", RESULT=lint, SYSTEMS=systems, SYSTEM_CHECK=check,
+                    SYSTEM_CHECKS=wanted, MATRIX=matrix, LINTED=one, SEARCHED=searched,
+                    WHAT="head alone: it conflicts with the base branch")
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 sent = dict(line.split("=", 1) for line in calls.read_text(encoding="utf-8").splitlines() if "=" in line)
                 self.assertEqual(sent["state"], state)
                 self.assertTrue(sent["description"].startswith(text), sent["description"])
                 # GitHub refuses a longer description.
                 self.assertLessEqual(len(sent["description"]), 140)
+
+    def test_the_head_and_the_base_are_picked_together(self):
+        run = self.step("resolve", "Pick the head and the base")
+        head, base = "1" * 40, "2" * 40
+        for answer, status in ((f"OPEN {head} {base} release/1.x", 0), (f"MERGED {head} {base} main", 1),
+                               (f"OPEN {head} none main", 1), (f"OPEN {head[1:]} {base} main", 1)):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as folder:
+                self.program(folder, "gh", '#!/bin/sh\necho "$ANSWER"\n')
+                output = Path(folder, "output")
+                output.touch()
+                done = self.bash(run, folder, ANSWER=answer, PR="7", GITHUB_REPOSITORY="o/r", GITHUB_OUTPUT=str(output))
+                self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                self.assertEqual(output.read_text(encoding="utf-8"),
+                                 "" if status else f"head={head}\nbase={base}\nbranch=release/1.x\n")
+
+    def test_each_job_makes_the_same_commit_when_the_base_branch_moves(self):
+        merges = [next(s for s in self.JOBS[job]["steps"] if s.get("id") == "merge") for job in ("lint", "systems", "system-check")]
+        self.assertEqual(merges, [merges[0]] * 3)
+        with tempfile.TemporaryDirectory() as folder:
+            env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": os.devnull,
+                   "GIT_CONFIG_NOSYSTEM": "1", **{k: v for k, v in merges[0]["env"].items() if k.startswith("GIT_")}}
+            source = Path(folder, "source")
+
+            def git(*args, **more):
+                return subprocess.run(["git", "-C", str(source), *args], check=True, env={**env, **more},
+                                      capture_output=True, text=True).stdout.strip()
+
+            def commit(name, text, **more):
+                Path(source, name).write_text(text, encoding="utf-8")
+                git("add", "-A")
+                git("commit", "-q", "-m", name, **more)
+                return git("rev-parse", "HEAD")
+
+            source.mkdir()
+            git("init", "-q", "-b", "main")
+            git("config", "uploadpack.allowFilter", "true")
+            git("config", "uploadpack.allowAnySHA1InWant", "true")
+            first = commit("a", "one\n")
+            git("switch", "-q", "-c", "change")
+            early = {"GIT_AUTHOR_DATE": "2001-02-03T04:05:06+0100", "GIT_COMMITTER_DATE": "2001-02-03T04:05:06+0100"}
+            clean = commit("b", "one\n", **early)
+            conflicting = commit("a", "two\n")
+            git("switch", "-q", "main")
+            base = commit("a", "three\n")
+
+            def merge(head):
+                with tempfile.TemporaryDirectory(dir=folder) as work:
+                    clone, output = Path(work, "clone"), Path(work, "output")
+                    # As actions/checkout leaves it: the head alone, without its history.
+                    for args in (["init", "-q", str(clone)], ["-C", str(clone), "remote", "add", "origin", source.as_uri()],
+                                 ["-C", str(clone), "fetch", "-q", "--depth=1", "origin", head],
+                                 ["-C", str(clone), "checkout", "-q", "--detach", head]):
+                        subprocess.run(["git", *args], check=True, env=env, capture_output=True)
+                    done = subprocess.run(
+                        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", merges[0]["run"]], cwd=clone,
+                        capture_output=True, text=True,
+                        env={**env, "HEAD_SHA": head, "BASE_SHA": base, "BRANCH": "main", "GITHUB_OUTPUT": str(output),
+                             "GITHUB_ENV": str(Path(work, "env"))})
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    checked_out = subprocess.run(["git", "-C", str(clone), "show", "-s", "--format=%H %P %ct"], check=True,
+                                                 env=env, capture_output=True, text=True).stdout.split()
+                    return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()), checked_out
+
+            before = merge(clean), merge(conflicting)
+            commit("c", "one\n")
+            self.assertEqual((merge(clean), merge(conflicting)), before)
+            (outputs, (ref, *parents, time)), (alone, _) = before
+            # The time of the head commit, 2001-02-03T03:05:06Z.
+            self.assertEqual((outputs["commit"], outputs["base"], parents, time), (ref, base, [base, clean], "981169506"))
+            self.assertEqual((alone["commit"], alone["base"]), (conflicting, first))
+
+    def test_a_system_check_needs_the_searched_commit_and_a_command(self):
+        steps = self.JOBS["system-check"]["steps"]
+        names = [s.get("name") for s in steps]
+        run = self.step("system-check", "Compare with the searched commit")
+        self.assertLess(names.index("Compare with the searched commit"), names.index("Setup"))
+        self.assertNotIn("if", next(s for s in steps if s.get("name") == "Check"))
+        one, two = "1" * 40, "2" * 40
+        for commit, searched, command, status in ((one, one, "cargo check", 0), (one, two, "cargo check", 1),
+                                                  ("", "", "cargo check", 1), (one, one, "", 1), (one, one, " \n", 1)):
+            with self.subTest(commit=commit, searched=searched, command=command), tempfile.TemporaryDirectory() as folder:
+                done = self.bash(run, folder, COMMIT=commit, SEARCHED=searched, COMMAND=command)
+                self.assertEqual(done.returncode, status, done.stdout + done.stderr)
 
     def test_the_check_has_the_variables_of_the_lint_job(self):
         # They are part of the key of the cache entry that both jobs restore.
